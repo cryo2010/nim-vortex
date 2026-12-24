@@ -4,13 +4,12 @@
 # run against the h2load HTTP/3 client by ngtcp2_smoke.sh. Phase 3 milestone;
 # the real integration lives in eventloop.nim (Phase 4).
 #
-#   nim cpp --mm:orc --threads:on -d:release --passC:-std=c++20 \
-#     --passL:"-lngtcp2 -lngtcp2_crypto_ossl -lnghttp3 -lssl -lcrypto" smoke_server.nim
+#   nim cpp --mm:orc --threads:on -d:release --passC:-std=c++20 smoke_server.nim
 
 import std/[posix, monotimes]
+import ../../transport/ossl_link   # ngtcp2/nghttp3/OpenSSL flags (pkg-config)
 
 {.passC: "-std=c++20 -I.".}
-{.passL: "-lngtcp2 -lngtcp2_crypto_ossl -lnghttp3 -lssl -lcrypto".}
 {.compile: "vq_ngtcp2.cpp".}
 
 type

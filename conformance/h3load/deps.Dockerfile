@@ -32,8 +32,8 @@ RUN nimble install -y "nimcrypto@>= 0.6.0"
 
 # Keep these in lockstep with conformance/h3load/client.Dockerfile so the client
 # and server run the same QUIC/HTTP3 versions.
-ARG NGHTTP3_VERSION=v1.11.0
-ARG NGTCP2_VERSION=v1.15.0
+ARG NGHTTP3_VERSION=v1.20.0
+ARG NGTCP2_VERSION=v1.27.0
 
 WORKDIR /build
 RUN git clone --depth 1 -b ${NGHTTP3_VERSION} https://github.com/ngtcp2/nghttp3 && \

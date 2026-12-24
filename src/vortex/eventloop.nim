@@ -1795,11 +1795,13 @@ proc handleAccept(loop: Loop) =
     # keeps the accept queue clear rather than letting it back up.
     if loop.settings.maxConnections > 0 and
         loop.connCount >= loop.settings.maxConnections:
-      discard posix.close(client)
+      # Count before closing: a client that has seen the close must also see
+      # the drop in acceptDrops() (the counter used to trail the EOF).
       loop.noteAcceptDrop(adCap, "connection cap " &
         $loop.settings.maxConnections & " reached on this loop thread; " &
         "dropping the connection just accepted (raise maxConnections, or add " &
         "loop threads: the cap is per thread)")
+      discard posix.close(client)
       continue
     if fd >= loop.core.conns.len:
       # Grow the table for a higher fd. Unconditional, and that is the fix for
@@ -1823,10 +1825,6 @@ proc handleAccept(loop: Loop) =
       # TLS or HTTP; the transport is set up in handleProxyHeader once done.
       c.awaitingProxy = true
     elif not loop.startTls(c):
-      discard posix.close(client)
-      inc c.gen
-      c.state = csFree
-      dec loop.connCount
       # SSL_new / SSL_set_fd failed: an allocation failure, or a context in a
       # state OpenSSL refuses. Pop its error queue so the line says which --
       # without it this was the one drop path with a plausible cause and no way
@@ -1835,6 +1833,10 @@ proc handleAccept(loop: Loop) =
         loop.noteAcceptDrop(adTls,
           "TLS session setup failed: " & tlsLastErrorMsg() &
           "; dropping the connection just accepted")
+      discard posix.close(client)
+      inc c.gen
+      c.state = csFree
+      dec loop.connCount
       continue
     c.setDeadline(loop, dkHeader)   # handshake counts toward header timeout
     try:

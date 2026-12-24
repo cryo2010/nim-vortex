@@ -6,17 +6,7 @@
 ## requirement) entirely.
 
 import std/locks
-
-const sslLibName {.strdefine.} =
-  when defined(macosx):
-    "(/opt/homebrew/opt/openssl@3/lib/|/usr/local/opt/openssl@3/lib/|)libssl.3.dylib"
-  else:
-    "libssl.so(.3|)"
-const cryptoLibName {.strdefine.} =
-  when defined(macosx):
-    "(/opt/homebrew/opt/openssl@3/lib/|/usr/local/opt/openssl@3/lib/|)libcrypto.3.dylib"
-  else:
-    "libcrypto.so(.3|)"
+import ./ossl_link   # pkg-config compile/link flags and rpaths for OpenSSL
 
 type
   SslCtxPtr* = pointer
@@ -86,7 +76,7 @@ type
     ## OpenSSL pem_password_cb: fill `buf` (up to `size`) with the passphrase
     ## for an encrypted key, return its length.
 
-{.push importc, cdecl, dynlib: sslLibName.}
+{.push importc, cdecl.}
 proc TLS_server_method(): pointer
 proc SSL_CTX_new(m: pointer): SslCtxPtr
 proc SSL_CTX_free(ctx: SslCtxPtr)
@@ -139,7 +129,7 @@ proc SSL_ctrl(ssl: SslPtr, cmd: cint, larg: clong, parg: pointer): clong
 proc SSL_CTX_set_ex_data(ctx: SslCtxPtr, idx: cint, arg: pointer): cint
 {.pop.}
 
-{.push importc, cdecl, dynlib: cryptoLibName.}
+{.push importc, cdecl.}
 proc ERR_clear_error()
 proc ERR_get_error(): culong
 proc ERR_peek_last_error(): culong

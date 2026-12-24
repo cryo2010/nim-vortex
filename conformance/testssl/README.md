@@ -12,7 +12,7 @@ nimble testssl      # or: sh conformance/testssl/run.sh
 ```
 
 Needs Docker. `run.sh` builds a vortex TLS server image and pulls
-`drwetter/testssl.sh`, then scans it over a private docker network.
+`ghcr.io/testssl/testssl.sh:3.2`, then scans it over a private docker network.
 
 It runs the **protocol** (`-p`), **cipher** (`-s`), and **vulnerability** (`-U`)
 groups — not the cert-trust group, since the test cert is a throwaway

@@ -3,18 +3,20 @@
 ## as `h3codec`. nghttp3 does the framing/QPACK; this module holds per-request
 ## state and translates request/response calls to the shim. Loop-thread only
 ## (one engine per thread). Building HTTP/3 (any non -d:plainHttp build) links
-## ngtcp2 + nghttp3 (see the passL below).
+## ngtcp2 + nghttp3 (see transport/ossl_link).
 
 import std/[tables, strutils, json, os, monotimes, atomics]
 import ../../connection
 import ../../fieldrules   # pseudo-header machine shared with the h2 codec
 import ../../websocket/codec as wscodec
 
-# The shim is a C++ TU compiled by g++ (via {.compile.} on a .cpp), while the
-# rest of vortex stays on the C backend -- so no -std on passC (it would reach
-# Nim's generated .c files). -lstdc++ links the C++ runtime the shim needs.
+import ../../transport/ossl_link
+
+# The shim is a C++ TU compiled by the C++ compiler (via {.compile.} on a .cpp),
+# while the rest of vortex stays on the C backend -- so no -std on passC (it
+# would reach Nim's generated .c files). The ngtcp2/nghttp3/OpenSSL header and
+# link flags, the C++ runtime included, come from transport/ossl_link.
 {.passC: "-I" & currentSourcePath().parentDir.}
-{.passL: "-lngtcp2 -lngtcp2_crypto_ossl -lnghttp3 -lssl -lcrypto -lstdc++".}
 when defined(vortexH3FrameLog):
   # Test-only build knob (tests/test_h3_idle_keepalive.nims): compile the shim's
   # frame-log hook, which counts the QUIC PING frames the server transmits so

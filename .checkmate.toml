@@ -21,7 +21,7 @@ allow_empty_tests = false   # don't fail tests that execute zero check/require/e
 [compile]
 nim = "nim"               # compiler executable
 backend = "c"             # nim backend: c | cpp
-flags = ["--passC:-I/opt/homebrew/include", "--passL:-L/opt/homebrew/lib"]                # extra nim flags, e.g. ["-d:release", "--mm:orc"]
+flags = []                # extra nim flags, e.g. ["-d:release", "--mm:orc"]
 defines = []              # shorthand for -d: defines
 paths = []                # extra --path entries
 

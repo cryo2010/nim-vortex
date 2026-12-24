@@ -14,25 +14,13 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."          # repo root
 BIN=/tmp/tls_harness
 
-# macOS: the TLS/QUIC deps live under Homebrew, which the compiler does not
-# search by default. On Linux (CI) these dirs don't exist, so extra stays empty.
-extra=()
-if [ "$(uname -s)" = "Darwin" ]; then
-  for inc in /opt/homebrew/include /usr/local/include; do
-    [ -d "$inc" ] && extra+=("--passC:-I$inc")
-  done
-  for lib in /opt/homebrew/lib /usr/local/lib; do
-    [ -d "$lib" ] && extra+=("--passL:-L$lib")
-  done
-  if ssl=$(brew --prefix openssl@3 2>/dev/null) && [ -d "$ssl" ]; then
-    extra+=("--passC:-I$ssl/include" "--passL:-L$ssl/lib")
-  fi
-fi
-
 if [ "${SKIP_BUILD:-}" != 1 ]; then
   echo "== building TLS config harness =="
+  # OpenSSL, ngtcp2 and nghttp3 come from pkg-config (src/vortex/transport/
+  # ossl_link.nim), Homebrew's included, so no -I/-L here: injecting
+  # /opt/homebrew/lib would put a linked OpenSSL ahead of the one ngtcp2 uses.
   nim c --mm:orc --threads:on -p:src --hints:off \
-    ${extra[@]+"${extra[@]}"} -o:"$BIN" conformance/tls/harness.nim
+    -o:"$BIN" conformance/tls/harness.nim
 fi
 
 # Which configs to run: $TLS_CONFIG, else CLI args, else all.

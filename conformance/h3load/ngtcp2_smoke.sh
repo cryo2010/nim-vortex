@@ -32,7 +32,6 @@ docker rm -f "$srv" >/dev/null 2>&1 || true
 docker run -d --name "$srv" --network "$net" --network-alias server \
   -v "$root":/work -w /work/src/vortex/http3/ngtcp2 "$deps" sh -c '
     nim cpp --mm:orc --threads:on -d:release --passC:"-std=c++20" \
-      --passL:"-lngtcp2 -lngtcp2_crypto_ossl -lnghttp3 -lssl -lcrypto" \
       --nimcache:/tmp/nc -o:/tmp/smoke_server smoke_server.nim >/tmp/build.log 2>&1 \
       || { echo BUILDFAIL; cat /tmp/build.log; exit 1; }
     cd /tmp

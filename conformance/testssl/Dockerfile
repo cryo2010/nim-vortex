@@ -1,6 +1,6 @@
 # Builds the vortex TLS server under test for the testssl.sh scan.
 # conformance/testssl/run.sh (or `nimble testssl`) starts this alongside the
-# drwetter/testssl.sh client image on a private docker network.
+# testssl.sh client image (ghcr.io/testssl/testssl.sh) on a private docker network.
 #
 # Built from the repository root by run.sh; the base defaults to arm64 and is
 # overridden to archlinux:latest on x86_64 hosts.

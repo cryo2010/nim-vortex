@@ -21,9 +21,9 @@ RUN for i in 1 2 3 4 5; do \
     pacman -Scc --noconfirm
 
 # Bump these to pull newer releases of the HTTP/3 stack.
-ARG NGHTTP3_VERSION=v1.11.0
-ARG NGTCP2_VERSION=v1.15.0
-ARG NGHTTP2_VERSION=v1.66.0
+ARG NGHTTP3_VERSION=v1.20.0
+ARG NGTCP2_VERSION=v1.27.0
+ARG NGHTTP2_VERSION=v1.72.0
 
 # Clone all three (with submodules) up front, while system git/curl still use
 # the distro's own ngtcp2. Installing our newer ngtcp2 into /usr/local below

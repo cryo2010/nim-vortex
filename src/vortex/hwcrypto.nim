@@ -12,13 +12,9 @@
 when defined(plainHttp):
   {.error: "hwcrypto requires OpenSSL; guard its import with `when not defined(plainHttp)`".}
 
-const cryptoLibName {.strdefine.} =
-  when defined(macosx):
-    "(/opt/homebrew/opt/openssl@3/lib/|/usr/local/opt/openssl@3/lib/|)libcrypto.3.dylib"
-  else:
-    "libcrypto.so(.3|)"
+import ./transport/ossl_link   # links libcrypto (pkg-config flags, rpaths)
 
-{.push importc, cdecl, dynlib: cryptoLibName.}
+{.push importc, cdecl.}
 proc EVP_sha1(): pointer
 proc EVP_sha256(): pointer
 proc EVP_sha512(): pointer
