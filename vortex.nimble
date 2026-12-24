@@ -377,7 +377,7 @@ task proxy, "Reverse-proxy interop (nginx/caddy/HAProxy) (Docker)":
   exec "sh conformance/proxy/run.sh"
 
 task testssl, "TLS configuration scan via testssl.sh (Docker)":
-  # run.sh builds a vortex TLS server image and runs drwetter/testssl.sh against
+  # run.sh builds a vortex TLS server image and runs testssl.sh (ghcr.io/testssl) against
   # it over a private docker network, checking protocols/ciphers/vulnerabilities;
   # it fails on any HIGH/CRITICAL finding.
   exec "sh conformance/testssl/run.sh"

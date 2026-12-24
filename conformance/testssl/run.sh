@@ -14,7 +14,9 @@ root=$(CDPATH= cd -- "$here/../.." && pwd)
 net=vortex-testssl
 srvc=vortex-testssl-server
 img=vortex-testssl-server-img
-timg=${TESTSSL_IMAGE:-drwetter/testssl.sh:latest}
+# The project publishes to GHCR; Docker Hub's drwetter/testssl.sh:latest tag
+# is gone. Pinned to the 3.2 stable line so a new major cannot move the gate.
+timg=${TESTSSL_IMAGE:-ghcr.io/testssl/testssl.sh:3.2}
 port=8443
 
 if [ "$(uname -m)" = "x86_64" ]; then

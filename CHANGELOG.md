@@ -247,6 +247,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- WebSocket permessage-deflate (`-d:wsDeflate`) failed every compressed
+  message with `deflate failed` on zlib 1.4 (Arch, since late 2026). zlib's
+  stream state keeps a pointer back to its `z_stream` and checks it on every
+  call; `Deflator`/`Inflator` held the `z_stream` inline and were moved after
+  init (returned by value into the connection), so each call answered
+  `Z_STREAM_ERROR`. The `z_stream` now lives on the heap
+  (`src/vortex/websocket/deflate.nim`). The gzip codec already kept its stream
+  in a ref object.
+- The chronos adapter leaked one descriptor per loop thread on every server
+  shutdown under chronos 4.6, whose dispatcher owns a wake-up eventfd (a
+  socketpair on BSD/macOS) beside its selector; vortex closed only the
+  selector. Teardown now calls chronos's `closeThreadDispatcher` where it
+  exists, and keeps the previous release path on older chronos. Found by the
+  memcheck `shutdown` scenario (valgrind, helgrind and tsan on chronos).
+
 - A program that imports vortex now builds and runs on macOS and Linux with
   nothing in its own config or environment. The compile and link flags for
   OpenSSL, ngtcp2 and nghttp3 come from pkg-config
