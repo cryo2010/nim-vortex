@@ -36,6 +36,10 @@ nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos \
   --nimcache:nimcache/test_adapter_chronos_strict \
   -o:tests/test_adapter_chronos_strict tests/test_adapter.nim
 
+# A user's build: install as a nimble package, build consumers outside the tree
+bash tests/packaging/installed_build.sh --chronos
+docker run --rm -v "$PWD:/vortex:ro" fedora:43 sh /vortex/tests/packaging/distro_smoke.sh
+
 # Docker conformance / load (each builds images and exits non-zero on failure):
 nimble h1spec h2spec h3spec h3websocket autobahn redbot \
        zap testssl h2load h3load interop brotli fuzz
@@ -230,7 +234,21 @@ Separate `nimble` tasks because they need a build flag or an extra dependency.
 | `nimble testdeflate` | **yes** (`testdeflate`) | WebSocket permessage-deflate (RFC 7692, `-d:wsDeflate`, links zlib) over a live server, plus the h2 (RFC 8441) deflate case. |
 | `nimble testrace` | **yes** (`testrace`) | Four ThreadSanitizer regression suites: `test_thread_race` (the handler/stream-route closure refcount race across loop threads at `start()`/shutdown), `test_blocking_race` (C3/IMP2 -- a `req.blocking:` worker reading a request snapshot rather than live h2 state, under concurrent h2c blocking requests -- plus the awaitable-emit double-release race: many concurrent h2 streams whose awaitable `req.blocking` bodies emit their response inside the body, so the prNone response and the prAwait omBlockingDone must not double-release the pkAwait pin), `test_blocking_args` (the `req.blocking(a, b, ...)` box refcount touched on one thread only), and `test_router_race` (concurrent route-trie traversal on a multi-threaded server). TSan aborts on any data race. |
 | `nimble testchronos` | **yes** (`testchronos`) | The chronos async adapter: the shared `test_adapter.nim` suite rebuilt with `-d:vortexChronos`; chronos is opt-in so this build is kept out of the default suite. |
-| `nimble leakcheck` | **yes** (`sanitize`, LeakSanitizer) | `tests/leakcheck.sh`: the shared `test_adapter.nim` suite built against asyncdispatch and chronos (`strict` adds the `-d:chronosStrictReentrancy` build) and run under a leak checker, `leaks --atExit --list` over a `-d:useMalloc` build on macOS, LeakSanitizer over the `NIM_SANITIZE=1` build on Linux. Fails when any leaked block (a root or a block only another leak reaches, each by its own allocation stack) was allocated by a dispatcher (`newDispatcher`) or by the adapters' thread-local reader tables, which a loop thread's teardown must release (#422), or when the suite did not run to its end (on macOS its final success line, since `leaks` reports on any exit and does not pass the suite's exit status on; on Linux the suite's exit status); the suite's other leaks are counted but do not fail it. On macOS export `CPATH=/opt/homebrew/include LIBRARY_PATH=/opt/homebrew/lib` first. |
+| `nimble leakcheck` | **yes** (`sanitize`, LeakSanitizer) | `tests/leakcheck.sh`: the shared `test_adapter.nim` suite built against asyncdispatch and chronos (`strict` adds the `-d:chronosStrictReentrancy` build) and run under a leak checker, `leaks --atExit --list` over a `-d:useMalloc` build on macOS, LeakSanitizer over the `NIM_SANITIZE=1` build on Linux. Fails when any leaked block (a root or a block only another leak reaches, each by its own allocation stack) was allocated by a dispatcher (`newDispatcher`) or by the adapters' thread-local reader tables, which a loop thread's teardown must release (#422), or when the suite did not run to its end (on macOS its final success line, since `leaks` reports on any exit and does not pass the suite's exit status on; on Linux the suite's exit status); the suite's other leaks are counted but do not fail it. |
+
+## Packaging: a user's build
+
+The default suite compiles with this repo's config and `--path:src`, so it
+cannot see what a user's build gets wrong. These two scripts build the way a
+user does: from outside the checkout, with no repo config, nothing in the
+environment, and no loader variables at run time. Each consumer must link
+OpenSSL >= 3.5, share it with ngtcp2's crypto library (one libssl in the
+process), and serve an HTTPS request that curl makes to it.
+
+| Script | CI | Verifies |
+|--------|----|----------|
+| `bash tests/packaging/installed_build.sh [--chronos]` | **yes** (`macos`, `macos-latest` and `macos-15-intel`) | Installs the working tree as a nimble package into a scratch nimble dir, checks every non-.nim build input (the ngtcp2 shim's `.cpp`/`.h`) was installed, then builds a sync, asyncdispatch and (with `--chronos`) chronos consumer against the install. On macOS it also requires exactly one libssl image in the process (`DYLD_PRINT_LIBRARIES`, ignoring the shared-cache images dyld reports as delayed); on Linux, that libssl resolves from pkg-config's libdir. Needs `curl` and `openssl` on PATH, and `pkg-config` on Linux. |
+| `docker run --rm -v "$PWD:/vortex:ro" <image> sh /vortex/tests/packaging/distro_smoke.sh [--h3-from-source]` | **yes** (`distros`: Fedora 43 and latest (OpenSSL 4), Ubuntu 26.04, Arch, Debian 13 and Alpine 3.23 from source) | A stock image with distro packages only, Nim built from the release tarball. `--h3-from-source` builds nghttp3 + ngtcp2 into `/opt/h3`, which only `PKG_CONFIG_PATH` names, and requires the binary to resolve them through its own RUNPATH. |
 
 ---
 

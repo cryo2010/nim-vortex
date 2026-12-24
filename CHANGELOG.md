@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `tests/packaging/installed_build.sh` installs the working tree as a nimble
+  package and builds a consumer of each entry (sync, asyncdispatch, chronos)
+  outside the checkout; each must link OpenSSL >= 3.5, share it with ngtcp2's
+  crypto library (one libssl image in the process), and serve an HTTPS request,
+  with no loader variables set. `tests/packaging/distro_smoke.sh` does the same in a
+  stock Linux image from distro packages alone, or with nghttp3 + ngtcp2 built
+  into a prefix only pkg-config knows (`--h3-from-source`). CI runs the first
+  on `macos-latest` and `macos-15-intel` (new `macos` job) and the second on
+  Fedora 43 and latest (OpenSSL 4), Ubuntu 26.04, Arch, Debian 13 and Alpine 3.23 (new `distros` job).
+
 - `BlockingDefectError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` future fails with when its body raised a
   `Defect`; its message is `<DefectName>: <msg>` followed by the stack trace.
@@ -236,6 +246,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#405)
 
 ### Fixed
+
+- A program that imports vortex now builds and runs on macOS and Linux with
+  nothing in its own config or environment. The compile and link flags for
+  OpenSSL, ngtcp2 and nghttp3 come from pkg-config
+  (`src/vortex/transport/ossl_link.nim`, imported by every module that reaches
+  OpenSSL), with Homebrew's keg-only `openssl@3` and MacPorts' `openssl3` added
+  to its search path. The OpenSSL used is the one ngtcp2's crypto library was
+  built with (on macOS read from the dylib with `otool -L` and put first on
+  pkg-config's path), so vortex and ngtcp2 share one libssl even on a Mac with
+  several: current Homebrew `libngtcp2` links `openssl@4`. Before, every TLS build on a stock Mac failed in the C++
+  step (`'ngtcp2/ngtcp2.h' file not found`) unless the user exported
+  `CPATH=/opt/homebrew/include LIBRARY_PATH=/opt/homebrew/lib`, and only
+  Homebrew's two prefixes were known to the run-time loader. Without pkg-config
+  the build falls back to bare `-l` flags plus, on macOS, the Homebrew formula
+  and MacPorts directories that exist, so `brew install libngtcp2 libnghttp3`
+  is all a Mac needs; `-d:vortexNoPkgConfig` forces that fallback (for cross
+  builds). Library directories outside the system's own
+  (an ngtcp2 built into `/opt/h3`, an OpenSSL 3.5 in `/opt/ossl`) are recorded
+  as rpaths, so the program runs without `LD_LIBRARY_PATH`; on macOS the OpenSSL
+  3 kegs are recorded too, so Nim's std/openssl in the same program (`-d:ssl`)
+  prefers Homebrew's OpenSSL 3 over Apple's LibreSSL.
+  `-d:vortexNoOpenSSLRpath` leaves the rpaths out. On macOS the C++ shim no
+  longer passes `-lstdc++` (clang++ links libc++ itself).
 
 - Async adapters: a detached task that fails no longer ends its loop thread.
   A task a handler started with `asyncCheck` (asyncdispatch) or `asyncSpawn`
@@ -1771,6 +1804,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only and every TLS 1.3 suite is AEAD. (#375)
 
 ### Changed
+
+- OpenSSL is now linked rather than dlopened: `transport/tls.nim` and
+  `hwcrypto.nim` bind their symbols at link time, from the same libssl and
+  libcrypto that ngtcp2's crypto library links, so a process can no longer end
+  up with two OpenSSLs (the old macOS load pattern tried Homebrew's
+  `/opt/homebrew/opt/openssl@3` first even when the build had linked another
+  OpenSSL). The `-d:sslLibName` / `-d:cryptoLibName` overrides are gone with the
+  dlopen; point pkg-config at the OpenSSL to use instead. A notarized macOS app
+  (hardened runtime with library validation) must therefore bundle and sign
+  its OpenSSL or carry the `com.apple.security.cs.disable-library-validation`
+  entitlement: there is no LibreSSL fallback, which never had the QUIC API
+  anyway. Developer scripts that injected `-I/opt/homebrew/include
+  -L/opt/homebrew/lib` (`conformance/tls/run.sh`, `.checkmate.toml`) or extra
+  `-l` flags (`conformance/h3load/ngtcp2_smoke.sh`) no longer do.
 
 - An async handler's loop-thread `res.send` that answers a request after the
   handler has suspended now ends the request at the `send`, not when the

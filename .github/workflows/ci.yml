@@ -155,6 +155,63 @@ jobs:
         if: ${{ !cancelled() }}
         run: TLS_CONFIG=ocspReload /tmp/tls_harness
 
+  macos:
+    # A user's macOS build, end to end: Homebrew's openssl@3 (keg-only), ngtcp2
+    # and nghttp3, nothing in the environment, and the checkout installed as a
+    # nimble package. Each entry's consumer is compiled outside the tree (so no
+    # repo config applies), must link OpenSSL >= 3.5 found through pkg-config
+    # (or the Homebrew fallback in transport/ossl_link.nim), must share it with
+    # ngtcp2's crypto library (one libssl image, no DYLD_* set), and must serve
+    # one HTTPS request.
+    strategy:
+      fail-fast: false
+      matrix:
+        # Intel matters most here: Homebrew's Intel support is Tier 3 (no
+        # bottles), so these formulae build from source, OpenSSL included.
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120   # Intel builds OpenSSL and ngtcp2 from source
+    name: packaging (${{ matrix.runner }}, Homebrew)
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.10"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install system libraries
+        # Exactly the README's macOS line: libngtcp2 brings the OpenSSL it is
+        # built with (openssl@4 at the time of writing), which vortex must use.
+        run: brew install libngtcp2 libnghttp3
+
+      - name: Packaging check (sync, asyncdispatch, chronos)
+        run: bash tests/packaging/installed_build.sh --chronos
+
+  distros:
+    # Fresh stock images, nothing but distro packages: each builds Nim from the
+    # release tarball, compiles consumers outside the checkout and requires them
+    # to link the distro's OpenSSL >= 3.5 and serve HTTPS with LD_LIBRARY_PATH
+    # unset. Where the distro's ngtcp2 has no OpenSSL crypto library (Debian 13,
+    # Alpine), the leg builds nghttp3 + ngtcp2 into /opt/h3, a prefix only
+    # pkg-config is told about, so the run proves the recorded rpath finds them.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "fedora:43", flags: "" }        # OpenSSL 3.5
+          - { image: "fedora:latest", flags: "" }    # 45+: OpenSSL 4, which vortex links
+          - { image: "ubuntu:26.04", flags: "" }
+          - { image: "archlinux:latest", flags: "" }
+          - { image: "debian:13", flags: "--h3-from-source" }
+          - { image: "alpine:3.23", flags: "--h3-from-source" }
+    name: distro smoke (${{ matrix.image }})
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and run consumers in a stock image
+        run: docker run --rm -v "$PWD:/vortex:ro" "${{ matrix.image }}" sh /vortex/tests/packaging/distro_smoke.sh ${{ matrix.flags }}
+
   sanitize:
     runs-on: ubuntu-latest
     # Privileged so we can lower the host's mmap randomization (see below);
