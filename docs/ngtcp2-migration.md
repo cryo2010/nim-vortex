@@ -16,8 +16,10 @@ with `--with-openssl` (see `conformance/h3load/deps.Dockerfile`).
 - `src/vortex/http3/ngtcp2/vq_ngtcp2.{h,cpp}` — a C++ shim (one `VqEngine` per
   loop thread) owning `ngtcp2_conn` + `nghttp3_conn` and their callbacks, TLS via
   the ngtcp2 `ossl` crypto backend (OpenSSL >= 3.5). Narrow `extern "C"` ABI to
-  Nim. Compiled by g++ via `{.compile.}`; vortex itself stays on `nim c` (only
-  the shim is C++; `-lstdc++` links the runtime).
+  Nim. Compiled by the C++ compiler via `{.compile.}`; vortex itself stays on
+  `nim c` (only the shim is C++, and Nim then links with the C++ driver). The
+  ngtcp2, nghttp3 and OpenSSL flags come from pkg-config in
+  `src/vortex/transport/ossl_link.nim`.
 - `src/vortex/http3/ngtcp2/backend.nim` — mirrors `http3/codec.nim`'s public
   `H3Conn`/`H3Stream` + proc surface, so `request.nim`/`eventloop.nim` use it via
   an import-swap. Holds per-request state; runs the shim callbacks on the loop

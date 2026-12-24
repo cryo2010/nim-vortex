@@ -18,18 +18,12 @@ import std/[unittest, os, atomics, strutils, nativesockets]
 import vortex/transport/tls
 import ./helper
 
-const cryptoLibName =
-  when defined(macosx):
-    "(/opt/homebrew/opt/openssl@3/lib/|/usr/local/opt/openssl@3/lib/|)libcrypto.3.dylib"
-  else:
-    "libcrypto.so(.3|)"
-
-{.push importc, cdecl, dynlib: cryptoLibName.}
+{.push importc, cdecl.}
 proc ERR_new()
 proc ERR_clear_error()
 {.pop.}
 proc ERR_set_error(lib: cint, reason: cint, fmt: cstring)
-  {.importc, cdecl, varargs, dynlib: cryptoLibName.}
+  {.importc, cdecl, varargs.}
 
 const
   ERR_LIB_SSL = cint(20)        # <openssl/err.h>

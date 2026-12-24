@@ -19,9 +19,9 @@
 import std/[unittest, os]
 
 when not defined(plainHttp):
+  import vortex/transport/ossl_link   # OpenSSL + ngtcp2/nghttp3 flags
   {.passC: "-I" & currentSourcePath().parentDir.parentDir /
            "src/vortex/http3/ngtcp2".}
-  {.passL: "-lngtcp2 -lngtcp2_crypto_ossl -lnghttp3 -lssl -lcrypto -lstdc++".}
   {.compile: "vq_h3_malformed.cpp".}
 
   proc vqTestMalformedH3(): cint {.importc: "vq_test_malformed_h3", cdecl.}

@@ -13,9 +13,9 @@
 import std/[unittest, os, osproc, strutils]
 
 when not defined(plainHttp):
+  import vortex/transport/ossl_link   # OpenSSL + ngtcp2/nghttp3 flags
   {.passC: "-I" & currentSourcePath().parentDir.parentDir /
            "src/vortex/http3/ngtcp2".}
-  {.passL: "-lngtcp2 -lngtcp2_crypto_ossl -lnghttp3 -lssl -lcrypto -lstdc++".}
   {.compile: "vq_h3_tls_ctx.cpp".}
 
   proc vqTestOsslInitRuns(): cint {.importc: "vq_test_ossl_init_runs", cdecl.}
