@@ -162,16 +162,13 @@ jobs:
     # repo config applies), must link OpenSSL >= 3.5 found through pkg-config
     # (or the Homebrew fallback in transport/ossl_link.nim), must share it with
     # ngtcp2's crypto library (one libssl image, no DYLD_* set), and must serve
-    # one HTTPS request.
-    strategy:
-      fail-fast: false
-      matrix:
-        # Intel matters most here: Homebrew's Intel support is Tier 3 (no
-        # bottles), so these formulae build from source, OpenSSL included.
-        runner: [macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120   # Intel builds OpenSSL and ngtcp2 from source
-    name: packaging (${{ matrix.runner }}, Homebrew)
+    # one HTTPS request. Apple Silicon only: Intel macOS is limited support
+    # (see TESTING.md), since Apple dropped x86_64 in macOS Golden Gate and
+    # Homebrew's Tier 3 Intel builds (OpenSSL and ngtcp2 from source) ran past
+    # the job budget.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    name: packaging (macos-latest, Homebrew)
     steps:
       - uses: actions/checkout@v7
 

@@ -121,8 +121,9 @@ alongside Homebrew's `openssl@4`, or MacPorts) still gets one. No `brew link`
 and no pkg-config are required: without pkg-config vortex uses the Homebrew or
 MacPorts directories directly.
 
-On Apple Silicon Homebrew installs prebuilt packages; on an Intel Mac it
-compiles these formulae, OpenSSL included, which takes several minutes.
+On Apple Silicon Homebrew installs prebuilt packages. Intel Macs have limited
+support: Homebrew compiles these formulae there, OpenSSL included, and CI does
+not test them (see [TESTING.md](TESTING.md#packaging-a-users-build)).
 
 Nim's own std/openssl (std/net TLS in a `-d:ssl` program) looks for OpenSSL 3,
 1.1 or LibreSSL by versioned name, so it finds OpenSSL 4 only through an
