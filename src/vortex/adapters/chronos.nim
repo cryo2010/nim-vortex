@@ -299,21 +299,31 @@ proc pump(): int {.nimcall, gcsafe.} =
     idleCap()
 
 proc releaseDispatcher() =
-  ## Close this thread's dispatcher's selector fd and drop the dispatcher, in a
+  ## Close this thread's dispatcher's descriptors and drop the dispatcher, in a
   ## proc of its own so no local ref outlives the drop.
-  let d = getThreadDispatcher()
-  try: chronosSelectors.close(getIoHandler(d))
-  except CatchableError, Defect: discard
-  # setThreadDispatcher doAsserts that the dispatcher it replaces has an empty
-  # callback queue, and a dispatcher outside strict reentrancy always keeps the
-  # sentinel poll() re-queues there (idleCallbacks). So dropping it raised an
-  # AssertionDefect, the teardown swallowed it, and the dispatcher stayed rooted
-  # in chronos's threadvar, which nothing frees when the thread exits: one
-  # ~15 KB dispatcher leaked per loop thread that ever used chronos (#422).
-  # Whatever is still queued is work this exiting thread will never run.
-  d.callbacks.clear()
-  try: setThreadDispatcher(nil)
-  except CatchableError, Defect: discard
+  when compiles(closeThreadDispatcher()):
+    # chronos >= 4.6: a dispatcher also owns a wake-up descriptor (an eventfd on
+    # Linux, a socketpair elsewhere) beside its selector, so closing the
+    # selector alone leaked one fd per loop thread and server restart.
+    # closeThreadDispatcher releases both, resets the callback queue (the
+    # idle-sentinel note below) and leaves the thread without a dispatcher.
+    try: discard closeThreadDispatcher()
+    except CatchableError, Defect: discard
+  else:
+    let d = getThreadDispatcher()
+    try: chronosSelectors.close(getIoHandler(d))
+    except CatchableError, Defect: discard
+    # setThreadDispatcher doAsserts that the dispatcher it replaces has an
+    # empty callback queue, and a dispatcher outside strict reentrancy always
+    # keeps the sentinel poll() re-queues there (idleCallbacks). So dropping it
+    # raised an AssertionDefect, the teardown swallowed it, and the dispatcher
+    # stayed rooted in chronos's threadvar, which nothing frees when the thread
+    # exits: one ~15 KB dispatcher leaked per loop thread that ever used
+    # chronos (#422). Whatever is still queued is work this exiting thread will
+    # never run.
+    d.callbacks.clear()
+    try: setThreadDispatcher(nil)
+    except CatchableError, Defect: discard
 
 proc teardown() {.nimcall, gcsafe.} =
   ## Release this loop thread's chronos dispatcher on exit. Without it the
