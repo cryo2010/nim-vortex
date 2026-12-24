@@ -135,8 +135,8 @@ separate libraries in one process, which is safe: they never share objects.
 (the versions `conformance/h3load/deps.Dockerfile` pins):
 
 ```sh
-git clone --depth 1 -b v1.11.0 https://github.com/ngtcp2/nghttp3
-git clone --depth 1 -b v1.15.0 https://github.com/ngtcp2/ngtcp2
+git clone --depth 1 -b v1.20.0 https://github.com/ngtcp2/nghttp3
+git clone --depth 1 -b v1.27.0 https://github.com/ngtcp2/ngtcp2
 export PKG_CONFIG_PATH=/opt/h3/lib/pkgconfig
 (cd nghttp3 && git submodule update --init --depth 1 && autoreconf -i &&
  ./configure --prefix=/opt/h3 --enable-lib-only && make -j && make install)

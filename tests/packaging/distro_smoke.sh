@@ -33,8 +33,8 @@ done
 
 nim_version="2.2.10"
 nimcrypto_version="v0.7.3"
-nghttp3_version="v1.11.0"   # conformance/h3load/deps.Dockerfile's pins
-ngtcp2_version="v1.15.0"
+nghttp3_version="v1.20.0"   # conformance/h3load/deps.Dockerfile's pins
+ngtcp2_version="v1.27.0"
 root="${VORTEX_ROOT:-/vortex}"
 work="$(mktemp -d)"
 . /etc/os-release
