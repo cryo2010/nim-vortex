@@ -247,6 +247,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `acceptDrops()` could trail the drop it reports: the connection-cap and TLS
+  setup paths closed the accepted socket before counting it, so a client that
+  had already seen the close could read a count one short (the sanitize job's
+  `test_security_dos` caught it under ASan). Both now count first.
+
 - WebSocket permessage-deflate (`-d:wsDeflate`) failed every compressed
   message with `deflate failed` on zlib 1.4 (Arch, since late 2026). zlib's
   stream state keeps a pointer back to its `z_stream` and checks it on every
