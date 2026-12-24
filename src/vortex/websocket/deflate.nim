@@ -19,13 +19,17 @@ const
   deflateTail = "\x00\x00\xff\xff"
 
 type
+  # The z_stream lives on the heap, not inline: zlib's internal state keeps a
+  # pointer back to it and every call checks that pointer (deflateStateCheck),
+  # so a stream that moved after init (a Deflator returned by value, then
+  # stored into a connection) answers Z_STREAM_ERROR. zlib 1.4 enforces it.
   Deflator* = object
-    strm: ZStream
+    strm: ref ZStream
     noContextTakeover: bool
     inited*: bool
 
   Inflator* = object
-    strm: ZStream
+    strm: ref ZStream     # heap, for the same reason as Deflator
     noContextTakeover: bool
     inited*: bool
 
@@ -38,7 +42,8 @@ proc clampWindow(bits: int): cint =
 
 proc initDeflator*(windowBits: int, noContextTakeover: bool): Deflator =
   result.noContextTakeover = noContextTakeover
-  let rc = deflateInit2(addr result.strm, zDefaultCompression, zDeflated,
+  result.strm = new ZStream
+  let rc = deflateInit2(addr result.strm[], zDefaultCompression, zDeflated,
                          -clampWindow(windowBits), zMemLevel, zDefaultStrategy,
                          zlibVersion(), cint(sizeof(ZStream)))
   result.inited = rc == 0
@@ -46,18 +51,19 @@ proc initDeflator*(windowBits: int, noContextTakeover: bool): Deflator =
 proc initInflator*(noContextTakeover: bool): Inflator =
   ## Always uses the max window (15) so it can decode any client window.
   result.noContextTakeover = noContextTakeover
-  let rc = inflateInit2(addr result.strm, -15, zlibVersion(),
+  result.strm = new ZStream
+  let rc = inflateInit2(addr result.strm[], -15, zlibVersion(),
                          cint(sizeof(ZStream)))
   result.inited = rc == 0
 
 proc close*(d: var Deflator) =
   if d.inited:
-    discard deflateEnd(addr d.strm)
+    discard deflateEnd(addr d.strm[])
     d.inited = false
 
 proc close*(inf: var Inflator) =
   if inf.inited:
-    discard inflateEnd(addr inf.strm)
+    discard inflateEnd(addr inf.strm[])
     inf.inited = false
 
 proc compress*(d: var Deflator, data: openArray[char]): string =
@@ -75,7 +81,7 @@ proc compress*(d: var Deflator, data: openArray[char]): string =
       outbuf.setLen(outbuf.len * 2)
     d.strm.nextOut = cast[ptr uint8](addr outbuf[total])
     d.strm.availOut = cuint(outbuf.len - total)
-    let rc = deflate(addr d.strm, zSyncFlush)
+    let rc = deflate(addr d.strm[], zSyncFlush)
     if rc == zStreamError or rc == zMemError:
       raise newException(ValueError, "permessage-deflate: deflate failed")
     total = outbuf.len - int(d.strm.availOut)
@@ -86,7 +92,7 @@ proc compress*(d: var Deflator, data: openArray[char]): string =
   if outbuf.len >= 4:
     outbuf.setLen(outbuf.len - 4)
   if d.noContextTakeover:
-    discard deflateReset(addr d.strm)
+    discard deflateReset(addr d.strm[])
   outbuf
 
 proc decompress*(inf: var Inflator, data: openArray[char],
@@ -109,7 +115,7 @@ proc decompress*(inf: var Inflator, data: openArray[char],
       outbuf.setLen(min(outbuf.len * 2, maxOut + 1))
     inf.strm.nextOut = cast[ptr uint8](addr outbuf[total])
     inf.strm.availOut = cuint(outbuf.len - total)
-    let rc = inflate(addr inf.strm, zNoFlush)
+    let rc = inflate(addr inf.strm[], zNoFlush)
     total = outbuf.len - int(inf.strm.availOut)
     if rc == zStreamError or rc == zDataError or rc == zMemError or
        rc == zNeedDict:
@@ -124,5 +130,5 @@ proc decompress*(inf: var Inflator, data: openArray[char],
     return (status, "")
   outbuf.setLen(total)
   if inf.noContextTakeover:
-    discard inflateReset(addr inf.strm)
+    discard inflateReset(addr inf.strm[])
   (dsOk, outbuf)
