@@ -710,8 +710,9 @@ withServer(rt.toHandler,
       check canary.load == 0
 
 withServer(rt.toHandler,
-           initVortexConfig(numThreads = 1, workerThreads = 2, bodyTimeout = 1),
+           initVortexConfig(numThreads = 1, workerThreads = 2, bodyTimeout = 3),
            rt.streamPredicate, srvD):
+  # Three seconds: the loop's clock is coarse, and one could be over at once.
   suite "HTTP/1.1 early response still being written":
     test "the body timeout no longer applies to it":
       reset()
@@ -720,7 +721,7 @@ withServer(rt.toHandler,
       check waitFor(opened, 1)
       go.store(1)
       check waitFor(cutEnds, 1)
-      sleep(3500)
+      sleep(5500)
       let (raw, eof) = s.readToEof
       check eof
       check raw.len - raw.find("\r\n\r\n") - 4 == bigLen
