@@ -247,7 +247,7 @@ suite "graceful drain: sendFile (#435)":
     ## A rate-limited curl, so the download is still running at the drain.
     let dest = bigPath & ".out"
     let p = startProcess(bin, args = curlArgs & @["-s", "-m", "60", "--limit-rate",
-      "6M", "-o", dest], options = {poStdErrToStdOut})
+      "3M", "-o", dest], options = {poStdErrToStdOut})
     check until(proc(): bool = fileExists(dest) and getFileSize(dest) > 0)
     var k: Closer
     k.beginClose(srv)

@@ -3439,7 +3439,7 @@ block:
         # Keep the socket open and poke it with raw bytes below the TLS layer:
         # a draining server reads and discards them, a closed one answers with
         # a reset, which the next send or read reports.
-        const noSig = when defined(linux): MSG_NOSIGNAL else: cint(0)
+        let noSig = when defined(linux): MSG_NOSIGNAL else: cint(0)
         let probe = "x"
         s.setRecvTimeout(20)             # each read below waits at most 20 ms
         var closedAfter = -1.0
