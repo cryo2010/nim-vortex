@@ -32,6 +32,10 @@ for arg in "$@"; do
 done
 
 nim_version="2.2.10"
+# The nim-lang/nightlies build of the commit tagged v2.2.10. On GitHub like all
+# else here, so an outage of nim-lang.org does not fail the run.
+nim_url="https://github.com/nim-lang/nightlies/releases/download/2026-04-24-version-2-2-bfeb3146d1638b39f69007a4ae5a23e23ae4e5ef/nim-$nim_version.tar.xz"
+nim_sha256="7957b7ed004206bcf10bcc4f3b4744153878e62f2431552a9a8e9d3f40e8d5d5"
 nimcrypto_version="v0.7.3"
 nghttp3_version="v1.20.0"   # conformance/h3load/deps.Dockerfile's pins
 ngtcp2_version="v1.27.0"
@@ -98,7 +102,9 @@ pkg-config --exists libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl || {
 echo "-- ngtcp2 $(pkg-config --modversion libngtcp2), nghttp3 $(pkg-config --modversion libnghttp3)"
 
 echo "-- building Nim $nim_version from the release tarball"
-curl -fsSL "https://nim-lang.org/download/nim-$nim_version.tar.xz" | tar -xJ -C "$work"
+curl -fsSL --retry 3 -o "$work/nim.tar.xz" "$nim_url"
+echo "$nim_sha256  $work/nim.tar.xz" | sha256sum -c - >/dev/null
+tar -xJf "$work/nim.tar.xz" -C "$work"
 ( cd "$work/nim-$nim_version" && sh build.sh >"$work/nim-build.log" 2>&1 ) || {
   tail -30 "$work/nim-build.log"; echo "FAIL: Nim did not build" >&2; exit 1; }
 PATH="$work/nim-$nim_version/bin:$PATH"
