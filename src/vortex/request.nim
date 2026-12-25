@@ -1225,6 +1225,9 @@ proc applyResponse*(core: ptr LoopCore, c: ptr Connection, stream: uint32,
     else:
       if c.rs.responded: return
       c.rs.responded = true
+      # Answered before the body arrived: the connection closes after this
+      # response (Connection.endedEarly), and says so.
+      if not c.rs.bodyEnded: c.parser.keepAlive = false
       appendResponse(c.wbuf, HttpCode(code), core.dateStr, core.serverHeader,
                      ct, body, h,
                      keepAlive = c.parser.keepAlive,
@@ -1349,7 +1352,12 @@ proc applyOnLoop(res: Response, code: int, contentType: string,
     # inside the async pump the loop holds it to the pump's end the same way,
     # so N streams answered in one pass share one send().
     flushConn(res)
-  elif answersDeferred:
+  elif answersDeferred or c.endedEarly:
+    # (endedEarly: answered from outside the dispatch while the body is still
+    # arriving. The client may be waiting for this before it sends more, so it
+    # goes out now, and the connection closes behind it. From inside the
+    # dispatch the kick is a no-op and the loop winds it up on return.)
+    #
     # A buffered send that answers a deferred HTTP/1.1 request resumes the
     # connection now (#412), as finish() does for a streamed body and the
     # no-length HEAD path in sendHead does (#410). The adapter's completion
@@ -2173,6 +2181,8 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
       # compressor is installed (nothing is written). respStreaming stays
       # false, so a following write() is a no-op and finish()/abort() return
       # early; nothing streams, so no drain is armed (h1ArmHeadDrain).
+      # The head is the whole response, so this ends it: as in applyResponse.
+      if not c.rs.bodyEnded: c.parser.keepAlive = false
       let ka = c.parser.keepAlive
       let chunked = c.parser.minor >= 1
       appendStreamHead(c.wbuf, code, res.core.dateStr, res.core.serverHeader,
@@ -2429,8 +2439,10 @@ proc finish*(res: Response) {.raises: [].} =
     c.respContentLength = -1
     # Close-delimited (HTTP/1.0, neither chunked nor Content-Length) must close;
     # chunked and Content-Length bodies keep the connection alive.
+    # So must a response that ends before the request body has (endedEarly); one
+    # whose body arrived in the meantime keeps the connection.
     if not c.parser.keepAlive or c.peerHalfClosed or
-        framing == rfCloseDelimited:
+        framing == rfCloseDelimited or not c.rs.bodyEnded:
       c.closeAfterFlush = true
     fireEndedDrain(res, drainCb)
     dropEndedFields(res)
@@ -3765,7 +3777,9 @@ proc isWebSocketUpgrade*(req: Request): bool =
   "websocket" in req.header("upgrade").toLowerAscii and
   headerHasToken(req.header("connection"), "upgrade") and
   req.header("sec-websocket-version") == "13" and
-  req.header("sec-websocket-key").len > 0
+  req.header("sec-websocket-key").len > 0 and
+  req.bodyComplete        # on a streaming route a body may still be arriving:
+                          # its bytes must not be read as WebSocket frames
 
 proc isWebSocketIntent*(req: Request): bool =
   ## True when the request *asks* for a WebSocket, whether or not the handshake

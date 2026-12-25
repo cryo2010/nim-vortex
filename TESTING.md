@@ -188,6 +188,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_streaming.nim` | Response body streaming (`res.sendHead` / `write` / `finish`) |
 | `test_sse_streaming.nim` | Streaming API end-to-end over HTTP/1.1 (SSE pattern); `id` / `event` / comment sanitization (CR, LF, NUL) and the empty-`id` rule, asserted against the exact wire bytes (#265) |
 | `test_streaming_request.nim` | Streaming request bodies via a `router.stream` route |
+| `test_early_response.nim` | An HTTP/1.1 response completed before its request body: whichever path answers (inline, body sink, worker, streamed, file, HEAD, 500, 503), a request placed in the rest of the body is never dispatched, the sink ends as truncated, a client that writes its whole body first still reads the answer (plaintext and TLS), and the drain is bounded in bytes and time; a whole body keeps the pipeline. Also the HTTP/2 and HTTP/3 (HTTP/3-capable curl, else skipped) counterparts. The async handlers' cases are in `test_adapter.nim`, for both backends |
 | `test_streaming_read.nim` | Pull-based request-body streaming (asyncdispatch adapter) |
 | `test_streaming_drain.nim` | Awaitable outbound backpressure (producer yields on a full buffer) |
 | `test_static_files.nim` | Static file serving (`res.sendFile`): status/headers/body over raw sockets |

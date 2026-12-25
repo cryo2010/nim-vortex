@@ -521,7 +521,98 @@ proc hNoReader(req: Request, res: Response) {.gcsafe.} =
     req.stream(chunk):
       discard chunk
 
+# --- a response completed before its request body ------------------------------
+
+var earlyCanary: Atomic[int]       # requests found inside a body: must stay 0
+
+proc earlyReader(req: Request) {.async.} =
+  ## Parked in req.read() when the answer goes out: it must be released.
+  while (await req.read()).len > 0: discard
+  if req.bodyComplete: upWhole.atomicInc
+  else: upCut.atomicInc
+
+proc hEarlySend(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  await sleepMs(30)
+  res.send(Http403, "denied")
+
+proc hEarlyInline(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  res.send(Http403, "denied")        # no await: answered from the dispatch
+
+proc hEarlyFinish(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  await sleepMs(30)
+  res.sendHead(Http403, "text/plain")
+  await res.write("denied")
+  res.finish()
+
+proc hEarlyAbort(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  await sleepMs(30)
+  res.sendHead(Http403, "text/plain")
+  await res.write("denied")
+  res.abort()
+
+proc hEarlyRaise(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  await sleepMs(30)
+  raise newException(ValueError, "failed before the body arrived")
+
+proc hEarlyRaiseMid(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  await sleepMs(30)
+  res.sendHead(Http403, "text/plain")
+  await res.write("denied")
+  raise newException(ValueError, "failed with the response open")
+
+proc hEarlyAwaitWorker(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  let verdict = req.blocking:
+    sleep(30)
+    "denied"
+  res.send(Http403, verdict)
+
+proc hEarlyWorker(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  let done = req.blocking:
+    sleep(30)
+    res.send(Http403, "denied")        # answered from the worker's outbox
+    true
+  discard done
+
+proc answerLater(res: Response) {.async.} =
+  await sleepMs(30)
+  res.send(Http403, "denied")
+
+proc hEarlyDetached(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  detach answerLater(res)              # the handler's own future completes first
+
+proc hEarlyCanary(req: Request, res: Response) {.async.} =
+  earlyCanary.atomicInc
+  res.send(Http200, "canary")
+
 var appRouter = newRouter()
+appRouter.post("/early/send", hEarlySend, streaming = true)
+appRouter.post("/early/inline", hEarlyInline, streaming = true)
+appRouter.post("/early/finish", hEarlyFinish, streaming = true)
+appRouter.post("/early/abort", hEarlyAbort, streaming = true)
+appRouter.post("/early/raise", hEarlyRaise, streaming = true)
+appRouter.post("/early/raise-mid", hEarlyRaiseMid, streaming = true)
+appRouter.post("/early/await-worker", hEarlyAwaitWorker, streaming = true)
+appRouter.post("/early/worker", hEarlyWorker, streaming = true)
+appRouter.post("/early/detached", hEarlyDetached, streaming = true)
+appRouter.get("/early/canary", hEarlyCanary)
 appRouter.post("/cut-read", hCutRead, streaming = true)
 appRouter.post("/cut-stream", hCutStream, streaming = true)
 appRouter.post("/cut-late", hCutLate, streaming = true)
@@ -2206,6 +2297,52 @@ withServer(appRouter.toHandler,
       s.send("POST /no-reader HTTP/1.1\r\nHost: x\r\n" &
              "Content-Length: 5\r\n\r\nhe")
       check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 400")
+
+    for (path, status, tail) in [
+        ("/early/send", "403", "denied"), ("/early/inline", "403", "denied"),
+        ("/early/detached", "403", "denied"),
+        ("/early/finish", "403", "\r\n0\r\n\r\n"),
+        ("/early/abort", "403", "denied\r\n"),
+        ("/early/raise", "500", "500 Internal Server Error"),
+        ("/early/raise-mid", "403", "denied\r\n"),
+        ("/early/await-worker", "403", "denied"),
+        ("/early/worker", "403", "denied")]:
+      test "answered before the body: " & path & " closes, parsing no more (early answer)":
+        const inner = "GET /early/canary HTTP/1.1\r\nHost: x\r\n\r\n"
+        for chunked in [false, true]:
+          for bodyFirst in [false, true]:
+            earlyCanary.store(0)
+            let s = openUpload(path,
+              if chunked: "Transfer-Encoding: chunked" else: "Content-Length: 99",
+              if chunked: "1\r\nz\r\n40\r\n" else: "z")
+            defer: s.close()
+            var raw = ""
+            if not bodyFirst: raw = s.recvAvailable(10_000)
+            try: s.send(inner)
+            except OSError: discard          # already closed: nothing to parse
+            # Runs to EOF: an answer left unflushed, or a connection left open,
+            # times out here instead.
+            while true:
+              var buf = newString(4096)
+              let n = recv(s.getFd, addr buf[0], buf.len, cint(0))
+              check n >= 0
+              if n <= 0: break
+              raw.add buf[0 ..< n]
+            check raw.startsWith("HTTP/1.1 " & status)
+            check raw.count("HTTP/1.1 ") == 1
+            check raw.endsWith(tail)
+            check waitCount(upCut, 1)        # the parked reader was released
+            check upWhole.load == 0
+            check earlyCanary.load == 0
+
+    test "answered after the whole body: the pipeline goes on (early answer)":
+      for path in ["/early/send", "/early/finish", "/early/await-worker",
+                   "/early/worker"]:
+        earlyCanary.store(0)
+        let s = openUpload(path, "Content-Length: 5",
+                           "helloGET /early/canary HTTP/1.1\r\nHost: x\r\n\r\n")
+        defer: s.close()
+        check waitCount(earlyCanary, 1)
 
     test "async handler over HTTP/2":
       let (output, rc) = execCmdEx(

@@ -743,6 +743,7 @@ proc beginLingerClose(loop: Loop, c: ptr Connection) =
   ## receive queue, and that RST discards the whole send queue -- close_notify
   ## and the response with it. The window is wider under TLS than plaintext,
   ## not narrower (#373).
+  if c.state == csDraining: return   # one half-close and one drain deadline
   when not defined(plainHttp):
     if c.ssl != nil and not c.handshaking:
       tlsShutdown(c.ssl)         # close_notify into the send queue
@@ -758,13 +759,29 @@ proc beginLingerClose(loop: Loop, c: ptr Connection) =
     loop.setInterest(c, {Event.Read})
   c.setDeadline(loop, dkDrain)
 
+const
+  drainPassReads = 32          # reads per loop pass: a fast sender must not keep
+                               # the loop thread here past its other connections
+                               # (or past the tick that enforces the deadline)
+  drainMinCap = 64 * 1024 * 1024
+
+proc drainCap(loop: Loop): int =
+  ## Most input discarded for one closing HTTP/1 connection: what a client that
+  ## honours the limits can still have on its way, and never less than
+  ## drainMinCap, so a client told 413 can finish its write and read the answer.
+  max(drainMinCap, loop.settings.maxBodySize + loop.settings.maxHeaderSize)
+
 proc handleDrain(loop: Loop, c: ptr Connection) =
-  ## Read and discard peer bytes until EOF (clean close) or the drain
-  ## deadline; never processed as HTTP.
+  ## Read and discard peer bytes until EOF (clean close), the drain deadline or
+  ## drainCap; never processed as HTTP. At most drainPassReads reads per call:
+  ## the level-triggered selector reports the rest on the next pass.
   var scratch: array[8192, char]
-  while true:
+  for _ in 0 ..< drainPassReads:
+    if c.drained >= loop.drainCap:
+      loop.closeConn(c)
+      return
     let n = recv(SocketHandle(c.fd), addr scratch[0], scratch.len, cint(0))
-    if n > 0: continue
+    if n > 0: c.drained += n
     elif n == 0:
       loop.closeConn(c)          # peer FIN: recv buffer empty, no RST
       return
@@ -1114,6 +1131,79 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
     c.parser.bodyLen -= avail
     c.parser.pos = bodyStart                     # tail now begins here
 
+proc finishEarly(loop: Loop, c: ptr Connection) =
+  ## The HTTP/1 response on `c` is over but its request body is not
+  ## (Connection.endedEarly): this connection parses nothing more. The rest of
+  ## the body is thrown away, never read as a request and never given to the
+  ## handler; the caller flushes the response, and closeAfterFlush then drains
+  ## the peer before closing so a client still sending gets the response rather
+  ## than a RST. A sink still open is given its end now, as truncated
+  ## (req.bodyComplete false), so a handler parked in `req.read()` resumes.
+  ## Idempotent. A no-op on a connection already closing its slot.
+  if c.state notin {csActive, csClosing} or c.closeRequested: return
+  c.state = csClosing
+  c.closeAfterFlush = true
+  c.deadline = 0                  # the body is no longer awaited; writeTimeout
+  c.dlKind = dkNone               # bounds the flush, dkDrain what follows it
+  loop.clearBodyPause(c)
+  c.bodyUnacked = 0
+  c.sslPending = false            # plaintext inside OpenSSL is body data too
+  if c.rs.onBodyCb != nil:
+    let cb = c.rs.onBodyCb
+    c.rs.onBodyCb = nil
+    var empty: string
+    noteDrainFire(addr loop.core)
+    try: cb(toOpenArray(empty, 0, -1), true)
+    except Exception: discard
+
+proc discardInput(loop: Loop, c: ptr Connection) =
+  ## Read side of an HTTP/1 connection that has stopped parsing (csClosing) with
+  ## output still to flush. The peer may write its whole body before it reads, so
+  ## keep taking the bytes, but into a scratch buffer: the receive buffer still
+  ## holds the head a running handler may read, and must not grow. Bounded like
+  ## handleDrain, except that at the cap it only stops reading, so the response
+  ## is not cut short; writeTimeout then bounds a peer that never reads it.
+  var scratch: array[8192, char]
+  template stopReading() =
+    if c.pendingOut > 0: loop.setInterest(c, {Event.Write})
+    else: loop.flushOut(c)
+    return
+  for _ in 0 ..< drainPassReads:
+    if c.drained >= loop.drainCap: stopReading()
+    when not defined(plainHttp):
+      if c.ssl != nil:
+        c.sslReadWantsWrite = false
+        let (n, st) = tlsRead(c.ssl, addr scratch[0], scratch.len)
+        case st
+        of tlsOk:
+          c.drained += n
+          continue
+        of tlsWantRead: break
+        of tlsWantWrite:
+          c.sslReadWantsWrite = true
+          loop.armWrite(c)
+          break
+        of tlsClosed, tlsError:
+          loop.closeConn(c)
+          return
+    let n = recv(SocketHandle(c.fd), addr scratch[0], scratch.len, cint(0))
+    if n > 0: c.drained += n
+    elif n == 0:
+      stopReading()              # half-closed: it may still read the response
+    else:
+      let err = cint(osLastError())
+      if err == EINTR: continue
+      if err == EAGAIN or err == EWOULDBLOCK: break
+      loop.closeConn(c)
+      return
+  if c.pendingOut > 0 or c.closeAfterFlush: loop.flushOut(c)
+
+template streamCall(c: ptr Connection, body: untyped) =
+  ## Run a streaming route's handler or body sink (Connection.inStreamCall).
+  c.inStreamCall = true
+  try: body
+  finally: c.inStreamCall = false
+
 proc startStreamingDispatch(loop: Loop, c: ptr Connection) =
   ## Dispatch a streaming route's handler at headers-complete so it can
   ## register `req.onBody` before the body arrives. Handles both
@@ -1127,10 +1217,13 @@ proc startStreamingDispatch(loop: Loop, c: ptr Connection) =
                     serial: c.reqSerial)
   try:
     {.gcsafe.}:
-      loop.callHandler(req, response(req))
+      streamCall(c): loop.callHandler(req, response(req))
   except CatchableError:
     if not c.rs.responded:
       loop.respondError(c, Http500)
+    elif c.rs.respStreaming:
+      c.rs.respStreaming = false   # raised after sendHead: cut the response, as
+      c.closeAfterFlush = true     # processInput does for a buffered route
 
 proc processInput(loop: Loop, c: ptr Connection) =
   ## Parse and dispatch as many complete pipelined requests as the buffer
@@ -1172,8 +1265,9 @@ proc processInput(loop: Loop, c: ptr Connection) =
         (c.pendingOut > 0 or c.closeAfterFlush):
       loop.flushOut(c)
     return
-  if c.awaitingResponse or c.state == csClosing:
-    return
+  if c.awaitingResponse or c.state in {csClosing, csDraining}:
+    return                       # closing: buffered bytes are never parsed (a
+                                 # worker's unpin can arrive in this state)
   if not c.parser.started and c.rlen > 0 and c.rbuf[0] == 'P' and
       (c.ssl == nil or c.alpn == "h2"):
     # Possible h2 connection preface ("PRI * HTTP/2.0..."): prior
@@ -1210,8 +1304,15 @@ proc processInput(loop: Loop, c: ptr Connection) =
         if hasStreamRoute(addr loop.core) and not c.rs.reqStreaming and
             not c.rs.responded:
           loop.startStreamingDispatch(c)
+        if c.state == csFree: return
         if c.rs.reqStreaming:
-          loop.feedBody(c, last = false)
+          if not c.endedEarly:
+            streamCall(c): loop.feedBody(c, last = false)
+          if c.state != csFree and c.endedEarly:
+            # Answered with the body still arriving. The caller flushes, unless
+            # there is nothing left to flush: then start the close here.
+            loop.finishEarly(c)
+            if c.pendingOut == 0: loop.flushOut(c)
         elif c.parser.expectContinue and not c.sent100 and not c.rs.responded:
           # Buffered route: the loop must receive the whole body to dispatch, so
           # prompt an Expect: 100-continue client to send it (buffering is the
@@ -1223,7 +1324,14 @@ proc processInput(loop: Loop, c: ptr Connection) =
         c.setDeadline(loop, dkHeader)
       return
     of prError:
-      loop.respondError(c, c.parser.errorStatus)
+      if c.rs.respStreaming:
+        # Malformed body under a response already on its way: an error head here
+        # would land inside that response's body. Cut it instead.
+        c.rs.respStreaming = false
+      else:
+        loop.respondError(c, c.parser.errorStatus)
+      loop.finishEarly(c)
+      if c.pendingOut == 0: loop.flushOut(c)   # as above
       return
     of prComplete:
       c.rs.bodyEnded = true      # the whole body is in (#434)
@@ -1242,7 +1350,7 @@ proc processInput(loop: Loop, c: ptr Connection) =
         loop.startStreamingDispatch(c)
       if c.rs.reqStreaming:
         # Streaming handler already ran (early or just now): deliver the tail.
-        loop.feedBody(c, last = true)
+        streamCall(c): loop.feedBody(c, last = true)
       else:
         let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
                           serial: c.reqSerial, bodyWhole: true)
@@ -1321,6 +1429,16 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
       loop.processInput(c)       # resume input paused during pinning
       if c.state != csFree and c.pendingOut > 0 and not loop.pumpHold(c):
         loop.flushOut(c)
+  elif c.state == csDraining:
+    discard                      # already flushed and closing (a second answer,
+                                 # or the last file chunk after its own finish)
+  elif not c.rs.bodyEnded:
+    # Never reset here: the parser is inside the request body, and the reset
+    # would have it read the rest of that body as the next request. A streamed
+    # response still open (a failed worker behind a sendHead) is cut, as below.
+    c.rs.respStreaming = false
+    loop.finishEarly(c)
+    loop.flushOut(c)
   elif c.closeAfterFlush:
     c.state = csClosing
     loop.flushOut(c)
@@ -1332,6 +1450,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     # desync). Flush whatever is buffered and close instead of resetting.
     c.rs.respStreaming = false
     c.state = csClosing
+    c.closeAfterFlush = true
     loop.flushOut(c)
   else:
     # A response produced outside the dispatch call (worker outbox, async
@@ -1410,8 +1529,11 @@ proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
     # would flip the state back to csClosing and half-close a second time.
     if c == nil or c.closeRequested or c.state == csDraining: return
     if stream == 0 and c.reqSerial != serial: return   # stale h1 handle (#407)
-    if stream == 0 and not (c.awaitingResponse and c.rs.responded):
-      return                     # nothing deferred is pending
+    if stream == 0 and not (c.awaitingResponse and c.rs.responded) and
+        not (c.endedEarly and not c.inStreamCall):
+      return                     # nothing deferred is pending. A response that
+                                 # ended before its request body is; one made
+                                 # inside the dispatch is wound up on its return
     loop.resumeAfterRespond(c, stream)
 
 proc flushImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
@@ -1496,6 +1618,10 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # branch rather than after the read loop). Flush the pending output here before
   # unwinding. csFree means processInput already closed the slot: nothing to
   # flush -- just return.
+  if c.state == csClosing and c.h2 == nil and c.ws == nil and
+      not c.closeRequested:
+    loop.discardInput(c)         # nothing more is parsed: keep the peer moving
+    return
   template returnAfterStateChange() =
     if c.state != csFree and (c.pendingOut > 0 or c.closeAfterFlush):
       loop.flushOut(c)

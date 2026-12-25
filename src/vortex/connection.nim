@@ -297,6 +297,14 @@ type
     tlsCloseNotified*: bool   ## TLS close_notify already handed to OpenSSL by the
                               ## lingering close, so closeConn must not run a
                               ## second SSL_shutdown over a half-closed socket
+    inStreamCall*: bool       ## HTTP/1: the loop is inside a streaming route's
+                              ## handler or body sink, called from processInput.
+                              ## A response completed there is wound up when the
+                              ## call returns, not from its own kick: the sink
+                              ## may be reading a slice of rbuf (loop thread only)
+    drained*: int             ## bytes read and thrown away since this HTTP/1
+                              ## connection stopped parsing (eventloop
+                              ## discardInput), against its cap
     peerHalfClosed*: bool     ## peer sent FIN (half-close): no more requests,
                               ## but a buffered one still gets its response
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
@@ -979,6 +987,12 @@ proc releaseFlushHold*(c: ptr Connection): bool {.inline.} =
   if c.flushHold > 0: dec c.flushHold
   c.flushHold == 0
 
+proc endedEarly*(c: ptr Connection): bool {.inline.} =
+  ## HTTP/1: the response is over while request body bytes are still to come. The
+  ## parser is somewhere inside that body, so the connection must never parse
+  ## another request: what follows is the peer's body data, not a request head.
+  c.rs.responded and not c.rs.respStreaming and not c.rs.bodyEnded
+
 proc closeInProgress*(c: ptr Connection): bool {.inline.} =
   ## closeConn is delivering this connection's teardown callbacks right now
   ## (closeRequested with no pin left; a close deferred while pinned has pins
@@ -1107,6 +1121,8 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.closeAfterFlush = false
   c.lingerClose = false
   c.tlsCloseNotified = false
+  c.inStreamCall = false
+  c.drained = 0
   c.peerHalfClosed = false
   c.requestCount = 0
   c.resetRequestState()

@@ -309,6 +309,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Over HTTP/3, a `keepAliveTimeout` more than three times the client's own QUIC
   idle timeout let the connection expire between two keep-alive PINGs; their
   interval now follows whichever of the two windows is shorter. (#436)
+- HTTP/1.1: a response that completes before its request body has arrived now
+  closes the connection. On a streaming route, an answer sent from a
+  `req.blocking` body (or a streamed file) while the client was still uploading
+  reset the connection for the next request in the middle of the body, so the
+  rest of the body was parsed as new requests: a request smuggling risk behind a
+  proxy that reuses connections. An early answer sent from an async handler did
+  not desync, but sat unsent until the upload ended, and a handler still in
+  `await req.read()` was left waiting. Now nothing after such a response is
+  parsed or given to the handler: it is sent at once, with `Connection: close`
+  when its head has not gone out yet, a pending read ends with
+  `req.bodyComplete` false, and the rest of the upload is discarded, bounded in
+  time and bytes, so the client reads the response rather than a reset. A
+  request whose body arrived whole keeps the connection. HTTP/2 and HTTP/3 were
+  not affected: they already ask the client to stop sending that stream.
+  Also, `req.isWebSocketUpgrade` is false while a request body is still
+  arriving, a malformed chunk no longer puts a second response head inside a
+  streamed response, and a body read still pending in a detached task when the
+  handler returns ends instead of never completing.
 - Streaming uploads: a truncated body can be told from a complete one. A
   disconnect, a stream reset, a body timeout, a framing or length error and a
   forced close at shutdown all end the body the way a complete upload does

@@ -1033,6 +1033,12 @@ app.serve(8080)                     # serve wires the streaming predicate for yo
 `router.streamPredicate` to `newVortex` so the loop dispatches streaming routes
 early.)
 
+A handler may answer before the whole body is in (a 403, a 413). The response is
+sent at once, the reader ends with `req.bodyComplete` false, and the rest of the
+upload is discarded: over HTTP/1.1 the connection then closes, over HTTP/2 and
+HTTP/3 only that stream is stopped. To keep an HTTP/1.1 connection alive, read
+the body to its end before answering.
+
 **Check `req.bodyComplete` before you store or acknowledge an upload.** The end
 of the body is always signalled (`last = true`, or `""` from `req.read()`), so
 that a waiting handler is released, and that includes a body that was cut short:

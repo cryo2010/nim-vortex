@@ -69,6 +69,10 @@ proc complete(req: Request, failed: bool) {.gcsafe.} =
   ## if the body already answered).
   if failed:
     response(req).send(Http500, "500 Internal Server Error")
+    # An HTTP/1 response left open by the failure is cut, as the kick below cuts
+    # one whose request has fully arrived. With the body still arriving that kick
+    # does nothing, and the connection would wait for a finish that never comes.
+    if req.fd >= 0 and req.stream == 0: response(req).abort()
   if req.core.hooks.kick != nil:
     req.core.hooks.kick(req.core.loopPtr, req.fd, req.gen, req.stream,
                         req.serial)
@@ -88,6 +92,7 @@ proc watch(req: Request, fut: Future[void]) =
     # queue and the kick.
     if fut.failed:
       response(req).send(Http500, "500 Internal Server Error")
+      if req.fd >= 0 and req.stream == 0: response(req).abort()   # see complete
     return
   let watched = fut
   let target = req
@@ -364,8 +369,12 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
       onCompleted(fut):
         # unpark before dropping: if the handler unwound while a read was still
         # parked, the tally would otherwise keep counting a reader nobody holds.
+        # A read parked by a task the handler detached ends too, with "" like
+        # every later read of this request, instead of never completing.
         let stale = bodyReaders.getOrDefault(k)
-        if stale != nil: stale.unpark()
+        if stale != nil:
+          stale.markEof("")
+          stale.unpark()
         bodyReaders.del(k)
       watch(req, fut)
 
