@@ -663,7 +663,7 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.httpVersion` | `int` | `1`, `2`, or `3` |
 | `req.params` | `PathParams` | all router path parameters |
 | `req.param(name)` | `string` | one router path parameter; "" if absent |
-| `req.isAlive` | `bool` | connection/stream still open; loop-thread only (false from another thread, except inside `blocking:`, where the connection is pinned). The other accessors follow the same rule: off the loop thread and outside the `blocking:` body that owns the request (a kept handle answered later, or a thread your application owns) there is no request snapshot to read, so they return their defaults rather than race the loop: "" for `req.header`/`req.path`/`req.body`/`req.param`/`req.clientCertSubject`, 0 for `req.contentLength`, `HttpGet` for `req.method` (so the method reads as GET there), false for `req.isSecure`/`req.isWebSocketUpgrade`, an empty `req.url`/`req.query`/`req.params`, `{}` for `req.json`, and true for `res.responded` (inside the `blocking:` body, its own `res.responded` reads whether the body has answered yet). The calls that write loop-owned state do nothing on any thread but the loop's, the `blocking:` body included: `req.setParams`/`req.onBody`/`req.acceptWebSocket`/`req.decodeRequestBody` are no-ops, and `res.headers`/`res.trailers` hand back a scratch table whose writes are discarded (from the `blocking:` body's own `res` it asserts with assertions on, the default and `-d:release` included, which fails the body: a 500 in the `blocking:` form, a `BlockingDefectError` at the await in the awaitable one; with assertions off, `-d:danger` or `--assertions:off`, the write is dropped; pass headers to `send` there) |
+| `req.isAlive` | `bool` | connection/stream still open; loop-thread only (false from another thread, except inside `blocking:`, where the connection is pinned). The other accessors follow the same rule: off the loop thread and outside the `blocking:` body that owns the request (a kept handle answered later, or a thread your application owns) there is no request snapshot to read, so they return their defaults rather than race the loop: "" for `req.header`/`req.path`/`req.body`/`req.param`/`req.clientCertSubject`, 0 for `req.contentLength`, `HttpGet` for `req.method` (so the method reads as GET there), false for `req.isSecure`/`req.isWebSocketUpgrade`/`req.bodyComplete`, an empty `req.url`/`req.query`/`req.params`, `{}` for `req.json`, and true for `res.responded` (inside the `blocking:` body, its own `res.responded` reads whether the body has answered yet). The calls that write loop-owned state do nothing on any thread but the loop's, the `blocking:` body included: `req.setParams`/`req.onBody`/`req.acceptWebSocket`/`req.decodeRequestBody` are no-ops, and `res.headers`/`res.trailers` hand back a scratch table whose writes are discarded (from the `blocking:` body's own `res` it asserts with assertions on, the default and `-d:release` included, which fails the body: a 500 in the `blocking:` form, a `BlockingDefectError` at the await in the awaitable one; with assertions off, `-d:danger` or `--assertions:off`, the write is dropped; pass headers to `send` there) |
 | `req.response` | `Response` | the paired write half |
 | `req.lastEventId` | `string` | `Last-Event-ID` (SSE reconnect) |
 | `req.sendContinue()` | `void` | send `100 Continue` (h1 streaming routes) |
@@ -676,6 +676,7 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.stream(chunk, last): body` | `template` | consume the request body chunk by chunk (see [Upload](#upload)) |
 | `req.doAsync: body` | `template` | run an `{.async.}` body on the loop thread (async adapter) |
 | `req.read()` | `Future[string]` | pull the next request-body chunk (async adapter; see [Upload](#upload)) |
+| `req.bodyComplete` | `bool` | did the whole body really arrive? Check it before storing or acknowledging a streamed upload: false when the client left or the body was otherwise cut short, and whenever the answer is not known (see [Upload](#upload)) |
 
 ```nim
 proc handler(req: Request, res: Response) =
@@ -1017,7 +1018,11 @@ body incrementally via `req.onBody`:
 proc upload(req: Request, res: Response) =
   req.onBody proc(chunk: openArray[char], last: bool) =
     sink(chunk)                     # write to disk, hash, proxy, ...
-    if last: res.send(Http200, "ok")
+    if last:
+      if req.bodyComplete:
+        commit()
+        res.send(Http200, "ok")
+      else: discardPartial()        # the client went away partway through
 
 var app = newVortex()
 app.post("/upload", upload, streaming = true)
@@ -1028,30 +1033,52 @@ app.serve(8080)                     # serve wires the streaming predicate for yo
 `router.streamPredicate` to `newVortex` so the loop dispatches streaming routes
 early.)
 
+**Check `req.bodyComplete` before you store or acknowledge an upload.** The end
+of the body is always signalled (`last = true`, or `""` from `req.read()`), so
+that a waiting handler is released, and that includes a body that was cut short:
+the client disconnected or reset the stream, `bodyTimeout` expired, the framing
+was malformed or the declared length did not match, or the server shut down.
+`req.bodyComplete` is true only when the body really ended. The answer holds:
+
+- in a sync `onBody` / `req.stream` callback: in every call, the `last` one
+  included. Read it there; once the request is gone it reads false.
+- in an async handler: until the handler returns, also after the client has gone.
+  A body that arrived whole before the disconnect stays true, even while you are
+  still draining queued chunks.
+- inside `req.blocking:`: the value when the block was dispatched.
+- on a buffered route: always true.
+
+When it cannot know (later than that, or on another thread) it reports false.
+
 The `req.stream` template is the inbound mirror of `res.stream` (its block runs
 per chunk, and aborts the response if it raises):
 
 ```nim
 req.stream(chunk, last):        # sync: `last` marks the final chunk
   sink(chunk)
-  if last: res.send(Http200, "ok")
+  if last:
+    if req.bodyComplete: res.send(Http200, "ok")
+    else: discardPartial()
 ```
 
 With an async adapter the pull-loop form drops `last` and **auto-acks with an
 empty `200`** on a clean exit, unless the handler responded from inside the
 block (a `res.send(Http201, id)`/4xx *inside* wins), or the block raises (then
-`500`, never `200`):
+`500`, never `200`). A truncated body ends the loop without the `200` and without
+raising, since a client going away is not a server fault:
 
 ```nim
 proc upload(req: Request, res: Response) {.async.} =
   req.stream(chunk):
     await save(chunk)            # -> empty 200 on success
+  if not req.bodyComplete:       # cut short: no 200 was sent
+    await discardPartial()
 ```
 
 You don't need the router: `vortex/streaming` builds the same `streamRoute`
 predicate directly (`streamPaths(...)`, `streamAll()`, `streamWhen(pred)`). Works
 on HTTP/1.1 (Content-Length and chunked), HTTP/2, and HTTP/3 (`last` is true on
-the final chunk). Ordinary routes are unchanged and still get `req.body`; the
+the final call, which comes once). Ordinary routes are unchanged and still get `req.body`; the
 `streamRoute` predicate is only consulted when set, so a server with no streaming
 routes keeps the buffered fast path at zero cost.
 

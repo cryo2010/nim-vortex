@@ -29,6 +29,7 @@ type
     remoteAddr*: string
     secure*: bool
     clientSubject*: string             ## mTLS client-cert subject ("" if none)
+    bodyComplete*: bool                ## req.bodyComplete at dispatch (#434)
 
   WorkerTask* = object
     ## `fn` is a trampoline (see request.dispatchBlocking) that rebuilds

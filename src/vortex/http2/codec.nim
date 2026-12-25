@@ -1590,6 +1590,8 @@ proc h2DeliverBody(h2: H2Conn, c: ptr Connection, sid: uint32, last: bool) =
     # afterwards.
     let cb = st.rs.onBodyCb
     let manualAck = st.bodyManualAck
+    if last: st.rs.onBodyCb = nil   # one end of body: teardownStream must not
+                                    # fire a second, truncated one (#434)
     var buf: string
     swap(buf, st.body)
     if not manualAck and buf.len > 0:
@@ -1605,6 +1607,14 @@ proc h2DeliverBody(h2: H2Conn, c: ptr Connection, sid: uint32, last: bool) =
       # stream; the connection credit is global and still owed regardless.
       h2.creditStream(c, sid, buf.len)
       h2.creditConn(c, buf.len)
+
+proc h2BodyWhole*(c: ptr Connection, sid: uint32): bool =
+  ## Whether `sid` is dispatched with nothing more of its body to come: a
+  ## buffered request, or a WebSocket handshake (Request.bodyWhole, #434).
+  let h2 = h2Conn(c)
+  if h2 == nil: return false
+  h2.streams.withValue(sid, st):
+    result = st.rs.bodyEnded and not st.rs.reqStreaming
 
 proc h2AckBody*(c: ptr Connection, sid: uint32, n: int) =
   ## Replenish `n` consumed body bytes of a streaming stream's flow-control
@@ -1673,6 +1683,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       if st.contentLength >= 0 and st.bodyReceived != st.contentLength:
         h2.streamError(c, sid, errProtocol)
         return
+      st.rs.bodyEnded = true
       h2.h2DeliverBody(c, sid, true)
       return
     # A buffered route falls through: the dispatch tail runs the handler now
@@ -1735,6 +1746,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       st.rs.reqStreaming = true          # dispatch on headers; DATA -> onBody
   if st.isWsConnect and not st.dispatched:
     # Dispatch as soon as the headers are in; DATA becomes WebSocket framing.
+    st.rs.bodyEnded = true         # a handshake has no request body to wait for
     st.dispatched = true
     ready.add sid
   elif st.rs.reqStreaming and not st.dispatched:
@@ -1751,6 +1763,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       # before the handler is dispatched, not after.
       h2.streamError(c, sid, errProtocol)
       return
+    st.rs.bodyEnded = st.endStreamSeen
     st.dispatched = true
     ready.add sid
   elif st.endStreamSeen and not st.dispatched:
@@ -1762,6 +1775,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if st.contentLength >= 0 and int64(st.body.len) != st.contentLength:
       h2.streamError(c, sid, errProtocol)
       return
+    st.rs.bodyEnded = true
     st.dispatched = true
     ready.add sid
 
@@ -1882,6 +1896,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
           if st.contentLength >= 0 and st.bodyReceived != st.contentLength:
             h2.streamError(c, sid, errProtocol)
           else:
+            st.rs.bodyEnded = true
             h2.h2DeliverBody(c, sid, true)
         else:
           h2.h2DeliverBody(c, sid, false)
@@ -1911,6 +1926,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
             int64(st.body.len) != st.contentLength:
           h2.streamError(c, sid, errProtocol)
         elif not st.dispatched:
+          st.rs.bodyEnded = true
           st.dispatched = true
           ready.add sid
   # Replenish the connection window eagerly (so a slow stream can't starve

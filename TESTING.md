@@ -93,6 +93,12 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_half_close.nim` | Client half-close (`shutdown(SHUT_WR)`) mid-exchange is handled |
 | `test_ipv6.nim` | Dual-stack bind (`::`) accepts both IPv4 and IPv6 clients |
 
+### Streaming request bodies
+
+| Test | Verifies |
+|------|----------|
+| `test_body_complete.nim` | `req.bodyComplete` in sync handlers (#434), over HTTP/1.1, HTTP/2 and HTTP/3 (via an HTTP/3-capable curl; that part skips if absent): true after a whole upload however it is framed, false after a disconnect, RST_STREAM, a missing chunked terminator, malformed framing or trailers, a content-length mismatch, a connection error, a body timeout and a server shutdown; one `last = true` per body, so a body that ended before the disconnect is never reported again as truncated; no leak across keep-alive requests; kept handles; the `blocking:` snapshot. The async half (`req.read`, the pull-loop `req.stream`, queued chunks drained after a disconnect) is in `test_adapter.nim`, on both backends |
+
 ### HTTP/2
 
 | Test | Verifies |

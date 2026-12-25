@@ -114,13 +114,14 @@ proc probeAccessors(q: Request, r: Response): string {.gcsafe.} =
   # short-circuits them before any `:protocol` read, so they would pass with
   # the guard reverted. Their snapshot path is the /ws-blocking case below.
   field("responded", r.responded)
+  field("bodyComplete", q.bodyComplete)
   # A write goes to a discarding sink: the next hand-out is empty again.
   field("headers", (r.headers["X-Off-Loop"] = "leaked"; r.headers.len))
   field("trailers", (r.trailers["X-Off-Loop"] = "leaked"; r.trailers.len))
 
 const probeExpected = "cert=;secure=false;scheme=http;fwdProto=;fwdHost=;" &
   "clientIp=;url=?;query=0;json={};params=0;param=;setParams=ok;onBody=ok;" &
-  "responded=true;headers=0;trailers=0;"
+  "responded=true;bodyComplete=false;headers=0;trailers=0;"
 
 proc noteX(req: Request) =
   xFd.store(req.fd); xGen.store(req.gen)

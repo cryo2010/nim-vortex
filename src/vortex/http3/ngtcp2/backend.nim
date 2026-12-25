@@ -158,7 +158,8 @@ type
     finSeen: bool
     bodyManualAck: bool
     rejected: bool           ## the stream was reset for a malformed body length
-                             ## but deliberately kept in the table so
+                             ## or trailer section but deliberately kept in the
+                             ## table so
                              ## cbStreamClose can return its flow-control
                              ## credit: it must never be dispatched (#237)
     contentLength: int64     ## declared content-length (-1 = absent); reconciled
@@ -271,6 +272,12 @@ proc h3Drained*(conn: H3Conn): bool =
     if conn.vq != nil and vqStreamUnacked(conn.vq, int64(sid)) > 0: return false
   true
 
+proc h3BodyWhole*(conn: H3Conn, sid: uint64): bool =
+  ## Whether `sid` is dispatched with nothing more of its body to come: a
+  ## buffered request, or a WebSocket handshake (Request.bodyWhole, #434).
+  let st = h3StreamPtr(conn, sid)
+  st != nil and st.rs.bodyEnded and not st.rs.reqStreaming
+
 # --- header validation (RFC 9114 pseudo-header rules; pure) -----------------
 type H3HeaderKind* = enum h3hInvalid, h3hRequest, h3hWebSocket
 
@@ -327,6 +334,15 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
       # field is malformed. Reject the stream rather than store it (#257).
       # Shared rule (fieldrules.validTrailerField, also the h2 codec's).
       if not validTrailerField(name, val):
+        if st.rs.reqStreaming:
+          # The handler may be suspended on the body, or still queued on the
+          # ready list. Dropping the stream here would strand it: cbStreamClose
+          # would find nothing and its sink would never see an end (#434).
+          # Reject it instead, as a content-length mismatch is (#237).
+          st.rejected = true
+          st.body.setLen(0)
+          if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)
+          return
         vqStreamReset(h3c.vq, sid, 0x0105); h3c.streams.del(usid); return
       st.trailers.add (name, val)
     return
@@ -361,6 +377,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
                       h3c.core.h3slots[h3c.slot].gen, uint32(sid)):
     st.rs.reqStreaming = true
   if (st.isWsConnect or st.rs.reqStreaming) and not st.dispatched:
+    if st.isWsConnect: st.rs.bodyEnded = true   # no request body to wait for
     st.dispatched = true
     gReady.add (h3c.slot, h3c.core.h3slots[h3c.slot].gen, usid)
 
@@ -517,6 +534,7 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
   if usid notin h3c.streams: return
   template st: H3Stream = h3c.streams[usid]
   st.finSeen = true
+  if st.rejected: return     # already reset: this FIN completes nothing (#434)
   if st.ws != nil:
     wsPeerClosed(h3c.core, nil, WsConn(st.ws))
   elif st.contentLength >= 0 and st.bodyReceived != st.contentLength:
@@ -531,8 +549,10 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
     st.body.setLen(0)
     if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
   elif st.rs.reqStreaming:
+    st.rs.bodyEnded = true
     deliverBody(h3c, usid, true)
   elif not st.dispatched and st.headersDone:
+    st.rs.bodyEnded = true
     # Dispatched: the buffered body leaves the un-dispatched aggregate (#254).
     h3c.bufferedBytes -= st.bufferedCounted
     st.bufferedCounted = 0

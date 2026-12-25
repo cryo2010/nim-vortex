@@ -120,7 +120,7 @@ else:
     var total = 0
     req.stream(chunk, last):
       total += chunk.len
-      if last: res.send(Http200, "up:" & $total)
+      if last and req.bodyComplete: res.send(Http200, "up:" & $total)
 
 proc buildRouter(): Router =
   result = newRouter()

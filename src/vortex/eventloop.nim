@@ -605,6 +605,11 @@ proc closeConn(loop: Loop, c: ptr Connection) =
     # await req.read() resumes at end-of-body and its Future / reader-table
     # entry are released instead of leaking forever (the entry is keyed by the
     # about-to-be-bumped generation and would never be reused or deleted).
+    # Not a real end: feedBody detaches the sink when it delivers one, so a
+    # sink still here was never given the whole body. Clear bodyEnded too, for
+    # one registered after the body had already ended: req.bodyComplete must
+    # read false in this call (#434).
+    c.rs.bodyEnded = false
     let cb = c.rs.onBodyCb
     c.rs.onBodyCb = nil
     var empty: string
@@ -987,7 +992,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     # task) never runs for an already-cancelled request.
     if not h2StreamAlive(c, sid): continue
     let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
-                      stream: sid)
+                      stream: sid, bodyWhole: h2BodyWhole(c, sid))
     try:
       {.gcsafe.}:
         loop.callHandler(req, response(req))
@@ -1049,6 +1054,8 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   ## whole body is in so the final call carries the tail with last=true.
   if c.rs.onBodyCb == nil: return
   let cb = c.rs.onBodyCb
+  if last: c.rs.onBodyCb = nil   # one end of body: closeConn must not fire a
+                                 # second, which would read as truncated (#434)
   if c.parser.chunked:
     # Decoded chunk bytes accumulate in c.chunkBody; end-of-body (the 0-chunk)
     # is only known when the parser reaches prComplete, i.e. `last`.
@@ -1219,6 +1226,7 @@ proc processInput(loop: Loop, c: ptr Connection) =
       loop.respondError(c, c.parser.errorStatus)
       return
     of prComplete:
+      c.rs.bodyEnded = true      # the whole body is in (#434)
       c.deadline = 0
       c.dlKind = dkNone
       inc c.requestCount
@@ -1237,7 +1245,7 @@ proc processInput(loop: Loop, c: ptr Connection) =
         loop.feedBody(c, last = true)
       else:
         let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
-                          serial: c.reqSerial)
+                          serial: c.reqSerial, bodyWhole: true)
         try:
           {.gcsafe.}:
             loop.callHandler(req, response(req))
@@ -1646,11 +1654,15 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # OpenSSL, with the socket already drained. Settle that debt here, on the live
   # pause/pin state after this read (#366).
   loop.noteSslPending(c)
-  if c.peerHalfClosed and c.state == csActive and not c.rs.respStreaming:
+  if c.peerHalfClosed and c.state == csActive and
+      (not c.rs.respStreaming or c.parser.inBody):
     # The peer will send no more requests: close once any response has been
     # written (the deferred/worker case sets closeAfterFlush and closes when
     # the response arrives). A streaming response is exempt -- the client may
-    # half-close its write side and keep reading; finish() closes it.
+    # half-close its write side and keep reading; finish() closes it. Not when
+    # the FIN cut the request body short, though: the rest can never come, so a
+    # handler answering while it reads (an echo) would wait for it forever, with
+    # the persistent EOF re-running this read each pass (#434).
     if c.awaitingResponse or c.pendingOut > 0:
       # flushOut linger-closes (plaintext h1) once the response is written, so the
       # send buffer flushes with a clean FIN rather than a RST that truncates the
@@ -1979,7 +1991,8 @@ when not defined(plainHttp):
             h3StreamRejected(ready, sid):
           continue
         let req = Request(core: addr loop.core, fd: h3SlotFd(slot),
-                          gen: gen, stream: uint32(sid))
+                          gen: gen, stream: uint32(sid),
+                          bodyWhole: h3BodyWhole(ready, sid))
         try:
           {.gcsafe.}:
             loop.callHandler(req, response(req))

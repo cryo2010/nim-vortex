@@ -197,7 +197,15 @@ type
                               ## registrations queues one kick, not one each
                               ## (cleared when runDrainKicks consumes it, #403)
     reqStreaming*: bool       ## dispatched early; body flows to onBody
-    onBodyCb*: BodyCb         ## inbound streaming sink (req.onBody)
+    onBodyCb*: BodyCb         ## inbound streaming sink (req.onBody). Cleared
+                              ## as its last=true call is made, so a sink sees
+                              ## exactly one end of body
+    bodyEnded*: bool          ## the request body arrived whole (req.bodyComplete,
+                              ## #434): the chunked terminator, the full
+                              ## Content-Length, END_STREAM or FIN, with any
+                              ## declared length matched. Set by the codec before
+                              ## it delivers that end or dispatches a handler;
+                              ## a teardown never sets it
     bodyManualAck*: bool      ## defer flow-control credit to req.ackBody (the
                               ## async adapters set this; HTTP/1 then read-ahead-
                               ## bounds the socket, HTTP/2 the stream window)
@@ -427,6 +435,12 @@ type
       ## Registered with ioFdHook: the loop's selector found the dispatcher's fd
       ## readable, so the pump at the end of this iteration must poll the
       ## dispatcher's I/O even though no timer or callback asks for it.
+    bodyCompleteHook*: proc (key: ReqKey): bool {.nimcall, gcsafe.}
+      ## Registered by an adapter alongside pumpHook: whether the streaming
+      ## body its reader for `key` was fed ended for real (#434). An async
+      ## handler resumes after a disconnect has freed the request's own state,
+      ## which is when `req.bodyComplete` matters most; the adapter's reader
+      ## outlives it, to the end of the handler. False for an unknown key.
     kick*: proc (loopPtr: pointer, fd: int32, gen: uint32,
                  stream: uint32, serial: uint32) {.nimcall, gcsafe.}
       ## Flush/resume after a deferred same-thread respond (async
@@ -1020,6 +1034,7 @@ proc resetRequest*(rs: var RequestState) =
                               # no callback; a new registration queues afresh
   rs.reqStreaming = false
   rs.onBodyCb = nil
+  rs.bodyEnded = false        # never carried into the next request (#434)
   rs.bodyManualAck = false
   rs.fwdCached = false        # keep cachedForwarded storage; overwritten on next use
 

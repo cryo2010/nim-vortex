@@ -58,6 +58,11 @@ type
     snap*: ptr ReqSnapshot    ## non-nil on a blocking: worker: read this
                               ## value snapshot instead of live loop memory
                               ## (IMP2 / C3). nil on the loop thread.
+    bodyWhole*: bool          ## a buffered request, dispatched with its whole
+                              ## body in hand. A fact about the request, not a
+                              ## lookup, so it stays true after the connection
+                              ## is gone. Internal: read `req.bodyComplete`,
+                              ## which also covers streaming routes (#434)
 
   Response* = object
     ## The write half of a request/response pair: the same handle words
@@ -206,6 +211,52 @@ template reqState(req: Request): ptr RequestState =
 
 template reqState(res: Response): ptr RequestState =
   reqStateOf(res.core, res.fd, res.gen, res.stream, res.serial)
+
+proc bodyComplete*(req: Request): bool {.raises: [].} =
+  ## True once the whole request body has really arrived: the chunked
+  ## terminator, the full `Content-Length`, or the end of the HTTP/2 or HTTP/3
+  ## stream. False while it is still arriving, and false for good when it was
+  ## cut short: a disconnect, a stream reset, a body timeout, malformed framing
+  ## or a declared length that does not match, or the server closing the
+  ## connection at shutdown (#434).
+  ##
+  ## A streaming handler must check it before it stores or acknowledges an
+  ## upload: `req.read()` returns "" and `req.onBody` gets `last = true` at a
+  ## truncated end too, so that a waiting handler is always released.
+  ##
+  ##   req.stream(chunk, last):
+  ##     sink.write(chunk)
+  ##     if last:
+  ##       if req.bodyComplete: sink.commit(); res.send(Http200, "stored\n")
+  ##       else: sink.discard()
+  ##
+  ## It says the body has *arrived*, not that you have consumed it: a handler
+  ## still draining queued chunks can already read true.
+  ##
+  ## How long the answer holds, on the loop thread:
+  ##
+  ## * A buffered route's handler: always true, body or no body.
+  ## * A sync `req.onBody` / `req.stream` callback: exact in every call, the
+  ##   `last = true` one included, whatever ended the body. Read it there. In
+  ##   code that runs later it holds only while the request is open; after that
+  ##   nothing remembers a sync upload and it reads false.
+  ## * An async handler on a `streaming = true` route: exact until the handler's
+  ##   future completes, also after the client has gone. A body that arrived
+  ##   whole before a disconnect stays true.
+  ## * Inside `blocking:`: the value when the block was dispatched.
+  ##
+  ## Whenever it cannot know it reports false, never true: later than the above,
+  ## or from any other thread.
+  if req.snap != nil: return req.snap.bodyComplete
+  if currentThreadId() != req.core.threadId: return false
+  if req.bodyWhole: return true
+  try:
+    let rs = reqState(req)
+    if rs != nil: return rs.bodyEnded
+    let hook = req.core.hooks.bodyCompleteHook
+    hook != nil and hook(reqKey(req.fd, req.gen, req.stream, req.serial))
+  except Exception:
+    false
 
 template offLoopNoSnap(req: Request): bool =
   ## The fail-closed rule of `withCarrier` (#413), for the accessors that read
@@ -1841,6 +1892,10 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## predicate), which runs at headers-complete before the body; for an
   ## ordinary buffered handler the body is already in `req.body`.
   ##
+  ## `last` is delivered once, and also when the body is cut short (the client
+  ## went away, the stream was reset, a timeout): check `req.bodyComplete`
+  ## there before storing or acknowledging the upload.
+  ##
   ## With `manualAck` the consumer must call `req.ackBody(n)` for each chunk it
   ## has processed; the HTTP/2 stream flow-control window (and HTTP/3 stream
   ## reads) are only replenished on ack, so a slow consumer throttles the peer.
@@ -2655,11 +2710,16 @@ template stream*(req: Request, chunk, last, body: untyped) =
   ## scope. The inbound mirror of `res.stream` (which produces a body; this
   ## consumes one). Sugar over `req.onBody`; use in a handler dispatched for a
   ## streaming route. If `body` raises, the response is aborted (mirroring
-  ## `res.stream`) so a truncated upload isn't mistaken for a complete one.
+  ## `res.stream`).
+  ##
+  ## `last` also comes, once, when the client disconnects or resets partway, so
+  ## check `req.bodyComplete` before treating the upload as done:
   ##
   ##   req.stream(chunk, last):
   ##     sink.write(chunk)
-  ##     if last: res.send(Http200, "stored\n")
+  ##     if last:
+  ##       if req.bodyComplete: res.send(Http200, "stored\n")
+  ##       else: sink.discard()
   block:
     let capturedReq = req
     capturedReq.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
@@ -2914,6 +2974,7 @@ proc snapshotRequest(req: Request): ReqSnapshot =
   result.remoteAddr = req.remoteAddress
   result.secure = req.isSecure
   result.clientSubject = req.clientCertSubject
+  result.bodyComplete = req.bodyComplete
   # All headers, pseudo-headers kept (so header(":authority") etc. still work).
   if req.fd < 0:
     when not defined(plainHttp):

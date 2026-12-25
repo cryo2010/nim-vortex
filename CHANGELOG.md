@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RequestGoneError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` raises when its body was not run because the
   request is gone. (#433)
+- `req.bodyComplete` is new public API: true only once the whole request body
+  really arrived. Check it before storing or acknowledging a streamed upload; it
+  is false for a body that was cut short, and whenever the answer is not known.
+  See the README's Upload section for how long it holds. (#434)
 - `tests/packaging/installed_build.sh` installs the working tree as a nimble
   package and builds a consumer of each entry (sync, asyncdispatch, chronos)
   outside the checkout; each must link OpenSSL >= 3.5, share it with ngtcp2's
@@ -305,6 +309,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Over HTTP/3, a `keepAliveTimeout` more than three times the client's own QUIC
   idle timeout let the connection expire between two keep-alive PINGs; their
   interval now follows whichever of the two windows is shorter. (#436)
+- Streaming uploads: a truncated body can be told from a complete one. A
+  disconnect, a stream reset, a body timeout, a framing or length error and a
+  forced close at shutdown all end the body the way a complete upload does
+  (`onBody` gets `last = true`, `req.read()` returns `""`), so a handler stored
+  or acknowledged the partial upload as whole; `req.bodyComplete` now says which
+  it was, on HTTP/1.1, HTTP/2 and HTTP/3. The async `req.stream(chunk)` loop no
+  longer sends its automatic `200` for a body that did not arrive. `last = true`
+  is now delivered exactly once: on HTTP/1.1 and HTTP/2 a connection or stream
+  torn down after a complete body used to deliver it a second time. An HTTP/1.1
+  client that half-closed partway through its body while the response was already
+  streaming left the handler waiting for the rest indefinitely, and a malformed
+  HTTP/3 trailer section dropped the stream without ending the body at all; both
+  now end it as truncated. (#434)
 - `acceptDrops()` could trail the drop it reports: the connection-cap and TLS
   setup paths closed the accepted socket before counting it, so a client that
   had already seen the close could read a count one short (the sanitize job's

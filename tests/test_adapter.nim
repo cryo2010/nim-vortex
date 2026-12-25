@@ -445,7 +445,90 @@ proc hDrainedNow(req: Request, res: Response) {.async.} =
   await f
   res.finish()
 
+proc waitCount(v: var Atomic[int], n: int, ms = 15_000): bool =
+  for _ in 0 ..< ms div 10:
+    if v.load >= n: return true
+    sleep(10)
+  v.load >= n
+
+# --- req.bodyComplete (#434) --------------------------------------------------
+# What an async upload handler concluded about its body, for the tests to poll:
+# each handler run ends in exactly one of the two counters.
+
+var upOpened: Atomic[int]          # upload handlers that got a first look
+var upWhole: Atomic[int]           # handlers that finished on a complete body
+var upCut: Atomic[int]             # handlers that finished on a truncated one
+var upBytes: Atomic[int]           # body bytes the handlers read
+var upFlips: Atomic[int]           # answers that changed while draining
+
+proc resetUploads() =
+  for v in [addr upOpened, addr upWhole, addr upCut, addr upBytes, addr upFlips]:
+    v[].store(0)
+
+proc hCutRead(req: Request, res: Response) {.async.} =
+  upOpened.atomicInc
+  while true:
+    let chunk = await req.read()
+    if chunk.len == 0: break
+    upBytes.atomicInc(chunk.len)
+  await sleepMs(20)                       # the connection's slot is long freed
+  if req.bodyComplete: upWhole.atomicInc
+  else: upCut.atomicInc
+  res.send(Http200, "stored")
+
+proc hCutStream(req: Request, res: Response) {.async.} =
+  upOpened.atomicInc
+  req.stream(chunk):
+    upBytes.atomicInc(chunk.len)
+  # A cut body ends the block normally: a disconnect is not a server fault.
+  if req.bodyComplete: upWhole.atomicInc
+  else: upCut.atomicInc
+
+proc hCutLate(req: Request, res: Response) {.async.} =
+  ## Reads nothing until the client is gone, then drains what was queued.
+  upOpened.atomicInc
+  if req.header("x-wait") == "whole":
+    while not req.bodyComplete: await sleepMs(5)
+    upWhole.atomicInc
+  while req.isAlive: await sleepMs(5)
+  let first = req.bodyComplete
+  while true:
+    let chunk = await req.read()
+    if req.bodyComplete != first: upFlips.atomicInc
+    if chunk.len == 0: break
+    upBytes.atomicInc(chunk.len)
+  if first: upWhole.atomicInc
+  else: upCut.atomicInc
+
+proc hBufferedLate(req: Request, res: Response) {.async.} =
+  ## Buffered route: the whole body was there, whatever the client does next.
+  upOpened.atomicInc
+  while req.isAlive: await sleepMs(5)
+  if req.bodyComplete: upWhole.atomicInc
+  else: upCut.atomicInc
+
+proc hCutBlocking(req: Request, res: Response) {.async.} =
+  let early = req.blocking: req.bodyComplete
+  upOpened.atomicInc
+  while (await req.read()).len > 0: discard
+  let late = req.blocking: req.bodyComplete
+  res.send(Http200, $early & "," & $late)
+
+proc hNoReader(req: Request, res: Response) {.gcsafe.} =
+  ## A sync streaming route: nothing feeds `req.read` here, so the pull loop
+  ## ends at once with the body still on its way.
+  req.doAsync:
+    req.stream(chunk):
+      discard chunk
+
 var appRouter = newRouter()
+appRouter.post("/cut-read", hCutRead, streaming = true)
+appRouter.post("/cut-stream", hCutStream, streaming = true)
+appRouter.post("/cut-late", hCutLate, streaming = true)
+appRouter.post("/cut-buffered", hBufferedLate)
+appRouter.post("/cut-blocking", hCutBlocking, streaming = true)
+appRouter.addRoute(HttpPost, "/no-reader", RequestHandler(hNoReader),
+                   streaming = true)
 appRouter.get("/pre-big", hPreBig)
 appRouter.get("/pre-parked", hPreParked)
 appRouter.get("/runaway", hRunaway)
@@ -1544,11 +1627,6 @@ goneRouter.get("/report", hGoneReport)
 goneRouter.get("/pins", hOwnPins)
 goneRouter.get("/alive", hAlive)
 
-proc waitCount(a: var Atomic[int], n: int, ms = 5000): bool =
-  let until = getMonoTime().ticks + int64(ms) * 1_000_000
-  while a.load < n and getMonoTime().ticks < until: sleep(2)
-  a.load >= n
-
 template checkGone() =
   ## The await failed with RequestGoneError, once, and no worker ran the body.
   check waitCount(goneFinally, 1)
@@ -2030,6 +2108,105 @@ withServer(appRouter.toHandler,
       defer: client.close()
       check client.post(base & "/upload-boom", "x").code == Http500
 
+    proc openUpload(path, headers, body: string): Socket =
+      resetUploads()
+      result = connectTimeout(srv.port, 5000)
+      result.send("POST " & path & " HTTP/1.1\r\nHost: x\r\n" & headers &
+                  "\r\n\r\n" & body)
+      check waitCount(upOpened, 1)
+
+    proc resetClose(s: Socket) =
+      ## A RST: after a whole request, a plain close reads as a half-close.
+      var l = TLinger(l_onoff: 1, l_linger: 0)
+      check setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr l,
+                       SockLen(sizeof(l))) == 0
+      s.close()
+
+    test "bodyComplete is true after a whole upload, h1 and h2 (#434)":
+      for path in ["/cut-read", "/cut-stream"]:
+        for (headers, body) in [
+            ("Content-Length: 5", "hello"),
+            ("Transfer-Encoding: chunked", "5\r\nhello\r\n0\r\n\r\n")]:
+          let s = openUpload(path, headers, body)
+          check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 200")
+          s.close()
+          check waitCount(upWhole, 1)
+          check upCut.load == 0
+        resetUploads()
+        var c = newH2TestConn(srv.port)
+        var f = ""
+        f.addRequest(1, @[(":method", "POST"), (":scheme", "http"),
+          (":path", path), (":authority", "localhost")], endStream = false)
+        f.addData(1, "hello", endStream = true)
+        c.sendAll(f)
+        check waitCount(upWhole, 1)
+        check upCut.load == 0
+        c.close()
+
+    test "bodyComplete is false after an h1 disconnect partway (#434)":
+      for path in ["/cut-read", "/cut-stream"]:
+        for (headers, body) in [
+            ("Content-Length: 10", "hello"),
+            ("Transfer-Encoding: chunked", "5\r\nhello\r\n")]:
+          let s = openUpload(path, headers, body)
+          check waitCount(upBytes, 5)
+          s.close()
+          check waitCount(upCut, 1)
+          check upWhole.load == 0
+
+    test "bodyComplete is false after an h2 reset or disconnect (#434)":
+      for path in ["/cut-read", "/cut-stream"]:
+        for rst in [true, false]:
+          resetUploads()
+          var c = newH2TestConn(srv.port)
+          var f = ""
+          f.addRequest(1, @[(":method", "POST"), (":scheme", "http"),
+            (":path", path), (":authority", "localhost")], endStream = false)
+          f.addData(1, "hello", endStream = false)
+          c.sendAll(f)
+          check waitCount(upBytes, 5)
+          if rst: c.sendRst(1)
+          else: c.close()
+          check waitCount(upCut, 1)
+          check upWhole.load == 0
+          if rst: c.close()
+
+    test "queued chunks drained after a disconnect keep one answer (#434)":
+      # Cut short: false at every step, the queued bytes still delivered.
+      let a = openUpload("/cut-late", "Content-Length: 10", "hello")
+      a.close()
+      check waitCount(upCut, 1)
+      check upBytes.load in [0, 5]        # the FIN can beat the first read
+      check upWhole.load == 0 and upFlips.load == 0
+      # Arrived whole before the client vanished: true at every step.
+      let b = openUpload("/cut-late", "X-Wait: whole\r\nContent-Length: 5",
+                         "hello")
+      check waitCount(upWhole, 1)
+      b.resetClose()
+      check waitCount(upWhole, 2)
+      check upBytes.load == 5
+      check upCut.load == 0 and upFlips.load == 0
+
+    test "a buffered handler reads true after its client left (#434)":
+      let s = openUpload("/cut-buffered", "Content-Length: 5", "hello")
+      s.resetClose()
+      check waitCount(upWhole, 1)
+      check upCut.load == 0
+
+    test "a blocking body reads bodyComplete as of its dispatch (#434)":
+      let s = openUpload("/cut-blocking", "Content-Length: 5", "he")
+      defer: s.close()
+      s.send("llo")
+      check s.readHttpResponse(5000).body == "false,true"
+
+    test "req.stream never auto-200s a body that did not arrive (#434)":
+      resetUploads()
+      let s = connectTimeout(srv.port, 5000)
+      defer: s.close()
+      s.send("POST /no-reader HTTP/1.1\r\nHost: x\r\n" &
+             "Content-Length: 5\r\n\r\nhe")
+      check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 400")
+
     test "async handler over HTTP/2":
       let (output, rc) = execCmdEx(
         "curl -s --http2-prior-knowledge -w '|%{http_version}' " &
@@ -2474,6 +2651,25 @@ else:
             checkGone()
             check not goneResumedInSink.load
             check h3Alive(base3)
+
+    suite suiteName & " over HTTP/3 (#434)":
+      test "h3: bodyComplete tells a whole upload from one curl gave up on":
+        let bodyFile = certFile.parentDir / "upload.bin"
+        writeFile(bodyFile, "u".repeat(256 * 1024))
+        for path in ["/cut-read", "/cut-stream"]:
+          for cut in [false, true]:
+            resetUploads()
+            let (_, rc) = execCmdEx(h3curlBin & " -sk --http3-only " &
+              (if cut: "-m 3 --limit-rate 8K " else: "-m 20 ") &
+              "-o /dev/null --data-binary @" & bodyFile &
+              " https://localhost:" & $srv3.port & path)
+            check (rc != 0) == cut
+            if cut:
+              check waitCount(upCut, 1)
+              check upWhole.load == 0
+            else:
+              check waitCount(upWhole, 1)
+              check upCut.load == 0
 
     suite suiteName & " over HTTP/3 (#408)":
       for how in ["drained", "write"]:

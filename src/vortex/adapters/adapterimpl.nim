@@ -46,6 +46,9 @@ proc teardownAdapter() {.nimcall, gcsafe.}
   ## LoopCore.hooks.teardownHook: the backend's teardown, then this file's own
   ## thread-local state (defined at the end, after the tables it clears).
 
+proc readerBodyComplete(key: ReqKey): bool {.nimcall, gcsafe.}
+  ## LoopCore.hooks.bodyCompleteHook (defined with the body readers, below).
+
 proc ensurePump*(core: ptr LoopCore) {.inline.} =
   ## Idempotent; called automatically by the entry points below, each of which
   ## is about to hand the dispatcher work: a watched future, or a handler that
@@ -57,6 +60,7 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
     core.hooks.pumpHook = pump
     core.hooks.teardownHook = teardownAdapter
     core.hooks.pendingHook = watchedPending
+    core.hooks.bodyCompleteHook = readerBodyComplete
     core.hooks.ioFdHook = ioFd          # the loop watches the dispatcher (#419)
     core.hooks.ioReadyHook = onIoReady
 
@@ -230,6 +234,8 @@ type
     parked: bool                   ## `waiter` is counted in the backend's
                                    ## parked-op tally (see park / unpark)
     onConsume: proc (item: T) {.gcsafe, raises: [].}
+    whole: bool                    ## body reader: the body ended for real, not
+                                   ## at a teardown (req.bodyComplete, #434)
 
 proc park[T](r: AwaitableReader[T], fut: Future[T]) =
   ## Suspend a take() on this reader. Only a core callback running on the loop
@@ -304,6 +310,14 @@ var bodyReaders {.threadvar.}: Table[ReqKey, AwaitableReader[string]]
   ## handle kept past its request finds no reader instead of the next
   ## keep-alive request's (#407).
 
+proc readerBodyComplete(key: ReqKey): bool {.nimcall, gcsafe.} =
+  ## Answers `req.bodyComplete` once the core's own request state is gone (#434).
+  ## Bounded by the handlers in flight: a reader leaves the table when its
+  ## handler's future completes.
+  {.gcsafe.}:
+    let r = bodyReaders.getOrDefault(key)
+    r != nil and r.whole
+
 proc toStr(a: openArray[char]): string =
   result = newString(a.len)
   if a.len > 0: copyMem(addr result[0], unsafeAddr a[0], a.len)
@@ -322,6 +336,10 @@ proc read*(req: Request): Future[string] =
   ## Await the next request-body chunk in an async streaming handler; resolves
   ## to "" at end of body. Only meaningful on a route registered with the async
   ## `stream` below (or a `streamRoute` predicate); otherwise resolves to "".
+  ##
+  ## "" also comes when the client went away partway through, so check
+  ## `req.bodyComplete` after it before storing or acknowledging the upload; the
+  ## answer stays right until the handler returns.
   let r = bodyReaders.getOrDefault(reqKey(req.fd, req.gen, req.stream,
                                           req.serial))
   if r == nil:
@@ -338,6 +356,8 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
       let k = reqKey(req.fd, req.gen, req.stream, req.serial)
       bodyReaders[k] = r
       req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+        # Before the feed: it can resume the handler, which may ask at once.
+        if last: r.whole = req.bodyComplete
         if chunk.len > 0: r.feed(toStr(chunk))
         if last: r.markEof(""), manualAck = true)
       let fut = h(req, res)
@@ -486,22 +506,35 @@ template stream*(req: Request, chunk, body: untyped) =
   ## If `body` raises, the response is aborted and the exception propagates (a
   ## failed upload becomes a 500, never a 200). Use inside an async body.
   ##
+  ## A body cut short (the client disconnected or reset partway) ends the loop
+  ## too, but never sends the 200; it is an ordinary event, so nothing is raised
+  ## and the code after the block runs. Check `req.bodyComplete` there before
+  ## committing what the loop stored:
+  ##
   ##   proc upload(req: Request, res: Response) {.async.} =
   ##     req.stream(chunk):
   ##       await save(chunk)         # -> empty 200 on success
+  ##     if not req.bodyComplete: await discardPartial()
   block:
     let capturedReq = req
     var streamOk = false
-    try:
+    var truncated = false            # a `break` in body is the app's choice,
+    try:                             # only an end of input can be a cut (#434)
       while true:
         let chunk = await read(capturedReq)
-        if chunk.len == 0: break
+        if chunk.len == 0:
+          truncated = not capturedReq.bodyComplete
+          break
         body
       streamOk = true
     finally:
       let res = response(capturedReq)
       if streamOk:
-        if not res.responded: res.send(Http200)
+        if not res.responded:
+          # Truncated and still answerable is rare (a dead stream reads as
+          # responded): a route that is not streaming-registered, say.
+          if truncated: res.send(Http400, "incomplete request body")
+          else: res.send(Http200)
       else:
         res.abort()
 

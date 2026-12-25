@@ -348,6 +348,7 @@ when asyncMode:
       let chunk = await req.read()
       if chunk.len == 0: break
       ctx.update(chunk)
+    if not req.bodyComplete: return         # cut short: nobody left to answer
     let got = ($ctx.finish()).toLowerAscii
     if got == req.header("x-sha1").toLowerAscii: res.send(Http200, "ok")
     else: res.send(Http400, "mismatch")
@@ -404,7 +405,7 @@ else:
     box.ctx.init()
     req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
       if chunk.len > 0: box.ctx.update(chunk)
-      if last:
+      if last and req.bodyComplete:         # a cut upload has no digest to judge
         let got = ($box.ctx.finish()).toLowerAscii
         if got == req.header("x-sha1").toLowerAscii: res.send(Http200, "ok")
         else: res.send(Http400, "mismatch")
