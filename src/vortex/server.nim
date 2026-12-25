@@ -636,15 +636,14 @@ type
     ## the no-argument `requestShutdown` or a signal, and what it uses is never
     ## freed.
 
-proc `=destroy`(v: VortexObj) =
+proc `=destroy`(v: var VortexObj) =     # var: refc takes no other signature
   # Loops still running: they must not lose what they read (see abandon). Before
   # the fields, one of which is the handler.
-  let o = cast[ptr VortexObj](unsafeAddr v)
-  abandon(o.server)
-  `=destroy`(o.handler)
-  `=destroy`(o.streamRoute)
-  `=destroy`(o.config)
-  `=destroy`(o.server)
+  abandon(v.server)
+  `=destroy`(v.handler)
+  `=destroy`(v.streamRoute)
+  `=destroy`(v.config)
+  `=destroy`(v.server)
 
 proc `=trace`(v: var VortexObj, env: pointer) =
   # A handler that captures its own Vortex makes a cycle. The collector clears
