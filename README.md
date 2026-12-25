@@ -600,6 +600,9 @@ proc upload(req: Request, res: Response) {.async.} =
       let chunk = await req.read()
       if chunk.len == 0: break
       tmp.write(chunk)
+    if not req.bodyComplete:           # "" also means the body was cut short
+      res.send(Http400, "incomplete upload")   # no-op if the client left
+      return
     let path = tmp.path
     let digest = req.blocking(path):   # RequestGoneError if the client left
       sha256File(path)
