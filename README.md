@@ -236,6 +236,12 @@ app.serve(8080)
 For a single handler with no routing, pass it straight to `newVortex`:
 `newVortex(handler).serve(8080)`.
 
+End a server you `start`ed with `close()`. Dropping the last reference to it does
+not stop it: it goes on serving and is never freed. If a process starts and
+closes servers over and over, build it with `-d:useMalloc`: Nim's default
+allocator does not return the heap of a thread that has ended, which is some MB
+for each start and close.
+
 ## Usage
 
 ### Config

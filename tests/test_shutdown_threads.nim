@@ -2,7 +2,8 @@
 ## thread the application then ends; a loop detached by the hard timeout, or a
 ## worker whose loop died, goes on after close() has returned; and the calls the
 ## README allows from any thread (ws.send, res.send, ...) may be made at any
-## moment, including after the server is gone. None of it may touch freed memory.
+## moment, including after the server is gone. Nor does a server have to be
+## closed at all. None of it may touch freed memory.
 ##
 ## Built with the system allocator (see the .nims), so memory freed too early is
 ## really gone. A mistake here is a crash at best and silence at worst; the
@@ -188,6 +189,58 @@ suite "a loop or worker that outlives close()":
     srv.close()
     held.close()
     b.close()
+
+suite "a server that is never closed":
+  # Its loops go on; what they use must not go with the application's reference.
+  # The no-argument requestShutdown still reaches them.
+  proc serves(port: Port, name: string) =
+    for i in 0 ..< 3:
+      let s = get(port, "/")
+      check s.readHttpResponse(20_000).body == name
+      s.close()
+
+  proc gone(port: Port): bool =
+    ## Its listeners refuse once the loops have ended.
+    until(proc(): bool =
+      try:
+        connectTimeout(port, 1000).close()
+        false
+      except OSError, TimeoutError: true)
+
+  test "one that is dropped goes on serving":
+    var srv = server("dropped")
+    let port = srv.port
+    srv = nil
+    GC_fullCollect()
+    serves(port, "dropped")
+    requestShutdown()
+    check gone(port)
+
+  test "so does one its own handler refers to":
+    # A cycle, which the collector takes apart before it runs destructors.
+    proc cyclic(): Port =
+      var srv: Vortex
+      let name = "cy" & "clic"
+      srv = newVortex(proc(req: Request, res: Response) {.closure, gcsafe.} =
+        res.send(Http200, (if srv != nil: name else: "torn")),
+        initVortexConfig(numThreads = 1, shutdownGrace = 1)).start(0)
+      srv.port
+    let port = cyclic()
+    GC_fullCollect()
+    GC_fullCollect()
+    serves(port, "cyclic")
+    requestShutdown()
+    check gone(port)
+
+  test "and one that is started again":
+    let srv = server("twice")
+    let first = srv.port
+    srv.start(0)
+    serves(first, "twice")
+    serves(srv.port, "twice")
+    requestShutdown()
+    check gone(first)
+    srv.close()
 
 suite "handles used from the application's own thread":
   proc app() {.thread.} =

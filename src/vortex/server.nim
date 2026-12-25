@@ -133,7 +133,7 @@ type
     startedLoops: int           ## loop threads created, the first of `threads`
     handler, streamRoute: RawClosure
                                 ## what the loops call, owned by the Vortex
-                                ## object (see pinHandlers)
+                                ## object (see abandon)
     outboxes: seq[ptr Outbox]
     pool: ptr WorkerPool
     stopFlag: ptr Atomic[bool]  ## this server's own stop signal (shared memory)
@@ -315,7 +315,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   signal(SIGPIPE, SIG_IGN)   # a mid-response client reset must not kill us
                              # (OpenSSL's raw write on Linux has no MSG_NOSIGNAL)
   result.handler = cast[RawClosure](handler)     # `handler` outlives the loops:
-  result.streamRoute = cast[RawClosure](streamRoute)   # see pinHandlers
+  result.streamRoute = cast[RawClosure](streamRoute)   # see abandon
   result.stopFlag = createShared(Atomic[bool])   # zero-init == false
   var numLoops =
     if settings.numThreads > 0: settings.numThreads
@@ -420,11 +420,19 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
     teardownResources(result)
     raise
 
-proc pinHandlers(server: Server) =
-  ## Keep the handlers' environments alive for good. The loops hold them as raw
-  ## pointers and the `Vortex` object owns them, which the application may drop
-  ## once close() has returned; a detached loop can still call them. Only adds a
-  ## reference, so it registers nothing with this thread's cycle collector.
+proc abandon(server: var Server) =
+  ## Let go of loop threads that go on running, and keep for good what they read
+  ## that is not theirs. Does nothing when there are none.
+  ##
+  ## A thread reads its argument (the settings, the handlers) in place, from the
+  ## Thread object in `threads`, so that memory has to stay. The handlers'
+  ## environments the loops hold as raw pointers, while the `Vortex` object owns
+  ## them and is or may soon be gone. This only adds a reference, so it registers
+  ## nothing with this thread's cycle collector. The rest of what a loop or
+  ## worker uses is in shared memory that only teardownResources frees.
+  if server.threads.len == 0: return
+  let threads = createShared(seq[Thread[LoopThreadArg]])
+  threads[] = move server.threads
   let pin = createShared(tuple[handler: RequestHandler, route: StreamRouteCb])
   pin.handler = cast[ptr RequestHandler](addr server.handler)[]
   pin.route = cast[ptr StreamRouteCb](addr server.streamRoute)[]
@@ -495,12 +503,7 @@ proc waitFor*(server: var Server) =
     # descriptors see only the stuck threads' own pushes. They stay open, with
     # the outboxes, for those threads.
     server.retireShutdownRecord()
-    # A thread reads its argument (the settings, the handlers) in place, from the
-    # Thread object in this seq, so that memory has to stay as well. The workers'
-    # seq is inside the leaked pool.
-    let threads = createShared(seq[Thread[LoopThreadArg]])
-    threads[] = move server.threads
-    server.pinHandlers()
+    server.abandon()
     server.outboxes.setLen(0)
     server.pool = nil
     server.stopFlag = nil
@@ -614,9 +617,7 @@ proc lastTlsReloadError*(server: Server): string =
 # --- the Vortex object API --------------------------------------------------
 
 type
-  Vortex* = ref object
-    ## A configured HTTP server. Build one with `newVortex`, tweak `config`,
-    ## then `serve` (blocking) or `start` (non-blocking).
+  VortexObj = object
     handler: RequestHandler
     streamRoute: StreamRouteCb
     config*: VortexConfig     ## Mutable until `serve`/`start`, which copy it
@@ -624,6 +625,35 @@ type
                               ## effect (set everything before serving).
     server: Server
     started: bool
+
+  Vortex* = ref VortexObj
+    ## A configured HTTP server. Build one with `newVortex`, tweak `config`,
+    ## then `serve` (blocking) or `start` (non-blocking).
+    ##
+    ## End a started server with `close` (or `waitFor` after a stop request):
+    ## that is what stops its threads and frees them. Dropping the last reference
+    ## does neither. The server goes on serving, with nothing left to stop it but
+    ## the no-argument `requestShutdown` or a signal, and what it uses is never
+    ## freed.
+
+proc `=destroy`(v: VortexObj) =
+  # Loops still running: they must not lose what they read (see abandon). Before
+  # the fields, one of which is the handler.
+  let o = cast[ptr VortexObj](unsafeAddr v)
+  abandon(o.server)
+  `=destroy`(o.handler)
+  `=destroy`(o.streamRoute)
+  `=destroy`(o.config)
+  `=destroy`(o.server)
+
+proc `=trace`(v: var VortexObj, env: pointer) =
+  # A handler that captures its own Vortex makes a cycle. The collector clears
+  # the references of what it frees before the destructor above runs, which would
+  # then find no handler to keep. So a running server hides them: they count as
+  # held from outside, as in effect they are, by the loops.
+  if v.server.threads.len > 0: return
+  `=trace`(v.handler, env)
+  `=trace`(v.streamRoute, env)
 
 proc newVortex*(handler: RequestHandler, config = initVortexConfig(),
                 streamRoute: StreamRouteCb = nil): Vortex =
@@ -639,7 +669,9 @@ proc start*(v: Vortex, port = -1, address = ""): Vortex {.discardable.} =
   ## configured port. Returns `v` for chaining: `newVortex(h).start(0)`.
   if port >= 0: v.config.port = Port(port)
   if address.len > 0: v.config.address = address
-  v.server = startServer(v.handler, v.config, v.streamRoute)
+  var server = startServer(v.handler, v.config, v.streamRoute)
+  abandon(v.server)          # started before and not closed: it goes on running
+  v.server = move server     # not a copy: the loops read from its `threads`
   v.started = true
   v
 

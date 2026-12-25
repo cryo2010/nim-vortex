@@ -312,6 +312,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default allocator does not return the heap of a thread that ends, some MB for
   each start and close, as before. A process that starts servers over and over
   should be built with `-d:useMalloc`. (#435)
+- Dropping the last reference to a started server without `close()`, or
+  starting it a second time, freed memory its event loops were using. Such a
+  server now goes on serving, and what it uses is never freed. `close()` is
+  still what stops it and frees it. (#435)
 - `close()` on a thread that then exits could corrupt memory: it dropped the
   handler's references there, and ORC's cycle collector keeps its bookkeeping
   per thread. It now touches no reference-counted object at all. Likewise after
