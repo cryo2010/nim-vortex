@@ -1009,6 +1009,11 @@ proc releaseFlushHold*(c: ptr Connection): bool {.inline.} =
   if c.flushHold > 0: dec c.flushHold
   c.flushHold == 0
 
+func satAdd*(a, b: int): int {.inline.} =
+  ## a + b for non-negative operands, high(int) instead of an OverflowDefect: a
+  ## configured limit of high(int) is a valid "no limit".
+  if a > high(int) - b: high(int) else: a + b
+
 proc endedEarly*(c: ptr Connection): bool {.inline.} =
   ## HTTP/1: the response is over while request body bytes are still to come. The
   ## parser is somewhere inside that body, so the connection must never parse

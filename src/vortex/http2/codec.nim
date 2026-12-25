@@ -2135,7 +2135,7 @@ proc handleContinuation(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # real stream progress.
   h2.noteControlFrame(c)
   if c.state == csClosing: return
-  if h2.headerBlock.len + fh.length > h2.maxHeaderList * 2:
+  if h2.headerBlock.len + fh.length > satAdd(h2.maxHeaderList, h2.maxHeaderList):
     h2.connError(c, errEnhanceYourCalm)
     return
   let hbOld = h2.headerBlock.len

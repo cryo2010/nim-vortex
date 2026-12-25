@@ -1341,6 +1341,8 @@ proc applyOnLoop(res: Response, code: int, contentType: string,
   # returned without a response (awaitingResponse) and none has landed since.
   let answersDeferred = res.stream == 0 and c.awaitingResponse and
                         not c.rs.responded
+  let answersEarly = res.stream == 0 and not c.rs.responded and
+                     not c.rs.bodyEnded
   applyResponse(res.core, c, res.stream, code, contentType,
                 headers, body)
   if res.stream != 0:
@@ -1352,8 +1354,8 @@ proc applyOnLoop(res: Response, code: int, contentType: string,
     # inside the async pump the loop holds it to the pump's end the same way,
     # so N streams answered in one pass share one send().
     flushConn(res)
-  elif answersDeferred or c.endedEarly:
-    # (endedEarly: answered from outside the dispatch while the body is still
+  elif answersDeferred or answersEarly:
+    # (answersEarly: answered from outside the dispatch while the body is still
     # arriving. The client may be waiting for this before it sends more, so it
     # goes out now, and the connection closes behind it. From inside the
     # dispatch the kick is a no-op and the loop winds it up on return.)
@@ -2439,10 +2441,8 @@ proc finish*(res: Response) {.raises: [].} =
     c.respContentLength = -1
     # Close-delimited (HTTP/1.0, neither chunked nor Content-Length) must close;
     # chunked and Content-Length bodies keep the connection alive.
-    # So must a response that ends before the request body has (endedEarly); one
-    # whose body arrived in the meantime keeps the connection.
     if not c.parser.keepAlive or c.peerHalfClosed or
-        framing == rfCloseDelimited or not c.rs.bodyEnded:
+        framing == rfCloseDelimited:
       c.closeAfterFlush = true
     fireEndedDrain(res, drainCb)
     dropEndedFields(res)

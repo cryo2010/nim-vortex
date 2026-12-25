@@ -460,7 +460,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     # unaccepted CONNECT streams could park maxBodySize of framing each and pin
     # that aggregate, which is meant for request bodies (#263). h3WsAccept hands
     # the bytes to the WsConn (#259).
-    let wsCap = h3c.core.config.maxWsMessage + 1024
+    let wsCap = satAdd(h3c.core.config.maxWsMessage, 1024)
     if st.body.len + int(len) > wsCap:
       # Over the WebSocket bound before acceptance: there is no WsConn yet to
       # carry the 1009 close wsFeed would send, so reject the handshake by
@@ -771,7 +771,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   cfg.max_concurrent_streams = uint64(maxStreams)
   cfg.max_connections = uint64(max(0, maxConnections))
   cfg.max_reset_streams = uint64(max(0, maxResetStreams))
-  cfg.max_field_section_size = cint(maxFieldSection)
+  cfg.max_field_section_size = cint(min(maxFieldSection, int(high(cint))))
   cfg.stream_recv_window = uint64(streamRecvWindow)
   cfg.conn_recv_window = uint64(connRecvWindow)
   cfg.tls_cipher_suites = tlsCipherSuites.cstring

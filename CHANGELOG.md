@@ -281,6 +281,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could end the connection, and its other requests, with
   GOAWAY(ENHANCE_YOUR_CALM). They are ignored now, up to the flow-control window
   the client held. (#437)
+- HTTP/1.1: two ways a client could end an event-loop thread. A body sink that
+  answers at the end of the body, on a connection whose client had reset it, let
+  the loop go on using the closed connection; and with `maxBodySize` near
+  `high(int)` the sum of the limits overflowed on a refused request. A handler
+  whose own write finds the client gone no longer has its connection touched
+  afterwards either, limits and timeouts now saturate on every protocol, and an
+  error in the drain, a response's delivery or a timeout sweep stays contained.
 - An awaitable `req.blocking(...)` called after the client had gone never
   completed: the handler stayed suspended for good, its `finally` never ran,
   and whatever it held leaked (typically an upload handler that hashes or

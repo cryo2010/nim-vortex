@@ -7,7 +7,9 @@
 ## Each case puts a request to /canary inside the body and asserts it is never
 ## dispatched. The async half is in test_adapter.nim, on both backends.
 
-import std/[unittest, net, posix, httpcore, strutils, atomics, os, osproc]
+import std/[unittest, net, posix, httpcore, strutils, atomics, os, osproc,
+            monotimes]
+from std/times import inSeconds
 import vortex/[settings, request, server, routing, staticfiles]
 import vortex/http2/frames
 import ./helper
@@ -15,6 +17,8 @@ import ./h2client
 
 var canary: Atomic[int]        # /canary dispatches: must stay 0
 var opened: Atomic[int]        # early-answering handlers entered
+var handled: Atomic[int]       # handler runs in the closed-under-it cases
+var passes: Atomic[int]        # loop passes (hCountPasses)
 var go: Atomic[int]            # lets a worker body answer
 var fed: Atomic[int]           # body bytes given to a sink
 var cutEnds: Atomic[int]       # last=true with bodyComplete false
@@ -121,6 +125,110 @@ proc hCutWorker(req: Request, res: Response) {.gcsafe.} =
     waitGo()
     raise newException(ValueError, "worker failed with the response open")
 
+proc hRedirect(req: Request, res: Response) {.gcsafe.} =
+  watchBody(req)
+  opened.atomicInc
+  res.redirect("/elsewhere", preserveMethod = true)
+
+proc hSse(req: Request, res: Response) {.gcsafe.} =
+  watchBody(req)
+  opened.atomicInc
+  let s = res.sse()
+  s.send("denied")
+  s.close()
+
+var appThreads: array[8, Thread[Response]]     # threads the app owns
+var appThreadsUsed = 0                         # loop thread only
+proc answerFromThread(res: Response) {.thread.} =
+  waitGo()
+  res.send(Http403, "denied")
+
+proc hAppThread(req: Request, res: Response) {.gcsafe.} =
+  watchBody(req)
+  {.gcsafe.}:
+    createThread(appThreads[appThreadsUsed], answerFromThread, res)
+    inc appThreadsUsed
+  opened.atomicInc
+
+proc hAnswerAtEnd(req: Request, res: Response) {.gcsafe.} =
+  ## The documented upload shape, a sink that answers at the end of the body,
+  ## next to a worker that answers first.
+  req.stream(chunk, last):
+    if last:
+      if req.bodyComplete: wholeEnds.atomicInc
+      else: cutEnds.atomicInc
+      res.send(Http200, "stored")
+  opened.atomicInc
+  req.blocking:
+    waitGo()
+    res.send(Http403, "denied")
+
+proc hHoldLoop(req: Request, res: Response) {.gcsafe.} =
+  ## Let the workers answer into the outbox while the loop cannot apply it, and
+  ## give the test time to reset those clients.
+  go.store(1)
+  sleep(700)
+  res.send(Http200, "held")
+
+proc hAnsweredThenWorker(req: Request, res: Response) {.gcsafe.} =
+  ## The answer goes out from the dispatch; a worker task outlives it.
+  watchBody(req)
+  req.blocking:
+    waitGo()
+  res.send(Http403, "denied")
+  opened.atomicInc
+
+proc hOpenThenFail(req: Request, res: Response) {.gcsafe.} =
+  ## Buffered route: the head from the dispatch, then a failing worker.
+  res.sendHead(Http200, "text/plain")
+  discard res.write("part")
+  req.blocking:
+    raise newException(ValueError, "worker failed with the response open")
+
+var inSink, nested: Atomic[int]
+proc hSinkAnswers(req: Request, res: Response) {.gcsafe.} =
+  ## Answers from the sink, on the first piece. The sink's end comes after that
+  ## call, never inside it.
+  req.stream(chunk, last):
+    if inSink.fetchAdd(1) > 0: nested.atomicInc
+    if last:
+      if req.bodyComplete: wholeEnds.atomicInc
+      else: cutEnds.atomicInc
+    else: res.send(Http403, "denied")
+    inSink.atomicDec
+  opened.atomicInc
+
+proc writeToTheDead(res: Response) =
+  ## The client resets while this handler holds the loop, so the write is what
+  ## finds out, and it closes the connection under the running handler.
+  opened.atomicInc
+  waitGo()
+  sleep(100)
+  res.sendHead(Http200, "text/plain")
+  for _ in 0 ..< 3: discard res.write("d".repeat(100_000))
+
+proc hDeadSink(req: Request, res: Response) {.gcsafe.} =
+  req.stream(chunk, last):
+    if chunk.len > 0: writeToTheDead(res)
+
+proc hDeadHandler(req: Request, res: Response) {.gcsafe.} =
+  handled.atomicInc
+  writeToTheDead(res)
+
+proc hDeadRaise(req: Request, res: Response) {.gcsafe.} =
+  handled.atomicInc
+  writeToTheDead(res)
+  raise newException(ValueError, "failed after the client was gone")
+
+proc passHook(): int {.nimcall, gcsafe.} =
+  passes.atomicInc
+  -1
+
+proc hCountPasses(req: Request, res: Response) {.gcsafe.} =
+  ## Count loop passes from now on, through the async adapters' pump hook.
+  req.core.hooks.pumpHook = passHook
+  res.send(Http200, "counting")
+
 proc hHead(req: Request, res: Response) {.gcsafe.} =
   opened.atomicInc
   res.sendHead(Http200, "text/plain")      # the whole answer to a HEAD
@@ -167,17 +275,29 @@ for (path, h) in {"/inline": RequestHandler(hInline), "/chunk": hOnChunk,
                   "/worker-raise": hWorkerRaise, "/worker-big": hWorkerBig,
                   "/small-file": hSmallFile, "/large-file": hLargeFile,
                   "/serve": hServe, "/cut-worker": hCutWorker,
-                  "/shed": hShed, "/stall": hStall, "/raise-mid": hRaiseMid, "/echo": hEcho}:
+                  "/shed": hShed, "/stall": hStall, "/raise-mid": hRaiseMid,
+                  "/redirect": hRedirect, "/sse": hSse, "/app-thread": hAppThread,
+                  "/answer-at-end": hAnswerAtEnd, "/echo": hEcho,
+                  "/sink-answers": hSinkAnswers,
+                  "/answered-worker": hAnsweredThenWorker,
+                  "/dead-sink": hDeadSink, "/dead-handler": hDeadHandler,
+                  "/dead-raise": hDeadRaise}:
   rt.post(path, h, streaming = true)
 rt.addRoute(HttpHead, "/head", hHead, streaming = true)
 rt.addRoute(HttpHead, "/head-file", hLargeFile, streaming = true)
 rt.get("/ws", hWs, streaming = true)
+rt.post("/buffered/dead-handler", hDeadHandler)
+rt.post("/buffered/dead-raise", hDeadRaise)
+rt.get("/hold-loop", hHoldLoop)
+rt.get("/open-then-fail", hOpenThenFail)
+rt.get("/open-then-raise", hRaiseMid)
+rt.get("/count-passes", hCountPasses)
 rt.get("/canary", hCanary)
 rt.get("/ping", hPing)
 
 proc reset() =
   for v in [addr canary, addr opened, addr go, addr fed, addr cutEnds,
-            addr wholeEnds]: v[].store(0)
+            addr wholeEnds, addr handled]: v[].store(0)
 
 proc waitFor(v: var Atomic[int], n: int, ms = 15_000): bool =
   for _ in 0 ..< ms div 10:
@@ -213,6 +333,20 @@ proc readToEof(s: Socket): tuple[data: string, eof: bool] =
     let n = recv(s.getFd, addr buf[0], buf.len, cint(0))
     if n > 0: result.data.add buf[0 ..< n]
     else: return (result.data, n == 0)
+
+proc rstClose(s: Socket) =
+  ## Close with a RST instead of a FIN.
+  var l = TLinger(l_onoff: 1, l_linger: 0)
+  discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr l, SockLen(sizeof(l)))
+  s.close()
+
+proc pong(port: Port): bool =
+  ## Whether the (single) loop thread still serves.
+  try:
+    let s = open(port, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    defer: s.close()
+    s.readToEof.data.endsWith("pong")
+  except OSError: false
 
 proc head(path, framing: string, meth = "POST"): string =
   meth & " " & path & " HTTP/1.1\r\nHost: x\r\n" & framing & "\r\n\r\n"
@@ -264,6 +398,10 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
         ("/worker", "403", "denied", true),
         ("/worker-raise", "500", "500 Internal Server Error", true),
         ("/serve", "200", "denied", true),
+        ("/redirect", "307", "", true),
+        ("/sse", "200", "data: denied\n\n\r\n0\r\n\r\n", false),
+        ("/app-thread", "403", "denied", true),
+        ("/answer-at-end", "403", "denied", true),
         ("/small-file", "200", "small file", false),
         ("/large-file", "200", "LLLL", false)]:
       test path & " answers, closes, and parses nothing after it":
@@ -378,6 +516,109 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
         sleep(100)
       check cut
 
+    test "a worker ending after the answer does not restart the deadlines":
+      # Its task still counts when the drain begins; its end re-runs the input.
+      reset()
+      let s = open(srv.port, head("/answered-worker", "Content-Length: 99") & "z")
+      defer: s.close()
+      check waitFor(cutEnds, 1)
+      go.store(1)
+      var cut = false
+      for _ in 0 ..< 150:                # 5 s to the cut; bodyTimeout is 30 s
+        if s.trySend("d") == 0:
+          cut = true
+          break
+        sleep(100)
+      check cut
+
+    test "a sink that answers at the end, with the client gone, is harmless":
+      reset()
+      var gone: seq[Socket]
+      for _ in 0 ..< 20:
+        gone.add open(srv.port, head("/answer-at-end", "Content-Length: 99") & "z")
+      check waitFor(opened, 20)
+      let hold = open(srv.port, "GET /hold-loop HTTP/1.1\r\nHost: x\r\n\r\n")
+      defer: hold.close()
+      check waitFor(go, 1)
+      for s in gone: s.rstClose()
+      check waitFor(cutEnds, 20)
+      check cutEnds.load == 20
+      # Connections that reuse the freed slots and descriptors live undisturbed
+      # past the drain deadline a stale one could still carry.
+      var fresh: seq[Socket]
+      for _ in 0 ..< 30: fresh.add open(srv.port, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+      for s in fresh: check s.readHttpResponse(5000).body == "pong"
+      sleep(7000)
+      for s in fresh:
+        check s.trySend("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n") > 0
+        check s.readHttpResponse(5000).body == "pong"
+        s.close()
+
+    test "a handler or sink whose own write finds the client gone":
+      for (path, runs) in [("/dead-sink", 0), ("/dead-handler", 1),
+                           ("/dead-raise", 1), ("/buffered/dead-handler", 1),
+                           ("/buffered/dead-raise", 1)]:
+        for whole in [false, true]:
+          if not whole and path.startsWith("/buffered"): continue
+          checkpoint path & (if whole: " whole body" else: " part of the body")
+          reset()
+          let s = open(srv.port,
+            head(path, "Content-Length: " & (if whole: "5" else: "9")) & "hello")
+          check waitFor(opened, 1)
+          s.rstClose()
+          go.store(1)
+          check srv.port.pong
+          check handled.load == runs           # never dispatched a second time
+
+    test "a client that uploads without reading is bounded too":
+      # The answer is stuck in the write buffer, so this is not the drain yet.
+      reset()
+      let s = open(srv.port, head("/worker-big", "Transfer-Encoding: chunked"))
+      defer: s.close()
+      check waitFor(opened, 1)
+      go.store(1)
+      check waitFor(cutEnds, 1)
+      let blob = "d".repeat(1024 * 1024)
+      var sent = 0
+      for _ in 0 ..< 256:
+        let n = s.trySend(blob)
+        sent += n
+        if n < blob.len: break
+      check sent < 128 * 1024 * 1024
+      check srv.port.pong
+
+    test "a half-closed client still reads a large early answer to the end":
+      reset()
+      let s = open(srv.port, head("/worker-big", "Content-Length: 99") & "z")
+      defer: s.close()
+      check waitFor(opened, 1)
+      go.store(1)
+      check waitFor(cutEnds, 1)
+      check shutdown(s.getFd, SHUT_WR) == 0
+      sleep(300)
+      let (raw, eof) = s.readToEof
+      check eof
+      check raw.len - raw.find("\r\n\r\n") - 4 == bigLen
+
+    test "a response left open after a whole body is cut and closed":
+      for path in ["/open-then-fail", "/open-then-raise"]:
+        let s = open(srv.port, "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n" &
+                               "GET /canary HTTP/1.1\r\nHost: x\r\n\r\n")
+        let (raw, eof) = s.readToEof
+        s.close()
+        check eof
+        check raw.endsWith("part\r\n")
+
+    test "a sink that answers is not called again from inside that answer":
+      reset()
+      let s = open(srv.port, head("/sink-answers", "Content-Length: 99") & "z")
+      defer: s.close()
+      let (raw, eof) = s.readToEof
+      check eof
+      check raw.startsWith("HTTP/1.1 403") and raw.endsWith("denied")
+      check waitFor(cutEnds, 1)
+      check nested.load == 0 and cutEnds.load == 1 and wholeEnds.load == 0
+
     test "a body that arrived whole keeps the connection and its pipeline":
       for path in ["/inline", "/streamed", "/worker", "/serve", "/small-file",
                    "/large-file"]:
@@ -468,6 +709,108 @@ withServer(rt.toHandler,
       check waitFor(cutEnds, 1)
       check canary.load == 0
 
+withServer(rt.toHandler,
+           initVortexConfig(numThreads = 1, workerThreads = 2, bodyTimeout = 1),
+           rt.streamPredicate, srvD):
+  suite "HTTP/1.1 early response still being written":
+    test "the body timeout no longer applies to it":
+      reset()
+      let s = open(srvD.port, head("/worker-big", "Content-Length: 99") & "z")
+      defer: s.close()
+      check waitFor(opened, 1)
+      go.store(1)
+      check waitFor(cutEnds, 1)
+      sleep(3500)
+      let (raw, eof) = s.readToEof
+      check eof
+      check raw.len - raw.find("\r\n\r\n") - 4 == bigLen
+
+    test "a paused reader does not leave the loop polling":
+      # The pause caps the selector wait at 2 ms; the answer ends it.
+      reset()
+      let p = open(srvD.port, "GET /count-passes HTTP/1.1\r\nHost: x\r\n\r\n")
+      check p.readHttpResponse(5000).body == "counting"
+      p.close()
+      let s = open(srvD.port, head("/stall", "Content-Length: 8000000"))
+      defer: s.close()
+      check waitFor(opened, 1)
+      discard s.trySend("p".repeat(1024 * 1024))
+      check waitFor(fed, 256 * 1024)
+      go.store(1)
+      check waitFor(cutEnds, 1)
+      sleep(300)
+      let before = passes.load
+      sleep(2000)
+      check passes.load - before < 200       # polling would make about 1000
+
+block:
+  let hi = high(int)
+  let unlimited = initVortexConfig(numThreads = 1, workerThreads = 2,
+    maxBodySize = hi, maxHeaderSize = hi, maxWsMessageSize = hi,
+    headerTimeout = hi, bodyTimeout = hi, keepAliveTimeout = hi,
+    responseTimeout = hi, writeTimeout = hi, wsPingInterval = hi,
+    wsPongTimeout = hi)
+  withServer(rt.toHandler, unlimited, rt.streamPredicate, srvU):
+    suite "limits and timeouts set to high(int)":
+      test "a refused request, an early answer and a large one are served":
+        let bad = open(srvU.port, "BAD\r\n\r\n" & "x".repeat(100))
+        discard bad.trySend("more")
+        check bad.readToEof.data.startsWith("HTTP/1.1 400")
+        bad.close()
+        check srvU.port.pong
+        reset()
+        let s = open(srvU.port, head("/worker-big", "Content-Length: 99") & "z")
+        check waitFor(opened, 1)
+        go.store(1)
+        check s.readToEof.data.len > bigLen
+        s.close()
+        let u = open(srvU.port, head("/echo", "Content-Length: 5") & "he")
+        discard u.trySend("llo")
+        check u.readHttpResponse(5000).body == "hello"
+        u.close()
+        check srvU.port.pong
+
+      test "HTTP/2 and WebSocket":
+        var c = newH2TestConn(srvU.port)
+        var f = ""
+        f.addRequest(1, @[(":method", "GET"), (":scheme", "http"),
+                          (":path", "/ping"), (":authority", "x")])
+        c.sendAll(f)
+        check c.readFrames(10_000, until = proc(fs: seq[Frame]): bool =
+          fs.count(ftData) > 0).hasResponse(1)
+        c.close()
+        let ws = open(srvU.port, head("/ws", "Upgrade: websocket\r\n" &
+          "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "GET"))
+        check ws.recvAvailable(5000).startsWith("HTTP/1.1 101")
+        ws.close()
+        check srvU.port.pong
+
+      test "a client sending flat out cannot hold the loop past the deadline":
+        # No byte cap here, so only the read limit per loop pass gets the loop
+        # back to its other connections and to the tick that enforces it.
+        reset()
+        go.store(1)
+        let s = open(srvU.port, head("/worker", "Transfer-Encoding: chunked"))
+        defer: s.close()
+        check waitFor(cutEnds, 1)
+        proc blast(fd: SocketHandle) {.thread.} =
+          ## Several of these on one socket keep its receive queue from emptying.
+          let flags = when defined(linux): cint(MSG_NOSIGNAL) else: cint(0)
+          let blob = newString(1024 * 1024)
+          let t0 = getMonoTime()
+          while (getMonoTime() - t0).inSeconds < 30:
+            if posix.send(fd, unsafeAddr blob[0], blob.len, flags) <= 0: break
+        var senders: array[4, Thread[SocketHandle]]
+        let t0 = getMonoTime()
+        for t in senders.mitems: createThread(t, blast, s.getFd)
+        sleep(500)
+        check srvU.port.pong               # served meanwhile
+        check (getMonoTime() - t0).inSeconds < 4
+        joinThreads(senders)
+        check (getMonoTime() - t0).inSeconds < 15
+        check srvU.port.pong
+
 when not defined(plainHttp):
   let (certFile, keyFile) = makeCertPair("vortex_early_tls_")
   withServer(rt.toHandler,
@@ -499,6 +842,40 @@ when not defined(plainHttp):
           check fed.load <= 1
           s.close()
 
+      test "TLS: a sink that answers at the end, client still there or gone":
+        proc tlsOpen(data: string): Socket =
+          result = newSocket(buffered = false)
+          newContext(verifyMode = CVerifyNone).wrapSocket(result)
+          result.connect("127.0.0.1", srvT.port)
+          result.setRecvTimeout(15_000)
+          result.send(data)
+        reset()
+        go.store(1)
+        let s = tlsOpen(head("/answer-at-end", "Content-Length: 99") & "z")
+        var buf = newString(4096)
+        let n = s.recv(addr buf[0], buf.len)
+        check n > 0 and buf[0 ..< n].endsWith("denied")
+        check waitFor(cutEnds, 1)
+        s.close()
+        reset()
+        var gone: seq[Socket]
+        for _ in 0 ..< 20:
+          gone.add tlsOpen(head("/answer-at-end", "Content-Length: 99") & "z")
+        check waitFor(opened, 20)
+        let hold = tlsOpen("GET /hold-loop HTTP/1.1\r\nHost: x\r\n\r\n")
+        check waitFor(go, 1)
+        for g in gone:
+          var l = TLinger(l_onoff: 1, l_linger: 0)
+          discard setsockopt(g.getFd, SOL_SOCKET, SO_LINGER, addr l,
+                             SockLen(sizeof(l)))
+          discard posix.close(cint(g.getFd))    # no close_notify: just gone
+        check waitFor(cutEnds, 20)
+        check cutEnds.load == 20
+        hold.close()
+        let p = tlsOpen("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+        check p.recv(addr buf[0], buf.len) > 0
+        p.close()
+
       test "h3: curl gets an early answer to an upload still arriving":
         let bin = findH3Curl()
         if bin.len == 0: skip()
@@ -513,7 +890,24 @@ when not defined(plainHttp):
           check rc == 0
           check output.strip == "denied|403"
           check waitFor(cutEnds, 1)
+  block:
+    let hi = high(int)
+    withServer(rt.toHandler,
+               initVortexConfig(numThreads = 1, workerThreads = 2,
+                 maxBodySize = hi, maxHeaderSize = hi, maxWsMessageSize = hi,
+                 headerTimeout = hi, bodyTimeout = hi, keepAliveTimeout = hi,
+                 certFile = certFile, keyFile = keyFile),
+               rt.streamPredicate, srvTU):
+      suite "limits and timeouts set to high(int), over HTTP/3":
+        test "h3: served":
+          let bin = findH3Curl()
+          if bin.len == 0: skip()
+          else:
+            let (output, rc) = execCmdEx(bin & " -sk --http3-only -m 20 " &
+              "https://localhost:" & $srvTU.port & "/ping")
+            check rc == 0 and output.strip == "pong"
   removeDir(certFile.parentDir)
 
 removeDir(filesDir)
+for i in 0 ..< appThreadsUsed: joinThread(appThreads[i])
 echo "server shut down cleanly"

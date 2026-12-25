@@ -582,6 +582,34 @@ proc hEarlyAwaitWorker(req: Request, res: Response) {.async.} =
     "denied"
   res.send(Http403, verdict)
 
+proc hEarlySse(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  await sleepMs(30)
+  let s = res.sse()
+  s.send("denied")
+  await s.drained()
+  s.close()
+
+proc hEarlyRedirect(req: Request, res: Response) {.async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  await sleepMs(30)
+  res.redirect("/elsewhere", preserveMethod = true)
+
+var earlyThreads: array[8, Thread[Response]]   # threads the app owns
+var earlyThreadsUsed = 0                       # loop thread only
+proc earlyFromThread(res: Response) {.thread.} =
+  sleep(30)
+  res.send(Http403, "denied")
+
+proc hEarlyThread(req: Request, res: Response) {.gcsafe, async.} =
+  detach earlyReader(req)
+  upOpened.atomicInc
+  {.cast(gcsafe).}:
+    createThread(earlyThreads[earlyThreadsUsed], earlyFromThread, res)
+    inc earlyThreadsUsed
+
 proc hEarlyWorker(req: Request, res: Response) {.async.} =
   detach earlyReader(req)
   upOpened.atomicInc
@@ -614,6 +642,9 @@ appRouter.post("/early/raise-mid", hEarlyRaiseMid, streaming = true)
 appRouter.post("/early/await-worker", hEarlyAwaitWorker, streaming = true)
 appRouter.post("/early/worker", hEarlyWorker, streaming = true)
 appRouter.post("/early/detached", hEarlyDetached, streaming = true)
+appRouter.post("/early/sse", hEarlySse, streaming = true)
+appRouter.post("/early/redirect", hEarlyRedirect, streaming = true)
+appRouter.post("/early/thread", hEarlyThread, streaming = true)
 appRouter.get("/early/canary", hEarlyCanary)
 appRouter.post("/cut-read", hCutRead, streaming = true)
 appRouter.post("/cut-stream", hCutStream, streaming = true)
@@ -2618,6 +2649,9 @@ withServer(appRouter.toHandler,
     for (path, status, tail) in [
         ("/early/send", "403", "denied"), ("/early/inline", "403", "denied"),
         ("/early/detached", "403", "denied"),
+        ("/early/sse", "200", "data: denied\n\n\r\n0\r\n\r\n"),
+        ("/early/redirect", "307", "\r\n\r\n"),
+        ("/early/thread", "403", "denied"),
         ("/early/finish", "403", "\r\n0\r\n\r\n"),
         ("/early/abort", "403", "denied\r\n"),
         ("/early/raise", "500", "500 Internal Server Error"),
@@ -3184,4 +3218,5 @@ else:
           discard p.curlRc(kill = true)
   removeDir(certFile.parentDir)
 
+for i in 0 ..< earlyThreadsUsed: joinThread(earlyThreads[i])
 echo "server shut down cleanly"

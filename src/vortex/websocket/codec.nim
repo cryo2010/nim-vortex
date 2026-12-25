@@ -133,7 +133,7 @@ proc armWsPing*(core: ptr LoopCore, c: ptr Connection) =
   ## sweep). 0 disables it, leaving the connection without a read deadline.
   if core.config.wsPingInterval > 0:
     c.dlKind = dkWsPing
-    c.deadline = core.nowSec + int64(core.config.wsPingInterval)
+    c.deadline = satAdd(int(core.nowSec), int(core.config.wsPingInterval))
   else:
     c.dlKind = dkNone
     c.deadline = 0
