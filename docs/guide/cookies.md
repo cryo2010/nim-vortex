@@ -71,6 +71,8 @@ so the client cannot forge or alter the value; read it back with
 time and returns `none` when the cookie is absent, unsigned, or tampered:
 
 ```nim
+import std/options
+
 res.send(Http200, "ok", @[setSignedCookie("sid", sessionId, secret)])
 
 let sid = req.cookies.signed("sid", secret)   # Option[string]

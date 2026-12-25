@@ -12,9 +12,9 @@ throughout this guide.
 var config = initVortexConfig(
   address = "::",                 # dual-stack (default); pin a family with "0.0.0.0"
   numThreads = 0,                 # 0 = one event loop per core
-  compress = true,                # response compression
-  decompressRequest = true,       # transparently decode gzip/br/zstd request bodies
-  responseTimeout = 30,           # seconds a handler may take before the conn is closed
+  compress = true,                # response compression (default: off)
+  decompressRequest = true,       # decode gzip/br/zstd request bodies (default: off)
+  responseTimeout = 30,           # seconds before an unanswered request gets a 503 (default: 0 = off)
   writeTimeout = 30,              # close a client that stops draining its response (default; 0 = off)
   shutdownGrace = 10)             # seconds to drain in-flight work on shutdown
 config.serverHeader = "acme"      # fields are settable before serving

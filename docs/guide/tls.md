@@ -98,8 +98,8 @@ certificate and every host as they were.
 
 ## Versions and ciphers
 
-`minTlsVersion` (default `TlsVersion.V12`) floors it; `maxTlsVersion`
-(default `TlsVersion.None` = no cap) ceils it, e.g. `maxTlsVersion = TlsVersion.V12` to keep
+`minTlsVersion` (default `TlsVersion.V12`) sets the lowest TLS version accepted;
+`maxTlsVersion` (default `TlsVersion.None` = no cap) sets the highest, e.g. `maxTlsVersion = TlsVersion.V12` to keep
 a client on 1.2. QUIC/HTTP/3 is always 1.3, so a 1.2 floor is raised to 1.3 there, and a 1.2
 *ceiling* needs `http3 = false` (the combination is refused rather than quietly ignored on
 HTTP/3). `tlsCipherSuites` (TLS 1.3) applies to both transports; `tlsCipherList` is TLS 1.2
@@ -133,7 +133,8 @@ producing a server browsers cannot talk h2 to. CBC fallbacks further down the li
 
 Hand clients a cached OCSP response in the handshake so they
 don't query the responder. Provide the DER bytes; vortex doesn't fetch OCSP
-itself. Responses expire in days, so refresh them out-of-band and rotate the
+itself. The staple applies to the default certificate on HTTP/1.1 and HTTP/2;
+per-host (`sni`) certificates and HTTP/3 are served without one. Responses expire in days, so refresh them out-of-band and rotate the
 staple at runtime with `reloadTls` (no restart, in-flight connections kept):
 
 ```nim

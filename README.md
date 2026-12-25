@@ -102,6 +102,10 @@ app.serve(8080)
 nimble add https://github.com/cryo2010/nim-vortex
 ```
 
+`nimble add` needs a `.nimble` file in the current directory (run `nimble init`
+first). For a single-file program, use
+`nimble install https://github.com/cryo2010/nim-vortex` instead.
+
 ### Installing the TLS stack
 
 | Platform | Command |
@@ -250,9 +254,9 @@ throughout this document.
 var config = initVortexConfig(
   address = "::",                 # dual-stack (default); pin a family with "0.0.0.0"
   numThreads = 0,                 # 0 = one event loop per core
-  compress = true,                # response compression
-  decompressRequest = true,       # transparently decode gzip/br/zstd request bodies
-  responseTimeout = 30,           # seconds a handler may take before the conn is closed
+  compress = true,                # response compression (default: off)
+  decompressRequest = true,       # decode gzip/br/zstd request bodies (default: off)
+  responseTimeout = 30,           # seconds before an unanswered request gets a 503 (default: 0 = off)
   writeTimeout = 30,              # close a client that stops draining its response (default; 0 = off)
   shutdownGrace = 10)             # seconds to drain in-flight work on shutdown
 config.serverHeader = "acme"      # fields are settable before serving
@@ -281,7 +285,7 @@ proxy that sets `X-Forwarded-For`, recover the origin client from
 
 #### Compression
 
-Vortex supports gzip, brotli and zstd compression for requests and responses whenever the libraries are linked. **Request decompression** is generally not recommended but handled transparently. **Response compression** is recommended and enabled via `VortexConfig.compress` (boolean).
+Vortex supports gzip, brotli and zstd compression for requests and responses when built with the matching flags (below). **Request decompression** is off by default and generally not recommended. **Response compression** is recommended and enabled via `VortexConfig.compress` (boolean).
 
 An eligible response is compressed with the best encoding `Accept-Encoding` offers, 
 adding `Content-Encoding` + `Vary: Accept-Encoding`. Negotiation honors q-values (`gzip;q=0` opts out);
@@ -434,7 +438,8 @@ producing a server browsers cannot talk h2 to. CBC fallbacks further down the li
 
 **OCSP stapling**: hand clients a cached OCSP response in the handshake so they
 don't query the responder. Provide the DER bytes; vortex doesn't fetch OCSP
-itself. Responses expire in days, so refresh them out-of-band and rotate the
+itself. The staple applies to the default certificate on HTTP/1.1 and HTTP/2;
+per-host (`sni`) certificates and HTTP/3 are served without one. Responses expire in days, so refresh them out-of-band and rotate the
 staple at runtime with `reloadTls` (no restart, in-flight connections kept):
 
 ```nim
@@ -458,9 +463,9 @@ rejection when exceeded, and the handler never runs for a rejected request:
 
 | Field | Default | Enforcement |
 |-------|---------|-------------|
-| `maxHeaderSize` | 16 KiB | request line + headers combined; `431` when exceeded (also bounds the URI/path) |
+| `maxHeaderSize` | 16 KiB | request line + headers combined. HTTP/1.1 answers `431`, or `414` when the request line alone is too long; HTTP/2 and HTTP/3 reject the request at the protocol level, without a status |
 | `maxHeaderCount` | 100 | number of header fields; `431` when exceeded (HTTP/1; HTTP/2 and HTTP/3 bound the decoded header list by size) |
-| `maxBodySize` | 8 MiB | request body (post-decompression); `413` when exceeded |
+| `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, HTTP/1.1 answers `413` and HTTP/2 and HTTP/3 reset the stream; a body that only exceeds it once decompressed gets `413` on all three |
 | `maxWsMessageSize` | 1 MiB | largest inbound WebSocket message; close `1009` over it |
 | `initialBufferSize` | 8 KiB | per-connection read/write buffer starting size (grows as needed) |
 | `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection |
@@ -477,8 +482,10 @@ app.serve(8080, config = initVortexConfig(
   maxHeaderSize = 32 * 1024))
 ```
 
-To accept a large upload without buffering it whole (so `maxBodySize` isn't the
-constraint), stream it instead; see [Upload](#upload).
+To accept a large upload without buffering it whole, stream it; see
+[Upload](#upload). Streaming bounds memory, but over HTTP/1.1 and HTTP/2 a request
+that declares a `Content-Length` above `maxBodySize` is still refused before the
+handler runs, so raise `maxBodySize` to admit it.
 
 Connections refused *before* a request exists (the `maxConnections` cap, a
 failed TLS session setup, a selector refusal) cannot be reported in a response,
@@ -510,6 +517,8 @@ capture surrounding locals**; instead, name the values you need in the call and
 they are **moved** into the worker, usable by name inside:
 
 ```nim
+import std/tables
+
 proc handler(req: Request, res: Response) =
   let limit = req.query.getOrDefault("limit")
   req.blocking(limit):                          # `limit` moved into the worker
@@ -518,9 +527,10 @@ proc handler(req: Request, res: Response) =
 ```
 
 Pass several values (`req.blocking(a, b, c):`); they ride in as a tuple, each
-usable by name. Anything not named in the call and not read from `req` is a
-compile error (that is the guardrail that keeps loop-thread state off the
-worker). With no values, `req.blocking:` just runs the block on a worker.
+usable by name. Capturing any other surrounding local is a compile error (that
+is the guardrail that keeps loop-thread state off the worker). Globals are not
+covered by it: a global used in the block, like `db` above, is shared by every
+worker, so it must be thread-safe. With no values, `req.blocking:` just runs the block on a worker.
 
 The pool is bounded by `workerThreads` (default `numThreads * 2`). By default
 work queues without limit behind busy workers; set `maxBlockingQueue` to shed
@@ -543,7 +553,7 @@ re-exported `std/isolation`) as a `var`; inside the block it is the plain type:
 ```nim
 var user = isolate(loadUser(id))   # compiler-checked proof of unique ownership
 req.blocking(user):                # allowed; `user` is a User inside the block
-  render(user)
+  res.send(Http200, render(user))
 ```
 
 Otherwise, pass the value data the block needs and return the result rather than
@@ -587,11 +597,11 @@ without ever suspending.
 
 A detached task is not watched by the server, so nothing answers for it if it
 fails: an exception that escapes an `asyncCheck`ed (or `asyncSpawn`ed)
-producer is unhandled, and it takes the loop thread down (`vortex: event-loop
-thread exited on error`). That thread closes its listener as it exits, so it
-takes no new connections (a server with one loop thread refuses them), and the
-keep-alive connections it already holds hang without an answer. Catch
-errors inside the producer and answer them yourself:
+producer is logged (`vortex: async adapter: a detached task failed (the loop
+carries on): ...`) and the loop keeps serving, but that request gets no answer
+until `responseTimeout`, which is off by default. Under `--panics:on` a failed
+`asyncSpawn`ed task aborts the process. Catch errors inside the producer and
+answer them yourself:
 
 ```nim
 proc producer(res: Response) {.async.} =
@@ -639,18 +649,19 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.isAlive` | `bool` | connection/stream still open; loop-thread only (false from another thread, except inside `blocking:`, where the connection is pinned). The other accessors follow the same rule: off the loop thread and outside the `blocking:` body that owns the request (a kept handle answered later, or a thread your application owns) there is no request snapshot to read, so they return their defaults rather than race the loop: "" for `req.header`/`req.path`/`req.body`/`req.param`/`req.clientCertSubject`, 0 for `req.contentLength`, `HttpGet` for `req.method` (so the method reads as GET there), false for `req.isSecure`/`req.isWebSocketUpgrade`, an empty `req.url`/`req.query`/`req.params`, `{}` for `req.json`, and true for `res.responded` (inside the `blocking:` body, its own `res.responded` reads whether the body has answered yet). The calls that write loop-owned state do nothing on any thread but the loop's, the `blocking:` body included: `req.setParams`/`req.onBody`/`req.acceptWebSocket`/`req.decodeRequestBody` are no-ops, and `res.headers`/`res.trailers` hand back a scratch table whose writes are discarded (from the `blocking:` body's own `res` it asserts with assertions on, the default and `-d:release` included, which fails the body: a 500 in the `blocking:` form, a `BlockingDefectError` at the await in the awaitable one; with assertions off, `-d:danger` or `--assertions:off`, the write is dropped; pass headers to `send` there) |
 | `req.response` | `Response` | the paired write half |
 | `req.lastEventId` | `string` | `Last-Event-ID` (SSE reconnect) |
-| `req.sendContinue()` | `void` | send `100 Continue` (h1 streaming routes) |
 | `req.blocking(vals…): body` | `macro` | run `body` on the worker pool; named `vals` are moved in and usable by name (see above) |
 | `req.isWebSocketUpgrade` | `bool` | is this request a WebSocket handshake (see [WebSockets](#websockets)) |
 | `req.isWebSocketIntent` | `bool` | did it ask for a WebSocket at all, handshake complete or not (426 vs 400) |
 | `req.acceptWebSocket(protocols = [])` | `WebSocket` | complete the WebSocket handshake (see [WebSockets](#websockets)) |
-| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](#upload)) |
+| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](#upload)); on HTTP/1.1 it also answers `Expect: 100-continue` |
 | `req.ackBody(n)` | `void` | grant flow-control credit for consumed body bytes (see [Upload](#upload)) |
 | `req.stream(chunk, last): body` | `template` | consume the request body chunk by chunk (see [Upload](#upload)) |
 | `req.doAsync: body` | `template` | run an `{.async.}` body on the loop thread (async adapter) |
 | `req.read()` | `Future[string]` | pull the next request-body chunk (async adapter; see [Upload](#upload)) |
 
 ```nim
+import std/[strutils, tables]
+
 proc handler(req: Request, res: Response) =
   if req.method == HttpGet and req.path.startsWith("/search"):
     let term = req.query.getOrDefault("q")
@@ -676,7 +687,7 @@ through a dead connection is a safe no-op.
 | `res.redirect(location, permanent = false, preserveMethod = false, extraHeaders = [])` | `void` | 302 (default) / 301 (`permanent`), or 307 / 308 (`preserveMethod`, keeping the method + body — use for a redirected POST/PUT/PATCH) |
 | `res.informational(code, headers = [])` | `void` | send a 1xx response ahead of the final one (repeatable; loop-thread only). h1 + h2; a no-op over h3 |
 | `res.earlyHints(links, headers = [])` | `void` | 103 Early Hints with `Link` headers (RFC 8297) so the client can preload/preconnect while the handler works |
-| `res.serveContent(body, contentType = "application/octet-stream", etag = "", lastModified = none(Time), cacheControl = "")` | `void` | serve an in-memory body with conditional requests (If-Match / If-Unmodified-Since → 412, If-None-Match / If-Modified-Since → 304, If-Range) and byte ranges (206, `multipart/byteranges`, 416); the `http.ServeContent` analog |
+| `req.serveContent(res, body, contentType = "application/octet-stream", etag = "", lastModified = none(Time), cacheControl = "")` | `void` | serve an in-memory body with conditional requests (If-Match / If-Unmodified-Since → 412, If-None-Match / If-Modified-Since → 304, If-Range) and byte ranges (206, `multipart/byteranges`, 416); the `http.ServeContent` analog |
 | `res.sendHead(code, contentType = "", headers = [], contentLength = -1)` | `void` | begin a streamed response (see [Download](#download)) |
 | `res.write(data)` | `bool` | append a streamed chunk (sync); `false` signals backpressure, a dead connection, or an (unsupported) call from off the loop thread |
 | `await res.write(chunk)` | `Future[void]` | append a chunk and await the drain (async adapter) |
@@ -777,6 +788,8 @@ so the client cannot forge or alter the value; read it back with
 time and returns `none` when the cookie is absent, unsigned, or tampered:
 
 ```nim
+import std/options
+
 res.send(Http200, "ok", @[setSignedCookie("sid", sessionId, secret)])
 
 let sid = req.cookies.signed("sid", secret)   # Option[string]
@@ -799,6 +812,8 @@ after `next(req, res)`, or skip `next` to short-circuit. Middleware run in
 registration order: the first `use`d is outermost (runs first in, last out).
 
 ```nim
+import std/[monotimes, times]
+
 proc logging(next: RequestHandler): RequestHandler =
   let inner = next
   proc(req: Request, res: Response) =
@@ -823,7 +838,8 @@ app.serve(8080)
 
 `use` is sugar over closure composition, so it is not required: since a handler
 is a plain proc, you can wrap one directly without a router:
-`newVortex(logging(requireAuth(handler))).serve(8080)`.
+`newVortex(logging(requireAuth(handler))).serve(8080)`. An `{.async.}`
+handler needs wrapping first: `logging(requireAuth(toHandler(handler)))`.
 
 To contribute a header to whatever response the handler eventually sends, set
 `res.headers` before calling `next` (a `Response` is otherwise write-once via
@@ -839,7 +855,8 @@ proc requestId(next: RequestHandler): RequestHandler =
 
 `res.headers["Name"] = v` overwrites by name; `res.headers.add("Set-Cookie", c)`
 keeps duplicates. The `send` call's own `headers` still win per name. `res.headers`
-is loop-thread only (buffered `send`, not `sendHead` streaming): set it before a
+applies to buffered `send` and to streamed responses (`sendHead`, `res.stream`,
+SSE) alike, and is loop-thread only: set it before a
 `req.blocking:` section, or pass headers to `send` from inside the worker. From
 any other thread it returns a scratch table, so what is written there never
 reaches the response; inside a `blocking:` body, writing the body's own
@@ -866,7 +883,9 @@ app.use(cors(initCorsOptions(
 ```
 
 A request from a disallowed origin is served normally but without CORS headers
-(its preflight gets 403). Requests with no `Origin` pass through untouched.
+(its preflight gets 403). Requests with no `Origin` pass through
+untouched, except an `OPTIONS` carrying `Access-Control-Request-Method`, which
+gets the 403.
 
 ### Routing
 
@@ -883,8 +902,9 @@ app.get("/static/*", staticHandler("public"))
 app.serve(8080)
 ```
 
-(`newRouter()` returns the same thing without the `serve`/`start` sugar; hand its
-`toHandler` to `newVortex` when you want to wire the server yourself.)
+(`newVortex()` with no arguments is the same as `newRouter()`; use whichever name
+reads better. Hand a router's `toHandler` and `streamPredicate` to
+`newVortex(handler, ...)` when you want to wire the server yourself.)
 
 Route parameters are stored eagerly at match time, so `req.param` / `req.params`
 work anywhere the handler does, including inside `blocking:` bodies. A path with
@@ -900,7 +920,7 @@ overwriting.
 Compose routers by mounting one under a prefix with `use`:
 
 ```nim
-var users = newRouter()                # a child router (no serve of its own)
+var users = newRouter()                # a child router, mounted below
 users.use(requireAuth)                 # scoped to this router's routes
 users.get("/", listUsers)
 users.get("/:id", getUser)             # relative to the child's own root
@@ -939,12 +959,12 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
 - **Conditional requests**: `ETag` + `Last-Modified`, answering `304 Not
   Modified` to `If-None-Match` / `If-Modified-Since` without resending the body,
   and `412 Precondition Failed` to a non-matching `If-Match` / `If-Unmodified-
-  Since` (RFC 9110 13.2.2). (For a dynamic in-memory body, `res.serveContent`
+  Since` (RFC 9110 13.2.2). (For a dynamic in-memory body, `req.serveContent`
   applies the same rules.)
 - **Byte ranges**: `Range` yields `206 Partial Content` with `Content-Range`
   (single range; `If-Range` honored), `416` when unsatisfiable, and
   `Accept-Ranges: bytes` is always advertised. (Multiple ranges on a streamed
-  file serve the full `200`; `res.serveContent` emits `multipart/byteranges`.)
+  file serve the full `200`; `req.serveContent` emits `multipart/byteranges`.)
 - **Traversal safety**: the request path is percent-decoded and normalized, any
   `..` escape or NUL is refused, and the resolved path (symlinks included) must
   stay within `rootDir`.
@@ -956,21 +976,21 @@ toggles):
 let assets = staticHandler("public",
                            staticOptions(index = "index.html",
                                          cacheControl = "public, max-age=3600"))
-r.get("/assets/*", assets)
+app.get("/assets/*", assets)
 ```
 
 To serve one specific file from any handler, use `res.sendFile(path)` (a
 trusted path, no traversal resolution):
 
 ```nim
-r.get("/favicon.ico", proc(req: Request, res: Response) =
+app.get("/favicon.ico", proc(req: Request, res: Response) =
   res.sendFile("public/favicon.ico"))
 ```
 
-Large full-file `GET` responses are **streamed** from the worker pool in bounded
-chunks (memory stays flat no matter how big the file is) with `Content-Length`
-preserved (length-delimited, keep-alive intact). Small files, ranges, and `HEAD`
-are read in one shot. `sendfile(2)` is intentionally not used: it composes with
+Large `GET` responses, whole files and ranges over 512 KiB alike, are
+**streamed** from the worker pool in bounded chunks (memory stays flat no matter how big the file is) with `Content-Length`
+preserved (length-delimited, keep-alive intact). Smaller ones
+are read in one shot, and `HEAD` never reads the file. `sendfile(2)` is intentionally not used: it composes with
 neither TLS nor the readiness event loop.
 
 ### Streaming
@@ -1001,8 +1021,10 @@ app.serve(8080)                     # serve wires the streaming predicate for yo
 `router.streamPredicate` to `newVortex` so the loop dispatches streaming routes
 early.)
 
-The `req.stream` template is the inbound mirror of `res.stream` (its block runs
-per chunk, and aborts the response if it raises):
+The `req.stream` template is the inbound mirror of `res.stream`: its block runs
+per chunk. If the block raises, a streamed response already in progress is
+aborted, but a request that has not been answered stays unanswered, so catch
+errors in the block and send a status yourself:
 
 ```nim
 req.stream(chunk, last):        # sync: `last` marks the final chunk
@@ -1019,11 +1041,19 @@ block (a `res.send(Http201, id)`/4xx *inside* wins), or the block raises (then
 proc upload(req: Request, res: Response) {.async.} =
   req.stream(chunk):
     await save(chunk)            # -> empty 200 on success
+
+app.post("/upload", upload, streaming = true)
 ```
 
-You don't need the router: `vortex/streaming` builds the same `streamRoute`
-predicate directly (`streamPaths(...)`, `streamAll()`, `streamWhen(pred)`). Works
-on HTTP/1.1 (Content-Length and chunked), HTTP/2, and HTTP/3 (`last` is true on
+A plain sync handler does not need the router: `vortex/streaming` builds the same
+`streamRoute` predicate directly (`streamPaths(...)`, `streamAll()`,
+`streamWhen(pred)`), passed as
+`newVortex(handler, streamRoute = streamPaths("/upload"))`. The async
+`req.read()` / `req.stream(chunk)` forms do need a router route registered with
+`streaming = true`: anywhere else they see an empty body, and `req.stream(chunk)`
+then acknowledges the upload with an empty `200`.
+
+Streaming works on HTTP/1.1 (Content-Length and chunked), HTTP/2, and HTTP/3 (`last` is true on
 the final chunk). Ordinary routes are unchanged and still get `req.body`; the
 `streamRoute` predicate is only consulted when set, so a server with no streaming
 routes keeps the buffered fast path at zero cost.
@@ -1103,8 +1133,8 @@ proc handler(req: Request, res: Response) =
 
 `sendHead` uses `Transfer-Encoding: chunked` on HTTP/1.1 and open DATA frames on
 HTTP/2 and HTTP/3 (identical framing across all three); pass `contentLength` for
-a length-delimited body instead (as file serving does), and `finish` may carry
-HTTP/1.1 trailers. On a mid-stream error call `res.abort()` rather than `finish`:
+a length-delimited body instead (as file serving does), and `finish` emits
+any `res.trailers` on all three. On a mid-stream error call `res.abort()` rather than `finish`:
 HTTP/1.1 closes the connection before the terminating chunk, HTTP/2 and HTTP/3
 reset the stream, so the client sees the transfer was cut short.
 
@@ -1135,7 +1165,8 @@ reports client disconnect; `s.close` ends it (`s.abort` truncates). Like the
 rest of the streaming surface these are loop-thread only: read from another
 thread, `s.alive` is false and `s.bufferedAmount` is 0, and `s.send` /
 `s.comment` assert rather than return the `false` a producer would read as
-backpressure. Hand the payload to the loop thread and send it there.
+backpressure (with assertions off, `-d:danger` or `--assertions:off`, they do
+nothing and return `false`). Hand the payload to the loop thread and send it there.
 `req.lastEventId` gives the `Last-Event-ID` a client echoes on reconnect.
 
 An empty `data` is emitted as two empty `data:` fields, so a payload-free event
@@ -1221,9 +1252,9 @@ ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) =
     ws.send($rows)
 ```
 
-Like the HTTP `blocking:`, the connection is pinned while the body runs, so
-messages from one connection are handled one at a time and in order; different
-connections still run in parallel. For genuinely async drivers, import an async
+Like the HTTP `blocking:`, the WebSocket is pinned while the body runs, so
+messages from one socket are handled one at a time and in order; different
+sockets still run in parallel. For genuinely async drivers, import an async
 adapter and use `ws.doAsync:` to `await` on the loop thread (an uncaught
 exception closes the socket with 1011):
 
@@ -1332,7 +1363,14 @@ suites and `nimble h3websocket` (aioquic).
 
 Two helpers make secure responses easy: `securityHeaders(...)` returns the OWASP
 Secure Headers baseline as a header list, and `setCookie(...)` builds a hardened
-`Set-Cookie` (see [Cookies](#cookies)):
+`Set-Cookie` (see [Cookies](#cookies)). Both go in `res.send`'s `headers`:
+
+```nim
+proc handler(req: Request, res: Response) =
+  res.send(Http200, "ok",
+           securityHeaders(hsts = req.isSecure) &
+           @[setCookie("sid", newSession(), maxAge = 3600)])
+```
 
 ## Thanks
 

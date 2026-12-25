@@ -4,7 +4,7 @@ description: "gzip, brotli and zstd response compression and request decompressi
 
 # Compression
 
-vortex supports gzip, brotli and zstd compression for requests and responses whenever the libraries are linked. **Request decompression** is generally not recommended but handled transparently. **Response compression** is recommended and enabled via `VortexConfig.compress` (boolean).
+vortex supports gzip, brotli and zstd compression for requests and responses when built with the matching flags ([below](#build-flags)). **Request decompression** is off by default and generally not recommended. **Response compression** is recommended and enabled via `VortexConfig.compress` (boolean).
 
 ## Responses
 

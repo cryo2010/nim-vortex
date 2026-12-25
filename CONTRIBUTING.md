@@ -169,7 +169,7 @@ npm run build && npm run preview     # the production build, as deployed
 ```
 
 The `Docs` workflow builds the site on every PR that touches it (a dead internal
-link fails the build) and deploys it when the change reaches `main`. The guide
+link or `#anchor` fails the build) and deploys it when the change reaches `main`. The guide
 pages cover the same ground as the README, so update both when behavior changes.
 
 ## Before you open a PR

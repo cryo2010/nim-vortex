@@ -27,6 +27,10 @@ description: "Requirements, installing vortex, and installing the OpenSSL, ngtcp
 nimble add https://github.com/cryo2010/nim-vortex
 ```
 
+`nimble add` needs a `.nimble` file in the current directory (run `nimble init`
+first). For a single-file program, use
+`nimble install https://github.com/cryo2010/nim-vortex` instead.
+
 To use the `vortex/chronos` server, add `chronos` to your project too:
 
 ```sh

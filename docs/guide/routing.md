@@ -17,8 +17,9 @@ app.get("/static/*", staticHandler("public"))
 app.serve(8080)
 ```
 
-(`newRouter()` returns the same thing without the `serve`/`start` sugar; hand its
-`toHandler` to `newVortex` when you want to wire the server yourself.)
+(`newVortex()` with no arguments is the same as `newRouter()`; use whichever name
+reads better. Hand a router's `toHandler` and `streamPredicate` to
+`newVortex(handler, ...)` when you want to wire the server yourself.)
 
 Route parameters are stored eagerly at match time, so `req.param` / `req.params`
 work anywhere the handler does, including inside `blocking:` bodies. 
@@ -40,7 +41,7 @@ overwriting.
 Compose routers by mounting one under a prefix with `use`:
 
 ```nim
-var users = newRouter()                # a child router (no serve of its own)
+var users = newRouter()                # a child router, mounted below
 users.use(requireAuth)                 # scoped to this router's routes
 users.get("/", listUsers)
 users.get("/:id", getUser)             # relative to the child's own root

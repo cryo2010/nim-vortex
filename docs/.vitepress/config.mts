@@ -12,6 +12,7 @@ export default defineConfig({
     'A fast HTTP/1.1-3 server for Nim, with TLS, streaming, SSE and WebSockets.',
   lang: 'en-US',
   base,
+  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}favicon.svg` }]],
   cleanUrls: true,
   lastUpdated: true,
   // Internal design record, not user documentation.

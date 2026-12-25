@@ -1,7 +1,7 @@
 name: Docs
 
 # Builds the VitePress site in docs/. A pull request only builds it, which
-# fails on dead internal links; a push to main also deploys it to GitHub Pages
+# fails on dead internal links and anchors; a push to main also deploys it to GitHub Pages
 # (repo setting: Pages source = "GitHub Actions").
 on:
   push:

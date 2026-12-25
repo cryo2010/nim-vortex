@@ -10,6 +10,8 @@ after `next(req, res)`, or skip `next` to short-circuit. Middleware run in
 registration order: the first `use`d is outermost (runs first in, last out).
 
 ```nim
+import std/[monotimes, times]
+
 proc logging(next: RequestHandler): RequestHandler =
   let inner = next
   proc(req: Request, res: Response) =
@@ -34,7 +36,8 @@ app.serve(8080)
 
 `use` is sugar over closure composition, so it is not required: since a handler
 is a plain proc, you can wrap one directly without a router:
-`newVortex(logging(requireAuth(handler))).serve(8080)`.
+`newVortex(logging(requireAuth(handler))).serve(8080)`. An `{.async.}`
+handler needs wrapping first: `logging(requireAuth(toHandler(handler)))`.
 
 ## Response headers
 
@@ -52,7 +55,8 @@ proc requestId(next: RequestHandler): RequestHandler =
 
 `res.headers["Name"] = v` overwrites by name; `res.headers.add("Set-Cookie", c)`
 keeps duplicates. The `send` call's own `headers` still win per name. `res.headers`
-is loop-thread only (buffered `send`, not `sendHead` streaming): set it before a
+applies to buffered `send` and to streamed responses (`sendHead`, `res.stream`,
+SSE) alike, and is loop-thread only: set it before a
 `req.blocking:` section, or pass headers to `send` from inside the worker. From
 any other thread it returns a scratch table, so what is written there never
 reaches the response; inside a `blocking:` body, writing the body's own
@@ -79,4 +83,6 @@ app.use(cors(initCorsOptions(
 ```
 
 A request from a disallowed origin is served normally but without CORS headers
-(its preflight gets 403). Requests with no `Origin` pass through untouched.
+(its preflight gets 403). Requests with no `Origin` pass through
+untouched, except an `OPTIONS` carrying `Access-Control-Request-Method`, which
+gets the 403.

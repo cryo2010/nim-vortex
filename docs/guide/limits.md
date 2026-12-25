@@ -10,9 +10,9 @@ rejection when exceeded, and the handler never runs for a rejected request:
 
 | Field | Default | Enforcement |
 |-------|---------|-------------|
-| `maxHeaderSize` | 16 KiB | request line + headers combined; `431` when exceeded (also bounds the URI/path) |
+| `maxHeaderSize` | 16 KiB | request line + headers combined. HTTP/1.1 answers `431`, or `414` when the request line alone is too long; HTTP/2 and HTTP/3 reject the request at the protocol level, without a status |
 | `maxHeaderCount` | 100 | number of header fields; `431` when exceeded (HTTP/1; HTTP/2 and HTTP/3 bound the decoded header list by size) |
-| `maxBodySize` | 8 MiB | request body (post-decompression); `413` when exceeded |
+| `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, HTTP/1.1 answers `413` and HTTP/2 and HTTP/3 reset the stream; a body that only exceeds it once decompressed gets `413` on all three |
 | `maxWsMessageSize` | 1 MiB | largest inbound WebSocket message; close `1009` over it |
 | `initialBufferSize` | 8 KiB | per-connection read/write buffer starting size (grows as needed) |
 | `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection |
@@ -29,8 +29,10 @@ app.serve(8080, config = initVortexConfig(
   maxHeaderSize = 32 * 1024))
 ```
 
-To accept a large upload without buffering it whole (so `maxBodySize` isn't the
-constraint), stream it instead; see [Upload](/guide/streaming#upload).
+To accept a large upload without buffering it whole, stream it; see
+[Upload](/guide/streaming#upload). Streaming bounds memory, but over HTTP/1.1 and HTTP/2 a request
+that declares a `Content-Length` above `maxBodySize` is still refused before the
+handler runs, so raise `maxBodySize` to admit it.
 
 ## Refused connections
 

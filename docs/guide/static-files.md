@@ -23,12 +23,12 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
 - **Content-Type** from a built-in extension → MIME table (text types carry
   `charset=utf-8`); unknown extensions get `application/octet-stream`.
 - **Conditional requests**: `ETag` + `Last-Modified`, answering `304 Not Modified` to `If-None-Match` / `If-Modified-Since` without resending the body,
-  and `412 Precondition Failed` to a non-matching `If-Match` / `If-Unmodified-Since` (RFC 9110 13.2.2). (For a dynamic in-memory body, `res.serveContent`
+  and `412 Precondition Failed` to a non-matching `If-Match` / `If-Unmodified-Since` (RFC 9110 13.2.2). (For a dynamic in-memory body, `req.serveContent`
   applies the same rules.)
 - **Byte ranges**: `Range` yields `206 Partial Content` with `Content-Range`
   (single range; `If-Range` honored), `416` when unsatisfiable, and
   `Accept-Ranges: bytes` is always advertised. (Multiple ranges on a streamed
-  file serve the full `200`; `res.serveContent` emits `multipart/byteranges`.)
+  file serve the full `200`; `req.serveContent` emits `multipart/byteranges`.)
 - **Traversal safety**: the request path is percent-decoded and normalized, any
   `..` escape or NUL is refused, and the resolved path (symlinks included) must
   stay within `rootDir`.
@@ -42,7 +42,7 @@ toggles):
 let assets = staticHandler("public",
                            staticOptions(index = "index.html",
                                          cacheControl = "public, max-age=3600"))
-r.get("/assets/*", assets)
+app.get("/assets/*", assets)
 ```
 
 ## A single file
@@ -51,14 +51,14 @@ To serve one specific file from any handler, use `res.sendFile(path)` (a
 trusted path, no traversal resolution):
 
 ```nim
-r.get("/favicon.ico", proc(req: Request, res: Response) =
+app.get("/favicon.ico", proc(req: Request, res: Response) =
   res.sendFile("public/favicon.ico"))
 ```
 
 ## Large files
 
-Large full-file `GET` responses are **streamed** from the worker pool in bounded
-chunks (memory stays flat no matter how big the file is) with `Content-Length`
-preserved (length-delimited, keep-alive intact). Small files, ranges, and `HEAD`
-are read in one shot. `sendfile(2)` is intentionally not used: it composes with
+Large `GET` responses, whole files and ranges over 512 KiB alike, are
+**streamed** from the worker pool in bounded chunks (memory stays flat no matter how big the file is) with `Content-Length`
+preserved (length-delimited, keep-alive intact). Smaller ones
+are read in one shot, and `HEAD` never reads the file. `sendfile(2)` is intentionally not used: it composes with
 neither TLS nor the readiness event loop.

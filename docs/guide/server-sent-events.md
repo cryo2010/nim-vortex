@@ -24,7 +24,8 @@ reports client disconnect; `s.close` ends it (`s.abort` truncates). Like the
 rest of the streaming surface these are loop-thread only: read from another
 thread, `s.alive` is false and `s.bufferedAmount` is 0, and `s.send` /
 `s.comment` assert rather than return the `false` a producer would read as
-backpressure. Hand the payload to the loop thread and send it there.
+backpressure (with assertions off, `-d:danger` or `--assertions:off`, they do
+nothing and return `false`). Hand the payload to the loop thread and send it there.
 `req.lastEventId` gives the `Last-Event-ID` a client echoes on reconnect.
 
 ## Payload encoding

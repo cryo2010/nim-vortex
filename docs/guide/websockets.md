@@ -45,9 +45,9 @@ ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) =
     ws.send($rows)
 ```
 
-Like the HTTP `blocking:`, the connection is pinned while the body runs, so
-messages from one connection are handled one at a time and in order; different
-connections still run in parallel. For genuinely async drivers, import an async
+Like the HTTP `blocking:`, the WebSocket is pinned while the body runs, so
+messages from one socket are handled one at a time and in order; different
+sockets still run in parallel. For genuinely async drivers, import an async
 adapter and use `ws.doAsync:` to `await` on the loop thread (an uncaught
 exception closes the socket with 1011):
 

@@ -17,6 +17,8 @@ capture surrounding locals**; instead, name the values you need in the call and
 they are **moved** into the worker, usable by name inside:
 
 ```nim
+import std/tables
+
 proc handler(req: Request, res: Response) =
   let limit = req.query.getOrDefault("limit")
   req.blocking(limit):                          # `limit` moved into the worker
@@ -25,9 +27,10 @@ proc handler(req: Request, res: Response) =
 ```
 
 Pass several values (`req.blocking(a, b, c):`); they ride in as a tuple, each
-usable by name. Anything not named in the call and not read from `req` is a
-compile error (that is the guardrail that keeps loop-thread state off the
-worker). With no values, `req.blocking:` just runs the block on a worker.
+usable by name. Capturing any other surrounding local is a compile error (that
+is the guardrail that keeps loop-thread state off the worker). Globals are not
+covered by it: a global used in the block, like `db` above, is shared by every
+worker, so it must be thread-safe. With no values, `req.blocking:` just runs the block on a worker.
 
 ### Pool size and load shedding
 
@@ -54,7 +57,7 @@ re-exported `std/isolation`) as a `var`; inside the block it is the plain type:
 ```nim
 var user = isolate(loadUser(id))   # compiler-checked proof of unique ownership
 req.blocking(user):                # allowed; `user` is a User inside the block
-  render(user)
+  res.send(Http200, render(user))
 ```
 
 Otherwise, pass the value data the block needs and return the result rather than
@@ -104,11 +107,11 @@ without ever suspending.
 
 A detached task is not watched by the server, so nothing answers for it if it
 fails: an exception that escapes an `asyncCheck`ed (or `asyncSpawn`ed)
-producer is unhandled, and it takes the loop thread down (`vortex: event-loop
-thread exited on error`). That thread closes its listener as it exits, so it
-takes no new connections (a server with one loop thread refuses them), and the
-keep-alive connections it already holds hang without an answer. Catch
-errors inside the producer and answer them yourself:
+producer is logged (`vortex: async adapter: a detached task failed (the loop
+carries on): ...`) and the loop keeps serving, but that request gets no answer
+until `responseTimeout`, which is off by default. Under `--panics:on` a failed
+`asyncSpawn`ed task aborts the process. Catch errors inside the producer and
+answer them yourself:
 
 ```nim
 proc producer(res: Response) {.async.} =

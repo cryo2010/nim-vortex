@@ -30,8 +30,10 @@ app.serve(8080)                     # serve wires the streaming predicate for yo
 `router.streamPredicate` to `newVortex` so the loop dispatches streaming routes
 early.)
 
-The `req.stream` template is the inbound mirror of `res.stream` (its block runs
-per chunk, and aborts the response if it raises):
+The `req.stream` template is the inbound mirror of `res.stream`: its block runs
+per chunk. If the block raises, a streamed response already in progress is
+aborted, but a request that has not been answered stays unanswered, so catch
+errors in the block and send a status yourself:
 
 ```nim
 req.stream(chunk, last):        # sync: `last` marks the final chunk
@@ -48,11 +50,19 @@ block (a `res.send(Http201, id)`/4xx *inside* wins), or the block raises (then
 proc upload(req: Request, res: Response) {.async.} =
   req.stream(chunk):
     await save(chunk)            # -> empty 200 on success
+
+app.post("/upload", upload, streaming = true)
 ```
 
-You don't need the router: `vortex/streaming` builds the same `streamRoute`
-predicate directly (`streamPaths(...)`, `streamAll()`, `streamWhen(pred)`). Works
-on HTTP/1.1 (Content-Length and chunked), HTTP/2, and HTTP/3 (`last` is true on
+A plain sync handler does not need the router: `vortex/streaming` builds the same
+`streamRoute` predicate directly (`streamPaths(...)`, `streamAll()`,
+`streamWhen(pred)`), passed as
+`newVortex(handler, streamRoute = streamPaths("/upload"))`. The async
+`req.read()` / `req.stream(chunk)` forms do need a router route registered with
+`streaming = true`: anywhere else they see an empty body, and `req.stream(chunk)`
+then acknowledges the upload with an empty `200`.
+
+Streaming works on HTTP/1.1 (Content-Length and chunked), HTTP/2, and HTTP/3 (`last` is true on
 the final chunk). Ordinary routes are unchanged and still get `req.body`; the
 `streamRoute` predicate is only consulted when set, so a server with no streaming
 routes keeps the buffered fast path at zero cost.
@@ -138,8 +148,8 @@ proc handler(req: Request, res: Response) =
 
 `sendHead` uses `Transfer-Encoding: chunked` on HTTP/1.1 and open DATA frames on
 HTTP/2 and HTTP/3 (identical framing across all three); pass `contentLength` for
-a length-delimited body instead (as file serving does), and `finish` may carry
-HTTP/1.1 trailers. On a mid-stream error call `res.abort()` rather than `finish`:
+a length-delimited body instead (as file serving does), and `finish` emits
+any `res.trailers` on all three. On a mid-stream error call `res.abort()` rather than `finish`:
 HTTP/1.1 closes the connection before the terminating chunk, HTTP/2 and HTTP/3
 reset the stream, so the client sees the transfer was cut short.
 

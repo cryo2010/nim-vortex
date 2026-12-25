@@ -7,6 +7,8 @@ description: "The Request object: every accessor, grouped by purpose."
 The `Request` object passed into the handler contains the content and metadata related to each request.
 
 ```nim
+import std/[strutils, tables]
+
 proc handler(req: Request, res: Response) =
   if req.method == HttpGet and req.path.startsWith("/search"):
     let term = req.query.getOrDefault("q")
@@ -73,11 +75,10 @@ proc handler(req: Request, res: Response) =
 
 | Member | Type | Description |
 |--------|------|-------------|
-| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](/guide/streaming#upload)) |
+| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](/guide/streaming#upload)); on HTTP/1.1 it also answers `Expect: 100-continue` |
 | `req.ackBody(n)` | `void` | grant flow-control credit for consumed body bytes (see [Upload](/guide/streaming#upload)) |
 | `req.stream(chunk, last): body` | `template` | consume the request body chunk by chunk (see [Upload](/guide/streaming#upload)) |
 | `req.read()` | `Future[string]` | pull the next request-body chunk (async adapter; see [Upload](/guide/streaming#upload)) |
-| `req.sendContinue()` | `void` | send `100 Continue` (h1 streaming routes) |
 
 ### Lifecycle and worker pool
 
@@ -85,7 +86,7 @@ proc handler(req: Request, res: Response) =
 |--------|------|-------------|
 | `req.isAlive` | `bool` | connection/stream still open; loop-thread only (see [Reading a request off the loop thread](#reading-a-request-off-the-loop-thread)) |
 | `req.response` | `Response` | the paired write half |
-| `req.blocking(vals…): body` | `macro` | run `body` on the worker pool; named `vals` are moved in and usable by name (see above) |
+| `req.blocking(vals…): body` | `macro` | run `body` on the worker pool; named `vals` are moved in and usable by name (see [Blocking work](/guide/handlers#blocking-work)) |
 | `req.doAsync: body` | `template` | run an `{.async.}` body on the loop thread (async adapter) |
 
 ### WebSocket handshake
