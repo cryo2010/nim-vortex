@@ -360,14 +360,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they got a GOAWAY, waited out `shutdownGrace` and were cut, so the client saw
   1006. Each now gets one 1001 (going away), as over HTTP/1.1, and the connection
   closes once those have left and its other requests are done. A handshake
-  accepted during the drain gets one too, and the loop no longer exits (and frees
-  its state) under a `ws.blocking:` body on HTTP/2 or HTTP/3. HTTP/2
-  connections in general no longer sit out the grace period after their last
-  response (the final GOAWAY was queued but not written), nor when a `blocking:`
-  body held them as the drain began. Over HTTP/3, a close the server starts now ends its stream, and
-  `ws.onDrain` fires, on the client's acknowledgement rather than on its next
-  frame, and a connection still open when the grace period ends gets a
-  CONNECTION_CLOSE. (#437)
   accepted during the drain gets one too; a running `ws.blocking:` body finishes
   first, or up to the grace period, on HTTP/1.1 as well. Over HTTP/3, a close
   the server starts now ends its stream, and `ws.onDrain` fires, on the client's
