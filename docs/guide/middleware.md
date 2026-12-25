@@ -1,0 +1,82 @@
+---
+description: "Composable middleware, response headers and CORS."
+---
+
+# Middleware
+
+`router.use(mw)` wraps every route (and the 404/405 responses) with a
+`Middleware`: `proc(next: RequestHandler): RequestHandler`. Run code before or
+after `next(req, res)`, or skip `next` to short-circuit. Middleware run in
+registration order: the first `use`d is outermost (runs first in, last out).
+
+```nim
+proc logging(next: RequestHandler): RequestHandler =
+  let inner = next
+  proc(req: Request, res: Response) =
+    let t0 = getMonoTime()
+    inner(req, res)
+    echo req.method, " ", req.path, " ", getMonoTime() - t0
+
+proc requireAuth(next: RequestHandler): RequestHandler =
+  let inner = next
+  proc(req: Request, res: Response) =
+    if req.header("authorization").len == 0:
+      res.send(Http401, "unauthorized")   # short-circuit: never calls inner
+    else:
+      inner(req, res)
+
+var app = newVortex()
+app.use(logging)         # outermost
+app.use(requireAuth)
+app.get("/users/:id", getUser)
+app.serve(8080)
+```
+
+`use` is sugar over closure composition, so it is not required: since a handler
+is a plain proc, you can wrap one directly without a router:
+`newVortex(logging(requireAuth(handler))).serve(8080)`.
+
+## Response headers
+
+To contribute a header to whatever response the handler eventually sends, set
+`res.headers` before calling `next` (a `Response` is otherwise write-once via
+`send`'s `headers` argument):
+
+```nim
+proc requestId(next: RequestHandler): RequestHandler =
+  let inner = next
+  proc(req: Request, res: Response) =
+    res.headers["X-Request-Id"] = newRequestId()
+    inner(req, res)
+```
+
+`res.headers["Name"] = v` overwrites by name; `res.headers.add("Set-Cookie", c)`
+keeps duplicates. The `send` call's own `headers` still win per name. `res.headers`
+is loop-thread only (buffered `send`, not `sendHead` streaming): set it before a
+`req.blocking:` section, or pass headers to `send` from inside the worker. From
+any other thread it returns a scratch table, so what is written there never
+reaches the response; inside a `blocking:` body, writing the body's own
+`res.headers` is always a mistake, so it asserts there with assertions on (the
+default, `-d:release` included), which fails the body (a 500 in the
+`blocking:` form, a `BlockingDefectError` at the await in the awaitable one),
+and only a build with assertions off (`-d:danger` or `--assertions:off`) drops
+the write silently. Under `--panics:on` (with assertions on) that assertion
+aborts the process instead of answering 500, the same as the SSE stream's
+loop-thread check.
+
+## CORS
+
+`cors(...)` is a bundled middleware for Cross-Origin Resource Sharing. It adds
+the `Access-Control-*` headers on requests from an allowed `Origin` and answers a
+CORS preflight (an `OPTIONS` carrying `Access-Control-Request-Method`) directly
+with 204, before the request reaches a route:
+
+```nim
+app.use(cors(initCorsOptions(
+  origins = @["https://app.example"],   # or @["*"] (the default) for any origin
+  allowCredentials = true,              # echoes the Origin (a wildcard is invalid with credentials)
+  maxAge = 600)))                       # preflight cache seconds
+```
+
+A request from a disallowed origin is served normally but without CORS headers
+(its preflight gets 403). Requests with no `Origin` pass through untouched.

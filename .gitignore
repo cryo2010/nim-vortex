@@ -43,3 +43,7 @@ src/htmldocs/
 htmldocs/
 **/__pycache__/
 .checkmate/
+# VitePress site (docs/)
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

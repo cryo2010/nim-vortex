@@ -5,6 +5,8 @@
 
 A fast HTTP/1.1-3 server for Nim, with TLS, streaming, SSE and WebSockets.
 
+**Documentation:** <https://cryo2010.github.io/nim-vortex/>
+
 ```nim
 import vortex/asyncdispatch
 

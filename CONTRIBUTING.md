@@ -156,6 +156,22 @@ docker run --rm vortex-bench ./bench/perf_http2  # HTTP/2
 Emulated or shared environments are noisy: run a benchmark a few times
 and compare, rather than trusting a single figure.
 
+## Documentation site
+
+`docs/` holds the [VitePress](https://vitepress.dev) site published at
+<https://cryo2010.github.io/nim-vortex/>. It needs Node.js 20 or later:
+
+```sh
+cd docs
+npm ci
+npm run dev                          # live preview while writing
+npm run build && npm run preview     # the production build, as deployed
+```
+
+The `Docs` workflow builds the site on every PR that touches it (a dead internal
+link fails the build) and deploys it when the change reaches `main`. The guide
+pages cover the same ground as the README, so update both when behavior changes.
+
 ## Before you open a PR
 
 - `nimble test` passes.
