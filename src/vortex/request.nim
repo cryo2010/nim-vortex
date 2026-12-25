@@ -2936,6 +2936,14 @@ type PoolSaturatedError* = object of CatchableError
   ## queuing without bound. The synchronous `blocking:` template answers 503
   ## directly rather than raising.
 
+type RequestGoneError* = object of CatchableError
+  ## Fails an awaitable `req.blocking(...)` whose body did not run because the
+  ## request is gone (#433): the client disconnected, its HTTP/2 or HTTP/3
+  ## stream was reset, or the request was already answered and is over. Nothing
+  ## is left to answer, so a handler needs to catch it only to do something
+  ## about it: uncaught it unwinds the handler (running each `finally`) and
+  ## sends nothing.
+
 type BlockingDefectError* = object of CatchableError
   ## Fails an awaitable `req.blocking(...)` whose body raised a `Defect` (an
   ## assertion, an `IndexDefect`; catchable under the default `--panics:off`).
@@ -3302,41 +3310,70 @@ proc blockingResultTrampoline[A, R](user, core: pointer, fd: int32, gen: uint32,
     push(lc.outbox, OutMsg(kind: omBlockingDone, fd: fd, gen: gen,
                            stream: stream, user: user, release: prAwait))
 
+proc requestGone(req: Request): bool =
+  ## Nothing is left to run a worker body for (loop thread): the connection is
+  ## closed or closing (closeConn may be firing the callback that called us, or
+  ## a worker's pin may be holding the teardown back), its h2/h3 stream is gone
+  ## while the connection lives, or the HTTP/1 request was answered and the
+  ## connection moved on.
+  if not req.isAlive: return true
+  if req.fd < 0: return req.core.h3slots[h3SlotOf(req.fd)].closeReq
+  conn(req.core, req.fd, req.gen).closeRequested
+
 proc dispatchBlockingResult*[A, R](req: Request,
                                    box: BlockingResultBox[A, R]) {.raises: [].} =
   ## Internal: run an awaitable blocking `box` on the worker; the result is moved
   ## back and `box.onDone` runs on the loop (see the drain). Backs the async
   ## `req.blocking(...)` overload; not a public API. `box` must outlive the hop,
   ## so it is GC-pinned here and released in the drain.
+  ##
+  ## `onDone` runs exactly once on every path (#433): from the drain once a
+  ## task was dispatched, else before this returns, with `box.err` saying why
+  ## the body will not run. A dispatched task always gets there: its pin defers
+  ## the connection's teardown (a forced shutdown's included), and the drain
+  ## completes the box whatever became of the connection or the stream.
+  var refused: ref CatchableError
+  var pinned = false
   try:
-    GC_ref(box)
-    # Count this task as outstanding until the loop processes its omBlockingDone
-    # (which runs onDone and decrements this). The drain waits for it to reach 0
-    # so the future is always completed before shutdown -- see LoopCore.
-    inc req.core.pendingBlockingResults
-    if req.core.pool == nil:
-      blockingResultTrampoline[A, R](cast[pointer](box), cast[pointer](req.core),
-                                     req.fd, req.gen, req.stream, req.serial,
-                                     "")   # inline
-      return
-    if not acquireDispatchPin(req, pkAwait):
-      # Dead connection: balance the GC_ref and the pending count taken above.
-      GC_unref(box); dec req.core.pendingBlockingResults; return
-    if not tryEnqueue(cast[ptr WorkerPool](req.core.pool),
-            WorkerTask(fn: blockingResultTrampoline[A, R],
-                       user: cast[pointer](box), core: cast[pointer](req.core),
-                       fd: req.fd, gen: req.gen, stream: req.stream,
-                       serial: req.serial, snap: snapshotRequest(req))):
+    if requestGone(req) or
+        (req.core.pool != nil and not acquireDispatchPin(req, pkAwait)):
+      refused = newException(RequestGoneError,
+        "the request is gone; the blocking body did not run")
+    else:
+      pinned = req.core.pool != nil
+      # Before the box is shared, so a raise here has only the pin to undo.
+      var task = WorkerTask(fn: blockingResultTrampoline[A, R],
+                            user: cast[pointer](box),
+                            core: cast[pointer](req.core),
+                            fd: req.fd, gen: req.gen, stream: req.stream,
+                            serial: req.serial)
+      if pinned: task.snap = snapshotRequest(req)
+      GC_ref(box)
+      # Count this task as outstanding until the loop processes its
+      # omBlockingDone (which runs onDone and decrements this). The drain waits
+      # for it to reach 0 so the future is always completed before shutdown --
+      # see LoopCore.
+      inc req.core.pendingBlockingResults
+      if not pinned:
+        blockingResultTrampoline[A, R](task.user, task.core, req.fd, req.gen,
+                                       req.stream, req.serial, "")   # inline
+        return
+      if tryEnqueue(cast[ptr WorkerPool](req.core.pool), move task): return
       # Pool saturated: fail the awaited future with PoolSaturatedError (the
-      # caller can catch it and answer 503, or let it surface as a 500). Balance
-      # the pin, the GC_ref and the pending count taken above.
-      undoPin(req, pkAwait)
-      box.err = newException(PoolSaturatedError, "worker pool saturated")
-      box.onDone(box)
+      # caller can catch it and answer 503, or let it surface as a 500).
       GC_unref(box)
       dec req.core.pendingBlockingResults
-  except Exception:
-    discard
+      refused = newException(PoolSaturatedError, "worker pool saturated")
+  except CatchableError as e:
+    refused = e
+  except Exception as e:
+    refused = newException(BlockingDefectError, $e.name & ": " & e.msg)
+  try:
+    if pinned: undoPin(req, pkAwait)
+  except Exception: discard
+  box.err = refused
+  try: box.onDone(box)
+  except Exception: discard
 
 # --- file streaming (loop-pull; large static files, see staticfiles.nim) ----
 # The worker reads one chunk and hands it back via the outbox (emitFile*); the

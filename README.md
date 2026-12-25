@@ -572,6 +572,33 @@ as a `BlockingDefectError` whose message names the Defect
 (`"AssertionDefect: ..."`), followed by a `Stack trace:` line and the trace (a
 full trace on a debug build, the raise site only with stack traces off).
 
+If the request is already gone when the handler reaches `req.blocking`, the
+block does not run and the line raises `RequestGoneError`: the client
+disconnected, its HTTP/2 or HTTP/3 stream was reset, or the request was already
+answered and is over. An upload handler meets it when `req.read()` returned `""`
+because the client left. Uncaught it unwinds the handler, so each `finally`
+runs, and sends and logs nothing. Catch it to clean up differently, and do
+worker work that must happen before you answer, not after:
+
+```nim
+proc upload(req: Request, res: Response) {.async.} =
+  let tmp = openTemp()
+  try:
+    while true:
+      let chunk = await req.read()
+      if chunk.len == 0: break
+      tmp.write(chunk)
+    let path = tmp.path
+    let digest = req.blocking(path):   # RequestGoneError if the client left
+      sha256File(path)
+    res.send(Http200, digest)
+  finally:
+    tmp.remove()                       # runs either way
+```
+
+A request that goes away once the block was dispatched does not interrupt it:
+the block runs to its end and its result comes back as usual.
+
 An async handler does not have to answer before its future completes. It can
 hand `res` to a task it does not await (an `asyncCheck`ed or `asyncSpawn`ed
 producer, a timer) and return; that task's `res.send` answers the request

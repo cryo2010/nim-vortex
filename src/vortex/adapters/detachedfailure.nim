@@ -20,6 +20,7 @@
 
 import std/[monotimes, strutils]
 from ../eventloop import opLog
+from ../request import RequestGoneError
 
 # One line per loop thread and kind at most every `logSec`, with the running
 # count, so a task that fails on every request cannot flood the operator log;
@@ -64,10 +65,19 @@ proc due(t: var Tally): bool =
   t.loggedAt = max(now, 1)
   true
 
+proc clientGone(e: ref Exception): bool =
+  ## The task failed only because its client left before a `req.blocking` ran
+  ## (#433): traffic, not a fault. asyncCheck re-raises the task's own error;
+  ## asyncSpawn raises a FutureDefect carrying the error's name, quoted, on the
+  ## first line of its message.
+  e of RequestGoneError or (e of Defect and
+    "\"RequestGoneError\"" in e.msg.split('\n', 1)[0])
+
 proc noteDetachedFailure*(e: ref Exception) {.gcsafe.} =
-  ## Report a detached task's failure the pump caught from a poll (#423).
+  ## Report a detached task's failure the pump caught from a poll (#423),
+  ## unless it only says that the client is gone.
   {.gcsafe.}:
-    if not due(detached): return
+    if clientGone(e) or not due(detached): return
     opLog("async adapter: a detached task failed (the loop carries on): " &
       failureSummary(e) & " [" & $detached.count & " on this loop thread so far]")
 

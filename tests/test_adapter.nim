@@ -1252,6 +1252,276 @@ block:
       echo "    sweep close to handler resume: ", gapMs, " ms"
       check gapMs < 300
 
+# --- an awaitable blocking call on a gone request (#433) ---------------------
+#
+# The dispatch refused a dead connection without completing the future, so the
+# handler stayed suspended for good and its `finally` never ran.
+
+type GoneOutcome = enum goNone, goValue, goGone, goOther
+var goneOutcome: Atomic[int]             # GoneOutcome of the last scenario
+var goneFinally: Atomic[int]
+var goneBodies: Atomic[int]              # worker bodies that started
+var goneStarted: Atomic[int]             # handlers that got their first chunk
+var goneStop, goneRetryDone: Atomic[bool]
+var goneInSink {.threadvar.}: bool       # inside the raw onBody callback
+var goneResumedInSink: Atomic[bool]
+
+proc goneReset() =
+  goneOutcome.store(0)
+  goneFinally.store(0)
+  goneBodies.store(0)
+  goneStarted.store(0)
+  goneStop.store(false)
+  goneResumedInSink.store(false)
+
+proc goneBlock(req: Request, ms: int) {.async.} =
+  ## One awaitable blocking call; records how it ended and lets the error out.
+  try:
+    let v = req.blocking(ms):
+      goneBodies.atomicInc
+      sleep(ms)
+      41 + 1
+    goneOutcome.store(ord(if v == 42: goValue else: goOther))
+  except RequestGoneError as e:
+    if goneInSink: goneResumedInSink.store(true)
+    goneOutcome.store(ord(goGone))
+    raise e
+  except CatchableError as e:
+    goneOutcome.store(ord(goOther))
+    raise e
+  finally:
+    goneFinally.atomicInc
+
+proc goneRead(req: Request) {.async.} =
+  ## Read the upload to its end, which a disconnect or a reset also delivers.
+  while true:
+    let c = await req.read()
+    if c.len == 0: break
+    goneStarted.atomicInc
+
+proc hGoneUpload(req: Request, res: Response) {.async.} =
+  await goneRead(req)
+  await goneBlock(req, 0)                # uncaught in the handler
+  res.send(Http200, "stored")
+
+proc hGoneDetached(req: Request, res: Response) {.async.} =
+  await goneRead(req)
+  detach goneBlock(req, 0)               # uncaught in a detached task
+
+proc hGoneRetry(req: Request, res: Response) {.async.} =
+  # Catches the error and tries again at once, never yielding on its own.
+  await goneRead(req)
+  let until = epochTime() + 4.0
+  while not goneStop.load and epochTime() < until:
+    try: await goneBlock(req, 0)
+    except RequestGoneError: discard
+  goneRetryDone.store(true)
+
+proc hGoneSink(req: Request, res: Response) {.gcsafe.} =
+  # A raw body sink: its last call runs inside the connection's teardown, and
+  # so does the blocking call made from it.
+  let r = req
+  req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+    if chunk.len > 0: goneStarted.atomicInc
+    if last:
+      goneInSink = true
+      detach goneBlock(r, 0)
+      goneInSink = false)
+
+proc hGoneAnswered(req: Request, res: Response) {.async.} =
+  # The request is over at the send: on h2/h3 the stream goes, on h1 the
+  # keep-alive connection moves on. The connection itself lives.
+  await sleepMs(1)
+  res.send(Http200, "answered")
+  while req.isAlive: await sleepMs(2)
+  await goneBlock(req, 0)
+
+proc hGoneSlow(req: Request, res: Response) {.async.} =
+  goneStarted.atomicInc
+  await goneBlock(req, 400)
+  res.send(Http200, "slow done")
+
+proc hGoneReport(req: Request, res: Response) {.async.} =
+  ## Wait for the scenario's `finally`, then say how it ended.
+  let until = epochTime() + 5.0
+  while goneFinally.load == 0 and epochTime() < until: await sleepMs(5)
+  res.send(Http200, $GoneOutcome(goneOutcome.load) & " bodies=" &
+                    $goneBodies.load)
+
+let goneRouter = newRouter()
+goneRouter.post("/upload", hGoneUpload, streaming = true)
+goneRouter.post("/detached", hGoneDetached, streaming = true)
+goneRouter.post("/retry", hGoneRetry, streaming = true)
+goneRouter.post("/sink", RequestHandler(hGoneSink), streaming = true)
+goneRouter.get("/answered", hGoneAnswered)
+goneRouter.get("/slow", hGoneSlow)
+goneRouter.get("/report", hGoneReport)
+goneRouter.get("/pins", hOwnPins)
+goneRouter.get("/alive", hAlive)
+
+proc waitCount(a: var Atomic[int], n: int, ms = 5000): bool =
+  let until = getMonoTime().ticks + int64(ms) * 1_000_000
+  while a.load < n and getMonoTime().ticks < until: sleep(2)
+  a.load >= n
+
+template checkGone() =
+  ## The await failed with RequestGoneError, once, and no worker ran the body.
+  check waitCount(goneFinally, 1)
+  check GoneOutcome(goneOutcome.load) == goGone
+  check goneBodies.load == 0
+
+proc resetSock(s: Socket) =
+  ## Close with a RST instead of a FIN.
+  var l = TLinger(l_onoff: 1, l_linger: 0)
+  discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr l,
+                     SockLen(sizeof(l)))
+  s.close()
+
+block:
+  var gsrv = newVortex(goneRouter.toHandler, initVortexConfig(
+    numThreads = 1, workerThreads = 1, shutdownGrace = 1),
+    goneRouter.streamPredicate).start(0)
+  var closed = false
+  defer:
+    if not closed: gsrv.close()
+
+  proc abortUpload(path: string) =
+    ## Send one chunk of a chunked upload, then reset the connection.
+    let s = connectTimeout(gsrv.port, 3000)
+    s.send("POST " & path & " HTTP/1.1\r\nHost: x\r\n" &
+           "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+    doAssert waitCount(goneStarted, 1)
+    s.resetSock()
+
+  proc oneGet(path: string, ms = 3000): string =
+    let s = connectTimeout(gsrv.port, 3000)
+    defer: s.close()
+    s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    let r = s.readHttpResponse(ms)
+    if r.ok: r.body else: ""
+
+  suite suiteName & " (blocking on a gone request, #433)":
+    for path in ["/upload", "/detached"]:
+      test "h1: a client reset mid-upload fails the await (" & path & ")":
+        goneReset()
+        let log = captureStderr:
+          abortUpload(path)
+          checkGone()
+          check oneGet("/alive") == "alive"   # and the loop has moved on
+        check "async adapter" notin log       # a disconnect is not a fault
+        check "exited on error" notin log
+
+    test "h1: a call made inside the connection's teardown fails outside it":
+      goneReset()
+      abortUpload("/sink")
+      checkGone()
+      check not goneResumedInSink.load
+      check oneGet("/alive") == "alive"
+
+    test "h1: retrying on a gone request yields to the loop":
+      goneReset()
+      abortUpload("/retry")
+      check waitCount(goneFinally, 20)
+      check oneGet("/alive", 2000) == "alive"
+      goneStop.store(true)               # and out of the next scenario's way
+      let until = epochTime() + 5.0
+      while not goneRetryDone.load and epochTime() < until: sleep(2)
+      check goneRetryDone.load
+      check goneBodies.load == 0
+
+    test "h1: an answered request is over, its connection is not":
+      goneReset()
+      let s = connectTimeout(gsrv.port, 3000)
+      defer: s.close()
+      s.send("GET /answered HTTP/1.1\r\nHost: x\r\n\r\n")
+      let r = s.readHttpResponse(3000)
+      check r.ok and r.body == "answered"
+      checkGone()
+      s.send("GET /pins HTTP/1.1\r\nHost: x\r\n\r\n")
+      let p = s.readHttpResponse(3000)       # no stray response in between
+      check p.ok and p.body == "0"
+
+    proc h2Body(c: var H2TestConn, sid: uint32, path: string): string =
+      var req = ""
+      req.addRequest(sid, {":method": "GET", ":scheme": "http",
+                           ":path": path, ":authority": "localhost"})
+      c.sendRaw(req)
+      let frames = c.readFrames(6000, until = proc(f: seq[Frame]): bool =
+        for x in f:
+          if x.streamId == sid and (x.flags and flagEndStream) != 0: return true
+        false)
+      for f in frames:
+        if f.streamId == sid and f.typ == uint8(ftData): result.add f.payload
+
+    proc h2Upload(c: var H2TestConn, sid: uint32, path: string) =
+      var req = ""
+      req.addRequest(sid, {":method": "POST", ":scheme": "http",
+                           ":path": path, ":authority": "localhost"},
+                     endStream = false)
+      req.addData(sid, "hello", endStream = false)
+      c.sendRaw(req)
+      doAssert waitCount(goneStarted, 1)
+
+    test "h2: a reset stream fails the await while the connection lives":
+      goneReset()
+      var c = newH2TestConn(gsrv.port)
+      defer: c.close()
+      c.h2Upload(1, "/upload")
+      c.sendRst(1)
+      checkGone()
+      check c.h2Body(3, "/report") == "goGone bodies=0"
+      check c.h2Body(5, "/pins") == "0"
+
+    test "h2: an answered stream is over while the connection lives":
+      goneReset()
+      var c = newH2TestConn(gsrv.port)
+      defer: c.close()
+      check c.h2Body(1, "/answered") == "answered"
+      checkGone()
+      check c.h2Body(3, "/pins") == "0"
+
+    for path in ["/upload", "/sink"]:
+      test "h2: a dropped connection fails the await (" & path & ")":
+        goneReset()
+        var c = newH2TestConn(gsrv.port)
+        c.h2Upload(1, path)
+        c.close()
+        checkGone()
+        check not goneResumedInSink.load
+        check oneGet("/alive") == "alive"
+
+    test "a client gone after the dispatch still gets its await completed":
+      # One worker: the first body is running and the second is queued when
+      # both connections are reset. Both were dispatched, so both run.
+      goneReset()
+      var socks: seq[Socket]
+      for i in 1 .. 2:
+        let s = connectTimeout(gsrv.port, 3000)
+        s.send("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        doAssert waitCount(goneStarted, i)
+        socks.add s
+      check waitCount(goneBodies, 1)
+      for s in socks: s.resetSock()
+      check waitCount(goneFinally, 2)
+      check GoneOutcome(goneOutcome.load) == goValue
+      check goneBodies.load == 2
+      check goneFinally.load == 2
+      check oneGet("/alive") == "alive"
+
+    test "a forced shutdown completes the await before close() returns":
+      goneReset()
+      let s = connectTimeout(gsrv.port, 3000)
+      defer: s.close()
+      for i in 1 .. 4:                   # 1.6 s of work behind one worker
+        let q = connectTimeout(gsrv.port, 3000)
+        q.send("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        doAssert waitCount(goneStarted, i)
+        q.resetSock()
+      gsrv.close()                       # grace is 1 s
+      closed = true
+      check goneFinally.load == 4
+      check goneBodies.load == 4
+
 withServer(appRouter.toHandler,
            initVortexConfig(numThreads = 1, workerThreads = 2),
            appRouter.streamPredicate, srv):
@@ -1977,6 +2247,48 @@ else:
             check parts[0] == "late-stream"
             let waitS = parseFloat(parts[2]) - parseFloat(parts[1])
             check waitS < 0.6
+
+    suite suiteName & " over HTTP/3 (blocking on a gone request, #433)":
+      withServer(goneRouter.toHandler,
+                 initVortexConfig(numThreads = 1, workerThreads = 1,
+                                  certFile = certFile, keyFile = keyFile),
+                 goneRouter.streamPredicate, gsrv3):
+        let base3 = "https://localhost:" & $gsrv3.port
+
+        test "h3: an answered stream is over while the connection lives":
+          goneReset()
+          # The second transfer reuses the connection (0 new connects) and is
+          # answered on it after the first one's await has failed.
+          let (output, rc) = execCmdEx(h3curlBin & " -sk --http3-only -m 15 " &
+            "-w '|%{num_connects}|' " & base3 & "/answered " & base3 & "/report")
+          check rc == 0
+          check output.strip.endsWith("|goGone bodies=0|0|")
+          checkGone()
+
+        proc h3AbortUpload(base, path: string) =
+          ## curl gives up after 2 s with most of the body unsent, and closes
+          ## the QUIC connection.
+          let bodyFile = getTempDir() / ("vortex_gone_h3_" &
+                                         $getCurrentProcessId())
+          writeFile(bodyFile, 'x'.repeat(4 * 1024 * 1024))
+          defer: removeFile(bodyFile)
+          let (_, rc) = execCmdEx(h3curlBin & " -sk --http3-only -m 2 " &
+            "--limit-rate 64K -T " & bodyFile & " -X POST " & base & path)
+          check rc != 0
+          check goneStarted.load > 0
+
+        proc h3Alive(base: string): bool =
+          let (output, rc) = execCmdEx(h3curlBin & " -sk --http3-only -m 5 " &
+            base & "/alive")
+          rc == 0 and output.strip == "alive"
+
+        for path in ["/upload", "/sink"]:
+          test "h3: a client gone mid-upload fails the await (" & path & ")":
+            goneReset()
+            h3AbortUpload(base3, path)
+            checkGone()
+            check not goneResumedInSink.load
+            check h3Alive(base3)
 
     suite suiteName & " over HTTP/3 (#408)":
       for how in ["drained", "write"]:

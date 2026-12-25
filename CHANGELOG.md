@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `RequestGoneError` is new public API: the exported `CatchableError` an
+  awaitable `req.blocking(...)` raises when its body was not run because the
+  request is gone. (#433)
 - `tests/packaging/installed_build.sh` installs the working tree as a nimble
   package and builds a consumer of each entry (sync, asyncdispatch, chronos)
   outside the checkout; each must link OpenSSL >= 3.5, share it with ngtcp2's
@@ -247,6 +250,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An awaitable `req.blocking(...)` called after the client had gone never
+  completed: the handler stayed suspended for good, its `finally` never ran,
+  and whatever it held leaked (typically an upload handler that hashes or
+  cleans up on a worker after `req.read()` returned `""` for a disconnect). It
+  now raises `RequestGoneError` without running the body, on both async
+  adapters and over HTTP/1.1, HTTP/2 and HTTP/3. The same goes for a request
+  that is over while its connection lives: a reset HTTP/2 or HTTP/3 stream, or
+  one already answered in full. HTTP/2 and HTTP/3 used to run the body there,
+  against an empty request; do worker work that must happen before answering.
+  Left uncaught the error sends nothing and is not logged, in a detached task
+  either. Any other failure to dispatch the body now fails the await too. (#433)
 - `acceptDrops()` could trail the drop it reports: the connection-cap and TLS
   setup paths closed the accepted socket before counting it, so a client that
   had already seen the close could read a count one short (the sanitize job's

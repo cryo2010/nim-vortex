@@ -626,17 +626,37 @@ template messages*(ws: WebSocket, msg, kind, body: untyped) =
 # facades re-export the core API `except blocking`, so async code sees only
 # this awaitable form.
 
+proc failBlocking[T](fut: Future[T], err: ref CatchableError) =
+  ## Fail an awaitable `req.blocking` future. A gone request's (#433) fails on a
+  ## later turn of the event loop, never inside the call: the call can come from
+  ## inside the connection's teardown (a body sink or an onClose that closeConn
+  ## is firing), so the handler unwinds from the pump instead, and a loop that
+  ## catches the error and tries again yields to the loop on each turn rather
+  ## than freezing its thread (the `drained()` rule, #408). onCompleted counts
+  ## the wait as watched, so a graceful shutdown stays for it even when the
+  ## caller is a detached task.
+  if not (err of RequestGoneError):
+    fut.fail(err)
+    return
+  let turn = newFuture[void]("req.blocking.gone")
+  onCompleted(turn):
+    if not fut.finished: fut.fail(err)
+  try: completeSoon(turn)
+  except CatchableError, Defect:
+    if not turn.finished: turn.complete()   # no dispatcher (fd exhaustion)
+
 proc blockingRun*[A, R](req: Request,
     body: proc (req: Request, res: Response, args: A): R {.nimcall, gcsafe.},
     args: sink A): Future[R] =
   ## Internal helper behind the async `req.blocking(...)` macro. Runs `body` on
   ## a worker with the moved-in `args`, resolving the Future with its result (or
-  ## failing it if the body raised).
+  ## failing it if the body raised, or never ran: RequestGoneError,
+  ## PoolSaturatedError).
   let fut = newFuture[R]("req.blocking")
   let box = BlockingResultBox[A, R](body: body, args: args)
   box.onDone = proc (self: BlockingResultBase) {.gcsafe.} =
     let b = BlockingResultBox[A, R](self)     # downcast; closure captures fut only
-    if b.err != nil: fut.fail(b.err)
+    if b.err != nil: failBlocking(fut, b.err)
     else: fut.complete(b.value)
   ensurePump(req.core)
   dispatchBlockingResult(req, box)
@@ -651,7 +671,7 @@ proc blockingRun*[A](req: Request,
   let box = BlockingResultBox[A, void](body: body, args: args)
   box.onDone = proc (self: BlockingResultBase) {.gcsafe.} =
     let b = BlockingResultBox[A, void](self)
-    if b.err != nil: fut.fail(b.err)
+    if b.err != nil: failBlocking(fut, b.err)
     else: fut.complete()
   ensurePump(req.core)
   dispatchBlockingResult(req, box)
@@ -672,6 +692,11 @@ macro blocking*(request: Request, args: varargs[untyped]): untyped =
   ## values cross the thread. Only value data may cross: a ref/ptr/closure (or a
   ## value with one nested) is rejected at compile time; move a uniquely-owned
   ## reference in with `isolate(...)` as a `var` (see the sync `blocking` docs).
+  ##
+  ## Raises `RequestGoneError` instead of running the block when the request is
+  ## already gone (the client disconnected or reset the stream, or the request
+  ## was answered and is over), and `PoolSaturatedError` when the worker pool is
+  ## at `maxBlockingQueue`.
   let body = args[^1]
   var names: seq[NimNode]
   for i in 0 ..< args.len - 1: names.add args[i]
