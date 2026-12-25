@@ -513,6 +513,9 @@ proc setDeadline(c: ptr Connection, loop: Loop, kind: DeadlineKind) =
     of dkNone: 0
   c.deadline = if secs > 0: satAdd(int(loop.core.nowSec), secs) else: 0
 
+proc unparkReads(loop: Loop, c: ptr Connection) {.gcsafe.}
+  ## Forward declaration; next to setInterest.
+
 proc clearBodyPause(loop: Loop, c: ptr Connection) {.inline.} =
   ## Single owner of "this connection is no longer read-paused": clear the flag AND
   ## release its slot in bodyPausedConns, so the selector wait un-caps once none
@@ -523,6 +526,7 @@ proc clearBodyPause(loop: Loop, c: ptr Connection) {.inline.} =
   if c.bodyReadPaused:
     c.bodyReadPaused = false
     if loop.bodyPausedConns > 0: dec loop.bodyPausedConns
+    loop.unparkReads(c)
 
 proc checkBodyPause(loop: Loop) =
   ## Debug-only audit of bodyPausedConns against a full scan of the connection
@@ -567,13 +571,16 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## inside OpenSSL can be pulled now. The recv loop is deliberately NOT
   ## re-entered here -- resumeBodyImpl can run inside feedBody inside handleRead,
   ## where a second recv loop would corrupt rbuf mid-move -- the queue defers it
-  ## to the loop.
+  ## to the loop. The same paths let the selector report what waits in the kernel
+  ## again (unparkReads).
+  if not c.bodyReadPaused and c.totalPins == 0: loop.unparkReads(c)
   when not defined(plainHttp):
     if c.sslPending and c.state == csActive and not c.bodyReadPaused and
         c.totalPins == 0:
       loop.queueSslReady(c)
 
 proc closeConn(loop: Loop, c: ptr Connection) =
+  c.readParked = false           # nothing to unpark for
   loop.clearBodyPause(c)         # going away: give up its paused-conns slot
   if c.registered:
     loop.selector.unregister(int(c.fd))
@@ -680,59 +687,152 @@ proc closeConn(loop: Loop, c: ptr Connection) =
   c.closeRequested = false
   dec loop.connCount
 
+when defined(linux):
+  type
+    EpollData {.importc: "epoll_data_t", header: "<sys/epoll.h>", union.} = object
+      u64 {.importc: "u64".}: uint64
+    EpollEvent {.importc: "struct epoll_event", header: "<sys/epoll.h>".} = object
+      events {.importc: "events".}: uint32
+      data {.importc: "data".}: EpollData
+  var EPOLL_CTL_MOD {.importc, header: "<sys/epoll.h>".}: cint
+  var EPOLLIN {.importc, header: "<sys/epoll.h>".}: uint32
+  var EPOLLOUT {.importc, header: "<sys/epoll.h>".}: uint32
+  var EPOLLRDHUP {.importc, header: "<sys/epoll.h>".}: uint32
+  proc epoll_ctl(epfd, op, fd: cint, event: ptr EpollEvent): cint
+    {.importc, header: "<sys/epoll.h>".}
+
+  proc epollMask(loop: Loop, fd: int32, events: uint32) =
+    ## Narrow or restore what epoll reports for an fd std/selectors registered:
+    ## it adds EPOLLRDHUP to every registration, whatever was asked for.
+    var ev = EpollEvent(events: events)
+    ev.data.u64 = uint64(fd)
+    discard epoll_ctl(cint(loop.selector.getFd), EPOLL_CTL_MOD, fd, addr ev)
+elif defined(macosx) or defined(freebsd) or defined(openbsd) or
+    defined(netbsd) or defined(dragonfly):
+  from std/kqueue import KEvent, kevent, EVFILT_READ, EV_ADD, EV_DELETE, EV_CLEAR
+
+  proc rearmRead(loop: Loop, fd: int32, flags: cushort) =
+    ## Replace the read filter std/selectors registered for `fd`.
+    for f in [cushort(EV_DELETE), cushort(EV_ADD) or flags]:
+      var ev = KEvent(ident: uint(fd), filter: cshort(EVFILT_READ), flags: f)
+      discard kevent(cint(loop.selector.getFd), addr ev, 1, nil, 0, nil)
+
 proc setInterest(loop: Loop, c: ptr Connection, events: set[Event]) =
   ## Point the selector at exactly `events` for c's fd: register the fd if it was
-  ## unregistered (e.g. re-arming a connection parked half-closed for a deferred
-  ## response), else update it, keeping c.registered / c.writeArmed in sync. The
-  ## caller owns deadlines; dropping the fd entirely is disarmForResponse's job,
-  ## not an empty event set here.
+  ## unregistered, else update it, keeping c.registered / c.writeArmed in sync.
+  ## The caller owns deadlines.
+  ##
+  ## Once the peer has half-closed (peerHalfClosed) there is nothing left to read,
+  ## but the EOF stays readable, and a level-triggered selector would report it
+  ## on every pass for as long as the response takes: a core per connection.
+  ## Reads are quiet from then on. The loop is still woken for write interest and
+  ## for a reset, so a client that goes away is noticed (handleRead's
+  ## peerReset). csDraining is the exception: handleDrain is waiting for that
+  ## EOF and closes on it.
+  ##
+  ## The same goes for bytes the recv loop will not take yet (readParked), with
+  ## or without a FIN behind them.
+  ##
+  ## Leaving Event.Read out has to silence the EOF too, for a caller that stops
+  ## reading (discardInput): on epoll that takes the same narrowing.
+  let mute = (c.peerHalfClosed or c.readParked) and c.state != csDraining
+  let events = if mute: events + {Event.Read} else: events
   if not c.registered:
     loop.selector.registerHandle(int(c.fd), events, fkClient)
     c.registered = true
+    c.readQuiet = false
   else:
     loop.selector.updateHandle(int(c.fd), events)
   c.writeArmed = Event.Write in events
+  when declared(epollMask):
+    # EPOLLERR and EPOLLHUP, which a reset raises, are reported regardless.
+    let quiet = mute or Event.Read notin events
+    if quiet or c.readQuiet:
+      loop.epollMask(c.fd, (if c.writeArmed: EPOLLOUT else: 0'u32) or
+                           (if quiet: 0'u32 else: EPOLLIN or EPOLLRDHUP))
+      c.readQuiet = quiet
+  elif declared(rearmRead):
+    # Edge-triggered: the EOF is reported once and a reset is a new event.
+    if mute != c.readQuiet:
+      loop.rearmRead(c.fd, if mute: cushort(EV_CLEAR) else: 0)
+      c.readQuiet = mute
+  else:
+    # poll/select: no such mode. A reset then shows at the next write.
+    if mute:
+      if c.writeArmed:
+        loop.selector.updateHandle(int(c.fd), {Event.Write})
+      else:
+        loop.selector.unregister(int(c.fd))
+        c.registered = false
 
-proc armWriteDeadline(loop: Loop, c: ptr Connection) {.inline.} =
+proc refreshInterest(loop: Loop, c: ptr Connection) =
+  ## peerHalfClosed or readParked changed: apply it to what the fd is watched for.
+  loop.setInterest(c, if c.writeArmed: {Event.Read, Event.Write}
+                      else: {Event.Read})
+
+proc parkReads(loop: Loop, c: ptr Connection) =
+  ## Bytes are left in the kernel on purpose (TCP backpressure): stop the selector
+  ## from reporting them on every pass until unparkReads. No read deadline runs
+  ## meanwhile, since it is the server that is not reading.
+  if c.readParked: return
+  c.readParked = true
+  if c.dlKind in {dkBody, dkWsPing, dkWsPong}: c.deadline = 0
+  loop.refreshInterest(c)
+
+proc unparkReads(loop: Loop, c: ptr Connection) =
+  if not c.readParked: return
+  c.readParked = false
+  if c.state == csActive:
+    if c.ws != nil: armWsPing(addr loop.core, c)
+    elif c.dlKind == dkBody: c.setDeadline(loop, dkBody)
+  loop.refreshInterest(c)
+
+proc peerReset(c: ptr Connection): bool =
+  ## Is a connection whose reads are quiet gone altogether? recv alone cannot
+  ## say: on Linux it goes on returning EOF after a reset.
+  var err: cint
+  var size = SockLen(sizeof(err))
+  if getsockopt(SocketHandle(c.fd), SOL_SOCKET, SO_ERROR, addr err,
+                addr size) != 0 or err != 0: return true
+  when defined(linux):
+    # The selector may have taken the pending error already; the hang-up stays.
+    var p = TPollfd(fd: cint(c.fd))
+    if posix.poll(addr p, 1, 0) > 0: return true
+  false
+
+proc armWriteDeadline(loop: Loop, c: ptr Connection, progress: bool) {.inline.} =
   # The socket could not take all pending output: arm a write-stall deadline so a
   # slow-reading client that never drains the response is closed (writeTimeout).
-  # Idle (re-armed each time we block on write), so a response that keeps making
-  # progress is never cut off; independent of c.deadline so it doesn't clobber a
-  # request/idle/response deadline. sweepTimeouts enforces it. (No-op if off.)
+  # It is an idle timeout, so only bytes the socket took (`progress`) push it
+  # back: a response that keeps moving is never cut off, while a flush that was
+  # merely tried again (every read tries one) leaves the clock running, or a
+  # client could hold the connection by sending a byte now and then. Independent
+  # of c.deadline so it doesn't clobber a request/idle/response deadline.
+  # sweepTimeouts enforces it. (No-op if off.)
   # Separate from armWrite because a flush can stall on something other than
   # writability (an SSL_write that must consume TLS input first): that must not
   # watch the socket for writability, but it must still be reaped.
-  if loop.settings.writeTimeout > 0:
+  if loop.settings.writeTimeout > 0 and (progress or c.writeDeadline == 0):
     c.writeDeadline = satAdd(int(loop.core.nowSec), loop.settings.writeTimeout)
 
-proc armWrite(loop: Loop, c: ptr Connection) =
-  loop.armWriteDeadline(c)
+proc armWrite(loop: Loop, c: ptr Connection, progress = false) =
+  loop.armWriteDeadline(c, progress)
   if not c.registered:
-    # Re-arm a connection unregistered while it waited half-closed for a deferred
-    # response (see disarmForResponse): there is output to flush now. Read
-    # interest is added once the write drains (disarmWrite).
+    # Read interest is added once the write drains (disarmWrite).
     loop.setInterest(c, {Event.Write})
   elif not c.writeArmed:
     loop.setInterest(c, {Event.Read, Event.Write})
 
-proc disarmWrite(loop: Loop, c: ptr Connection) =
-  c.writeDeadline = 0            # output fully flushed: the write is not stalled
+proc dropWriteInterest(loop: Loop, c: ptr Connection) =
   if c.writeArmed:
     if c.registered:
       loop.setInterest(c, {Event.Read})
     else:
       c.writeArmed = false
 
-proc disarmForResponse(loop: Loop, c: ptr Connection) =
-  ## The peer half-closed and we are waiting for a deferred/worker response.
-  ## The selector always arms EPOLLRDHUP, so a half-closed fd is persistently
-  ## EOF-ready and leaving it registered busy-spins the loop for the whole wait.
-  ## Unregister it -- the response arrives via the outbox/kick, not this fd, and
-  ## armWrite re-registers it if the flush needs write interest.
-  if c.registered:
-    loop.selector.unregister(int(c.fd))
-    c.registered = false
-    c.writeArmed = false
+proc disarmWrite(loop: Loop, c: ptr Connection) =
+  c.writeDeadline = 0            # output fully flushed: the write is not stalled
+  loop.dropWriteInterest(c)
 
 proc beginLingerClose(loop: Loop, c: ptr Connection) =
   ## Half-close after flushing an error response, then drain the peer's
@@ -753,11 +853,10 @@ proc beginLingerClose(loop: Loop, c: ptr Connection) =
   discard shutdown(SocketHandle(c.fd), cint(SHUT_WR))
   c.state = csDraining
   # Ensure the fd watches Read so handleDrain observes the peer FIN and reaps
-  # promptly. It may be unregistered (disarmForResponse parked a deferred
-  # response before this close) or write-armed; without read interest the
-  # connection would strand in csDraining until the drain deadline (5s), holding
-  # an fd + connCount slot for every such close.
-  if not c.registered or c.writeArmed:
+  # promptly. It may be write-armed, or quiet because the peer half-closed;
+  # without read interest the connection would strand in csDraining until the
+  # drain deadline (5s), holding an fd + connCount slot for every such close.
+  if not c.registered or c.writeArmed or c.readQuiet:
     loop.setInterest(c, {Event.Read})
   c.setDeadline(loop, dkDrain)
 
@@ -832,6 +931,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
     h2codec.h2DrainResume(c, addr loop.core)
     discard releaseFlushHold(c)
   var refills = 0
+  var progress = false           # the socket took bytes: see armWriteDeadline
   while true:
     while c.pendingOut > 0:
       when not defined(plainHttp):
@@ -840,10 +940,11 @@ proc flushOut(loop: Loop, c: ptr Connection) =
           case st
           of tlsOk:
             c.wpos += n
+            progress = true
             continue
           of tlsWantWrite:
             if c.ws != nil: wsBackpressure(c)
-            loop.armWrite(c)
+            loop.armWrite(c, progress)
             if c.h2 != nil and c.pendingOut < respHighWater:
               drainResume()
             return
@@ -854,13 +955,12 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             # selector is level-triggered, so leaving it armed re-enters flushOut
             # on every pass and burns a core until the write deadline (#371).
             # Read interest remains and handleRead's tail re-enters flushOut once
-            # the peer's bytes arrive; the write-stall deadline is re-armed by
-            # hand because this flush *is* stalled, disarmWrite's "fully flushed"
-            # meaning does not apply. The parked producers are notified exactly as
+            # the peer's bytes arrive; the write-stall deadline stays armed, for
+            # this flush *is* stalled. The parked producers are notified exactly as
             # the WANT_WRITE arm does: to them this is the same stall.
             if c.ws != nil: wsBackpressure(c)
-            loop.disarmWrite(c)
-            loop.armWriteDeadline(c)
+            loop.dropWriteInterest(c)
+            loop.armWriteDeadline(c, progress)
             if c.h2 != nil and c.pendingOut < respHighWater:
               drainResume()
             return
@@ -871,12 +971,13 @@ proc flushOut(loop: Loop, c: ptr Connection) =
                    c.pendingOut, sendFlags)
       if n > 0:
         c.wpos += n
+        progress = true
       else:
         let err = cint(osLastError())
         if err == EINTR: continue
         if err == EAGAIN or err == EWOULDBLOCK:
           if c.ws != nil: wsBackpressure(c)
-          loop.armWrite(c)
+          loop.armWrite(c, progress)
           if c.h2 != nil and c.pendingOut < respHighWater:
             drainResume()
           return
@@ -930,7 +1031,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       if refills >= h2MaxRefillRounds:
         # Yield: arm write so the fresh frames go out on the next writable and
         # the rest of the loop gets a turn.
-        loop.armWrite(c)
+        loop.armWrite(c, progress)
         return
       # else: the socket was still accepting bytes a moment ago, so write the
       # refill now instead of paying an arm / wait / disarm round trip for it.
@@ -1093,8 +1194,10 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
     # is only known when the parser reaches prComplete, i.e. `last`.
     let avail = c.chunkBody.len - c.bodyFed
     if avail > 0:
-      give(toOpenArray(c.chunkBody, c.bodyFed, c.chunkBody.len - 1), last)
+      # Counted before the call: a consumer that takes the chunk at once acks it
+      # from inside, and an ack of bytes not yet counted would be lost.
       if c.rs.bodyManualAck: c.bodyUnacked += avail
+      give(toOpenArray(c.chunkBody, c.bodyFed, c.chunkBody.len - 1), last)
       # Drop the delivered bytes so a streaming chunked upload stays O(read
       # burst) in memory, matching the Content-Length path. The parser keeps
       # appending to the now-empty buffer; because it bounds chunkBody.len (not a
@@ -1136,9 +1239,9 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
       if last and c.parser.bodyLen == 0:
         give(toOpenArray(c.rbuf, 0, -1), true)    # empty body
       return
+    if c.rs.bodyManualAck: c.bodyUnacked += avail   # before the call, as above
     give(toOpenArray(c.rbuf, bodyStart, bodyStart + avail - 1),
          avail == c.parser.bodyLen)
-    if c.rs.bodyManualAck: c.bodyUnacked += avail
     let tailLen = c.rlen - (bodyStart + avail)
     if tailLen > 0:                              # a pipelined request follows
       moveMem(addr c.rbuf[bodyStart], addr c.rbuf[bodyStart + avail], tailLen)
@@ -1191,8 +1294,9 @@ proc discardInput(loop: Loop, c: ptr Connection) =
   ## is not cut short; writeTimeout then bounds a peer that never reads it.
   var scratch: array[8192, char]
   template stopReading() =
+    # The flush is what finds the connection dead, after a reset woke us.
     if c.pendingOut > 0: loop.setInterest(c, {Event.Write})
-    else: loop.flushOut(c)
+    loop.flushOut(c)
     return
   for _ in 0 ..< drainPassReads:
     if c.drained >= loop.drainCap: stopReading()
@@ -1215,7 +1319,8 @@ proc discardInput(loop: Loop, c: ptr Connection) =
     let n = recv(SocketHandle(c.fd), addr scratch[0], scratch.len, cint(0))
     if n > 0: c.drained += n
     elif n == 0:
-      stopReading()              # half-closed: it may still read the response
+      c.peerHalfClosed = true    # it may still read the response
+      stopReading()
     else:
       let err = cint(osLastError())
       if err == EINTR: continue
@@ -1662,6 +1767,12 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # branch rather than after the read loop). Flush the pending output here before
   # unwinding. csFree means processInput already closed the slot: nothing to
   # flush -- just return.
+  if c.peerHalfClosed or (c.readParked and not c.sslReadWantsWrite):
+    # The EOF was read already (plaintext HTTP/1, or a WebSocket accepted since:
+    # see below) or the bytes have to wait, so this wake is one of those again,
+    # which kqueue's edge-triggered filter allows, or a reset.
+    if peerReset(c): loop.closeConn(c)
+    return
   if c.state == csClosing and c.h2 == nil and c.ws == nil and
       not c.closeRequested:
     loop.discardInput(c)         # nothing more is parsed: keep the peer moving
@@ -1680,15 +1791,17 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     loop.processInput(c)
     if c.state != csActive: returnAfterStateChange()
     if c.rlen < c.rbuf.len: continue
+  var pinnedFull = false       # a worker pin stopped the recv loop, see parkReads
   while true:
     if c.rs.bodyManualAck and c.bodyUnacked >= streamBodyHighWater:
       # A manualAck streaming body (an async await-req.read consumer) has fallen
       # behind: >= high-water bytes are delivered-but-unacked (its queue is full).
       # Stop pulling more -- the unread tail waits in the kernel as TCP
-      # backpressure. The fd stays selector-armed; handleRead's tail flags the
-      # connection so the selector wait is capped short (bodyPausedConns), keeping
-      # the async pump cycling to drain the consumer without a busy-spin, and the
-      # recv loop resumes on the next readable event once ackBody drains the debt.
+      # backpressure. handleRead's tail flags the connection so the selector
+      # wait is capped short (bodyPausedConns), keeping the async pump cycling to
+      # drain the consumer, and parks reads so the tail does not make that a
+      # busy-spin. The recv loop resumes on the next readable event once ackBody
+      # drains the debt.
       # Under TLS part of the tail can be decrypted inside OpenSSL rather than
       # waiting in the kernel, and no readable event announces that: handleRead's
       # tail records it (noteSslPending) so the resume re-drives the connection
@@ -1726,6 +1839,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           # Under TLS that next request may already be decrypted inside OpenSSL
           # with the socket drained, so the unpin re-drives the connection rather
           # than waiting for a readable event (noteSslPending / releasePin, #366).
+          pinnedFull = true
           break
         if c.rs.reqStreaming and c.rs.onBodyCb != nil and
             c.rbuf.len >= streamRecvBufferCap:
@@ -1824,31 +1938,33 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # OpenSSL, with the socket already drained. Settle that debt here, on the live
   # pause/pin state after this read (#366).
   loop.noteSslPending(c)
-  if c.peerHalfClosed and c.state == csActive and
-      (not c.rs.respStreaming or c.parser.inBody):
-    # The peer will send no more requests: close once any response has been
-    # written (the deferred/worker case sets closeAfterFlush and closes when
-    # the response arrives). A streaming response is exempt -- the client may
-    # half-close its write side and keep reading; finish() closes it. Not when
-    # the FIN cut the request body short, though: the rest can never come, so a
-    # handler answering while it reads (an echo) would wait for it forever, with
-    # the persistent EOF re-running this read each pass (#434).
-    if c.awaitingResponse or c.pendingOut > 0:
-      # flushOut linger-closes (plaintext h1) once the response is written, so the
-      # send buffer flushes with a clean FIN rather than a RST that truncates the
-      # tail for a slow-reading peer. The deferred/worker case still disarms the
-      # fd until the response arrives via the outbox/kick.
+  # A pinned connection has room again if its body was streamed out of rbuf just
+  # now: then the selector has to go on reporting what waits.
+  if c.state == csActive and (nowPaused or
+      (pinnedFull and c.totalPins > 0 and c.rlen == c.rbuf.len)):
+    loop.parkReads(c)
+    return
+  if c.peerHalfClosed and c.state == csActive:
+    # The peer will send no more requests: close once the last response is
+    # written. It may still be reading, and may take as long as it likes.
+    if c.awaitingResponse:
+      # The response is still owed (a deferred or worker one) or mid-stream (a
+      # sendFile between two chunks, an SSE stream). keepAlive = false makes its
+      # own end close the connection. Not closeAfterFlush, which means "the
+      # response is complete" and would close at the first empty write buffer.
+      c.parser.keepAlive = false
+    elif c.pendingOut > 0:
+      # Complete, or never to be: when the FIN cut the request body short, a
+      # handler answering while it reads (an echo) would wait forever for the
+      # rest (#434). flushOut linger-closes once this is written.
       c.closeAfterFlush = true
-      if c.awaitingResponse and c.pendingOut == 0:
-        # No output yet -- the deferred/worker response arrives via the outbox
-        # or kick, not this fd. Stop watching the fd so the persistent EOF
-        # (EPOLLRDHUP) does not busy-spin the loop until the response lands.
-        loop.disarmForResponse(c)
     else:
       # Response already handed to the kernel (pendingOut == 0) but not
       # necessarily transmitted; linger-close so the send buffer flushes with a
       # FIN instead of a possible RST that would truncate it.
       loop.beginLingerClose(c)
+      return
+    loop.refreshInterest(c)
 
 when not defined(plainHttp):
   proc driveHandshake(loop: Loop, c: ptr Connection) =
@@ -1879,12 +1995,12 @@ proc resumeBodyImpl(loopPtr: pointer, fd: int32, gen: uint32,
                     n: int) {.nimcall, gcsafe.} =
   ## LoopCore.hooks.resumeBodyHook: HTTP/1 req.ackBody credit. Repay `n` bytes of
   ## read-ahead debt and, once it falls below the low-water, clear the pause so the
-  ## recv loop pulls the kernel-buffered tail again. The fd stays selector-armed
-  ## throughout, so clearing the flag is enough -- the next readable event (kept
-  ## prompt by the bodyPausedConns wait cap) resumes the recv loop. Called on the
-  ## loop thread; may run re-entrantly (the consumer's onConsume fires from inside
-  ## feedBody's onBody callback, itself inside handleRead), so it must not re-enter
-  ## the recv loop -- doing so would corrupt the shared rbuf mid-move.
+  ## recv loop pulls the kernel-buffered tail again: clearing it also has the
+  ## selector report the fd again, and the next readable event resumes the recv
+  ## loop. Called on the loop thread; may run re-entrantly (the consumer's
+  ## onConsume fires from inside feedBody's onBody callback, itself inside
+  ## handleRead), so it must not re-enter the recv loop -- doing so would corrupt
+  ## the shared rbuf mid-move.
   {.gcsafe.}:
     let loop = cast[Loop](loopPtr)
     if fd < 0: return
@@ -1892,7 +2008,14 @@ proc resumeBodyImpl(loopPtr: pointer, fd: int32, gen: uint32,
     if c == nil: return
     c.bodyUnacked -= n
     if c.bodyUnacked < 0: c.bodyUnacked = 0
-    if not c.bodyReadPaused or c.bodyUnacked >= streamBodyLowWater: return
+    if not c.bodyReadPaused: return
+    if c.bodyUnacked >= streamBodyLowWater:
+      # Below the mark that paused it, handleRead reads on (and lifts the pause)
+      # as soon as the selector reports the fd: a consumer that acks in part and
+      # waits for more must get it.
+      if c.bodyUnacked < streamBodyHighWater and c.totalPins == 0:
+        loop.unparkReads(c)
+      return
     loop.clearBodyPause(c)            # below the low-water: let the recv loop pull
     loop.sslResumeCheck(c)            # TLS: plaintext may be waiting in OpenSSL
 
@@ -3242,6 +3365,11 @@ proc run*(loop: Loop) =
               loop.handleRead(c)     # retry the SSL_read that wanted the write
               if c.state == csFree:
                 continue
+            if c.ssl != nil:
+              # Room in the send buffer means the peer took data. The next
+              # SSL_write may use it up on the rest of a record without
+              # finishing one, which flushOut cannot tell from no progress.
+              c.writeDeadline = 0
           loop.flushOut(c)
           if c.state == csFree:
             continue

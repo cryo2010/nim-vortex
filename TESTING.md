@@ -90,7 +90,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | Test | Verifies |
 |------|----------|
 | `test_http1_server.nim` | HTTP/1.1 integration: keep-alive, pipelining, chunked bodies, 100-continue |
-| `test_half_close.nim` | Client half-close (`shutdown(SHUT_WR)`) mid-exchange is handled |
+| `test_half_close.nim` | Client half-close (`shutdown(SHUT_WR)`): every kind of response arrives whole, waiting on one costs no CPU (measured over an idle second), a later reset is noticed, and `writeTimeout` ends a client that never reads even if it keeps sending (HTTP/1.1 and HTTP/2) |
 | `test_ipv6.nim` | Dual-stack bind (`::`) accepts both IPv4 and IPv6 clients |
 
 ### Streaming request bodies

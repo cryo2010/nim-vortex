@@ -316,6 +316,11 @@ type
     drained*: int             ## bytes read and thrown away since this HTTP/1
                               ## connection stopped parsing (eventloop
                               ## discardInput), against its cap
+    readQuiet*: bool          ## the selector reports this fd's EOF at most once
+                              ## (see eventloop.setInterest)
+    readParked*: bool         ## the recv loop left bytes in the kernel because a
+                              ## worker pin or a paused body reader holds it:
+                              ## reads are quiet until eventloop.unparkReads
     peerHalfClosed*: bool     ## peer sent FIN (half-close): no more requests,
                               ## but a buffered one still gets its response
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
@@ -1220,6 +1225,8 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.inStreamCall = false
   c.drained = 0
   c.peerHalfClosed = false
+  c.readQuiet = false
+  c.readParked = false
   c.requestCount = 0
   c.resetRequestState()
   c.state = csActive

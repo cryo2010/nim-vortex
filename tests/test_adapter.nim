@@ -1065,6 +1065,244 @@ block:
         p.close()
       removeDir(cert.cert.parentDir)
 
+# --- HTTP/1.1 clients that half-close ---------------------------------------
+#
+# The FIN arrives while the handler is suspended or between two writes. It said
+# "close once this is flushed" to a response that had not begun, so whatever
+# came in more than one piece was cut at the first empty write buffer.
+
+const
+  halfLen = 3 * 1024 * 1024
+  halfPiece = 100_000
+let halfPath = getTempDir() / ("vortex_half_adapter_" & $getCurrentProcessId())
+let halfBody = block:
+  var s = newString(halfLen)
+  for i in 0 ..< halfLen: s[i] = char(ord('a') + i mod 23)
+  s
+var
+  halfGate: Atomic[bool]                  # the FIN has been sent
+  halfSeen: Atomic[int]                   # handlers started
+  halfRead: Atomic[int]                   # request body bytes a handler read
+  halfWhole: Atomic[int]                  # req.bodyComplete afterwards, 1 or 2
+
+template awaitFin() =
+  discard halfSeen.fetchAdd(1)
+  while not halfGate.load: await sleepMs(5)
+  await sleepMs(50)                       # and the loop has read it
+
+proc hHalfSend(req: Request, res: Response) {.async.} =
+  awaitFin()
+  {.gcsafe.}: res.send(Http200, halfBody)
+
+proc hHalfFile(req: Request, res: Response) {.async.} =
+  awaitFin()
+  {.gcsafe.}: res.sendFile(halfPath)
+
+proc hHalfServe(req: Request, res: Response) {.async.} =
+  awaitFin()
+  {.gcsafe.}: req.serveContent(res, halfBody, "text/plain", etag = "\"h\"")
+
+proc halfPieces(res: Response) {.async.} =
+  var at = 0
+  while at < halfLen:
+    let n = min(halfPiece, halfLen - at)
+    {.gcsafe.}: await res.write(halfBody[at ..< at + n])
+    at += n
+    await sleepMs(2)                      # the write buffer empties here
+
+proc hHalfStream(req: Request, res: Response) {.async.} =
+  awaitFin()
+  res.sendHead(Http200, "text/plain")
+  await halfPieces(res)
+  res.finish()
+
+proc hHalfLength(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "text/plain", contentLength = halfLen)
+  awaitFin()
+  await halfPieces(res)
+  res.finish()
+
+proc hHalfSse(req: Request, res: Response) {.async.} =
+  awaitFin()
+  let s = res.sse()
+  for i in 1 .. 5:
+    discard s.send($i)
+    await sleepMs(10)
+  s.close()
+
+proc hHalfRaise(req: Request, res: Response) {.async.} =
+  awaitFin()
+  raise newException(ValueError, "after the FIN")
+
+proc hHalfWs(req: Request, res: Response) {.async.} =
+  awaitFin()
+  let ws = req.acceptWebSocket()
+  ws.send("hello")
+
+proc hHalfUpload(req: Request, res: Response) {.async.} =
+  # Leaves the body unread past the read-ahead mark, so the loop stops reading.
+  discard halfSeen.fetchAdd(1)
+  while not halfGate.load: await sleepMs(5)
+  while true:
+    let chunk = await req.read()
+    if chunk.len == 0: break
+    discard halfRead.fetchAdd(chunk.len)
+  halfWhole.store(if req.bodyComplete: 2 else: 1)
+  res.send(Http200, "read")
+
+proc hPartAck(req: Request, res: Response) {.async.} =
+  # Acknowledges now and then, and never the last 700 KB: under the 1 MiB mark
+  # at which the loop stops reading, over the one where a pause is lifted.
+  var owed, total = 0
+  var done = false
+  {.cast(raises: [CatchableError]).}:    # chronos wants the effects listed
+    req.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      owed += chunk.len
+      total += chunk.len
+      if last: done = true, manualAck = true)
+  while not done:
+    await sleepMs(1)
+    if owed > 700_000:
+      let n = owed - 700_000
+      owed = 700_000
+      {.cast(raises: [CatchableError]).}: req.ackBody(n)
+  res.send(Http200, $total)
+
+block:
+  writeFile(halfPath, halfBody)
+  let halfRouter = newRouter()
+  halfRouter.get("/send", hHalfSend)
+  halfRouter.get("/file", hHalfFile)
+  halfRouter.get("/serve", hHalfServe)
+  halfRouter.get("/stream", hHalfStream)
+  halfRouter.get("/length", hHalfLength)
+  halfRouter.get("/sse", hHalfSse)
+  halfRouter.get("/raise", hHalfRaise)
+  halfRouter.get("/ws", hHalfWs)
+  halfRouter.post("/upload", hHalfUpload, streaming = true)
+  halfRouter.post("/part-ack", hPartAck, streaming = true)
+  let hsrv = newVortex(halfRouter.toHandler, initVortexConfig(
+    numThreads = 1, workerThreads = 2, shutdownGrace = 1,
+    maxBodySize = 1024 * 1024 * 1024),
+    halfRouter.streamPredicate).start(0)
+
+  proc halfExchange(path: string, meth = "GET", extra = ""): string =
+    ## Request, wait for the handler, FIN, then everything up to the EOF.
+    halfGate.store(false)
+    let seen = halfSeen.load
+    let s = connectTimeout(hsrv.port, 20_000)
+    s.send(meth & " " & path & " HTTP/1.1\r\nHost: x\r\n" & extra & "\r\n")
+    discard until(proc(): bool = halfSeen.load > seen)
+    discard shutdown(s.getFd, SHUT_WR)
+    halfGate.store(true)
+    result = s.recvUntilClose(20_000)
+    s.close()
+
+  proc dechunk(raw: string): string =
+    ## The chunked body of `raw`; "" when it was cut before its last chunk.
+    var at = raw.find("\r\n\r\n") + 4
+    while true:
+      let le = raw.find("\r\n", at)
+      if le < 0: return ""
+      let n = fromHex[int](raw[at ..< le])
+      if n == 0: return
+      if le + 2 + n > raw.len: return ""
+      result.add raw[le + 2 ..< le + 2 + n]
+      at = le + 2 + n + 2
+
+  suite suiteName & " (half-closed HTTP/1.1 client)":
+    for path in ["/send", "/file", "/serve", "/length", "/stream"]:
+      test path & " answers in full after the client's FIN":
+        let raw = halfExchange(path)
+        check raw.startsWith("HTTP/1.1 200")
+        let body =
+          if path == "/stream": raw.dechunk
+          else: raw[raw.find("\r\n\r\n") + 4 .. ^1]
+        check body.len == halfLen
+        let same = body == halfBody
+        check same
+
+    for path in ["/send", "/file", "/length", "/stream"]:
+      test "HEAD " & path & " answers after the client's FIN":
+        let raw = halfExchange(path, "HEAD")
+        check raw.startsWith("HTTP/1.1 200")
+        check raw.endsWith("\r\n\r\n")
+
+    test "an event stream and an error answer after the client's FIN":
+      check halfExchange("/sse").dechunk.count("data: ") == 5
+      check halfExchange("/raise").startsWith("HTTP/1.1 500")
+
+    test "a WebSocket accepted after the client's FIN is closed":
+      let t0 = getMonoTime()
+      let raw = halfExchange("/ws", extra = "Upgrade: websocket\r\n" &
+        "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+      check "101 Switching" in raw
+      check raw.endsWith("hello")
+      # recvUntilClose also gives up, after 20 s, on a socket left open.
+      check (getMonoTime() - t0).inMilliseconds < 15_000
+
+    test "an upload its handler is slow to read costs no CPU and arrives whole":
+      # The rest of it, FIN included, waits in the kernel and stays readable.
+      halfGate.store(false)
+      halfRead.store(0)
+      halfWhole.store(0)
+      let seen = halfSeen.load
+      let s = connectTimeout(hsrv.port, 20_000)
+      const total = 1_200_000             # past the 1 MiB read-ahead mark
+      s.send("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: " & $total &
+             "\r\n\r\n")
+      check until(proc(): bool = halfSeen.load > seen)
+      s.send(repeat('u', total))
+      discard shutdown(s.getFd, SHUT_WR)
+      sleep(300)
+      var a, b: Rusage
+      discard getrusage(RUSAGE_SELF, addr a)
+      sleep(1000)
+      discard getrusage(RUSAGE_SELF, addr b)
+      proc ms(r: Rusage): int =
+        (int(r.ru_utime.tv_sec) + int(r.ru_stime.tv_sec)) * 1000 +
+          (int(r.ru_utime.tv_usec) + int(r.ru_stime.tv_usec)) div 1000
+      checkpoint("CPU ms in one idle second: " & $(b.ms - a.ms))
+      check b.ms - a.ms < 500
+      halfGate.store(true)
+      check s.recvUntilClose(20_000).endsWith("read")
+      check halfRead.load == total
+      check halfWhole.load == 2
+      s.close()
+
+    proc bigUpload(path: string, size: int): string =
+      ## Send `size` bytes and read the answer; short of it, fail, do not hang.
+      let s = connectTimeout(hsrv.port, 20_000)
+      let piece = repeat('u', 1_000_000)
+      s.send("POST " & path & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" &
+             "Content-Length: " & $size & "\r\n\r\n")
+      var tv = Timeval(tv_sec: posix.Time(20))
+      discard setsockopt(s.getFd, SOL_SOCKET, SO_SNDTIMEO, addr tv,
+                         SockLen(sizeof(tv)))
+      var sent = 0
+      while sent < size:
+        let off = sent mod piece.len
+        let n = posix.send(s.getFd, unsafeAddr piece[off],
+                           min(piece.len - off, size - sent), cint(0))
+        if n <= 0: break
+        sent += n
+      result = s.recvUntilClose(20_000)
+      s.close()
+
+    # Reads stop and resume at the read-ahead mark over and over.
+    test "a large upload its handler keeps up with is never left waiting":
+      halfGate.store(true)
+      halfRead.store(0)
+      check bigUpload("/upload", 256_000_000).endsWith("read")
+      check halfRead.load == 256_000_000
+
+    test "nor is one its handler acknowledges only in part":
+      check bigUpload("/part-ack", 32_000_000).endsWith("32000000")
+
+  hsrv.close()
+  removeFile(halfPath)
+
 # --- an awaitable blocking body that raises a Defect (#416) ----------------
 #
 # Its own server, so the last test can time its shutdown. The awaitable

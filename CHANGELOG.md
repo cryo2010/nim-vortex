@@ -313,6 +313,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A shutdown that gave up on a stuck `blocking:` body (`shutdownHardTimeout`)
   freed the settings and handlers its event loop was still using. They are kept
   now, as the rest of what a detached loop needs already was. (#435)
+- HTTP/1.1: a client that half-closed after its request (`shutdown(SHUT_WR)`,
+  as `nc -N` does) got a truncated `sendFile` or streamed response when that
+  began after its FIN, and the server used a full core for as long as any
+  response to it was streaming or stalled. The response is now complete, and
+  waiting costs nothing; a reset is still noticed at once, also while the
+  response is owed, where it was not before. The same busy loop is gone without
+  a half-close: a client sending more than the server would read while a
+  `blocking:` body held its request, or while an async handler was behind in
+  reading its upload. (#434)
+- `writeTimeout` never fired for a client that did not read its response but
+  kept sending (a body, pipelined bytes, HTTP/2 frames), or that had
+  half-closed: every attempt to write restarted it. Only bytes the socket
+  accepts restart it now. (#434)
 - An awaitable `req.blocking(...)` called after the client had gone never
   completed: the handler stayed suspended for good, its `finally` never ran,
   and whatever it held leaked (typically an upload handler that hashes or

@@ -3946,6 +3946,9 @@ proc acceptWebSocket*(req: Request,
                    req.core.config.maxWsMessage,
                    req.header("sec-websocket-extensions"),
                    req.header("sec-websocket-protocol"), protocols)
+  if c.peerHalfClosed:
+    c.closeAfterFlush = true   # the client is done sending: no close handshake
+                               # can follow, and nothing else would end this
 
 type
   WsBlockingProc* = proc (ws: WebSocket, msg: string) {.nimcall, gcsafe.}
