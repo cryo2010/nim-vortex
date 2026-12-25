@@ -1043,9 +1043,11 @@ proc h2Input(loop: Loop, c: ptr Connection) =
         h2AwaitingClient(c) and not h2Conn(c).requestInput:
       # A request body is outstanding and this pass brought nothing of it, only
       # frames of a WebSocket on the same connection: its deadline stands (#436).
-      discard
+      # sweepTimeouts asks h2BodyStillMoving before it acts on it.
+      h2Conn(c).peerHeard = true
     else:
       c.setDeadline(loop, dk)
+      h2BodyDeadlineArmed(c)
 
 proc initH2(loop: Loop, c: ptr Connection) =
   c.h2 = newH2Conn(addr loop.core,
@@ -2588,6 +2590,10 @@ proc sweepTimeouts(loop: Loop) =
       # dropped by the generation check on the (by then torn-down) connection.
       loop.respondError(c, Http503)
       loop.flushOut(c)
+    elif c.dlKind == dkBody and c.state == csActive and c.inputPausePins == 0 and
+        h2BodyStillMoving(c):
+      c.setDeadline(loop, dkBody)
+      h2BodyDeadlineArmed(c)
     else:
       # includes dkWsPong: no reply, peer is gone. An h2 connection gets a
       # GOAWAY(NO_ERROR) first so the client can tell this server-side timeout

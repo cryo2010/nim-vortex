@@ -203,6 +203,11 @@ type
     requestInput*: bool            ## the last h2Feed pass carried request frames,
                                    ## so the body deadline may be re-armed. Always
                                    ## true while wsStreams == 0; see h2Feed (#436)
+    bodyProgress*: bool            ## since the body deadline was armed, an
+                                   ## ordinary stream moved for real: response
+                                   ## DATA went out, or upload bytes were consumed
+                                   ## and their window returned
+    peerHeard*: bool               ## since then, input came that did not re-arm it
     backlogStreams*: int           ## streams with unsent pendingBody bytes
     windowBlockedStreams*: int     ## of those, the ones with sendWindow <= 0
                                    ## (the connection window is a single value,
@@ -902,6 +907,7 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   let oldLen = c.wbuf.len
   c.wbuf.setLen(oldLen + chunk)
   copyMem(addr c.wbuf[oldLen], addr st.pendingBody[st.pendingPos], chunk)
+  if st.ws == nil: h2.bodyProgress = true
   st.pendingPos += chunk
   st.sendWindow -= int32(chunk)
   h2.connSendWindow -= int32(chunk)
@@ -1079,6 +1085,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     # frames, not just bytes: the per-frame credit floor is only honest if the
     # count is (#234, #335). A small-chunk producer flushing through this path
     # provokes one client WINDOW_UPDATE pair per frame, like any other.
+    h2.bodyProgress = true
     h2.noteDataProgress(off, frames)
     h2.syncSendState(st)       # the send window moved (#339)
   off
@@ -1559,6 +1566,7 @@ proc creditStream(h2: H2Conn, c: ptr Connection, sid: uint32, n: int) =
   st.pendingWindow += n
   if st.pendingWindow * 2 >= h2.streamRecvWindow:
     c.wbuf.addWindowUpdate(sid, st.pendingWindow)
+    if st.ws == nil: h2.bodyProgress = true
     st.recvRemaining += st.pendingWindow   # window grows by what we just granted
     st.pendingWindow = 0
 
@@ -2466,6 +2474,31 @@ proc h2AwaitingClient*(c: ptr Connection): bool =
   ## O(1): a maintained counter, not a table scan (#339).
   if c.h2 == nil: return false
   h2Conn(c).awaitingClientStreams > 0
+
+proc h2BodyDeadlineArmed*(c: ptr Connection) =
+  ## The body deadline was (re)armed: measure from here.
+  let h2 = h2Conn(c)
+  h2.bodyProgress = false
+  h2.peerHeard = false
+
+proc h2BodyStillMoving*(c: ptr Connection): bool =
+  ## Asked when the body deadline of a connection expires. Beside a WebSocket the
+  ## passes that carry no request frame do not re-arm it (see h2Feed), and that
+  ## covers two kinds of silence which are not a stalled client: it reads a
+  ## response whose request side is still open, so it sends only WINDOW_UPDATEs,
+  ## or it holds back an upload because the server has not returned any window.
+  ## Judged by what the ordinary streams did, never by the frames themselves,
+  ## which cost a slowloris nothing. The client must have been heard from as
+  ## well, so this is no more lenient than a connection without a WebSocket.
+  let h2 = h2Conn(c)
+  if h2 == nil or not h2.peerHeard: return false
+  if h2.bodyProgress: return true
+  if h2.connRecvRemaining <= 0: return true
+  # Only the uploads that are out of window excuse the client: one that could
+  # send and does not is the stall. Scanned once per bodyTimeout at most.
+  for st in h2.streams.mvalues:
+    if st.awaitsClient and st.recvRemaining > 0: return false
+  h2.awaitingClientStreams > 0
 
 proc h2CheckCounters*(c: ptr Connection) =
   ## Debug-only audit of the per-connection aggregates against a full scan: the

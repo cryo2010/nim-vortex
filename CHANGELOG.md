@@ -305,7 +305,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/1.1, and with pings disabled nothing times it out. A CONNECT nobody has
   accepted and a stalled upload are still cut off by `bodyTimeout`, and a
   WebSocket's own frames (its pongs, say) no longer keep re-arming that timeout
-  for a stalled upload on the same connection. The connection becomes idle, and
+  for a stalled upload on the same connection; a response still being read under
+  an open request, and an upload the server is holding back, are not stalled. The connection becomes idle, and
   subject to `keepAliveTimeout`, when a WebSocket the application closes or the
   keepalive reaps was its last stream, and the keepalive no longer reaps a peer
   whose pong could not be read because a `blocking:` body held the connection.

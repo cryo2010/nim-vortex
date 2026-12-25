@@ -26,6 +26,22 @@ const
 
 proc handler(req: Request, res: Response) {.async.} =
   case req.path
+  of "/ticks":                            # a response under an open request
+    res.sendHead(Http200, "text/plain")
+    for _ in 0 ..< 60:
+      await res.write(repeat('t', 300))
+      await sleepAsync(100)
+    res.finish()
+  of "/slowread":                         # an upload the server holds back
+    var got = 0
+    var done = false
+    req.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      got += chunk.len
+      if last: done = true, manualAck = true)
+    await sleepAsync(7000)
+    req.ackBody(got)
+    while not done: await sleepAsync(20)
+    res.send(Http200, "got " & $got)
   of "/never":
     await sleepAsync(60_000)              # a CONNECT that is never accepted
   of "/late", "/ws":
@@ -77,6 +93,19 @@ proc wsBytes(fr: seq[Frame]): string =
   ## What arrived on stream 1, the WebSocket in every test here.
   for f in fr:
     if f.typ == uint8(ftData) and f.streamId == 1: result.add f.payload
+
+const streaming = proc (core: ptr LoopCore, fd: int32, gen: uint32,
+                        stream: uint32): bool {.nimcall, gcsafe.} = true
+  ## Every route runs at its headers.
+
+proc bodyOf(fr: seq[Frame], sid: uint32): string =
+  for f in fr:
+    if f.typ == uint8(ftData) and f.streamId == sid: result.add f.payload
+
+proc endedOn(fr: seq[Frame], sid: uint32): bool =
+  for f in fr:
+    if f.streamId == sid and f.typ == uint8(ftData) and
+        (f.flags and flagEndStream) != 0: return true
 
 proc sawGoaway(fr: seq[Frame]): bool = fr.count(ftGoaway) > 0
 
@@ -175,8 +204,6 @@ suite "HTTP/2 WebSocket timeouts (#436)":
   test "a body answered early does not leave its deadline to the WebSocket":
     # A streaming route runs at the headers, so it can answer while the body is
     # still owed.
-    let streaming = proc (core: ptr LoopCore, fd: int32, gen: uint32,
-                          stream: uint32): bool {.gcsafe.} = true
     withServer(handler, cfg(body = 2, keepAlive = 1, ping = 5, pong = 5),
                streaming, srv):
       var c = newH2TestConn(srv.port)
@@ -254,6 +281,98 @@ suite "HTTP/2 WebSocket timeouts (#436)":
         if frames.hasResponse(3): answered = true; break
         if frames.sawGoaway: break
       check answered
+      c.close()
+
+  test "a handshake accepted while a blocking request holds the connection":
+    # The accept disarms the body deadline itself: nothing re-derives it while
+    # the connection's input is paused.
+    withServer(handler, cfg(body = 3, keepAlive = 30, ping = 30, pong = 30), srv):
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      f.addExtendedConnect(1, [(":method", "CONNECT"), (":protocol", "websocket"),
+        (":scheme", "http"), (":path", "/late"), (":authority", "x"),
+        ("sec-websocket-version", "13")])
+      f.addRequest(3, [(":method", "GET"), (":path", "/block"),
+                       (":scheme", "http"), (":authority", "x")])
+      c.sendRaw(f)
+      let frames = c.readFrames(12_000, until = proc(fr: seq[Frame]): bool =
+        fr.sawGoaway or fr.hasResponse(3))
+      check frames.hasResponse(1)
+      check frames.hasResponse(3)
+      check not frames.sawGoaway
+      c.close()
+
+  test "a response still moving under an open request is not cut":
+    # The client has nothing to send but WINDOW_UPDATEs.
+    withServer(handler, cfg(body = 2, keepAlive = 30, ping = 30, pong = 30),
+               streaming, srv):
+      var c = newH2TestConn(srv.port)
+      check c.extendedConnect(1, "/ws") == "200"
+      c.postWithoutBody(3, "/ticks")
+      var all: seq[Frame]
+      while not all.endedOn(3) and not all.sawGoaway:
+        let got = c.readFrames(5000, until = proc(fr: seq[Frame]): bool =
+          fr.len > 0)
+        if got.len == 0: break
+        all.add got
+        var credit = ""
+        for x in got:
+          if x.typ == uint8(ftData) and x.payload.len > 0:
+            credit.addWindowUpdate(x.streamId, x.payload.len)
+            credit.addWindowUpdate(0, x.payload.len)
+        if credit.len > 0 and not all.endedOn(3): c.sendRaw(credit)
+      check all.bodyOf(3).len == 60 * 300
+      check not all.sawGoaway
+      c.close()
+
+  test "an upload the server holds back beside a busy WebSocket is not cut":
+    # The client has used up its window and may not send: the silence is ours.
+    var config = cfg(body = 2, keepAlive = 30, ping = 30, pong = 30)
+    config.h2StreamWindow = 65535
+    withServer(handler, config, streaming, srv):
+      var c = newH2TestConn(srv.port)
+      check c.extendedConnect(1, "/ws") == "200"
+      c.postWithoutBody(3, "/slowread")
+      var f = ""
+      for _ in 0 ..< 4: f.addData(3, repeat('u', 16383))
+      f.addData(3, "uuu")
+      c.sendAll(f)                              # 65535 bytes: the whole window
+      var all: seq[Frame]
+      let limit = getMonoTime() + initDuration(seconds = 20)
+      proc granted(fr: seq[Frame]): bool =
+        for x in fr:
+          if x.typ == uint8(ftWindowUpdate) and x.streamId == 3: return true
+      while not all.granted and not all.sawGoaway and getMonoTime() < limit:
+        c.sendData(1, buildFrame(opText, "chatter"))
+        all.add c.readFrames(300)
+      check all.granted
+      check not all.sawGoaway
+      if not all.sawGoaway:
+        f = ""
+        f.addData(3, "last", endStream = true)
+        c.sendRaw(f)
+        all.add c.readFrames(8000, until = proc(fr: seq[Frame]): bool =
+          fr.sawGoaway or fr.endedOn(3))
+      check all.bodyOf(3) == "got 65539"
+      c.close()
+
+  test "frames that cost nothing do not keep a stalled body alive":
+    # Pings and window credit, on the connection and on the stalled stream.
+    withServer(handler, cfg(body = 3, keepAlive = 30, ping = 30, pong = 30), srv):
+      var c = newH2TestConn(srv.port)
+      check c.extendedConnect(1, "/ws") == "200"
+      c.postWithoutBody(3)
+      var closed = false
+      let limit = getMonoTime() + initDuration(seconds = 20)
+      while not closed and getMonoTime() < limit:
+        var f = ""
+        f.addPing()
+        f.addWindowUpdate(0, 1000)
+        f.addWindowUpdate(3, 1000)
+        f.addData(1, buildFrame(opText, "chatter"))
+        if not c.rawSend(f): closed = true
+        elif c.readFrames(300).sawGoaway: closed = true
+      check closed
       c.close()
 
 echo "server shut down cleanly"
