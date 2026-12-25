@@ -35,8 +35,10 @@ docker network (QUIC is UDP):
   the client never takes (its stream window stays shut), which the server must
   give up on, and a large response the client leaves behind a shut window, which
   must end the connection after `bodyTimeout` however many PINGs it sends, while
-  a client that opens its window slowly gets it all. The last case has the server shut down gracefully and checks that every open
-  WebSocket gets one 1001 close (one held by a `ws.blocking:` body with more
+  a client that opens its window slowly gets it all. A WebSocket opened during a
+  download is answered in the middle of it, and a `req.blocking:` begun after a
+  WebSocket closed says which side closed it. The last case has the server shut
+  down gracefully and checks that every open WebSocket gets one 1001 close (one held by a `ws.blocking:` body with more
   messages behind it, one whose `onClose` raises and one the client asked to stop
   sending among them), that an ordinary request still completes, and
   that the connection closes without waiting out the grace period (#437). It

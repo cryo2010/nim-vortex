@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import ssl
 import sys
+import time
 
 from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
@@ -396,6 +397,66 @@ async def run_stalled_reader(host, port):
     print("stalled response cut off, slow one completed OK")
 
 
+async def run_beside_download(host, port):
+    """A WebSocket opened during a download is served in the middle of it.
+
+    The response is not incremental, so it keeps its turn among its equals, and
+    the handshake answer, the echo and the close used to wait for its end.
+    """
+    async with client_ctx(host, port, max_stream_data=20_000_000) as client:
+        receive = client.datagram_received
+
+        def slowly(data, addr):             # so that the download takes a while
+            time.sleep(0.0005)
+            receive(data, addr)
+
+        client.datagram_received = slowly
+        client._http = H3Connection(client._quic)
+        sid = client.get("server", "/huge")
+        while not client._by_stream.get(sid):
+            await asyncio.sleep(0.01)
+        assert await client.open_ws("server", "/") == "200"
+        client.send_ws(OP_TEXT, b"hello")
+        assert (await client.recv_ws())[0] == (OP_TEXT, b"hello")
+        client.send_ws(OP_TEXT, b"bye")
+        assert (await client.recv_ws())[0][0] == OP_CLOSE
+        got = len(client._by_stream[sid])
+        assert got < 6_000_000, f"served only after {got} bytes of the download"
+    async with client_ctx(host, port, max_stream_data=20_000_000) as client:
+        # Nor the other way round: a response beside a WebSocket that sends a lot.
+        assert await client.open_ws("server", "/") == "200"
+        ws = client._sid
+        client.send_ws(OP_TEXT, b"flood")
+        while not client._by_stream.get(ws):
+            await asyncio.sleep(0.01)
+        sid = client.get("server", "/big")
+        while sid not in client._ended:
+            await asyncio.sleep(0.01)
+        got = len(client._by_stream[ws])
+        assert got < 3_000_000, f"served only after {got} bytes of the message"
+    print("WebSocket and download beside each other both served in time OK")
+
+
+async def run_gone(host, port):
+    """A `req.blocking:` begun after the WebSocket closed says who closed it."""
+    for who, fin in (("left", False), ("left", True), ("answered", False)):
+        async with client_ctx(host, port) as client:
+            assert await client.open_ws("server", "/gone") == "200"
+            if who == "answered":
+                client.send_ws(OP_TEXT, b"bye")
+            else:
+                client._http.send_data(client._sid,
+                                       ws_frame(OP_CLOSE, b"\x03\xe8"),
+                                       end_stream=fin)
+                client.transmit()
+            assert await client.open_ws("server", "/") == "200"
+            await asyncio.sleep(1)
+            client.send_ws(OP_TEXT, b"gone?")
+            said = (await client.recv_ws())[0][1].decode()
+            assert said == who, f"fin={fin}: {said!r}, not {who!r}"
+    print("refused req.blocking tells who closed the WebSocket OK")
+
+
 async def run_drain(host, port):
     """A graceful shutdown closes every WebSocket with one 1001 (#437).
 
@@ -493,6 +554,8 @@ async def run(host, port):
     await run_idle(host, port)
     await run_shut_window(host, port)
     await run_stalled_reader(host, port)
+    await run_beside_download(host, port)
+    await run_gone(host, port)
     await run_drain(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 

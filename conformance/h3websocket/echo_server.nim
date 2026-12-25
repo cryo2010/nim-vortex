@@ -16,7 +16,10 @@
 ## accepts its handshake after a pause and "/slow" is an ordinary request that
 ## takes as long: each is in flight when the drain begins. The onClose of a
 ## "/raise" WebSocket raises. "big bye" sends more than a small window holds and
-## closes, and "closes?" reports how many onClose callbacks have run.
+## closes, "flood" sends far more than a round trip carries, and "closes?" reports
+## how many onClose callbacks have run. A "/gone" handler starts a `req.blocking:`
+## half a second after its handshake, and "gone?" reports how the last one was
+## refused; "bye" has the server close.
 
 import std/[os, strutils]
 import vortex/[settings, server, routing]
@@ -24,6 +27,14 @@ import vortex/asyncdispatch
 
 var app: Vortex
 var closes {.threadvar.}: int                 # one loop thread
+var gone {.threadvar.}: string
+
+proc blockLate(req: Request) {.async.} =
+  await sleepAsync(500)
+  try:
+    gone = req.blocking(): "ran"
+  except RequestGoneError as e:
+    gone = if e.answered: "answered" else: "left"
 
 proc late(req: Request) {.async.} =
   await sleepAsync(1500)
@@ -39,6 +50,9 @@ proc handler(req: Request, res: Response) {.async.} =
     if data == "proto?": ws.send(ws.subprotocol)
     elif data == "shutdown": {.gcsafe.}: app.requestShutdown()
     elif data == "closes?": ws.send($closes)
+    elif data == "gone?": ws.send(gone)
+    elif data == "bye": ws.close(1000)
+    elif data == "flood": ws.send(repeat('f', 3_900_000))
     elif data == "big bye":
       ws.send(repeat('x', 200_000))
       ws.close(1000)
@@ -54,21 +68,24 @@ proc handler(req: Request, res: Response) {.async.} =
         await sleepAsync(200)
         ws.send("later")
     else: ws.send(data, kind)                 # echo, preserving the kind
+  if path == "/gone": await blockLate(req)
 
 proc slow(req: Request, res: Response) {.async.} =
   await sleepAsync(1500)
   res.send(Http200, "slow done")
 
 proc big(req: Request, res: Response) {.async.} =
-  res.send(Http200, repeat('b', 200_000))
+  res.send(Http200, repeat('b', if req.path == "/huge": 8_000_000 else: 200_000))
 
 when isMainModule:
   var rt = newRouter()
   rt.ws("/", handler)                         # h1 GET upgrade + Extended CONNECT
   rt.ws("/late", handler)
   rt.ws("/raise", handler)
+  rt.ws("/gone", handler)
   rt.get("/slow", slow)
   rt.get("/big", big)
+  rt.get("/huge", big)
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
