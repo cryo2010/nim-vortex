@@ -266,6 +266,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `wsPongTimeout` over HTTP/2 and HTTP/3, and the bound on a client that takes no
   response bytes, could fire up to a second early. They are now never early, and
   up to about two seconds late. (#437)
+- Over HTTP/2, frames sent on a WebSocket the server had closed kept a stalled
+  upload beside another WebSocket alive past `bodyTimeout`. They no longer do, and
+  empty ones are charged to `maxControlFrames`. (#436)
 - A client that never opened its flow-control window could hold a connection and
   the response parked on it for as long as it liked. Over HTTP/2 `bodyTimeout`
   ended such a stall only if the client was silent: a PING, a SETTINGS, a window

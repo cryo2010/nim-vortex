@@ -1913,8 +1913,9 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.absorbAfterReset(sid, fh.length, (fh.flags and flagEndStream) != 0):
     # We reset this stream with NO_ERROR after its complete response, and the
     # client is still within the window it held: ignore the frame (RFC 9113
-    # 5.1, #404). Its connection credit is returned eagerly below.
-    discard
+    # 5.1, #404). Its connection credit is returned eagerly below. An empty one
+    # takes nothing from that window, so the control-frame budget bounds those.
+    if fh.length == 0: h2.noteControlFrame(c)
   elif sid notin h2.streams or h2.streams[sid].endStreamSeen or
       not h2.streams[sid].headersDone:
     # DATA on a closed / half-closed(remote) / never-headered stream: each
@@ -2478,12 +2479,17 @@ proc handleFrame(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   of ftGoaway: h2.handleGoaway(c, fh)
   of ftPushPromise: h2.connError(c, errProtocol)     # clients cannot push
 
-const requestFrameTypes = {uint8(ftData), uint8(ftHeaders),
-                           uint8(ftContinuation)}
-
-proc isWsStream(h2: H2Conn, sid: uint32): bool =
-  h2.streams.withValue(sid, st):
-    result = st.ws != nil
+proc bringsRequest(h2: H2Conn, fh: FrameHeader): bool =
+  ## Does this frame carry some of a request we wait for: a new one's headers, or
+  ## body bytes or trailers of one that is open? Not a frame on a WebSocket, or on
+  ## a stream that is over.
+  template awaited: bool =
+    var a = false
+    h2.streams.withValue(fh.streamId, st): a = st.awaitsClient
+    a
+  if fh.typ == uint8(ftData): fh.length > 0 and awaited
+  elif fh.typ == uint8(ftHeaders): fh.streamId > h2.lastStreamId or awaited
+  else: fh.typ == uint8(ftContinuation)
 
 proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
   ## Consume the connection preface and all complete frames from the
@@ -2508,10 +2514,10 @@ proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
     let avail = c.rlen - h2.parsePos
     if avail < frameHeaderLen: break
     let fh = parseFrameHeader(c.rbuf, h2.parsePos)
-    if not h2.requestInput and fh.typ in requestFrameTypes:
+    if not h2.requestInput:
       # Ahead of the completeness check: a large DATA frame arriving slowly is
       # an upload in progress.
-      h2.requestInput = not h2.isWsStream(fh.streamId)
+      h2.requestInput = h2.bringsRequest(fh)
     if fh.length > ourMaxFrameSize:
       h2.connError(c, errFrameSize)
       break
