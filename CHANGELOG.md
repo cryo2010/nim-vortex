@@ -368,6 +368,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ws.onDrain` fires, on the client's acknowledgement rather than on its next
   frame, and a connection still open when the grace period ends gets a
   CONNECTION_CLOSE. (#437)
+  accepted during the drain gets one too; a running `ws.blocking:` body finishes
+  first, or up to the grace period, on HTTP/1.1 as well. Over HTTP/3, a close
+  the server starts now ends its stream, and `ws.onDrain` fires, on the client's
+  acknowledgement rather than on its next frame, and a connection still open
+  when the grace period ends gets a CONNECTION_CLOSE. (#437)
 - An idle WebSocket over HTTP/2 was closed by `bodyTimeout` (30 s by default),
   with every other stream on its connection, before any keepalive ping was sent.
   An accepted Extended CONNECT never ends its request side, so it was counted as
