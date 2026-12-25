@@ -1,5 +1,12 @@
 ---
-layout: home
+# The home layout never shows the sidebar, so this is a doc page; the theme
+# renders the hero and feature cards.
+layout: doc
+aside: false
+editLink: false
+lastUpdated: false
+prev: false
+next: false
 hero:
   name: vortex
   text: HTTP/1.1, 2 and 3 for Nim
