@@ -114,7 +114,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_http2_priority.nim` | RFC 9218 prioritization: urgency ordering, incremental interleaving, PRIORITY_UPDATE, `res.setPriority` override |
 | `test_connect_disconnect.nim` | Half-open stream closed by the read-idle deadline (slowloris, #201); two-step GOAWAY on graceful shutdown (RFC 9113 6.8, #208) |
 | `test_http2_websocket.nim` | HTTP/2 Extended CONNECT WebSockets (RFC 8441), frame level; a close queued behind an exhausted send window drains on the next WINDOW_UPDATE instead of RST_STREAM(CANCEL) (#240.9) |
-| `test_http2_ws_timeout.nim` | Which timeout governs an HTTP/2 WebSocket (#436): an idle one outlives `bodyTimeout` and `keepAliveTimeout` and is pinged, including when accepted late after an `await`, and is left alone with `wsPingInterval = 0`; an unaccepted CONNECT and a stalled body are still timed out, the latter also beside a WebSocket that answers its pings; a partial frame then silence is caught by the pong timeout; the connection turns idle when a WebSocket ends outside the input path; a `blocking:` body on the connection does not cost the WebSocket its pong |
+| `test_http2_ws_timeout.nim` | Which timeout governs an HTTP/2 WebSocket (#436): an idle one outlives `bodyTimeout` and `keepAliveTimeout` and is pinged, including when accepted late after an `await`, and is left alone with `wsPingInterval = 0`; an unaccepted CONNECT and a stalled body are still timed out, the latter also beside a WebSocket that answers its pings; a partial frame then silence is caught by the pong timeout; the connection turns idle when a WebSocket ends outside the input path; a `blocking:` body on the connection does not cost the WebSocket its pong, nor a handshake accepted meanwhile its connection. Beside a WebSocket, a response moving under an open request and an upload the server holds back are not cut, while pings and window updates do not save a stalled one. A close the peer will not take is given up on, and an `onClose` may accept another WebSocket |
 
 ### HTTP/3
 
@@ -136,10 +136,10 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_websocket_blocking.nim` | Per-connection backpressure for `ws.blocking` |
 | `test_websocket_async.nim` | `ws.doAsync` (asyncdispatch adapter) |
 | `test_ws_messages.nim` | `ws.messages` async iterator, from a plain async handler / `router.ws`; both legs `router.ws` registers (h1 GET upgrade, h2 Extended CONNECT) and `wsToHandler` on a hand-registered route; the refusals on both legs (426 + `Sec-WebSocket-Version` for a bad/missing version, 400 for no handshake intent) and `acceptWebSocket`'s dead handle |
-| `test_ws_idle.nim` | Idle keepalive sweep for h2/h3 WebSocket streams |
+| `test_ws_idle.nim` | Idle keepalive sweep for h2/h3 WebSocket streams, and the bound on a close the peer does not take |
 | `test_ws_origin.nim` | Origin allowlisting (SEC4, CSWSH defense) |
 | `test_shutdown_ws.nim` | Server-initiated WebSocket close (1001) on graceful shutdown, over HTTP/1.1, also for one held by a `ws.blocking:` body |
-| `test_shutdown_ws_h2.nim` | The same over HTTP/2 (#437): one 1001 per stream and a prompt exit; beside an async and a `blocking:` request that still complete; for a handshake accepted during the drain, a `ws.blocking:` body that ends within or outlasts the grace period, a shut flow-control window, an `onClose` that calls back into other WebSockets, racing off-loop sends, and a peer still sending |
+| `test_shutdown_ws_h2.nim` | The same over HTTP/2 (#437): one 1001 per stream and a prompt exit; beside an async and a `blocking:` request that still complete; for a handshake accepted during the drain, a `ws.blocking:` body that ends within or outlasts the grace period, a shut flow-control window, an `onClose` that calls back into other WebSockets, racing off-loop sends, a peer still sending, frames still arriving after the close beside another request, and an `onClose` that raises |
 
 ### TLS
 
@@ -282,7 +282,7 @@ finding or failure. All need Docker; `interop` also needs host `openssl`.
 | `nimble h1spec` | **yes** (`h1spec`) | [h1spec](https://github.com/dropseed/h1spec) | HTTP/1.1 request/header/body/framing cases |
 | `nimble h2spec` | **yes** (`h2spec`) | [h2spec](https://github.com/summerwind/h2spec) | HTTP/2 conformance over TLS |
 | `nimble h3spec` | **yes** (`h3spec`) | [h3spec](https://github.com/kazu-yamamoto/h3spec) | HTTP/3 + QPACK error-case group (QUIC transport group excluded) |
-| `nimble h3websocket` | **yes** (`h3websocket`) | [aioquic](https://github.com/aiortc/aioquic) | HTTP/3 WebSockets (RFC 9220) echo/handshake; an idle one outliving the client's QUIC idle timeout (#436); one 1001 per WebSocket and a prompt close on graceful shutdown (#437) |
+| `nimble h3websocket` | **yes** (`h3websocket`) | [aioquic](https://github.com/aiortc/aioquic) | HTTP/3 WebSockets (RFC 9220) echo/handshake; an idle one outliving the client's QUIC idle timeout (#436); one 1001 per WebSocket and a prompt close on graceful shutdown (#437), also for one held by `ws.blocking:`, one whose `onClose` raises and one the client stopped reading; a close behind a shut window |
 | `nimble autobahn` | local (paused) | [Autobahn](https://github.com/crossbario/autobahn-testsuite) | Full RFC 6455 WebSocket suite; paused in CI for runtime (see `ci.yml`) |
 | `nimble zap` | **yes** (`zap`) | [OWASP ZAP](https://www.zaproxy.org/) | Passive baseline scan; gates against dropping a security header |
 | `nimble testssl` | **yes** (`testssl`) | [testssl.sh](https://testssl.sh/) | TLS protocols/ciphers/vulnerabilities; fails on HIGH/CRITICAL |

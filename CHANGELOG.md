@@ -255,6 +255,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/2 or HTTP/3 WebSocket the application closed stayed open, and `onClose`
+  was not called, for as long as the client would not take the close frame (its
+  flow-control window shut). It is now given `wsPongTimeout`, counted from the
+  last byte the client took, and then reset; `onClose` reports 1006. Over HTTP/3,
+  a client that stops reading the stream (STOP_SENDING) no longer holds up the
+  close, or a graceful shutdown until its grace period ends. (#437)
+- An `onClose` callback that raises can no longer disturb the teardown it runs in
+  (over HTTP/2 the stream was ended twice; over HTTP/3 it was never ended, and
+  held a graceful shutdown for its whole grace period), and one that accepts
+  another WebSocket while the keepalive is reaping its own no longer kills the
+  event loop thread. (#437)
+- Over HTTP/2, frames a client had in flight when the server closed a WebSocket
+  were answered with one RST_STREAM each and charged to `maxControlFrames`, which
+  could end the connection, and its other requests, with
+  GOAWAY(ENHANCE_YOUR_CALM). They are ignored now, up to the flow-control window
+  the client held. (#437)
 - An awaitable `req.blocking(...)` called after the client had gone never
   completed: the handler stayed suspended for good, its `finally` never ran,
   and whatever it held leaked (typically an upload handler that hashes or
@@ -312,7 +328,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose pong could not be read because a `blocking:` body held the connection.
   Over HTTP/3, a `keepAliveTimeout` more than three times the client's own QUIC
   idle timeout let the connection expire between two keep-alive PINGs; their
-  interval now follows whichever of the two windows is shorter. (#436)
+  interval now follows whichever of the two windows is shorter, but never below
+  1 s. (#436)
 - HTTP/1.1: a response that completes before its request body has arrived now
   closes the connection. On a streaming route, an answer sent from a
   `req.blocking` body (or a streamed file) while the client was still uploading

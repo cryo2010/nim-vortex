@@ -251,6 +251,9 @@ void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
+/* 1 once nothing more can reach the peer on this stream: it sent STOP_SENDING,
+ * or the stream was reset. on_stream_writable fires when a stop is learnt of. */
+int vq_stream_write_shut(VqConn *conn, int64_t stream_id);
 
 /* Abort a single stream with an HTTP/3 application error (RESET_STREAM). */
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error);

@@ -65,6 +65,7 @@ proc handler(req: Request, res: Response) {.async.} =
   ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
     discard closes.fetchAdd(1)
     lastCode.store int(code)
+    if path == "/raise": raise newException(ValueError, "onClose raised")
     if path == "/meddle":
       # Everything a callback might reasonably do to the others, and to itself.
       {.gcsafe.}:
@@ -128,6 +129,11 @@ template checkGoingAway(frames: seq[Frame], sid: uint32) =
     for m in got[0 ..< got.high]: check m.op != opClose
   check frames.ended(sid)
 
+proc ends(frames: seq[Frame], sid: uint32): int =
+  for f in frames:
+    if f.streamId == sid and f.typ == uint8(ftData) and
+        (f.flags and flagEndStream) != 0: inc result
+
 template checkPromptExit(srv: Vortex, c: var H2TestConn, started: MonoTime) =
   check c.sock.waitForClose()               # EOF, not only silence
   c.close()
@@ -183,6 +189,44 @@ suite "graceful shutdown: HTTP/2 WebSockets (#437)":
     check frames.body(3) == "worker done"
     check frames.count(ftGoaway) == 2             # the notice was still owed
     checkPromptExit(srv, c, t0)
+
+  test "what the peer still sends after the close costs its other requests nothing":
+    # Each such frame used to draw a RST_STREAM and a charge to
+    # maxControlFrames, ending in GOAWAY(ENHANCE_YOUR_CALM).
+    let srv = startServer(longGrace)
+    var c = newH2TestConn(srv.port)
+    check c.extendedConnect(1, "/ws") == "200"
+    c.get(3, "/slow")
+    sleep(300)
+    let t0 = getMonoTime()
+    srv.requestShutdown()
+    var frames: seq[Frame]
+    c.collect(frames, proc(fr: seq[Frame]): bool = fr.ended(1))
+    var late = ""
+    for _ in 0 ..< 3000: late.addData(1, buildFrame(opText, "m"))
+    late.addData(1, buildFrame(opClose, "\x03\xe9"), endStream = true)
+    check c.rawSend(late)
+    c.collect(frames)
+    checkGoingAway(frames, 1)
+    check frames.body(3) == "slow done"
+    check frames.count(ftRstStream) == 0
+    for g in frames.goaways: check g.err == 0
+    checkPromptExit(srv, c, t0)
+
+  test "an onClose that raises ends its stream once, and holds nothing up":
+    let srv = startServer(longGrace)
+    var c = newH2TestConn(srv.port)
+    check c.extendedConnect(1, "/raise") == "200"
+    check c.extendedConnect(3, "/ws") == "200"
+    let t0 = getMonoTime()
+    srv.requestShutdown()
+    var frames: seq[Frame]
+    c.collect(frames)
+    for sid in [1'u32, 3]:
+      checkGoingAway(frames, sid)
+      check frames.ends(sid) == 1
+    checkPromptExit(srv, c, t0)
+    check closes.load == 2
 
   test "an ordinary request alone does not hold the drain to its grace either":
     let srv = startServer(longGrace)

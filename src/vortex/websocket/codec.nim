@@ -64,6 +64,7 @@ type
     closeNotified*: bool     ## onClose has been delivered (the ws is finished)
     appClosed*: bool         ## the application closed it (`ws.close`), not the
                              ## peer: the client did not leave (#433)
+    ended*: bool             ## its transport is done with it (wsStreamClosed)
     subprotocol: string      ## negotiated Sec-WebSocket-Protocol ("" = none)
     # Transport abstraction: the core appends serialized frames to the buffer
     # `wsOut` picks (HTTP/1: straight into c.wbuf; h2/h3: `outBuf`) and sets
@@ -89,6 +90,8 @@ type
     lastRx*: int64           ## nowSec of the last inbound frame (activity)
     pingSent*: bool          ## a keepalive ping is outstanding, awaiting any frame
     pingAt*: int64           ## nowSec the outstanding ping was sent
+    closeAt*: int64          ## nowSec a queued close last made progress towards
+                             ## the peer (0 = not looked at yet)
     when defined(wsDeflate):
       pmd: bool              ## permessage-deflate negotiated on this connection
       pmdClosed: bool        ## the zlib contexts have been freed. Teardown can
@@ -307,12 +310,16 @@ proc wsAccept*(core: ptr LoopCore, c: ptr Connection, clientKey: string,
 
 proc notifyClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                  code: uint16, reason: string) =
+  ## Deliver onClose, once. A raise is contained: the WebSocket is over, and its
+  ## teardown (its connection's, its siblings') must not depend on the callback.
   if w.closeNotified: return
   w.closeNotified = true
   if w.onClose != nil:
     noteDrainFire(core)           # a teardown callback runs (#421)
-    w.onClose(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
-              code, reason)
+    try:
+      w.onClose(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
+                code, reason)
+    except Exception: discard
 
 proc failClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                code: uint16) =
@@ -321,8 +328,8 @@ proc failClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   if not w.closeSent:
     w.closeSent = true
     wsOut(c, w)[].appendClose(code)
-  notifyClose(core, c, w, code, "")
   w.wantClose = true
+  notifyClose(core, c, w, code, "")
 
 proc validUtf8(s: openArray[char]): bool =
   ## Strict UTF-8 per RFC 3629: rejects overlong forms, surrogate code
@@ -443,8 +450,8 @@ proc handleFrame(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     if not w.closeSent:
       w.closeSent = true
       wsOut(c, w)[].appendClose(code)      # echo the (valid) code back
-    notifyClose(core, c, w, code, reason)
     w.wantClose = true
+    notifyClose(core, c, w, code, reason)
     result = false
   of opText, opBinary:
     if w.fragging:
@@ -631,6 +638,10 @@ proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## the peer never closed cleanly, and free zlib state. Used for an h2
   ## stream reset and for every WS stream when the connection dies. Idempotent
   ## in both halves, so a second call on the same WsConn is a no-op.
+  ##
+  ## An h2/h3 caller detaches the WsConn from its stream first: onClose is user
+  ## code, and must find the stream already gone.
+  w.ended = true
   notifyClose(core, c, w, 1006, "")
   when defined(wsDeflate):
     wsClosePmd(w)
@@ -650,30 +661,45 @@ proc isClosing*(w: WsConn): bool {.inline.} =
   ## be sent on this WebSocket.
   w.closeSent or w.closeNotified
 
-proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn): bool =
+type WsSweep* = enum
+  wsKeep                   ## keep tracking it
+  wsGone                   ## finished: stop tracking it
+  wsCloseStalled           ## the peer will not take our close: reset the stream
+
+proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn): WsSweep =
   ## Per-stream WebSocket keepalive for h2/h3, called ~once a second by the loop
   ## for each tracked WsConn. After `wsPingInterval` idle seconds it sends a
   ## ping; if no frame arrives within `wsPongTimeout` after that, it closes the
-  ## stream (1011) as an unresponsive peer. Returns true when the caller should
-  ## stop tracking this ws (it timed out, or is closing). h1 uses the
-  ## connection deadline wheel instead. `c` is the h2 connection, nil for h3.
-  if w.isClosing: return true                # nothing may follow the close frame
-  if core.config.wsPingInterval <= 0: return false  # keepalive disabled
+  ## stream (1011) as an unresponsive peer. h1 uses the connection deadline wheel
+  ## instead. `c` is the h2 connection, nil for h3.
+  ##
+  ## A closing one is pinged no more (nothing may follow a close frame), but it
+  ## is tracked until its stream is done with it: a peer whose window is shut
+  ## never takes the close, so the stream stayed open and onClose never fired.
+  ## `wsPongTimeout` bounds that too, counted from the last byte the peer took,
+  ## and whether or not the keepalive is enabled.
+  if w.ended: return wsGone
+  if w.isClosing:
+    if w.closeAt == 0: w.closeAt = core.nowSec
+    if core.nowSec - w.closeAt >= int64(max(1, core.config.wsPongTimeout)):
+      return wsCloseStalled
+    return wsKeep
+  if core.config.wsPingInterval <= 0: return wsKeep  # keepalive disabled
   if w.pingSent:
     if core.nowSec - w.pingAt >= int64(core.config.wsPongTimeout):
       failClose(core, c, w, 1011)            # no reply: peer is gone
       if w.flush != nil: w.flush(core, c, w) # push the close / conclude the stream
-      return true
   elif core.nowSec - w.lastRx >= int64(core.config.wsPingInterval):
     wsOut(c, w)[].appendFrame(opPing, "")
     w.pingSent = true
     w.pingAt = core.nowSec
     if w.flush != nil: w.flush(core, c, w)
-  false
+  wsKeep
 
 proc wsRestartIdle*(core: ptr LoopCore, w: WsConn) =
   ## Restart the h2/h3 keepalive clock: the peer could not be heard until now.
   w.lastRx = core.nowSec
+  w.closeAt = 0
   w.pingSent = false
 
 proc wsCreditStall*(w: WsConn, gap: int64) =
@@ -685,6 +711,7 @@ proc wsCreditStall*(w: WsConn, gap: int64) =
   ## were away so the keepalive measures peer silence while we could hear it.
   w.lastRx += gap
   if w.pingSent: w.pingAt += gap
+  if w.closeAt != 0: w.closeAt += gap
 
 proc wsClosed*(core: ptr LoopCore, c: ptr Connection) =
   ## Called by the loop when an HTTP/1 connection is torn down.

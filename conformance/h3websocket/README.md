@@ -31,9 +31,12 @@ docker network (QUIC is UDP):
   `STOP_SENDING(H3_NO_ERROR)` on that stream (RFC 9114 4.1, #404), 600 times
   over on one connection (more than the rapid-reset budget and the stream
   credit), while leaving the connection usable for a proper handshake, and an
-  idle WebSocket outliving the client's own (shorter) QUIC idle timeout. The
-  last case has the server shut down gracefully and checks that every open
-  WebSocket gets one 1001 close, that an ordinary request still completes, and
+  idle WebSocket outliving the client's own (shorter) QUIC idle timeout, and a close
+  the client never takes (its stream window stays shut), which the server must
+  give up on. The last case has the server shut down gracefully and checks that every open
+  WebSocket gets one 1001 close (one held by a `ws.blocking:` body with more
+  messages behind it, one whose `onClose` raises and one the client asked to stop
+  sending among them), that an ordinary request still completes, and
   that the connection closes without waiting out the grace period (#437). It
   exits non-zero (failing the run) on any mismatch.
 

@@ -9,7 +9,7 @@
 ## The suites are debug builds, so every pass also runs h2CheckCounters, which
 ## re-derives the deadline counters these paths maintain.
 
-import std/[unittest, httpcore, monotimes, os, strutils, times]
+import std/[unittest, atomics, httpcore, monotimes, os, strutils, times]
 import vortex/[settings, server]   # not `request`: its (sync) blocking macro
 import vortex/asyncdispatch        # would clash with the adapter's
 from vortex/connection import LoopCore
@@ -24,8 +24,26 @@ const
   opPing = 0x9
   opPong = 0xA
 
+var
+  closes: Atomic[int]                     # onClose deliveries
+  parked {.threadvar.}: seq[Request]      # handshakes /park left unanswered
+
+proc onAccepted(ws: WebSocket) {.gcsafe.} =
+  ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    if data == "close": ws.close(1000)
+    else: ws.send(data)
+  ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+    discard closes.fetchAdd(1)
+    {.gcsafe.}:
+      while parked.len > 0: onAccepted(parked.pop().acceptWebSocket())
+
 proc handler(req: Request, res: Response) {.async.} =
   case req.path
+  of "/noted":
+    onAccepted(req.acceptWebSocket())
+  of "/park":
+    {.gcsafe.}: parked.add req
+    await sleepAsync(60_000)
   of "/ticks":                            # a response under an open request
     res.sendHead(Http200, "text/plain")
     for _ in 0 ..< 60:
@@ -374,5 +392,59 @@ suite "HTTP/2 WebSocket timeouts (#436)":
         elif c.readFrames(300).sawGoaway: closed = true
       check closed
       c.close()
+
+  test "a close the peer will not take is given up on after wsPongTimeout":
+    # Its window is shut, and it stays chatty: nothing else would end this.
+    for ping in [1, 0]:
+      closes.store 0
+      withServer(handler, cfg(body = 30, keepAlive = 30, ping = ping, pong = 3), srv):
+        var c = newH2TestConn(srv.port)
+        c.sendRaw(block: (var w = ""; w.addSettingFrame(setInitialWindowSize, 3); w))
+        check c.extendedConnect(1, "/noted") == "200"
+        c.sendData(1, buildFrame(opText, "x"))      # its echo takes the window
+        if ping == 0: sleep(4500)     # what left before the close does not count
+        c.sendData(1, buildFrame(opText, "close"))
+        let t0 = getMonoTime()
+        var all: seq[Frame]
+        let limit = getMonoTime() + initDuration(seconds = 15)
+        while all.count(ftRstStream) == 0 and getMonoTime() < limit:
+          var p = ""
+          p.addPing()
+          c.sendRaw(p)
+          all.add c.readFrames(300)
+        check all.rstError(1) == int(errCancel)
+        check (getMonoTime() - t0).inMilliseconds > 2000   # 3 s, not at once
+        check closes.load == 1
+        c.sendHeaders(3)                        # the connection is unharmed
+        check c.readFrames(3000, until = proc(fr: seq[Frame]): bool =
+          fr.hasResponse(3)).hasResponse(3)
+        c.close()
+
+  test "an onClose run by the keepalive may accept another WebSocket":
+    closes.store 0
+    withServer(handler, cfg(body = 30, keepAlive = 30, ping = 1, pong = 1), srv):
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      f.addExtendedConnect(1, [(":method", "CONNECT"), (":protocol", "websocket"),
+        (":scheme", "http"), (":path", "/park"), (":authority", "x"),
+        ("sec-websocket-version", "13")])
+      c.sendRaw(f)
+      check c.extendedConnect(3, "/noted") == "200"
+      # Never answers stream 3's ping: its onClose accepts stream 1, which is
+      # then pinged and reaped in its turn, so it did not fall off the list.
+      var all: seq[Frame]
+      let limit = getMonoTime() + initDuration(seconds = 20)
+      while closes.load < 2 and getMonoTime() < limit:
+        all.add c.readFrames(300)
+      check all.hasResponse(1)
+      check closes.load == 2
+      let ops = parseFrames(all.bodyOf(1))[0]
+      check ops.len > 0 and ops[0].op == opPing
+      c.close()
+      var d = newH2TestConn(srv.port)           # the loop thread is alive
+      d.sendHeaders(1)
+      check d.readFrames(3000, until = proc(fr: seq[Frame]): bool =
+        fr.hasResponse(1)).hasResponse(1)
+      d.close()
 
 echo "server shut down cleanly"

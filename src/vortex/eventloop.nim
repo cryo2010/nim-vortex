@@ -2603,11 +2603,16 @@ proc sweepTimeouts(loop: Loop) =
 proc sweepWsIdle(loop: Loop) =
   ## Per-stream WebSocket keepalive for h2/h3 (h1 rides the deadline wheel
   ## above). Runs once a second over the tracked WsConns: ping an idle stream,
-  ## close an unresponsive one, and drop closed ones from tracking.
+  ## close an unresponsive one, reset one that will not take a close, and drop
+  ## finished ones from tracking.
+  ##
+  ## The list is taken off the core first: the callbacks run here may accept
+  ## another WebSocket, which adds to it.
   if loop.core.wsIdle.len == 0: return
+  let tracked = move loop.core.wsIdle
   var survivors: seq[RootRef]
   var h3Touched = false
-  for r in loop.core.wsIdle:
+  for r in tracked:
     let w = WsConn(r)
     # h2 ws (fd >= 0) needs its Connection to flush; h3 ws (fd < 0) reaches the
     # stream through the WsConn. A vanished h2 connection means the ws is gone.
@@ -2615,18 +2620,23 @@ proc sweepWsIdle(loop: Loop) =
     if w.fd >= 0 and c == nil: continue
     if c != nil and c.inputPausePins > 0:
       # A blocking: worker holds this connection for another stream. Its input is
-      # paused, so a pong would sit unread in rbuf and the peer be reaped for our
-      # own silence, and the worker may be reading the h2 state a ping would
-      # write to. Start the keepalive over once it is released.
+      # paused, so a pong or a WINDOW_UPDATE would sit unread in rbuf and the peer
+      # be reaped for our own silence. Start over once it is released.
       wsRestartIdle(addr loop.core, w)
       survivors.add r
       continue
-    let done = wsSweepIdle(addr loop.core, c, w)
     if w.fd < 0: h3Touched = true
-    elif c != nil and pendingOut(c) > 0:
-      loop.flushOut(c)             # push the ping / close DATA to the socket
-    if not done: survivors.add r
-  loop.core.wsIdle = survivors
+    try:
+      if wsSweepIdle(addr loop.core, c, w) == wsCloseStalled:
+        if c != nil: h2WsAbort(c, w.stream)
+        else:
+          when not defined(plainHttp): h3WsAbort(w)
+      if c != nil and pendingOut(c) > 0:
+        loop.flushOut(c)           # push the ping / close DATA to the socket
+    except Exception:              # an onDrain raised: nothing guards the tick
+      if c != nil and c.state != csFree: loop.closeConn(c)
+    if not w.ended: survivors.add r
+  loop.core.wsIdle.add survivors
   when not defined(plainHttp):
     if h3Touched and loop.udpFd >= 0:
       loop.h3Drive()

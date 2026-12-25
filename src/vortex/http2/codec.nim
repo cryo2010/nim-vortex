@@ -920,16 +920,34 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
 
 # --- RFC 8441 WebSockets over HTTP/2 ----------------------------------------
 
-proc h2WsFinalize(h2: H2Conn, c: ptr Connection, sid: uint32, w: WsConn) =
-  ## The WebSocket close frame has fully flushed: send END_STREAM, deliver
-  ## onClose, and drop the stream.
+proc expectWsTail(h2: H2Conn, sid: uint32) {.raises: [].} =
+  ## The server is ending WebSocket stream `sid`: ignore what the peer still
+  ## sends on it, unless the peer had ended it already.
+  h2.streams.withValue(sid, st):
+    if not st.endStreamSeen: h2.recordServerReset(sid, st.recvRemaining)
+
+proc h2WsAbort*(c: ptr Connection, sid: uint32) =
+  ## Reset a WebSocket stream whose peer does not take our close frame, and
+  ## deliver onClose (1006) if it is still owed.
+  let h2 = h2Conn(c)
+  if h2 == nil or sid notin h2.streams or h2.streams[sid].ws == nil: return
+  h2.expectWsTail(sid)
+  h2.streamError(c, sid, errCancel)
+
+proc h2WsFinalize(h2: H2Conn, c: ptr Connection, sid: uint32) =
+  ## The WebSocket close frame has fully flushed: send END_STREAM and drop the
+  ## stream, which delivers onClose.
+  ##
+  ## The peer's side is still open unless it ended it first: it may be sending
+  ## at this moment, and it owes a close frame. Those frames are ignored, up to
+  ## the window it holds (recordServerReset), where they used to be charged to
+  ## the control-frame budget and could end the whole connection with a GOAWAY.
+  ## No RST_STREAM(NO_ERROR) here, unlike completeStream: it would reach the peer
+  ## with the close frame, and a client that fails to write its answer to that
+  ## frame reports an abnormal closure in place of our code.
   c.wbuf.addFrameHeader(0, ftData, flagEndStream, sid)
-  wsStreamClosed(h2.core, c, w)
-  if sid in h2.streams:
-    discard detachWs(h2, h2.streams[sid])
-    dropStreamCounters(h2, h2.streams[sid])   # leaves the table here, not via
-    h2.streams.del(sid)                       # teardownStream (#339)
-    dec h2.activeStreams
+  h2.expectWsTail(sid)
+  h2.teardownStream(c, sid)
 
 proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## WebSocket post-emit bookkeeping after the scheduler pushed a frame for this
@@ -940,12 +958,10 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   template st: H2Stream = h2.streams[sid]
   let backlog = st.pendingBody.len - st.pendingPos
   w.h2Pending = backlog
+  if w.isClosing: w.closeAt = h2.core.nowSec   # moving: the close is not stalled
   if backlog == 0:
     if w.wantClose:
-      # A user onClose fires inside; contain it so the effect stays `raises: []`
-      # (the scheduler is reachable from strict-effect async handlers via send).
-      try: h2WsFinalize(h2, c, sid, w)
-      except Exception: discard
+      h2WsFinalize(h2, c, sid)
     elif w.backedUp:
       w.backedUp = false
       if w.onDrain != nil:
@@ -960,7 +976,8 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
     # the queued frames and the close frame for a merely-slow peer. Leave them to
     # drain gracefully; a genuinely stuck stream is reaped by the body deadline
     # (its backlog is blocked on a peer window, so h2BlockedOnPeerWindow arms it,
-    # #236) or the WebSocket ping/pong idle timeout (#240.9).
+    # #236) or by sweepWsIdle, which bounds a ping's answer and a queued close
+    # alike (#240.9).
 
 proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## Resume streamed-response producers parked on the connection write-buffer

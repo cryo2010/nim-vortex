@@ -130,6 +130,8 @@ struct Stream {
   bool everBlocked = false;   // nghttp3 stream currently blocked in ngtcp2
   bool stopSent = false;      // we sent STOP_SENDING(H3_NO_ERROR) after a
                               // complete response (#404): not a reset-class close
+  bool writeShut = false;     // the peer sent STOP_SENDING (or we reset the
+                              // stream): nothing more is delivered on it
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
   // request header accumulation (owned copies; borrowed to on_headers)
@@ -481,7 +483,8 @@ int cbHandshakeCompleted(ngtcp2_conn *, void *user_data) {
   // a keepAliveTimeout more than three times the peer's window let the connection
   // expire between two PINGs, and an idle WebSocket with it, before its own ping
   // was ever due (#436). The floor keeps a tiny advertised window from turning
-  // the keep-alive into a PING flood.
+  // the keep-alive into a PING flood; a window that leaves no room for a PING a
+  // second is therefore not kept alive (HARDENING.md, wsPingInterval).
   const ngtcp2_transport_params *peer =
       ngtcp2_conn_get_remote_transport_params(c->conn);
   const ngtcp2_transport_params *ours =
@@ -586,6 +589,28 @@ int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t, uint64_t,
   if (s && !s->stopSent) s->peerReset = true;
   return 0;
 }
+
+// The peer reads no more of this stream. ngtcp2 has reset our side, so what is
+// buffered or unacknowledged will never be acknowledged: say so once, so a
+// WebSocket waiting for its close frame to leave is not held by it.
+void noteWriteShut(Conn *c, int64_t stream_id) {
+  Stream *s = c->stream(stream_id);
+  if (!s || s->writeShut) return;
+  s->writeShut = true;
+  auto &cb = c->engine->cfg.cb;
+  if (cb.on_stream_writable)
+    cb.on_stream_writable(c->engine->cfg.user, c->conn_ud, stream_id);
+}
+
+#if NGTCP2_VERSION_NUM >= 0x011800
+// ngtcp2 >= 1.24. Without it writeConn still learns of the stop from
+// NGTCP2_ERR_STREAM_SHUT_WR, on the next write to the stream.
+int cbRecvStopSending(ngtcp2_conn *, int64_t stream_id, uint64_t,
+                      void *user_data, void *) {
+  noteWriteShut(static_cast<Conn *>(user_data), stream_id);
+  return 0;
+}
+#endif
 
 int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t,
                             uint64_t datalen, void *user_data, void *) {
@@ -881,6 +906,9 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   cbs.stream_open = cbStreamOpen;
   cbs.stream_close = cbStreamClose;
   cbs.stream_reset = cbStreamReset;
+#if NGTCP2_VERSION_NUM >= 0x011800
+  cbs.recv_stop_sending = cbRecvStopSending;
+#endif
   cbs.rand = cbRand;
   cbs.get_new_connection_id = cbGetNewCid;
   cbs.remove_connection_id = cbRemoveCid;
@@ -997,6 +1025,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
       case NGTCP2_ERR_STREAM_DATA_BLOCKED:
       case NGTCP2_ERR_STREAM_SHUT_WR:
         if (c->h3 && sid >= 0) nghttp3_conn_block_stream(c->h3, sid);
+        if (nw == NGTCP2_ERR_STREAM_SHUT_WR) noteWriteShut(c, sid);
         continue;
       case NGTCP2_ERR_DRAINING:
         c->draining = true; return;
@@ -2112,8 +2141,15 @@ size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {
   return s ? static_cast<size_t>(s->body.end - s->acked) : 0;
 }
 
+int vq_stream_write_shut(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  Stream *s = c->stream(stream_id);
+  return s && s->writeShut ? 1 : 0;
+}
+
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
+  if (Stream *s = c->stream(stream_id)) s->writeShut = true;
   if (c->conn) ngtcp2_conn_shutdown_stream(c->conn, 0, stream_id, app_error);
 }
 

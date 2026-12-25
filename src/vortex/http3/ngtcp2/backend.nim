@@ -122,6 +122,7 @@ proc vqSubmitTrailers(conn: ptr VqConn, sid: int64, hdrs: ptr VqHeader, n: csize
 proc vqStreamFinish(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_finish".}
 proc vqStreamBacklog(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_backlog".}
 proc vqStreamUnacked(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unacked".}
+proc vqStreamWriteShut(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_write_shut".}
 proc vqStreamReset(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_reset".}
 proc vqStreamConsume(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_consume".}
 proc vqStreamStopSending(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_stop_sending".}
@@ -151,7 +152,8 @@ type
     isWsConnect*: bool
     ws*: RootRef
     wsFinished: bool         ## the server closed this stream's WebSocket and
-                             ## queued its FIN; only the client's side is open
+                             ## queued its FIN, or reset it; at most the client's
+                             ## side is open
     rs*: RequestState        ## per-request state shared with h1/h2 (responded,
                              ## lazy caches, pathParams, streaming flags/callbacks)
     dispatched: bool
@@ -266,10 +268,12 @@ proc h3Drained*(conn: H3Conn): bool =
   ## Nothing on this connection is still worth waiting for in a graceful
   ## shutdown. A WebSocket the server has closed does not count once the client
   ## has acknowledged the close frame: the stream itself stays open until the
-  ## client ends its side, which it may never do (#437).
+  ## client ends its side, which it may never do (#437). Nor does one whose
+  ## client stopped reading the stream, as it will never acknowledge the frame.
   for sid, st in conn.streams.mpairs:   # mpairs: no per-stream value copy
     if not st.wsFinished: return false
-    if conn.vq != nil and vqStreamUnacked(conn.vq, int64(sid)) > 0: return false
+    if conn.vq != nil and vqStreamUnacked(conn.vq, int64(sid)) > 0 and
+        vqStreamWriteShut(conn.vq, int64(sid)) == 0: return false
   true
 
 proc h3BodyWhole*(conn: H3Conn, sid: uint64): bool =
@@ -440,6 +444,12 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       vqStreamConsume(h3c.vq, sid, len)
     let arr = cast[ptr UncheckedArray[char]](data)
     wsFeed(h3c.core, nil, WsConn(st.ws), arr.toOpenArray(0, int(len) - 1))
+    return
+  if st.wsFinished:
+    # The client had this on its way when our close went out, or it ignores the
+    # close. Drop it and return only the connection's credit, so what it can
+    # still send is bounded by the stream window it holds.
+    if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
     return
   if st.isWsConnect:
     # Same tunnel, before acceptance: the stream dispatched on headers, so DATA
@@ -1197,19 +1207,26 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   if conn == nil or conn.vq == nil or sid notin conn.streams:
     w.outBuf.setLen 0
     return
+  # The client stopped reading this stream: its frames go nowhere, and a close
+  # has nothing to wait for.
+  let shut = vqStreamWriteShut(conn.vq, int64(sid)) != 0
   if w.outBuf.len > 0:
-    discard vqStreamWrite(conn.vq, int64(sid),
-                          cast[ptr uint8](addr w.outBuf[0]), csize_t(w.outBuf.len))
+    if not shut:
+      discard vqStreamWrite(conn.vq, int64(sid),
+                            cast[ptr uint8](addr w.outBuf[0]), csize_t(w.outBuf.len))
     w.outBuf.setLen 0
-  let backlog = int(vqStreamBacklog(conn.vq, int64(sid)))
+  let backlog = if shut: 0 else: int(vqStreamBacklog(conn.vq, int64(sid)))
+  if w.isClosing and backlog != w.h2Pending:
+    w.closeAt = core.nowSec              # moving: the close is not stalled
   w.h2Pending = backlog
   if backlog == 0:
     if w.wantClose:
-      wsStreamClosed(core, nil, w)
-      if sid in conn.streams:
-        conn.streams[sid].ws = nil
-        conn.streams[sid].wsFinished = true
+      # The stream is settled before onClose runs: a callback that raised here
+      # left it open and unfinished.
+      conn.streams[sid].ws = nil
+      conn.streams[sid].wsFinished = true
       vqStreamFinish(conn.vq, int64(sid))
+      wsStreamClosed(core, nil, w)
     elif w.backedUp:
       w.backedUp = false
       if w.onDrain != nil:
@@ -1217,6 +1234,18 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
         w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
   else:
     w.backedUp = true
+
+proc h3WsAbort*(w: WsConn) =
+  ## Reset a WebSocket stream whose peer does not take our close frame, and
+  ## deliver onClose (1006) if it is still owed.
+  let conn = H3Conn(w.h3conn)
+  let sid = uint64(w.stream)
+  if conn == nil or conn.vq == nil or sid notin conn.streams or
+      conn.streams[sid].ws != w: return
+  conn.streams[sid].ws = nil
+  conn.streams[sid].wsFinished = true
+  vqStreamReset(conn.vq, int64(sid), 0x010c)          # H3_REQUEST_CANCELLED
+  wsStreamClosed(conn.core, nil, w)
 
 proc h3WsAccept*(core: ptr LoopCore, conn: H3Conn, sid: uint64, fd: int32,
                  gen: uint32, maxMessage: int, extensionsOffer, protocolsOffer: string,
