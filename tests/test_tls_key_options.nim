@@ -16,8 +16,18 @@ let dir = cert.parentDir
 let enckey = dir / "enc.pem"       # same key, AES-encrypted with a passphrase
 const pass = "s3cr3t-pass"
 
-check execCmdEx("openssl rsa -in " & key & " -aes256 -out " & enckey &
-  " -passout pass:" & pass)[1] == 0
+# Each encryption draws a new salt, and for about 1 in 256 of them decrypting
+# with the wrong passphrase happens to leave valid CBC padding: OpenSSL then
+# fails parsing the garbage ("header too long" and the like), not with "bad
+# decrypt". Re-encrypt until "wrong" yields the reason the tests below expect.
+var rejectsWrongPass = false
+for attempt in 1 .. 10:
+  check execCmdEx("openssl rsa -in " & key & " -aes256 -out " & enckey &
+    " -passout pass:" & pass)[1] == 0
+  rejectsWrongPass = "bad decrypt" in execCmdEx("openssl rsa -in " & enckey &
+    " -passin pass:wrong -noout")[0]
+  if rejectsWrongPass: break
+check rejectsWrongPass
 
 let certData = readFile(cert)
 let keyData = readFile(key)
