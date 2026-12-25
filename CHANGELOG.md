@@ -301,6 +301,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `decompressRequest`, an upload to a streaming route that carried a
   `Content-Encoding` got a 400 when its head arrived before its body. Streaming
   routes are no longer decoded: their handlers read the encoded bytes.
+- Sending from a thread of your own while the server shut down, or after
+  `close()` had returned, read freed memory: `ws.send`, `ws.ping`, `ws.close`,
+  `res.send` and the rest of the calls that are safe from any thread. They now
+  do nothing once their event loop is gone. Under 1 KB per event loop stays
+  allocated for that, for each server started. (#435)
+- `close()` on a thread that then exits could corrupt memory: it dropped the
+  handler's references there, and ORC's cycle collector keeps its bookkeeping
+  per thread. It now touches no reference-counted object at all. Likewise after
+  a failed start. (#435)
+- A shutdown that gave up on a stuck `blocking:` body (`shutdownHardTimeout`)
+  freed the settings and handlers its event loop was still using. They are kept
+  now, as the rest of what a detached loop needs already was. (#435)
 - An awaitable `req.blocking(...)` called after the client had gone never
   completed: the handler stayed suspended for good, its `finally` never ran,
   and whatever it held leaked (typically an upload handler that hashes or

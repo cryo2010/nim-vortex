@@ -3,7 +3,7 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[locks, uri, tables, json]
+import std/[atomics, locks, uri, tables, json]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
@@ -117,6 +117,11 @@ type
     msgs*: seq[OutMsg]
     wakeRead*: cint   ## the loop watches this for Read; drainWake empties it
     wakeWrite*: cint  ## wakeLoopFd writes here (the same fd for an eventfd)
+    closed: bool      ## under `lock`: the loop is gone and push drops messages
+    waking: Atomic[int]
+                      ## pushes between appending and writing the wakeup, so the
+                      ## descriptor is not closed (and its number reused) under
+                      ## that write. Raised under `lock`
 
   ConnState* = enum
     csFree,      ## slot unused
@@ -164,8 +169,8 @@ type
     ## ORC refcount (TSan-confirmed) -- the same reason the adapter hooks above
     ## are `nimcall` proc pointers, not closures. Storing the raw pair on the
     ## loop instead keeps all refcounting off the loop threads; the environment
-    ## stays alive for the server's lifetime via the traced copy in
-    ## LoopThreadArg, which is refcounted only on the main thread. A closure is
+    ## stays alive for the server's lifetime via the traced copy in the `Vortex`
+    ## object. A closure is
     ## exactly `tuple[prc, env]` at the ABI level, so `cast` reinterprets it
     ## without a refcount, and calling `prc` with `env` as the trailing
     ## argument is precisely how the compiler invokes a closure. `prc == nil`
@@ -496,8 +501,20 @@ type
 
   LoopCore* = object
     ## The part of an event loop's state that `Request` handles must reach:
-    ## connection slots plus per-loop cached strings. Lives inside the Loop
-    ## object (stable address for the server's lifetime).
+    ## connection slots plus per-loop cached strings.
+    ##
+    ## Shared memory that is never freed. Every handle points here, and the calls
+    ## documented as safe from any thread (`ws.send`, `res.send`, ...) read
+    ## `threadId` and then `outbox` before anything else, whenever the
+    ## application makes them: during the shutdown and after `close()` too. When
+    ## the loop exits, retireCore releases everything else and leaves those two
+    ## as they were, with the outbox closed, so a late call finds a queue that
+    ## drops its message. What stays per loop and server start is this struct and
+    ## its Outbox, under 1 KB.
+    threadId*: int            ## owning thread; respond() routes on this
+    outbox*: ptr Outbox
+    nextRetired: ptr LoopCore ## retireCore's list
+    # The fields above outlive the loop; `conns` must stay the first of the rest.
     conns*: ConnTable
     h3slots*: seq[H3SlotEntry]
     altSvc*: string           ## advertised on h1/h2 responses when h3 is on
@@ -510,9 +527,7 @@ type
     config*: LoopConfig       ## read-only per-loop policy derived from settings
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
                               ## (WsConn upcast; h1 uses the connection deadline wheel)
-    threadId*: int            ## owning thread; respond() routes on this
     pool*: pointer            ## ptr WorkerPool (untyped to avoid a cycle)
-    outbox*: ptr Outbox
     chunkPool*: ChunkPool     ## recycled sendFile read buffers (loop-owned)
     respHeaders*: Table[ReqKey, ResponseHeaders]
       ## Pending `res.headers` per in-flight request, merged in at send and
@@ -706,12 +721,26 @@ proc newOutbox*(): ptr Outbox =
   result.wakeRead = r
   result.wakeWrite = w
 
-proc freeOutbox*(ob: ptr Outbox) =
-  ## Only after all loops and workers using it have stopped, and after the
-  ## server's shutdown record is unregistered (so no stop fan-out can still be
-  ## writing to the wakeup descriptor).
+proc closeOutbox*(ob: ptr Outbox) =
+  ## Drop what is queued and everything pushed from now on. Idempotent.
+  var left: seq[OutMsg]
+  acquire ob.lock
+  ob.closed = true
+  swap(left, ob.msgs)
+  release ob.lock
+
+proc closeOutboxFds*(ob: ptr Outbox) =
+  ## Close a closed outbox's wakeup descriptor. Only after the loop has exited and
+  ## the server's shutdown record is unregistered (so no stop fan-out can still
+  ## be writing to it). The Outbox itself stays: see LoopCore.
+  while ob.waking.load(moAcquire) > 0: cpuRelax()   # a push past its append
   discard posix.close(ob.wakeRead)
   if ob.wakeWrite != ob.wakeRead: discard posix.close(ob.wakeWrite)
+
+proc freeOutbox*(ob: ptr Outbox) =
+  ## Free an outbox no loop thread ever ran with (a failed start), so that no
+  ## handle can reach.
+  closeOutboxFds ob
   deinitLock ob.lock
   ob.msgs = @[]
   deallocShared ob
@@ -760,11 +789,40 @@ proc push*(ob: ptr Outbox, msg: sink OutMsg) =
   ##    never drop it: it always runs, and the next drain takes everything.
   ##  * The loop never sleeps holding messages: after `drain` the queue is empty,
   ##    so the next push is a transition and triggers.
+  ##
+  ## Safe at any time, after the server has closed as well: a closed outbox drops
+  ## the message (see LoopCore).
   acquire ob.lock
+  if ob.closed:
+    release ob.lock
+    return
   let wasEmpty = ob.msgs.len == 0
+  if wasEmpty: discard ob.waking.fetchAdd(1, moRelaxed)
   ob.msgs.add msg
   release ob.lock
-  if wasEmpty: wakeLoopFd(ob.wakeWrite)
+  if wasEmpty:
+    wakeLoopFd(ob.wakeWrite)
+    discard ob.waking.fetchSub(1, moRelease)
+
+var retiredCores: Atomic[ptr LoopCore]
+  ## Every retired LoopCore. Nothing reads the list; it keeps them reachable, so a
+  ## leak checker reports real leaks only.
+
+proc retireCore*(core: ptr LoopCore) =
+  ## The loop has exited and no worker is on a task of its: release everything
+  ## its LoopCore owns and close its outbox, leaving the part a late handle reads
+  ## (see LoopCore). The loop thread itself must call this, ahead of its last
+  ## collection: the fields hold refs that were made on it.
+  closeOutbox core.outbox
+  {.cast(gcsafe).}: `=destroy`(core[])
+  # Empty rather than stale, should the kernel hand this thread's id to a later
+  # one: that thread passes for the loop's, and finds no connection.
+  const kept = offsetOf(LoopCore, conns)
+  zeroMem(cast[pointer](cast[int](core) + kept), sizeof(LoopCore) - kept)
+  var head = retiredCores.load(moRelaxed)
+  while true:
+    core.nextRetired = head
+    if retiredCores.compareExchangeWeak(head, core, moRelease, moRelaxed): break
 
 proc drain*(ob: ptr Outbox, into: var seq[OutMsg]) =
   ## Swap out all pending messages; `into` should be empty. Must take ALL of them

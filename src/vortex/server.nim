@@ -130,6 +130,10 @@ proc installSignalHandlers() =
 type
   Server* = object
     threads: seq[Thread[LoopThreadArg]]
+    startedLoops: int           ## loop threads created, the first of `threads`
+    handler, streamRoute: RawClosure
+                                ## what the loops call, owned by the Vortex
+                                ## object (see pinHandlers)
     outboxes: seq[ptr Outbox]
     pool: ptr WorkerPool
     stopFlag: ptr Atomic[bool]  ## this server's own stop signal (shared memory)
@@ -285,8 +289,10 @@ proc teardownResources(server: var Server) =
   if server.loopsAlive != nil:
     deallocShared server.loopsAlive
     server.loopsAlive = nil
-  for ob in server.outboxes:
-    if ob != nil: freeOutbox ob
+  for i, ob in server.outboxes:
+    if ob == nil: continue
+    if i < server.startedLoops: closeOutboxFds ob   # handles may still refer to it
+    else: freeOutbox ob
   server.outboxes.setLen(0)
   when not defined(plainHttp):
     if server.tls != nil:
@@ -308,6 +314,8 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   validateConfig(settings)
   signal(SIGPIPE, SIG_IGN)   # a mid-response client reset must not kill us
                              # (OpenSSL's raw write on Linux has no MSG_NOSIGNAL)
+  result.handler = cast[RawClosure](handler)     # `handler` outlives the loops:
+  result.streamRoute = cast[RawClosure](streamRoute)   # see pinHandlers
   result.stopFlag = createShared(Atomic[bool])   # zero-init == false
   var numLoops =
     if settings.numThreads > 0: settings.numThreads
@@ -335,7 +343,6 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   for i in 0 ..< numLoops:
     fds[i] = osInvalidSocket
     udpFds[i] = osInvalidSocket
-  var madeThreads = 0
   # Anything past the shutdown record's registration can fail (the worker
   # pool's createThread, a bad certificate or key in newTlsConfig, a taken port,
   # fd exhaustion, createThread). Unwind everything acquired so far, the
@@ -394,24 +401,33 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
       result.outboxes[i] = newOutbox()
       result.shutdown.wake[i].store(result.outboxes[i].wakeWrite, moRelease)
       createThread(result.threads[i], runLoopThread,
-                   (settings: cfg, handler: handler,
+                   (settings: cfg, handler: result.handler,
                     stopFlag: result.stopFlag, listenFd: fds[i],
                     pool: cast[pointer](result.pool),
                     outbox: result.outboxes[i], tls: result.tls,
                     udpFd: udpFds[i],
-                    streamRoute: streamRoute, quicReload: result.quicReload,
+                    streamRoute: result.streamRoute, quicReload: result.quicReload,
                     alive: result.loopsAlive))
-      inc madeThreads
+      inc result.startedLoops
   except CatchableError:
     # Stop and join any loops already started (they own their listen/udp fds and
     # close them on exit), then free everything else and re-raise.
     fire(result.shutdown)      # wake the started loops, do not wait out their idle wait
-    for i in 0 ..< madeThreads: joinThread result.threads[i]
-    for i in madeThreads ..< numLoops:      # fds of loops that never started
+    for i in 0 ..< result.startedLoops: joinThread result.threads[i]
+    for i in result.startedLoops ..< numLoops:   # fds of loops that never started
       if fds[i] != osInvalidSocket: discard posix.close(cint(fds[i]))
       if udpFds[i] != osInvalidSocket: discard posix.close(cint(udpFds[i]))
     teardownResources(result)
     raise
+
+proc pinHandlers(server: Server) =
+  ## Keep the handlers' environments alive for good. The loops hold them as raw
+  ## pointers and the `Vortex` object owns them, which the application may drop
+  ## once close() has returned; a detached loop can still call them. Only adds a
+  ## reference, so it registers nothing with this thread's cycle collector.
+  let pin = createShared(tuple[handler: RequestHandler, route: StreamRouteCb])
+  pin.handler = cast[ptr RequestHandler](addr server.handler)[]
+  pin.route = cast[ptr StreamRouteCb](addr server.streamRoute)[]
 
 proc waitFor*(server: var Server) =
   ## Block until the loops and workers exit, then tear down. Bounded: Nim cannot
@@ -479,7 +495,12 @@ proc waitFor*(server: var Server) =
     # descriptors see only the stuck threads' own pushes. They stay open, with
     # the outboxes, for those threads.
     server.retireShutdownRecord()
-    server.threads.setLen(0)
+    # A thread reads its argument (the settings, the handlers) in place, from the
+    # Thread object in this seq, so that memory has to stay as well. The workers'
+    # seq is inside the leaked pool.
+    let threads = createShared(seq[Thread[LoopThreadArg]])
+    threads[] = move server.threads
+    server.pinHandlers()
     server.outboxes.setLen(0)
     server.pool = nil
     server.stopFlag = nil

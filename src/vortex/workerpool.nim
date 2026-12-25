@@ -76,7 +76,7 @@ proc workerLoop(pool: ptr WorkerPool) {.thread.} =
     if slot >= 0:
       # Only now, with the previous task's body, trampoline and destructors
       # behind it, does this thread hold nothing of the task's loop: from here
-      # that loop may exit and free its LoopCore (see tasksFor).
+      # that loop may exit (see tasksFor).
       pool.running[slot] = nil
       slot = -1
     while pool.tasks.len == 0 and not pool.stopping:
@@ -158,9 +158,10 @@ proc tasksFor*(pool: ptr WorkerPool, core: pointer): int =
   ## Tasks queued or running for the loop that owns `core`. A pin does not cover
   ## all of a task: a sync body releases it with its first send and may run on
   ## (or stream) after that, and an h2/h3 `ws.blocking` holds only its stream's.
-  ## Every task pushes to its loop's outbox through `core`, so a loop must not
-  ## exit, which frees the LoopCore, while this is not 0 (#435). Takes the lock
-  ## and scans the queue: for a draining loop, not for the request path.
+  ## Every task pushes to its loop's outbox through `core`, and a loop that has
+  ## exited drops what arrives there, so a draining loop waits for this to be 0
+  ## (#435). Takes the lock and scans the queue: for a draining loop, not for the
+  ## request path.
   acquire pool.lock
   for c in pool.running:
     if c == core: inc result

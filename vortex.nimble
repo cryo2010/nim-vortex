@@ -144,9 +144,11 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #    ptr/{.cursor.} instead of owning copies that race a shared ORC refcount.
   #  - test_drain_blocking: workers still on a loop's tasks while it drains and
   #    exits, and the pool stopping after the last loop (#435).
+  #  - test_shutdown_threads: sends from an app thread while loops exit. It
+  #    detaches one loop on purpose, hence report_thread_leaks=0.
   for t in ["test_thread_race", "test_blocking_race", "test_blocking_args",
-            "test_router_race", "test_drain_blocking"]:
-    exec "nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
+            "test_router_race", "test_drain_blocking", "test_shutdown_threads"]:
+    exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"
 

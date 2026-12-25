@@ -1269,7 +1269,8 @@ stream.
 A handler detects the upgrade and calls `req.acceptWebSocket()`; set `onMessage`
 / `onClose` callbacks that run on the loop thread (they may capture locals).
 `ws.send` / `ws.close` are non-blocking and safe to call from any thread, so you
-can push to a socket from a worker or a timer:
+can push to a socket from a worker or a timer (once the connection, or the whole
+server, is gone they do nothing):
 
 ```nim
 proc handler(req: Request, res: Response) =

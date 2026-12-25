@@ -3,7 +3,6 @@
 ## timeout sweep (slowloris protection without per-connection timers).
 
 import std/[selectors, httpcore, times, monotimes, atomics, oserrors]
-from std/os import nil         # os.sleep: posix.sleep takes seconds
 when defined(nimdoc):
   # `nim doc` defines `nimdoc`, which flips std/net & std/nativesockets to their
   # winlean (Windows) socket types so Windows APIs document on any host -- that
@@ -151,13 +150,13 @@ type
   Loop* = ref object
     selector: Selector[FdKind]
     listenFd: int
-    core*: LoopCore
+    corePtr: ptr LoopCore        # see `core` below, and LoopCore for its lifetime
     settings*: VortexConfig
     limits: ParserLimits
     handlerRaw: RawClosure       # the request handler as a raw (proc, env) pair
                                  # so it never refcounts across loop threads
-                                 # (see RawClosure); kept alive by the traced
-                                 # copy in LoopThreadArg.
+                                 # (see RawClosure); kept alive by the Vortex
+                                 # object, or by server.pinHandlers.
     stopFlag: ptr Atomic[bool]
     lastWallSec: int64
     pumpCap: int                 # adapter-suggested selector timeout cap
@@ -171,7 +170,7 @@ type
                                  # computed: do not sleep before the next pump
                                  # (#421)
     wakeFd: int                  # the outbox's wakeup read end, registered
-                                 # for Read (#418); -1 = no outbox
+                                 # for Read (#418)
     outboxScratch: seq[OutMsg]   # reused drain buffer
     pendingFlush: seq[(int32, uint32)]
                                  # connections holding a flush for the outbox
@@ -247,6 +246,8 @@ type
                                  # stall the drain (see the select below).
 
 # --- operator log -----------------------------------------------------------
+
+template core(loop: Loop): var LoopCore = loop.corePtr[]
 
 proc opLog*(msg: string) =
   ## The one sink for vortex's operator-facing messages. Internal: there is
@@ -396,14 +397,13 @@ proc refreshDate(loop: Loop) =
     loop.lastWallSec = wallSec
     loop.core.dateStr = httpDate(wallSec)
 
-proc newLoop*(settings: VortexConfig, handler: RequestHandler,
-              stopFlag: ptr Atomic[bool], listenFd: SocketHandle,
-              pool: pointer = nil, outbox: ptr Outbox = nil,
-              tls: pointer = nil,
-              udpFd: SocketHandle = osInvalidSocket,
-              streamRoute: StreamRouteCb = nil,
-              quicReload: pointer = nil): Loop =
+proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
+             stopFlag: ptr Atomic[bool], listenFd: SocketHandle,
+             pool: pointer, tls: pointer, udpFd: SocketHandle,
+             streamRoute: RawClosure, quicReload: pointer): Loop =
+  let outbox = core.outbox
   result = Loop(
+    corePtr: core,
     selector: newSelector[FdKind](),
     listenFd: int(listenFd),
     settings: settings,
@@ -411,12 +411,12 @@ proc newLoop*(settings: VortexConfig, handler: RequestHandler,
       maxHeaderSize: settings.maxHeaderSize,
       maxHeaderCount: settings.maxHeaderCount,
       maxBodySize: settings.maxBodySize),
-    handlerRaw: cast[RawClosure](handler),   # raw pair: no cross-thread refcount
+    handlerRaw: handler,
     stopFlag: stopFlag,
     tls: tls,
     udpFd: -1,
     adapterFd: -1)
-  result.core.streamRouteRaw = cast[RawClosure](streamRoute)
+  result.core.streamRouteRaw = streamRoute
   result.core.serverHeader = settings.serverHeader
   if settings.securityHeaders:
     # OWASP Secure Headers baseline auto-injected on every response (skipping any
@@ -440,7 +440,6 @@ proc newLoop*(settings: VortexConfig, handler: RequestHandler,
   result.core.config.maxDecompressedBody = settings.maxBodySize
   result.core.nowSec = monoSec()
   result.core.pool = pool
-  result.core.outbox = outbox
   result.core.loopPtr = cast[pointer](result)
   # The connection table starts at one block, which covers the common fd range
   # without ever growing. Growth past it appends another block and leaves the
@@ -457,9 +456,8 @@ proc newLoop*(settings: VortexConfig, handler: RequestHandler,
   # and emptied by run()'s wakeup branch: the stop fan-out writes to it too,
   # with the same bare write() a worker's push makes (#418).
   result.wakeFd = -1
-  if outbox != nil:
-    result.selector.registerHandle(int(outbox.wakeRead), {Event.Read}, fkWakeup)
-    result.wakeFd = int(outbox.wakeRead)
+  result.selector.registerHandle(int(outbox.wakeRead), {Event.Read}, fkWakeup)
+  result.wakeFd = int(outbox.wakeRead)
   when not defined(plainHttp):
     if udpFd != osInvalidSocket:
       # A valid udpFd means the server enabled h3 and validated the TLS cert.
@@ -3023,9 +3021,9 @@ proc drainComplete(loop: Loop): bool =
   ## Can the drain loop exit? All connections must be gone, the async adapter
   ## drained, and no worker may be on a task of this loop's: a pin covers only
   ## the part of a task up to its first send, and h2/h3 WebSocket tasks take none
-  ## on the connection, yet each reaches this loop's outbox through the LoopCore
-  ## that exiting frees (#435). Shutdown gains nothing by exiting earlier: it
-  ## waits for the workers as well, under the same hard timeout.
+  ## on the connection, yet what each still sends is for this loop to deliver or
+  ## release (#435). Shutdown gains nothing by exiting earlier: it waits for the
+  ## workers as well, under the same hard timeout.
   loop.drainOnWorkers = false
   if not loop.drainDone() or not loop.asyncDrained(): return false
   loop.drainOnWorkers = loop.workerTasks() > 0
@@ -3075,12 +3073,12 @@ proc releaseOnAbort(loop: Loop) =
   ## drain can resume continuations that write a response or re-arm a
   ## connection through it. Then every live connection's fd is closed, so its
   ## client sees a FIN (or a reset) instead of hanging on a socket no thread
-  ## serves; the Connection memory is left alone, since a blocking: worker may
-  ## still hold a pin on it and post to the outbox, which the server frees only
-  ## after it joins the workers. The listeners close here too, and are set to -1
-  ## like beginDrain does, so runLoopThread closes only the ones a loop never
-  ## took over (newLoop failed) and never a number this loop already closed and
-  ## another thread may have reused.
+  ## serves. A blocking: worker may still be on a task of this loop's: it reads
+  ## its own snapshot of the request, and what it sends finds the outbox closed
+  ## (see LoopCore), so there is no waiting for it here. The listeners close here
+  ## too, and are set to -1 like beginDrain does, so runLoopThread closes only
+  ## the ones a loop never took over (newLoop failed) and never a number this
+  ## loop already closed and another thread may have reused.
   if loop.adapterFd >= 0:
     try: loop.selector.unregister(loop.adapterFd)
     except CatchableError, Defect: discard
@@ -3101,10 +3099,6 @@ proc releaseOnAbort(loop: Loop) =
   if loop.udpFd >= 0:
     discard posix.close(cint(loop.udpFd))
     loop.udpFd = -1
-  # Leaving frees the LoopCore the workers' tasks still refer to (see
-  # drainComplete). The pool runs them all, and the server's hard shutdown
-  # timeout detaches this thread if one never returns.
-  while loop.workerTasks() > 0: os.sleep(5)
 
 template contained(body: untyped) =
   ## A sweep over all connections, run outside the event branch's
@@ -3368,16 +3362,22 @@ type LoopThreadArg* = tuple
   ## Plain-data bundle for starting a loop on its own thread; the Loop
   ## itself is constructed inside the thread (refs never cross threads).
   ## The outbox is created by the caller (see connection.newOutbox) and
-  ## freed by the caller after workers and loops have stopped.
+  ## released by the caller after workers and loops have stopped.
+  ##
+  ## No refs, the handlers included: the Thread holding this tuple is destroyed by
+  ## whichever thread closes the server. ORC keeps its cycle candidates in a
+  ## per-thread buffer and an object's place in it on the object, so a decref on
+  ## a thread that then ends leaves both pointing into freed memory, and one of
+  ## an object the starting thread had registered corrupts that thread's buffer.
   settings: VortexConfig
-  handler: RequestHandler
+  handler: RawClosure
   stopFlag: ptr Atomic[bool]
   listenFd: SocketHandle
   pool: pointer
   outbox: ptr Outbox
   tls: pointer
   udpFd: SocketHandle
-  streamRoute: StreamRouteCb
+  streamRoute: RawClosure
   quicReload: pointer
   alive: ptr Atomic[int]     ## shared live-loop counter; decremented when this
                              ## loop thread exits so a timed shutdown can detect a
@@ -3390,20 +3390,14 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   # loop failing degrades the server instead of killing it. Close this loop's
   # listeners so its share of connections isn't blackholed by a dead listener.
   var loopOwnsFds = false     # the Loop took over the listeners (see except)
+  let core = createShared(LoopCore)
+  core.outbox = arg.outbox
   try:
-    block:
-      let loop = newLoop(arg.settings, arg.handler, arg.stopFlag, arg.listenFd,
-                         arg.pool, arg.outbox, arg.tls, arg.udpFd,
-                         arg.streamRoute, arg.quicReload)
-      loopOwnsFds = true
-      loop.run()
-    # The Loop (and any async-dispatcher state) is now out of scope. Under ORC,
-    # a cyclic object decref'd here is only queued in this thread's cycle-root
-    # buffer; if the thread exits with it still queued, the process-exit
-    # collection on the main thread walks this (now-gone) thread's buffer and
-    # crashes. Force the collection here, on the owning thread, so nothing is
-    # left for teardown to trip over.
-    when defined(gcOrc): GC_fullCollect()
+    let loop = newLoop(core, arg.settings, arg.handler, arg.stopFlag,
+                       arg.listenFd, arg.pool, arg.tls, arg.udpFd,
+                       arg.streamRoute, arg.quicReload)
+    loopOwnsFds = true
+    loop.run()
   except CatchableError, Defect:
     opLog("event-loop thread exited on error: " & getCurrentExceptionMsg())
     # Once the Loop exists it owns the listeners: run's exit (releaseOnAbort,
@@ -3415,6 +3409,14 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
         discard posix.close(cint(arg.listenFd))
       if arg.udpFd != osInvalidSocket:
         discard posix.close(cint(arg.udpFd))
+  # The Loop and any async-dispatcher state are out of scope now, on both paths.
+  retireCore(core)
+  # Under ORC, a cyclic object decref'd here is only queued in this thread's
+  # cycle-root buffer; if the thread exits with it still queued, the process-exit
+  # collection on the main thread walks this (now-gone) thread's buffer and
+  # crashes. Force the collection here, on the owning thread, so nothing is left
+  # for teardown to trip over.
+  when defined(gcOrc): GC_fullCollect()
   # The WebSocket pump's reused frame buffer is a thread-local; free it here on
   # both paths, since nothing destroys a thread-local when the thread exits.
   wsReleasePumpBuffer()
