@@ -3053,6 +3053,7 @@ proc acquireDispatchPin(req: Request, kind: PinKind): bool =
     let idx = h3SlotOf(req.fd)
     if idx >= req.core.h3slots.len or req.core.h3slots[idx].gen != req.gen:
       return false
+    if req.core.h3slots[idx].closeReq: return false   # as closeRequested below
     acquirePin(req.core, addr req.core.h3slots[idx], kind)
   else:
     let c = liveConn(req)

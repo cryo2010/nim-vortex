@@ -7,11 +7,12 @@
 # (onCompleted, pump, pendingOps) differ, so the full scenario matrix runs
 # against each backend.
 import std/[unittest, net, httpcore, strutils, os, osproc, posix, atomics,
-            monotimes, selectors]
+            monotimes, selectors, streams]
 import std/httpclient except Response
 import std/times except milliseconds        # chronos exports its own
 import vortex/[settings, server, routing]   # not `request`: its (sync) blocking
 import vortex/staticfiles                    # res.sendFile (fresh-server suite)
+import ./drainhelper
 import ./helper                              # macro would clash with the async
 import ./h2client
 import ./wsclient
@@ -618,6 +619,190 @@ block:
       let took = epochTime() - t0
       echo "    close() with a live heartbeat took ", int(took * 1000), " ms"
       check took < 0.2
+
+# --- req.blocking while the server drains (#435) ---------------------------
+#
+# The pool refused everything from the moment a stop was requested, so a handler
+# between two awaitable blocking calls got PoolSaturatedError on the second,
+# with the whole shutdownGrace still ahead of it.
+
+var
+  drainEntered: Atomic[int]               # first steps under way
+  drainGate: Atomic[bool]                 # lets the first steps end
+  drainHold: Atomic[bool]                 # lets the shed test's bodies end
+  drainShed: Atomic[int]                  # dispatches refused as saturated
+  drainRounds: Atomic[int]                # bodies /forever completed
+
+proc hDrainTwo(req: Request, res: Response) {.async.} =
+  let n = 1
+  let a = req.blocking(n):
+    discard drainEntered.fetchAdd(1)
+    while not drainGate.load: sleep(2)
+    n
+  let b = req.blocking(a):
+    a + 1
+  res.send(Http200, "two=" & $b)
+
+proc hDrainAwait(req: Request, res: Response) {.async.} =
+  # Not in the pool when the drain begins: no pin marks the request in flight.
+  discard drainEntered.fetchAdd(1)
+  while not drainGate.load: await sleepMs(5)
+  let n = 1
+  let b = req.blocking(n):
+    n + 1
+  res.send(Http200, "two=" & $b)
+
+proc hDrainShed(req: Request, res: Response) {.async.} =
+  discard drainEntered.fetchAdd(1)
+  while not drainGate.load: await sleepMs(5)
+  let n = 1
+  try:
+    discard req.blocking(n):
+      while not drainHold.load: sleep(2)
+      n
+    res.send(Http200, "ran")
+  except PoolSaturatedError:
+    discard drainShed.fetchAdd(1)
+    res.send(Http503, "shed")
+
+proc hDrainForever(req: Request, res: Response) {.async.} =
+  let pause = parseInt(req.param("ms"))
+  while true:
+    discard req.blocking(pause):
+      sleep(pause)
+      pause
+    discard drainRounds.fetchAdd(1)
+
+block:
+  let drainRouter = newRouter()
+  drainRouter.get("/two", hDrainTwo)
+  drainRouter.get("/await", hDrainAwait)
+  drainRouter.get("/shed", hDrainShed)
+  drainRouter.get("/forever/{ms}", hDrainForever)
+
+  proc drainServer(workers = 2, queue = 0, grace = 20,
+                   cert = ("", "")): Vortex =
+    drainEntered.store(0)
+    drainGate.store(false)
+    drainHold.store(false)
+    drainShed.store(0)
+    drainRounds.store(0)
+    newVortex(drainRouter.toHandler, initVortexConfig(
+      numThreads = 1, workerThreads = workers, maxBlockingQueue = queue,
+      shutdownGrace = grace, shutdownHardTimeout = 60,
+      certFile = cert[0], keyFile = cert[1])).start(0)
+
+  proc sendGet(s: Socket, path: string) =
+    s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+
+  const promptMs = 15_000                 # under the 20 s grace
+
+  suite suiteName & " (blocking during the drain, #435)":
+    for path in ["/two", "/await"]:
+      test "h1: " & path & " dispatches its next req.blocking in the grace":
+        let srv = drainServer()
+        let s = connectTimeout(srv.port, 10_000)
+        s.sendGet(path)
+        check until(proc(): bool = drainEntered.load == 1)
+        var k: Closer
+        k.beginClose(srv)
+        drainGate.store(true)
+        let r = s.recvUntilClose(10_000)
+        s.close()
+        check r.startsWith("HTTP/1.1 200")
+        check r.endsWith("two=2")
+        check k.finishClose() < promptMs
+
+      test "h2: " & path & " dispatches its next req.blocking in the grace":
+        let srv = drainServer()
+        var c = newH2TestConn(srv.port)
+        var f = ""
+        f.addRequest(1, {":method": "GET", ":scheme": "http",
+                         ":authority": "x", ":path": path})
+        c.sendRaw(f)
+        check until(proc(): bool = drainEntered.load == 1)
+        var k: Closer
+        k.beginClose(srv)
+        drainGate.store(true)
+        check c.streamData(1, proc(acc: string): bool = acc == "two=2") == "two=2"
+        c.close()
+        check k.finishClose() < promptMs
+
+    test "a saturated pool still sheds during the drain":
+      # One worker and a one-deep queue against four dispatches: at least two
+      # are refused (one runs, one queues), and what was accepted is answered.
+      let srv = drainServer(workers = 1, queue = 1)
+      var socks: seq[Socket]
+      for i in 0 ..< 4:
+        let s = connectTimeout(srv.port, 10_000)
+        s.sendGet("/shed")
+        socks.add s
+      check until(proc(): bool = drainEntered.load == 4)
+      var k: Closer
+      k.beginClose(srv)
+      drainGate.store(true)
+      check until(proc(): bool = drainShed.load >= 2)
+      drainHold.store(true)
+      var ran, shed = 0
+      for s in socks:
+        let r = s.recvUntilClose(10_000)
+        if r.endsWith("ran"): inc ran
+        elif r.endsWith("shed"): inc shed
+        s.close()
+      check ran >= 1
+      check shed == drainShed.load
+      check ran + shed == 4
+      check k.finishClose() < promptMs
+
+    test "a handler that never stops dispatching does not outlast the grace":
+      let srv = drainServer(grace = 1)
+      let s = connectTimeout(srv.port, 10_000)
+      s.sendGet("/forever/30")
+      check until(proc(): bool = drainRounds.load > 0)
+      var k: Closer
+      k.beginClose(srv)
+      # The grace, a last body, and at most 3 s for the adapter to settle; the
+      # hard timeout that would detach the loop is 60 s away.
+      check k.finishClose() < 30_000
+      s.close()
+
+    let h3bin = findH3Curl()
+    if h3bin.len == 0:
+      echo "SKIP: drain over HTTP/3 (no HTTP/3-capable curl found)"
+    else:
+      let cert = makeCertPair("vortex_adapter_drain_")
+      test "h3: /two dispatches its next req.blocking in the grace":
+        let srv = drainServer(cert = cert)
+        let p = startProcess(h3bin, args = ["-sk", "--http3-only", "-m", "30",
+          "https://localhost:" & $srv.port & "/two"],
+          options = {poStdErrToStdOut})
+        check until(proc(): bool = drainEntered.load == 1)
+        var k: Closer
+        k.beginClose(srv)
+        drainGate.store(true)
+        check p.waitForExit(30_000) == 0
+        check p.outputStream.readAll() == "two=2"
+        p.close()
+        check k.finishClose() < promptMs
+
+      test "h3: streams dispatching in turn do not outlast the grace":
+        # One stream's task holds the connection pinned while another dispatches
+        # its next one. Were that granted after the grace, the pins would never
+        # all clear, the forced close they defer would never come, and shutdown
+        # would run into the hard timeout.
+        let srv = drainServer(workers = 6, grace = 1, cert = cert)
+        var args = @["-sk", "-Z", "--http3-only", "-m", "90"]
+        for ms in [40, 47, 55, 62, 70, 77]:
+          args.add "https://localhost:" & $srv.port & "/forever/" & $ms
+        let p = startProcess(h3bin, args = args, options = {poStdErrToStdOut})
+        check until(proc(): bool = drainRounds.load > 20)
+        var k: Closer
+        k.beginClose(srv)
+        check k.finishClose() < 30_000
+        p.terminate()
+        discard p.waitForExit(10_000)
+        p.close()
+      removeDir(cert.cert.parentDir)
 
 # --- an awaitable blocking body that raises a Defect (#416) ----------------
 #

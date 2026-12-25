@@ -261,6 +261,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against an empty request; do worker work that must happen before answering.
   Left uncaught the error sends nothing and is not logged, in a detached task
   either. Any other failure to dispatch the body now fails the await too. (#433)
+- A graceful drain no longer fails the requests it is draining (#435). The
+  worker pool stopped with the stop request, so a request in flight could not
+  use it for the rest of `shutdownGrace`: an awaitable `req.blocking` raised
+  `PoolSaturatedError` (a 500 if uncaught), a sync one answered 503, a
+  `sendFile` download was cut short at its next chunk, and a `ws.blocking`
+  message was never handled. The pool now takes work until every event loop has
+  exited, then stops; `shutdownHardTimeout` still bounds the two together, and
+  `maxBlockingQueue` still sheds. Also fixed in the drain: an HTTP/1.1 request
+  with no worker on it at the stop (between two awaits, a download waiting for
+  its next chunk, an upload still arriving) had its connection closed without
+  the rest of its response; an HTTP/2 connection with a worker on it at the stop
+  got no GOAWAY and was held for the whole grace, and one that finished later
+  kept its final GOAWAY unsent until then; a loop could exit, freeing the state
+  its workers use, under a body that had already responded or an HTTP/2 or
+  HTTP/3 `ws.blocking` body (use-after-free). An endless HTTP/1.1 stream (SSE)
+  now holds the drain until the grace ends, as it did on HTTP/2 and HTTP/3. An
+  idle server stops in about 2 ms instead of 12.
 - `acceptDrops()` could trail the drop it reports: the connection-cap and TLS
   setup paths closed the accepted socket before counting it, so a client that
   had already seen the close could read a count one short (the sanitize job's

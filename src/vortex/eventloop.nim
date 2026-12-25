@@ -3,6 +3,7 @@
 ## timeout sweep (slowloris protection without per-connection timers).
 
 import std/[selectors, httpcore, times, monotimes, atomics, oserrors]
+from std/os import nil         # os.sleep: posix.sleep takes seconds
 when defined(nimdoc):
   # `nim doc` defines `nimdoc`, which flips std/net & std/nativesockets to their
   # winlean (Windows) socket types so Windows APIs document on any host -- that
@@ -33,6 +34,7 @@ else:
 import ./settings
 import ./connection
 import ./request
+import ./workerpool
 import ./proxyprotocol
 import ./http1/parser as h1parser
 import ./http1/codec as h1codec
@@ -204,6 +206,7 @@ type
     drainDeadline: int64         # monotonic sec; force-close remaining after
     asyncDrainDeadline: int64    # monotonic sec; bound the wait for pending async
                                  # continuations once all connections are gone
+    drainOnWorkers: bool         # drainComplete found only worker tasks left
     warnedDrainStuck: bool       # one-time warning emitted when graceful
                                  # shutdown is blocked by a still-running worker
     acceptDropped: array[AcceptDropCause, int]
@@ -1927,6 +1930,9 @@ when not defined(plainHttp):
     if slot.totalPins > 0:
       slot.closeReq = true
       return
+    slot.closeReq = true         # before h3Free's teardown callbacks: a handler
+                                 # they resume must not pin this slot again (as
+                                 # closeRequested in closeConn)
     if slot.conn != nil:
       h3Free(H3Conn(slot.conn))
       slot.conn = nil
@@ -2515,14 +2521,22 @@ proc activeH3Conns(loop: Loop): int =
     for i in 0 ..< loop.core.h3slots.len:
       if loop.core.h3slots[i].conn != nil: inc result
 
+proc h1InFlight(c: ptr Connection): bool {.inline.} =
+  ## An HTTP/1 request was handed to its handler and is not finished: the
+  ## response is owed or mid-stream, or the body is still streaming in.
+  c.awaitingResponse or c.rs.reqStreaming
+
 proc markDrain(loop: Loop, c: ptr Connection) =
   ## Signal one TCP connection to finish its in-flight work and close.
   if c.state != csActive: return
-  if c.totalPins > 0: return
+  if c.totalPins > 0:
     # A blocking: worker holds this connection. Don't touch its h2 ref here
     # (h2Goaway materializes H2Conn(c.h2)) concurrently with the worker under
     # ORC's non-atomic refcounts. It stays counted (connCount > 0) so the loop
-    # will not exit, and forceCloseAll closes it once the worker unpins.
+    # will not exit; drainSweep marks it once the worker unpins. An HTTP/1
+    # response announces the close already (workers never read the parser).
+    if c.h2 == nil and c.ws == nil: c.parser.keepAlive = false
+    return
   if c.h2 != nil:
     # RFC 9113 6.8 two-step drain: send the GOAWAY(2^31-1) notice so streams
     # already on the wire (and any racing new ones) still complete. An idle
@@ -2538,9 +2552,15 @@ proc markDrain(loop: Loop, c: ptr Connection) =
     # HTTP/1 WebSocket: server-initiated 1001 (going away) close handshake.
     wscodec.close(WebSocket(core: addr loop.core, fd: c.fd, gen: c.gen,
                             stream: 0), 1001, "going away")
-  elif c.awaitingResponse or c.pendingOut > 0:
-    c.parser.keepAlive = false            # finish the in-flight response, then close
-    c.closeAfterFlush = true
+  elif c.h1InFlight:
+    # Finish the request, then close: keepAlive = false makes the response's own
+    # end do that. Not closeAfterFlush, which means "the response is complete":
+    # set here it closed the connection at the first empty write buffer, so a
+    # handler between two awaits lost its whole response and a download waiting
+    # on its next chunk was cut short (#435).
+    c.parser.keepAlive = false
+  elif c.pendingOut > 0:
+    c.closeAfterFlush = true              # a complete response still in the buffer
     loop.flushOut(c)
   else:
     loop.closeConn(c)                     # idle keep-alive / partial request
@@ -2576,16 +2596,30 @@ proc drainSweep(loop: Loop) =
       # avoids materializing its h2 ref here (H2Conn(c.h2)) concurrently with
       # the worker, which under ORC's non-atomic refcounts would corrupt the
       # count. forceCloseAll (deferred) closes it once the worker unpins.
-    if c.h2 != nil:
+    if c.ws != nil:
+      # One that was pinned by ws.blocking when the drain began (markDrain
+      # skipped it) starts its 1001 close now; a no-op once that was sent.
+      loop.markDrain(c)
+    elif c.h2 != nil:
       # An h2 connection that has drained its in-flight streams: send the final
       # GOAWAY(lastStreamId) (the real cutoff, if only the notice went out) so a
       # client can retry any request above it, then close.
       let h2 = h2Conn(c)
-      if h2ActiveStreams(c) == 0 and (h2.drainNoticeSent or h2.goingAway):
+      if not h2.drainNoticeSent and not h2.goingAway:
+        # Pinned by a blocking: worker when the drain began (markDrain skipped
+        # it): send the notice now, or the connection would outlive its last
+        # stream until the grace expired (#435). Linger, as below.
+        c.lingerClose = true
+        loop.markDrain(c)
+      elif h2ActiveStreams(c) == 0:
         if not h2.goingAway: h2Goaway(c)
-        if c.pendingOut > 0: c.closeAfterFlush = true
-        else: loop.closeConn(c)
-    elif c.ws == nil and not c.awaitingResponse and c.pendingOut == 0:
+        # Linger: the last response may still be in the kernel's send queue with
+        # the client's WINDOW_UPDATEs for it unread, and a bare close() then
+        # sends a RST that truncates it.
+        c.closeAfterFlush = true
+        c.lingerClose = true
+        loop.flushOut(c)                  # nothing else would send the GOAWAY
+    elif not c.h1InFlight and c.pendingOut == 0:
       loop.closeConn(c)                   # h1 became idle after its response
   when not defined(plainHttp):
     for i in 0 ..< loop.core.h3slots.len:
@@ -2628,11 +2662,11 @@ proc forceCloseAll(loop: Loop) =
 proc drainDone(loop: Loop): bool {.inline.} =
   loop.connCount == 0 and loop.activeH3Conns == 0
 
-proc drainComplete(loop: Loop): bool =
-  ## Can the drain loop exit? All connections must be gone AND the async adapter
-  ## must have no pending operations. A `blocking:` worker's result is delivered
-  ## via the outbox, which completes the awaiting future and *then* frees the
-  ## connection; the future's own continuation is scheduled on the adapter's
+proc asyncDrained(loop: Loop): bool =
+  ## The async half of drainComplete, asked once every connection is gone: the
+  ## async adapter must have no pending operations. A `blocking:` worker's
+  ## result is delivered via the outbox, which completes the awaiting future and
+  ## *then* frees the connection; the future's own continuation is scheduled on the adapter's
   ## dispatcher and runs on a later pump. If we exited on connCount alone, that
   ## in-flight continuation (and the future + blocking box it holds) would be
   ## orphaned at teardown instead of released -- a shutdown-time leak. So keep
@@ -2653,7 +2687,6 @@ proc drainComplete(loop: Loop): bool =
   ## reach 0 while the completion is still in flight. Waiting for it guarantees
   ## the worker's `onDone` runs -- completing the awaiting future -- before exit,
   ## instead of orphaning the future and its suspended continuation.
-  if not loop.drainDone(): return false
   let watched = loop.core.hooks.pendingHook != nil and
                 loop.core.hooks.pendingHook()
   if not watched and loop.core.pendingBlockingResults == 0: return true
@@ -2661,6 +2694,23 @@ proc drainComplete(loop: Loop): bool =
     loop.asyncDrainDeadline = loop.core.nowSec + 3
     return false
   loop.core.nowSec >= loop.asyncDrainDeadline
+
+proc workerTasks(loop: Loop): int =
+  ## blocking: tasks queued or running that still refer to this loop's LoopCore.
+  if loop.core.pool == nil: 0
+  else: cast[ptr WorkerPool](loop.core.pool).tasksFor(addr loop.core)
+
+proc drainComplete(loop: Loop): bool =
+  ## Can the drain loop exit? All connections must be gone, the async adapter
+  ## drained, and no worker may be on a task of this loop's: a pin covers only
+  ## the part of a task up to its first send, and h2/h3 WebSocket tasks take none
+  ## on the connection, yet each reaches this loop's outbox through the LoopCore
+  ## that exiting frees (#435). Shutdown gains nothing by exiting earlier: it
+  ## waits for the workers as well, under the same hard timeout.
+  loop.drainOnWorkers = false
+  if not loop.drainDone() or not loop.asyncDrained(): return false
+  loop.drainOnWorkers = loop.workerTasks() > 0
+  not loop.drainOnWorkers
 
 proc registerAdapterFd(loop: Loop) =
   ## Register the async adapter's dispatcher selector fd (a kqueue or epoll fd)
@@ -2732,6 +2782,10 @@ proc releaseOnAbort(loop: Loop) =
   if loop.udpFd >= 0:
     discard posix.close(cint(loop.udpFd))
     loop.udpFd = -1
+  # Leaving frees the LoopCore the workers' tasks still refer to (see
+  # drainComplete). The pool runs them all, and the server's hard shutdown
+  # timeout detaches this thread if one never returns.
+  while loop.workerTasks() > 0: os.sleep(5)
 
 proc run*(loop: Loop) =
   loop.core.threadId = getThreadId()
@@ -2761,7 +2815,9 @@ proc run*(loop: Loop) =
       break
     var timeoutMs = 1000
     if loop.draining:
-      timeoutMs = 100                 # check the grace deadline promptly
+      # Check the grace deadline promptly. A worker's task ends without a wakeup
+      # when its last message was already applied, so poll for that.
+      timeoutMs = if loop.drainOnWorkers: 5 else: 100
     if loop.pumpCap >= 0:
       # An adapter has pending async operations: bound the wait so
       # timer/IO completions from its dispatcher aren't starved.
@@ -2943,22 +2999,22 @@ proc run*(loop: Loop) =
         loop.forceCloseAll()          # grace expired: drop the rest
         if loop.drainComplete():
           break
-        # Everything else is a connection still pinned by a running blocking:
-        # worker; forceCloseAll deferred its teardown. Keep the loop alive and
+        # What is left waits on blocking: tasks (a pinned connection, whose
+        # teardown forceCloseAll deferred, or a task that outlived its own), or
+        # briefly on the async adapter. A handler cannot add to them:
+        # acquireDispatchPin refuses a closed connection. Keep the loop alive and
         # processing the outbox until the workers finish and unpin, rather than
         # freeing the loop's memory under them (use-after-free). Nim has no safe
         # way to cancel a running thread, so a `blocking:` handler that never
         # returns cannot be reclaimed -- surface it once instead of hanging
         # silently, so the operator can see why shutdown is stuck.
-        if not loop.warnedDrainStuck:
+        let stuck = if loop.warnedDrainStuck: 0 else: loop.workerTasks()
+        if stuck > 0:
           loop.warnedDrainStuck = true
-          var stuck = 0
-          for c in loop.core.conns.slots:
-            if c.state != csFree and c.totalPins > 0: inc stuck
           opLog("graceful shutdown is waiting on " & $stuck &
-            " connection(s) held by a still-running blocking: handler; the " &
-            "loop cannot exit until they return (a handler that never returns " &
-            "will block shutdown -- blocking: bodies must finish)")
+            " unfinished blocking: task(s); the loop cannot exit until they " &
+            "return (a handler that never returns will block shutdown -- " &
+            "blocking: bodies must finish)")
   tailRan = true
   when not defined(plainHttp):
     if loop.udpFd >= 0:
@@ -2996,7 +3052,7 @@ type LoopThreadArg* = tuple
   udpFd: SocketHandle
   streamRoute: StreamRouteCb
   quicReload: pointer
-  alive: ptr Atomic[int]     ## shared live-thread counter; decremented when this
+  alive: ptr Atomic[int]     ## shared live-loop counter; decremented when this
                              ## loop thread exits so a timed shutdown can detect a
                              ## loop wedged by a stuck worker (nil = not tracked)
 

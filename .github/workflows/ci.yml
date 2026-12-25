@@ -407,10 +407,11 @@ jobs:
         # by nim-lang/nimble#1802. test_conn_table is the one suite that grows
         # the segmented connection table while a worker holds a slot (#343),
         # so the cross-thread half of that claim runs under TSan too.
+        # test_drain_blocking runs workers against loops that drain and exit (#435).
         env:
           TSAN_OPTIONS: halt_on_error=1:abort_on_error=1
         run: |
-          for t in test_thread_race test_blocking_race test_blocking_args test_router_race test_conn_table; do
+          for t in test_thread_race test_blocking_race test_blocking_args test_router_race test_conn_table test_drain_blocking; do
             nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc \
               --passC:-fsanitize=thread --passL:-fsanitize=thread \
               --debugger:native -p:src -o:tests/$t tests/$t.nim

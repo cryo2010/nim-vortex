@@ -2,7 +2,7 @@
 ## listener; the kernel load-balances connections) plus a shared worker
 ## pool for `blocking:` code.
 
-import std/[atomics, cpuinfo, os]
+import std/[atomics, cpuinfo, monotimes, os, times]
 when defined(nimdoc):
   # See eventloop.nim: `nim doc` (-d:nimdoc) flips net/nativesockets to winlean
   # types, colliding with std/posix. Resolve the two clashing names from posix
@@ -144,10 +144,11 @@ type
                                 ## harmless: its gen 0 never matches a record
     shutdownGen: uint           ## `shutdown.gen`; 0 = never started (no live
                                 ## record has gen 0)
-    alive: ptr Atomic[int]      ## live loop + worker threads (shared memory); each
-                                ## decrements on exit so waitFor can bound its wait
-                                ## and detach a thread stuck in a never-returning
-                                ## `blocking:` body instead of hanging
+    loopsAlive: ptr Atomic[int] ## live loop threads (shared memory); each
+                                ## decrements on exit. waitFor stops the pool
+                                ## only at 0, and detaches a loop held by a
+                                ## never-returning `blocking:` body instead of
+                                ## hanging. The pool counts its own workers
     hardShutdownSec: int        ## waitFor's cap before detaching stuck threads
     tls: pointer               ## ptr TlsConfig or nil
     quicReload: pointer        ## ptr CertReload: signals loops to reload h3 certs
@@ -281,9 +282,9 @@ proc teardownResources(server: var Server) =
     server.pool.shutdown()
     deallocShared server.pool
     server.pool = nil
-  if server.alive != nil:
-    deallocShared server.alive
-    server.alive = nil
+  if server.loopsAlive != nil:
+    deallocShared server.loopsAlive
+    server.loopsAlive = nil
   for ob in server.outboxes:
     if ob != nil: freeOutbox ob
   server.outboxes.setLen(0)
@@ -320,11 +321,11 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
     if settings.workerThreads > 0: settings.workerThreads
     else: numLoops * 2
 
-  # Live-thread counter (loops + workers): each thread decrements it on exit, so
-  # waitFor can wait a bounded time and then detach a thread stuck in a never-
-  # returning `blocking:` body instead of joining it forever.
-  result.alive = createShared(Atomic[int])
-  result.alive[].store(numLoops + numWorkers)
+  # Live loop threads: each decrements it on exit, so waitFor can wait a bounded
+  # time and then detach one held by a never-returning `blocking:` body instead
+  # of joining it forever.
+  result.loopsAlive = createShared(Atomic[int])
+  result.loopsAlive[].store(numLoops)
   result.hardShutdownSec =
     if settings.shutdownHardTimeout > 0: settings.shutdownHardTimeout
     else: max(1, settings.shutdownGrace) + 5    # loop grace + margin
@@ -342,8 +343,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   # threads, fds, memory, or one of the registry's 256 slots for good (#418).
   try:
     result.pool = createShared(WorkerPool)
-    result.pool.start(numWorkers, maxQueue = settings.maxBlockingQueue,
-                      alive = result.alive)
+    result.pool.start(numWorkers, maxQueue = settings.maxBlockingQueue)
 
     when not defined(plainHttp):
       if settings.hasTls:
@@ -400,7 +400,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
                     outbox: result.outboxes[i], tls: result.tls,
                     udpFd: udpFds[i],
                     streamRoute: streamRoute, quicReload: result.quicReload,
-                    alive: result.alive))
+                    alive: result.loopsAlive))
       inc madeThreads
   except CatchableError:
     # Stop and join any loops already started (they own their listen/udp fds and
@@ -426,28 +426,46 @@ proc waitFor*(server: var Server) =
   # blocking body of serve(): until a signal / requestShutdown sets stopFlag the
   # loops keep serving, so we must NOT touch the pool yet -- signalStop here would
   # set pool.stopping and make every subsequent `blocking:` dispatch shed a 503.
+  # The same holds while the loops drain (below, #435).
   # Poll the stop flag (10ms granularity), never timing out: a healthy server may
   # serve for days before its first stop request.
   while server.stopFlag != nil and not server.stopFlag[].load(moAcquire):
     sleep(10)
-  if server.pool != nil: server.pool.signalStop()   # wake idle workers to exit
-  # Now bound the wait for loops + workers to drain, and detach any that are stuck
-  # in a never-returning body once the hard timeout elapses (below).
-  var live = if server.alive != nil: server.alive[].load(moAcquire) else: 0
-  var waited = 0
-  let maxWait = max(1, server.hardShutdownSec) * 100        # * 10ms
-  while live > 0 and waited < maxWait:
-    sleep(10)
-    inc waited
-    live = server.alive[].load(moAcquire)
-  if live > 0:
+  # One deadline for both phases. First the loops: a request in flight may still
+  # dispatch blocking work (the second req.blocking of a handler, the next chunk
+  # of a sendFile), so the pool keeps taking it until every loop has exited.
+  # Stopping it with the loops still draining failed those requests with a 500 or
+  # 503 (#435). A loop exits only when no worker is left on a task of its own
+  # (drainComplete), so the second phase finds an idle pool.
+  let start = getMonoTime()
+  let deadline = start + initDuration(seconds = max(1, server.hardShutdownSec))
+  template awaitZero(count: untyped) =
+    while count > 0:
+      let now = getMonoTime()
+      if now >= deadline: break
+      # Fine-grained at first: an idle server stops within a few ms.
+      sleep(if now - start < initDuration(milliseconds = 100): 1 else: 10)
+  template liveLoops(): int =
+    (if server.loopsAlive != nil: server.loopsAlive[].load(moAcquire) else: 0)
+  template liveWorkers(): int =
+    (if server.pool != nil: server.pool.liveWorkers() else: 0)
+  awaitZero(liveLoops())
+  # Every loop is gone, or the deadline passed: wake idle workers to exit.
+  if server.pool != nil: server.pool.signalStop()
+  awaitZero(liveWorkers())
+  if liveLoops() > 0 or liveWorkers() > 0:
     # Stuck thread(s) inside a never-returning body: detach and leak. Do NOT join
     # (it would hang) and do NOT free anything they still reference (pool,
-    # outboxes, stopFlag, tls, quicReload, alive). Drop our handles so a second
-    # close/waitFor is a no-op.
-    opLog($live & " thread(s) still in a blocking: handler after " &
-      $server.hardShutdownSec & "s; detaching and leaking their resources so " &
-      "shutdown returns (the handler never returned)")
+    # outboxes, stopFlag, tls, quicReload, loopsAlive). Drop our handles so a
+    # second close/waitFor is a no-op.
+    #
+    # Past the deadline the idle workers were only just told to stop, so count
+    # the busy ones rather than every worker still alive.
+    let busy = if server.pool != nil: server.pool.busyWorkers() else: 0
+    opLog($liveLoops() & " event-loop and " & $busy & " worker thread(s) " &
+      "still running after " & $server.hardShutdownSec & "s; detaching and " &
+      "leaking their resources so shutdown returns (a blocking: handler has " &
+      "not returned, or shutdownHardTimeout is shorter than the drain)")
     #
     # The shutdown record is the exception: retire it (unregister, wait out
     # any request reading it, free it) even here. No loop or worker thread
@@ -465,7 +483,7 @@ proc waitFor*(server: var Server) =
     server.outboxes.setLen(0)
     server.pool = nil
     server.stopFlag = nil
-    server.alive = nil
+    server.loopsAlive = nil
     server.tls = nil
     server.quicReload = nil
     return

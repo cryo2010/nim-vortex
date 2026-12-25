@@ -142,8 +142,10 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #  - test_router_race: concurrent requests against a numThreads>1 server --
   #    guards route()/match() traversing the shared route trie/handlers with
   #    ptr/{.cursor.} instead of owning copies that race a shared ORC refcount.
+  #  - test_drain_blocking: workers still on a loop's tasks while it drains and
+  #    exits, and the pool stopping after the last loop (#435).
   for t in ["test_thread_race", "test_blocking_race", "test_blocking_args",
-            "test_router_race"]:
+            "test_router_race", "test_drain_blocking"]:
     exec "nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"
