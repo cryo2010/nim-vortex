@@ -1334,11 +1334,14 @@ proc flushConn(res: Response) {.raises: [].} =
   ## continuation, a detached task, a timer) does not wait for an unrelated
   ## event. Contains the hook's untyped effect so these stay callable from a
   ## strict-effect async body (chronos infers the hook as raising Exception,
-  ## which `{.async.}` forbids).
+  ## which `{.async.}` forbids). The hooks are nil once the loop is gone, which a
+  ## later thread given its id gets as far as here to find out.
+  if res.core.hooks.flushHook == nil: return
   try: res.core.hooks.flushHook(res.core.loopPtr, res.fd, res.gen)
   except Exception: discard
 
 proc kickConn(res: Response) {.raises: [].} =
+  if res.core.hooks.kick == nil: return      # as above
   try: res.core.hooks.kick(res.core.loopPtr, res.fd, res.gen, 0, res.serial)
   except Exception: discard
 
@@ -3196,6 +3199,10 @@ proc acquireDispatchPin(req: Request, kind: PinKind): bool =
   ## stale / closed connection), so each dispatcher can bail and run its own
   ## cleanup. Centralizes the `fd < 0 == h3 slot` encoding the four
   ## dispatchBlocking* variants otherwise each repeat verbatim.
+  ##
+  ## The dispatchers refuse a call from off the loop before they get here, or
+  ## read `core.pool`: neither the carrier tables nor the pool is any other
+  ## thread's to read, and both are gone with the loop (see LoopCore).
   if req.fd < 0:
     let idx = h3SlotOf(req.fd)
     if idx >= req.core.h3slots.len or req.core.h3slots[idx].gen != req.gen:
@@ -3226,6 +3233,7 @@ proc dispatchBlocking*(req: Request, fn: BlockingProc) {.raises: [].} =
   ## pool this is a pure enqueue, and the no-pool inline path runs the
   ## trampoline, which turns a failing body into a 500.
   try:
+    if currentThreadId() != req.core.threadId: return   # as acquireDispatchPin
     if req.core.pool == nil:
       blockingTrampoline(cast[pointer](fn), cast[pointer](req.core),
                          req.fd, req.gen, req.stream, req.serial,
@@ -3295,6 +3303,7 @@ proc dispatchBlockingDataPin(req: Request, fn: BlockingDataProc,
   let tramp = if pin == pkFileChunk: fileChunkTrampoline
               else: blockingDataTrampoline
   try:
+    if currentThreadId() != req.core.threadId: return false   # as acquireDispatchPin
     if req.core.pool == nil:
       tramp(cast[pointer](fn), cast[pointer](req.core),
             req.fd, req.gen, req.stream, req.serial, data)  # no pool: inline
@@ -3359,6 +3368,7 @@ proc dispatchBlockingArgs[T](req: Request,
   ## the capture-free `body` there. Backs the `req.blocking(a, b, ...)` macro;
   ## not a public API. Pin/enqueue bookkeeping mirrors dispatchBlocking.
   try:
+    if currentThreadId() != req.core.threadId: return   # as acquireDispatchPin
     var box = BlockingArgsBox[T](body: body, data: data)
     if req.core.pool == nil:
       # Inline (no pool): the trampoline runs on THIS thread and unrefs the box;
@@ -3995,6 +4005,7 @@ proc dispatchWsBlocking*(ws: WebSocket, msg: sink string,
   ## `ws.send` from the worker is safe (a stale send after the socket closes
   ## is a no-op via the generation check).
   try:
+    if currentThreadId() != ws.core.threadId: return   # as acquireDispatchPin
     if ws.core.pool == nil:
       # No pool: run inline on the loop thread. It is already serialized, so
       # there is nothing to pin and no completion to signal.

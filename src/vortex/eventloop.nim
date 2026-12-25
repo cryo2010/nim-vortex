@@ -3197,12 +3197,14 @@ proc releaseOnAbort(loop: Loop) =
   ## drain can resume continuations that write a response or re-arm a
   ## connection through it. Then every live connection's fd is closed, so its
   ## client sees a FIN (or a reset) instead of hanging on a socket no thread
-  ## serves. A blocking: worker may still be on a task of this loop's: it reads
-  ## its own snapshot of the request, and what it sends finds the outbox closed
-  ## (see LoopCore), so there is no waiting for it here. The listeners close here
-  ## too, and are set to -1 like beginDrain does, so runLoopThread closes only
-  ## the ones a loop never took over (newLoop failed) and never a number this
-  ## loop already closed and another thread may have reused.
+  ## serves. A blocking: worker may still be on a task of this loop's. It is not
+  ## waited for: all it reads is its own snapshot of the request and the part of
+  ## the LoopCore that is never released, the config included, and what it sends
+  ## finds the outbox closed (see LoopCore). The same has to hold for a thread of
+  ## the application's, which nothing here could wait for. The listeners close
+  ## here too, and are set to -1 like beginDrain does, so runLoopThread closes
+  ## only the ones a loop never took over (newLoop failed) and never a number
+  ## this loop already closed and another thread may have reused.
   if loop.adapterFd >= 0:
     try: loop.selector.unregister(loop.adapterFd)
     except CatchableError, Defect: discard

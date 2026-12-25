@@ -303,9 +303,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   routes are no longer decoded: their handlers read the encoded bytes.
 - Sending from a thread of your own while the server shut down, or after
   `close()` had returned, read freed memory: `ws.send`, `ws.ping`, `ws.close`,
-  `res.send` and the rest of the calls that are safe from any thread. They now
-  do nothing once their event loop is gone. Under 1 KB per event loop stays
-  allocated for that, for each server started. (#435)
+  `res.send` and the rest of the calls that are safe from any thread, and
+  `req.clientIp`, `scheme`, `host` and `isSecure`, which read `trustedProxies`
+  (also from a `blocking:` body whose event loop has died). The sends now do
+  nothing once their event loop is gone, and the accessors go on answering. For
+  that, vortex keeps under 1 KB per event loop, plus its `trustedProxies`, for
+  every server started. That is not all a stopped server leaves behind: Nim's
+  default allocator does not return the heap of a thread that ends, some MB for
+  each start and close, as before. A process that starts servers over and over
+  should be built with `-d:useMalloc`. (#435)
 - `close()` on a thread that then exits could corrupt memory: it dropped the
   handler's references there, and ORC's cycle collector keeps its bookkeeping
   per thread. It now touches no reference-counted object at all. Likewise after

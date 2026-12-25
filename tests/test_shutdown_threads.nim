@@ -11,6 +11,8 @@
 
 import std/[unittest, net, os, posix, atomics, httpcore, monotimes, strutils]
 from std/times import inMilliseconds
+from vortex/connection import Outbox, OutMsg, newOutbox, push, drain,
+  closeOutbox, closeOutboxFds
 import vortex/[settings, request, server]
 import vortex/http2/frames
 import ./helper
@@ -27,7 +29,9 @@ var
   stopApp: Atomic[bool]
   sends: Atomic[int]
   appWs: WebSocket               ## plain handles, written before appReady is set
+  appReq: Request
   appRes: Response
+  wrongIp: Atomic[int]
   appReady: Atomic[int]
 
 proc until(cond: proc(): bool, ms = 20_000): bool =
@@ -53,6 +57,17 @@ proc makeHandler(name: string): RequestHandler =
         res.send(Http200, "gated")
         res.send(Http200, "again")          # dropped, by a loop or without one
         discard finished.fetchAdd(1)
+    of "/ip":
+      # What a body reads besides its own snapshot of the request: the server's
+      # trustedProxies, on every call.
+      req.blocking:
+        discard entered.fetchAdd(1)
+        while not gate.load:
+          if req.clientIp != "9.9.9.9" or req.scheme != "https" or
+              req.host != "app.example" or not req.isSecure:
+            discard wrongIp.fetchAdd(1)
+        res.send(Http200, "ip")
+        discard finished.fetchAdd(1)
     of "/boom":
       req.core.hooks.pumpHook = boom        # the loop dies on its next pass
       res.send(Http200, "bye")
@@ -60,7 +75,9 @@ proc makeHandler(name: string): RequestHandler =
       {.gcsafe.}: appWs = req.acceptWebSocket()
       discard appReady.fetchAdd(1)
     of "/kept":
-      {.gcsafe.}: appRes = res               # answered from the app's thread
+      {.gcsafe.}:                            # used from the app's thread
+        appReq = req
+        appRes = res
       discard appReady.fetchAdd(1)
     else: res.send(Http200, node.next.name)
 
@@ -71,13 +88,17 @@ proc server(name: string, grace = 1, hard = 20): Vortex =
   stopApp.store(false)
   sends.store(0)
   appReady.store(0)
+  wrongIp.store(0)
   newVortex(makeHandler(name), initVortexConfig(
     numThreads = 1, workerThreads = 2, shutdownGrace = grace,
+    trustedProxies = @["10.0.0.0/8", "192.168.0.0/16", "127.0.0.1"],
     shutdownHardTimeout = hard, securityHeaders = true)).start(0)
 
 proc get(port: Port, path: string): Socket =
   result = connectTimeout(port, 20_000)
-  result.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+  result.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n" &
+              "X-Forwarded-For: 9.9.9.9\r\nX-Forwarded-Proto: https\r\n" &
+              "X-Forwarded-Host: app.example\r\n\r\n")
 
 proc closeOn(p: pointer) {.thread.} =
   {.gcsafe.}: cast[Vortex](p).close()
@@ -154,12 +175,32 @@ suite "a loop or worker that outlives close()":
     held.close()
     b.close()
 
+  test "a worker goes on telling the client from the proxy after its loop died":
+    let srv = server("ip")
+    let held = get(srv.port, "/ip")
+    check until(proc(): bool = entered.load == 1)
+    let b = get(srv.port, "/boom")
+    check held.recvUntilClose(20_000) == ""
+    sleep(500)                               # reading all along
+    gate.store(true)
+    check until(proc(): bool = finished.load == 1)
+    check wrongIp.load == 0
+    srv.close()
+    held.close()
+    b.close()
+
 suite "handles used from the application's own thread":
   proc app() {.thread.} =
     {.gcsafe.}:
       let ws = appWs
       let res = appRes
+      let req = appReq
       while not stopApp.load:
+        # No snapshot here: empty answers, but out of the server's config.
+        if req.clientIp != "" or req.scheme != "http" or req.host != "" or
+            req.isSecure:
+          discard wrongIp.fetchAdd(1)
+        req.blocking: discard entered.fetchAdd(1)      # refused off the loop
         ws.send("tick")
         ws.ping()
         discard res.write("dropped off the loop")
@@ -185,6 +226,8 @@ suite "handles used from the application's own thread":
       joinThread t
       appWs.send("from the main thread")
       check not appWs.isAlive
+      check wrongIp.load == 0
+      check entered.load == 0
       kept.close()
       s.close()
 
@@ -207,5 +250,38 @@ suite "handles used from the application's own thread":
     for d in dups: discard close(d)
     discard close(p[0])
     discard close(p[1])
+
+  type Pusher = tuple[ob: ptr Outbox, stop: ptr Atomic[bool]]
+  proc pusher(a: Pusher) {.thread.} =
+    while not a.stop[].load: push(a.ob, OutMsg())
+
+  test "nor does one caught between queueing its message and the wakeup":
+    # The descriptor may only be closed once no push is still to write to it.
+    # Every drain makes the next push write, so some are always about to. Without
+    # the wait a few in a hundred rounds go wrong, hence the many rounds.
+    var stray = 0
+    for i in 0 ..< 2000:
+      let ob = newOutbox()
+      var stop: Atomic[bool]
+      var ts: array[4, Thread[Pusher]]
+      for t in ts.mitems: createThread(t, pusher, (ob, addr stop))
+      var got: seq[OutMsg]
+      for j in 0 ..< 50:
+        got.setLen(0)
+        ob.drain(got)
+      closeOutbox ob
+      closeOutboxFds ob
+      var p: array[2, cint]
+      check pipe(p) == 0
+      var dups: array[4, cint]
+      for d in dups.mitems: d = dup(p[1])
+      stop.store(true)
+      joinThreads ts
+      var r = TPollfd(fd: p[0], events: POLLIN)
+      if poll(addr r, 1, 0) != 0: inc stray
+      for d in dups: discard close(d)
+      discard close(p[0])
+      discard close(p[1])
+    check stray == 0
 
 echo "shutdown threads ok"

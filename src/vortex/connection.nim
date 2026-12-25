@@ -416,8 +416,8 @@ type
   LoopConfig* = object
     ## Read-only per-loop policy, populated once from `settings` when the loop
     ## starts. Grouped out of LoopCore's mutable/per-tick fields so the static
-    ## knobs a Request consults live together. Loop-thread only (never mutated
-    ## after start).
+    ## knobs a Request consults live together. Read from any thread and at any
+    ## time (see LoopCore), so never mutated after start.
     maxWsMessage*: int        ## largest inbound WebSocket message (bytes)
     wsPingInterval*: int      ## WebSocket idle before a keepalive ping (0 disables)
     wsPongTimeout*: int       ## after a keepalive ping, seconds to wait for a reply
@@ -509,16 +509,25 @@ type
     ## The part of an event loop's state that `Request` handles must reach:
     ## connection slots plus per-loop cached strings.
     ##
-    ## Shared memory that is never freed. Every handle points here, and the calls
-    ## documented as safe from any thread (`ws.send`, `res.send`, ...) read
-    ## `threadId` and then `outbox` before anything else, whenever the
-    ## application makes them: during the shutdown and after `close()` too. When
-    ## the loop exits, retireCore releases everything else and leaves those two
-    ## as they were, with the outbox closed, so a late call finds a queue that
-    ## drops its message. What stays per loop and server start is this struct and
-    ## its Outbox, under 1 KB.
+    ## Shared memory that is never freed. Every handle points here, and handles
+    ## are used on other threads: by a `blocking:` body, which may outlive its
+    ## loop (one that died, see eventloop.releaseOnAbort), and by the
+    ## application at any time, after `close()` too. The first fields are all
+    ## that such a thread may read:
+    ##  * `threadId`, by every call, to tell whether it is on the loop;
+    ##  * `outbox`, to post to (`ws.send`, `res.send`, a file chunk, ...);
+    ##  * `config`, by what works from a request snapshot: `req.clientIp`,
+    ##    `scheme`, `host`, `isSecure`, and `res.send` when it compresses.
+    ## They are set before the first handle exists and never change. retireCore
+    ## leaves them as they are when the loop exits, with the outbox closed so
+    ## that it drops what is posted, and releases everything else. A field that
+    ## an off-loop path comes to read belongs up here.
+    ##
+    ## What stays per loop and server start is this struct and its Outbox, under
+    ## 1 KB, plus the strings of `trustedProxies`.
     threadId*: int            ## owning thread; respond() routes on this
     outbox*: ptr Outbox
+    config*: LoopConfig       ## read-only per-loop policy derived from settings
     nextRetired: ptr LoopCore ## retireCore's list
     # The fields above outlive the loop; `conns` must stay the first of the rest.
     conns*: ConnTable
@@ -530,7 +539,6 @@ type
                                         ## when settings.securityHeaders is set
                                         ## (loop-thread only, precomputed once)
     nowSec*: int64            ## coarse monotonic seconds, updated per tick
-    config*: LoopConfig       ## read-only per-loop policy derived from settings
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
                               ## (WsConn upcast; h1 uses the connection deadline wheel)
     pool*: pointer            ## ptr WorkerPool (untyped to avoid a cycle)
@@ -815,16 +823,23 @@ var retiredCores: Atomic[ptr LoopCore]
   ## leak checker reports real leaks only.
 
 proc retireCore*(core: ptr LoopCore) =
-  ## The loop has exited and no worker is on a task of its: release everything
-  ## its LoopCore owns and close its outbox, leaving the part a late handle reads
-  ## (see LoopCore). The loop thread itself must call this, ahead of its last
-  ## collection: the fields hold refs that were made on it.
+  ## The loop has exited: close its outbox and release what its LoopCore owns,
+  ## except for the part other threads read (see LoopCore), which is not even
+  ## written to. Workers may still be on tasks of the loop's. The loop thread
+  ## itself must call this, ahead of its last collection: the fields hold refs
+  ## that were made on it.
   closeOutbox core.outbox
-  {.cast(gcsafe).}: `=destroy`(core[])
-  # Empty rather than stale, should the kernel hand this thread's id to a later
-  # one: that thread passes for the loop's, and finds no connection.
+  # Taken out rather than destroyed in place, so that the fields read as empty
+  # should the kernel hand this thread's id to a later one: that thread passes
+  # for the loop's, and finds no connection.
   const kept = offsetOf(LoopCore, conns)
-  zeroMem(cast[pointer](cast[int](core) + kept), sizeof(LoopCore) - kept)
+  let owned = cast[pointer](cast[int](core) + kept)
+  var rest: LoopCore
+  copyMem(cast[pointer](cast[int](addr rest) + kept), owned,
+          sizeof(LoopCore) - kept)
+  zeroMem(owned, sizeof(LoopCore) - kept)
+  {.cast(gcsafe).}: `=destroy`(rest)
+  wasMoved(rest)
   var head = retiredCores.load(moRelaxed)
   while true:
     core.nextRetired = head
