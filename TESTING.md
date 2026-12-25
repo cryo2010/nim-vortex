@@ -165,7 +165,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_router_mount.nim` | Mounting a child router under a path prefix: `:params` carry over, child middleware scoped to its routes |
 | `test_router_race.nim` | Concurrent route-trie traversal against a multi-threaded server (the race itself only shows under `nimble testrace` / TSan) |
 | `test_app_entry.nim` | `newVortex()` app entry: routes on the app, `start`/`serve` wire the streaming predicate |
-| `test_adapter.nim` | Async-handler adapter scenario matrix (streaming reads/writes, `req.blocking` and its failure on a gone request (#433), `ws.doAsync`/`ws.messages`, error paths). Built plain it tests `vortex/asyncdispatch` (this default suite); the same file built with `-d:vortexChronos` is the `nimble testchronos` suite |
+| `test_adapter.nim` | Async-handler adapter scenario matrix (streaming reads/writes, `req.blocking` and its failure once the client left or the response is complete, with what is logged (#433), `ws.doAsync`/`ws.messages`, error paths). Built plain it tests `vortex/asyncdispatch` (this default suite); the same file built with `-d:vortexChronos` is the `nimble testchronos` suite |
 | `test_cors.nim` | CORS middleware: Access-Control-* on cross-origin requests, preflight answered with 204, origin allowlist rejects others |
 
 ### Request & response API

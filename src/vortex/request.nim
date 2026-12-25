@@ -3011,11 +3011,25 @@ type PoolSaturatedError* = object of CatchableError
 
 type RequestGoneError* = object of CatchableError
   ## Fails an awaitable `req.blocking(...)` whose body did not run because the
-  ## request is gone (#433): the client disconnected, its HTTP/2 or HTTP/3
-  ## stream was reset, or the request was already answered and is over. Nothing
-  ## is left to answer, so a handler needs to catch it only to do something
-  ## about it: uncaught it unwinds the handler (running each `finally`) and
-  ## sends nothing.
+  ## request is over (#433). `answered` says which way: false when the client
+  ## went away first (it disconnected, or reset its HTTP/2 or HTTP/3 stream),
+  ## true when the response was already complete (or left to `res.sendFile`),
+  ## whatever its size and however much of it is still being written. Uncaught it
+  ## unwinds the handler (running each `finally`) and sends nothing; with
+  ## `answered` it is also logged, since work the handler meant to do was dropped.
+  ##
+  ## Do not retry on it: a request that is over stays over, so every further
+  ## `req.blocking` raises it again.
+  answered*: bool
+
+const
+  clientLeftMsg* = "the client left before this req.blocking, so its body " &
+    "was not run"
+  answeredMsg* = "the response was already complete at this req.blocking, so " &
+    "its body was not run: do worker work before answering, or run it on a " &
+    "thread of your own"
+    ## RequestGoneError's two messages. Internal: the adapters' failure log
+    ## recognises a detached task's error by them.
 
 type BlockingDefectError* = object of CatchableError
   ## Fails an awaitable `req.blocking(...)` whose body raised a `Defect` (an
@@ -3247,6 +3261,13 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
   ## Like dispatchBlocking, but moves `data` into the worker task so the
   ## capture-free `fn` can read per-request config from it. Call from the
   ## owning loop thread. The pin/enqueue bookkeeping mirrors dispatchBlocking.
+  ## Its callers all answer with a file, which is over for `req.blocking` from
+  ## here on (RequestState.fileAnswer).
+  if currentThreadId() == req.core.threadId:
+    try:
+      let rs = reqState(req)
+      if rs != nil and not rs.responded: rs.fileAnswer = true
+    except KeyError: discard                # unreachable: the lookup is checked
   dispatchBlockingDataPin(req, fn, data, pkBlocking)
 
 type
@@ -3384,15 +3405,23 @@ proc blockingResultTrampoline[A, R](user, core: pointer, fd: int32, gen: uint32,
     push(lc.outbox, OutMsg(kind: omBlockingDone, fd: fd, gen: gen,
                            stream: stream, user: user, release: prAwait))
 
-proc requestGone(req: Request): bool =
-  ## Nothing is left to run a worker body for (loop thread): the connection is
-  ## closed or closing (closeConn may be firing the callback that called us, or
-  ## a worker's pin may be holding the teardown back), its h2/h3 stream is gone
-  ## while the connection lives, or the HTTP/1 request was answered and the
-  ## connection moved on.
-  if not req.isAlive: return true
-  if req.fd < 0: return req.core.h3slots[h3SlotOf(req.fd)].closeReq
-  conn(req.core, req.fd, req.gen).closeRequested
+type GoneWhy = enum
+  gwOpen, gwLeft, gwAnswered
+
+proc requestGone(req: Request): GoneWhy =
+  ## Whether this request is over for `req.blocking` (loop thread), and why. A
+  ## complete response ends it at once, not when its last byte has left or the
+  ## carrier is freed, so whether the body runs never depends on the response's
+  ## size, on flow control or on timing. A connection that is closing under a
+  ## request still open is acquireDispatchPin's to refuse.
+  if currentThreadId() != req.core.threadId:
+    raise newException(ValueError,
+      "an awaited req.blocking belongs on the request's own loop thread")
+  let rs = reqState(req)
+  if rs == nil:
+    let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+    return if key in req.core.clientLefts: gwLeft else: gwAnswered
+  if rs.fileAnswer or response(req).ended: gwAnswered else: gwOpen
 
 proc dispatchBlockingResult*[A, R](req: Request,
                                    box: BlockingResultBox[A, R]) {.raises: [].} =
@@ -3409,10 +3438,12 @@ proc dispatchBlockingResult*[A, R](req: Request,
   var refused: ref CatchableError
   var pinned = false
   try:
-    if requestGone(req) or
-        (req.core.pool != nil and not acquireDispatchPin(req, pkAwait)):
-      refused = newException(RequestGoneError,
-        "the request is gone; the blocking body did not run")
+    var why = requestGone(req)
+    if why == gwOpen and req.core.pool != nil and
+        not acquireDispatchPin(req, pkAwait): why = gwLeft
+    if why != gwOpen:
+      refused = (ref RequestGoneError)(answered: why == gwAnswered,
+        msg: (if why == gwAnswered: answeredMsg else: clientLeftMsg))
     else:
       pinned = req.core.pool != nil
       # Before the box is shared, so a raise here has only the pin to undo.

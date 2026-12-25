@@ -62,6 +62,8 @@ type
     maxMessage: int
     closeSent: bool          ## a close frame has been queued
     closeNotified*: bool     ## onClose has been delivered (the ws is finished)
+    appClosed*: bool         ## the application closed it (`ws.close`), not the
+                             ## peer: the client did not leave (#433)
     subprotocol: string      ## negotiated Sec-WebSocket-Protocol ("" = none)
     # Transport abstraction: the core appends serialized frames to the buffer
     # `wsOut` picks (HTTP/1: straight into c.wbuf; h2/h3: `outBuf`) and sets
@@ -757,6 +759,7 @@ proc wsFlushRaw*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   wsOut(c, w)[].add data
   if close:
     w.closeSent = true
+    w.appClosed = true
     w.wantClose = true
   if w.flush != nil:
     w.flush(core, c, w)
@@ -848,6 +851,7 @@ proc close*(ws: WebSocket, code: uint16 = 1000, reason = "") {.gcsafe, raises: [
                                    stream: ws.stream, data: frame)))):
       if w.closeSent: return
       w.closeSent = true
+      w.appClosed = true
       wsOut(c, w)[].appendClose(code, reason)
       w.wantClose = true
       w.flush(ws.core, c, w)

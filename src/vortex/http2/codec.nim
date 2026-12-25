@@ -499,6 +499,15 @@ proc dropStreamCounters(h2: H2Conn, st: var H2Stream) {.inline.} =
     st.wasWindowBlocked = false
     dec h2.windowBlockedStreams
 
+proc noteIfClientLeft(h2: H2Conn, c: ptr Connection, sid: uint32,
+                      st: H2Stream) =
+  ## Record a dispatched stream that ends before its response (or its WebSocket)
+  ## was complete, so a handler's later `req.blocking` knows why (#433).
+  if st.dispatched and
+      (if st.ws != nil: not WsConn(st.ws).appClosed
+       else: not st.rs.responded or st.respPhase == rpStreaming):
+    noteClientLeft(h2.core, reqKey(c.fd, c.gen, sid, 0))
+
 proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises: [].} =
   ## The single stream-removal primitive for every teardown path (normal
   ## completion, RST_STREAM in either direction, stream error, connection
@@ -534,6 +543,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
     if st.bufferedCounted > 0:            # release its buffered-memory reservation
       h2.bufferedBytes -= st.bufferedCounted
       st.bufferedCounted = 0
+    noteIfClientLeft(h2, c, sid, st[])
     w = detachWs(h2, st[])
     bodyCb = st.rs.onBodyCb
     st.rs.onBodyCb = nil
@@ -1397,6 +1407,7 @@ proc h2NotifyClosed*(c: ptr Connection) =
   var bodyCbs: seq[(uint32, BodyCb)]
   var drainCbs: seq[(uint32, RespDrainCb)]
   for sid, st in h2.streams.mpairs:
+    noteIfClientLeft(h2, c, sid, st)
     if st.rs.onBodyCb != nil:
       bodyCbs.add (sid, st.rs.onBodyCb)
       st.rs.onBodyCb = nil

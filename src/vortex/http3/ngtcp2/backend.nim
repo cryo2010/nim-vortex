@@ -381,6 +381,15 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
     st.dispatched = true
     gReady.add (h3c.slot, h3c.core.h3slots[h3c.slot].gen, usid)
 
+proc noteIfClientLeft(h3c: H3Conn, sid: uint64, st: H3Stream) =
+  ## h3 twin of the h2 codec's (#433): the stream ends before its response (or
+  ## its WebSocket) was complete.
+  if st.dispatched and
+      (if st.ws != nil: not WsConn(st.ws).appClosed
+       else: not st.rs.responded or st.rs.respStreaming):
+    noteClientLeft(h3c.core, reqKey(h3SlotFd(h3c.slot),
+      h3c.core.h3slots[h3c.slot].gen, uint32(sid), 0))
+
 proc deliverBody(h3c: H3Conn, usid: uint64, last: bool) =
   if usid notin h3c.streams: return
   template st: H3Stream = h3c.streams[usid]
@@ -451,6 +460,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       # the oversize-body path below does, or the shared window leaks.
       if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
       if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x010b)  # H3_REQUEST_REJECTED
+      noteIfClientLeft(h3c, usid, st)      # its handler may be waiting (#433)
       h3c.streams.del(usid)
       return
     if len > 0:
@@ -589,6 +599,7 @@ proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} 
   # instead of stranding it forever (#232 analog, #250). Contain Exception (not
   # just CatchableError) so an unannotated user callback cannot unwind across the
   # C++ boundary.
+  noteIfClientLeft(h3c, usid, st)
   let w = if st.ws != nil: WsConn(st.ws) else: nil
   st.ws = nil
   let bodyCb = st.rs.onBodyCb
@@ -1153,6 +1164,7 @@ proc h3Free*(conn: H3Conn) =
   var bodyCbs: seq[BodyCb]
   var drainCbs: seq[(uint32, RespDrainCb)]
   for sid, st in conn.streams.mpairs:
+    noteIfClientLeft(conn, sid, st)
     if st.ws != nil:
       wss.add WsConn(st.ws); st.ws = nil
     if st.rs.onBodyCb != nil:

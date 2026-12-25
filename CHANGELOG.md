@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `RequestGoneError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` raises when its body was not run because the
-  request is gone. (#433)
+  request is over. Its `answered` field tells a complete response (true) from a
+  client that left (false). Do not retry on it. (#433)
 - `req.bodyComplete` is new public API: true only once the whole request body
   really arrived. Check it before storing or acknowledging a streamed upload; it
   is false for a body that was cut short, and whenever the answer is not known.
@@ -259,12 +260,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and whatever it held leaked (typically an upload handler that hashes or
   cleans up on a worker after `req.read()` returned `""` for a disconnect). It
   now raises `RequestGoneError` without running the body, on both async
-  adapters and over HTTP/1.1, HTTP/2 and HTTP/3. The same goes for a request
-  that is over while its connection lives: a reset HTTP/2 or HTTP/3 stream, or
-  one already answered in full. HTTP/2 and HTTP/3 used to run the body there,
-  against an empty request; do worker work that must happen before answering.
-  Left uncaught the error sends nothing and is not logged, in a detached task
-  either. Any other failure to dispatch the body now fails the await too. (#433)
+  adapters and over HTTP/1.1, HTTP/2 and HTTP/3. Left uncaught the error sends
+  nothing and is not logged when the client left, in a detached task either. Any
+  other failure to dispatch the body now fails the await too. (#433)
 - An HTTP/1.1 async handler that closed its own WebSocket before returning had
   the connection's file descriptor closed twice. The second close could hit
   whatever had been given that number since: another connection, or the async
@@ -1923,6 +1921,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An awaitable `req.blocking(...)` called once the response is complete (after
+  `res.send`, `res.finish`, `res.abort` or `res.sendFile`) now always raises `RequestGoneError`,
+  with `answered` true, and its body never runs. Before, whether it ran depended
+  on the protocol, the response's size and timing, and over HTTP/2 and HTTP/3 it
+  could run against an empty request. Left uncaught this is logged, as the work
+  is dropped: do it before answering, or on a thread of your own. A response
+  still open (`sendHead`, `req.blocking`, `write`) is unaffected, and so is the
+  sync, terminal `req.blocking:`. (#433)
 - Intel macOS now has limited support. Apple dropped Intel x86_64 in macOS
   Golden Gate, and Homebrew's Intel formulae (OpenSSL, ngtcp2, nghttp3) build
   from source, which ran past the CI job budget, so CI tests macOS on Apple

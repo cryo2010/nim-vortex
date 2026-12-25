@@ -179,6 +179,9 @@ type
     ## Only the exact intersection lives here; carrier-specific request state
     ## (h1 sent100/respFraming, h2/h3 isHead/trailers/...) stays on the carrier.
     responded*: bool          ## current request has been answered
+    fileAnswer*: bool         ## a worker is answering with a file (sendFile): the
+                              ## request is over for an awaited `req.blocking`,
+                              ## whatever the file's size (#433)
     urlCached*: bool          ## lazy per-request caches (see request.url)
     queryCached*: bool
     jsonCached*: bool
@@ -534,6 +537,15 @@ type
       ## backend's fire sites (stream close, connection free, stream-writable
       ## drain, ended-response drain, h3 WebSocket onDrain, request-body
       ## delivery) count too, for the tail h3Drive. Loop-thread only.
+    clientLefts*: seq[ReqKey]
+      ## Requests whose client went away before the response was complete, the
+      ## last `clientLeftCap` of them (a ring; `clientLeftNext` is the next slot
+      ## to overwrite). Once a request's state is freed this is all that tells
+      ## that case from an answered request, whose dropped `req.blocking` work
+      ## must be reported (#433). Written only on such a teardown, so an
+      ## ordinary request never touches it. An entry pushed out reads as
+      ## answered: reported too often rather than not at all.
+    clientLeftNext*: int
     # Async-adapter integration (see adapters/). All loop-thread only.
     loopPtr*: pointer         ## the owning Loop, for kick
     hooks*: AdapterHooks      ## adapter/event-loop proc-pointer vtable (below)
@@ -840,6 +852,16 @@ proc onOwnLoopThread(core: ptr LoopCore): bool {.inline.} =
   if pinThreadId == 0: pinThreadId = getThreadId()
   pinThreadId == core.threadId
 
+const clientLeftCap* = 1024               ## LoopCore.clientLefts: 16 KiB a loop
+
+proc noteClientLeft*(core: ptr LoopCore, key: ReqKey) =
+  ## The request `key` ends with its response incomplete (loop thread; called by
+  ## each codec's teardown before it frees the request's state).
+  if core.clientLefts.len < clientLeftCap: core.clientLefts.add key
+  else:
+    core.clientLefts[core.clientLeftNext] = key
+    core.clientLeftNext = (core.clientLeftNext + 1) mod clientLeftCap
+
 func reqKey*(fd: int32, gen: uint32, stream: uint32,
              serial: uint32): ReqKey {.inline.} =
   ## The ReqKey for a handle's words: the serial counts only for an HTTP/1
@@ -1035,6 +1057,7 @@ proc resetRequest*(rs: var RequestState) =
   ## see request.lazyQuery); cachedJson is dropped so a large parsed body is
   ## released between keep-alive requests.
   rs.responded = false
+  rs.fileAnswer = false
   rs.urlCached = false
   rs.queryCached = false
   rs.jsonCached = false

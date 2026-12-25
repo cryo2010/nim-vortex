@@ -77,6 +77,13 @@ proc complete(req: Request, failed: bool) {.gcsafe.} =
     req.core.hooks.kick(req.core.loopPtr, req.fd, req.gen, req.stream,
                         req.serial)
 
+proc noteIfDropped(fut: Future[void]) =
+  ## Say so when a watched body ended on worker work its answered request
+  ## dropped (#433): nothing else would, the answer being out already.
+  let e = fut.error
+  if e of RequestGoneError and (ref RequestGoneError)(e).answered:
+    noteDroppedWork()
+
 proc watch(req: Request, fut: Future[void]) =
   ## Attach completion handling to a running future: 500 on failure,
   ## then flush/resume the connection.
@@ -91,12 +98,14 @@ proc watch(req: Request, fut: Future[void]) =
     # send already ran inline during dispatch, so skip the callback
     # queue and the kick.
     if fut.failed:
+      noteIfDropped(fut)
       response(req).send(Http500, "500 Internal Server Error")
       if req.fd >= 0 and req.stream == 0: response(req).abort()   # see complete
     return
   let watched = fut
   let target = req
   onCompleted(watched):
+    if watched.failed: noteIfDropped(watched)
     complete(target, watched.failed)
 
 template doAsync*(req: Request, body: untyped) =
@@ -110,12 +119,16 @@ proc watchWs(ws: WebSocket, fut: Future[void]) =
   ## HTTP response to answer with a 500).
   ensurePump(ws.core)                # before the fast path, as in watch
   if fut.finished:
-    if fut.failed and ws.isAlive: ws.close(1011)
+    if fut.failed:
+      noteIfDropped(fut)
+      if ws.isAlive: ws.close(1011)
     return
   let watched = fut
   let target = ws
   onCompleted(watched):
-    if watched.failed and target.isAlive: target.close(1011)
+    if watched.failed:
+      noteIfDropped(watched)
+      if target.isAlive: target.close(1011)
 
 template doAsync*(ws: WebSocket, body: untyped) =
   ## Run `body` asynchronously on the loop thread in response to a
@@ -736,9 +749,9 @@ macro blocking*(request: Request, args: varargs[untyped]): untyped =
   ## reference in with `isolate(...)` as a `var` (see the sync `blocking` docs).
   ##
   ## Raises `RequestGoneError` instead of running the block when the request is
-  ## already gone (the client disconnected or reset the stream, or the request
-  ## was answered and is over), and `PoolSaturatedError` when the worker pool is
-  ## at `maxBlockingQueue`.
+  ## over: the client disconnected or reset the stream, or the response is
+  ## complete (do worker work before answering). Never retry on it. Raises
+  ## `PoolSaturatedError` when the worker pool is at `maxBlockingQueue`.
   let body = args[^1]
   var names: seq[NimNode]
   for i in 0 ..< args.len - 1: names.add args[i]

@@ -599,6 +599,11 @@ proc closeConn(loop: Loop, c: ptr Connection) =
   # any such dispatch becomes a graceful no-op (the caller reclaims its buffer /
   # sends nowhere) instead of re-pinning a dead slot.
   c.closeRequested = true
+  if (if c.ws != nil: not WsConn(c.ws).appClosed
+      else: c.h2 == nil and (c.awaitingResponse or c.rs.reqStreaming) and
+            (not c.rs.responded or c.rs.respStreaming)):
+    # Gone before the response was complete (h2 notes it per stream) (#433).
+    noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
   if c.rs.onBodyCb != nil:
     # A streaming request's body sink is still open (the client disconnected
     # mid-upload). Deliver a final last=true so an async adapter suspended in
