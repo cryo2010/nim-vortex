@@ -131,6 +131,8 @@ struct Stream {
   bool everBlocked = false;   // nghttp3 stream currently blocked in ngtcp2
   bool stopSent = false;      // we sent STOP_SENDING(H3_NO_ERROR) after a
                               // complete response (#404): not a reset-class close
+  bool cut = false;           // we gave up on a response the client would not
+                              // take (vq_stream_cut): not the client's reset
   bool writeShut = false;     // the peer sent STOP_SENDING (or we reset the
                               // stream): nothing more is delivered on it
   bool tunnel = false;        // an accepted WebSocket, see Conn::ackedTunnel
@@ -563,7 +565,7 @@ int cbStreamClose(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   auto *c = static_cast<Conn *>(user_data);
   // Read before nghttp3_conn_close_stream: its stream_close callback erases it.
   const Stream *cs = c->stream(stream_id);
-  const bool stopSent = cs && cs->stopSent;
+  const bool ours = cs && (cs->stopSent || cs->cut);
   if (c->h3) nghttp3_conn_close_stream(c->h3, stream_id, app_error_code);
   // Grant the client one more bidi stream to replace the finished request one,
   // via a MAX_STREAMS frame. Without this the peer is capped forever at the
@@ -577,9 +579,11 @@ int cbStreamClose(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   // stream did not complete cleanly -- on client bidi streams, and tear the
   // connection down with H3_EXCESSIVE_LOAD (0x0107) once they exceed the budget.
   // A stream we stopped ourselves after answering it in full (#404) carries an
-  // app error code too, but it is a completed request, not a reset.
+  // app error code too, but it is a completed request, not a reset. Nor is a
+  // stalled response we cut: that takes bodyTimeout each, so it is not rapid,
+  // and a page that pauses downloads would lose its connection in the end.
   if (c->engine->cfg.max_reset_streams > 0 && (stream_id & 0x03) == 0 &&
-      (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && !stopSent) {
+      (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && !ours) {
     if (++c->reset_count > c->engine->cfg.max_reset_streams &&
         !c->wantClose && !c->closed) {
       ngtcp2_ccerr_set_application_error(&c->ccerr, 0x0107 /*H3_EXCESSIVE_LOAD*/,
@@ -2234,6 +2238,7 @@ void vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   // never do, so the body goes now. Nothing reads it again: nghttp3 schedules
   // the stream no more, and ngtcp2 does not retransmit data of a reset stream.
   if (Stream *s = c->stream(stream_id)) {
+    s->cut = !s->peerReset;
     s->body.q.clear();
     s->body.base = s->body.handed = s->body.end;
     s->body.fin = true;

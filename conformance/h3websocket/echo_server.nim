@@ -20,6 +20,9 @@
 ## how many onClose callbacks have run. A "/gone" handler starts a `req.blocking:`
 ## half a second after its handshake, and "gone?" reports how the last one was
 ## refused; "bye" has the server close.
+##
+## `maxResetStreams` is 1: the stalled responses the server cuts, two on one
+## connection, must not count toward it.
 
 import std/[os, strutils]
 import vortex/[settings, server, routing]
@@ -100,6 +103,6 @@ when isMainModule:
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
-  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60)).start(4433)
+  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1)).start(4433)
   echo "listening on ", int(app.port)
   app.waitFor()
