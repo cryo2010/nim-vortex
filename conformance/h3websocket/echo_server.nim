@@ -10,15 +10,31 @@
 ## path over h3 and not just a bare handler: `ws` registers the Extended CONNECT
 ## leg itself and screens it, which is what answers the version-less handshake
 ## the client checks with a 426 (#400).
+##
+## A "shutdown" message starts a graceful shutdown, for the drain case (#437), so
+## it is the client's last. "work" answers from a `ws.blocking:` body, "/late"
+## accepts its handshake after a pause and "/slow" is an ordinary request that
+## takes as long: each is in flight when the drain begins.
 
 import std/os
-import vortex
+import vortex/[settings, server, routing]
 import vortex/asyncdispatch
 
+var app: Vortex
+
+proc late(req: Request) {.async.} =
+  await sleepAsync(1500)
+
 proc handler(req: Request, res: Response) {.async.} =
+  if req.path == "/late": await late(req)
   let ws = req.acceptWebSocket(["chat", "superchat"])
   ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
     if data == "proto?": ws.send(ws.subprotocol)
+    elif data == "shutdown": {.gcsafe.}: app.requestShutdown()
+    elif data == "work":
+      ws.blocking(data):
+        sleep(1500)
+        ws.send("worked")
     elif data == "later":
       # The reply leaves from a timer continuation on the loop thread, long
       # after the packet that carried "later" was processed: nothing else is
@@ -28,12 +44,18 @@ proc handler(req: Request, res: Response) {.async.} =
         ws.send("later")
     else: ws.send(data, kind)                 # echo, preserving the kind
 
+proc slow(req: Request, res: Response) {.async.} =
+  await sleepAsync(1500)
+  res.send(Http200, "slow done")
+
 when isMainModule:
   var rt = newRouter()
   rt.ws("/", handler)                         # h1 GET upgrade + Extended CONNECT
+  rt.ws("/late", handler)
+  rt.get("/slow", slow)
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
-  var srv = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024)).start(4433)
-  echo "listening on ", int(srv.port)
-  while true: sleep(3600 * 1000)
+  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, shutdownGrace = 60)).start(4433)
+  echo "listening on ", int(app.port)
+  app.waitFor()

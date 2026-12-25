@@ -1328,7 +1328,10 @@ reassembled (bounded by `maxWsMessageSize`), ping/pong and the close handshake
 are handled for you, and text is validated as UTF-8. After `wsPingInterval`
 seconds without a frame the server pings, and closes the connection if no reply
 arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). No other
-idle timeout applies to an accepted WebSocket, on any protocol. Building
+idle timeout applies to an accepted WebSocket, on any protocol. A graceful
+shutdown closes every WebSocket with 1001 (going away), after a running
+`ws.blocking:` body has replied; like any close the server starts, it does not
+wait for the peer's close frame, so `onClose` reports 1006. Building
 with `-d:wsDeflate` (links zlib) adds permessage-deflate (RFC 7692) message
 compression, negotiated automatically.
 

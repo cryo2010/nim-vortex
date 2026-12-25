@@ -121,6 +121,7 @@ proc vqStreamWrite(conn: ptr VqConn, sid: int64, data: ptr uint8, len: csize_t):
 proc vqSubmitTrailers(conn: ptr VqConn, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.importc: "vq_submit_trailers".}
 proc vqStreamFinish(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_finish".}
 proc vqStreamBacklog(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_backlog".}
+proc vqStreamUnacked(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unacked".}
 proc vqStreamReset(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_reset".}
 proc vqStreamConsume(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_consume".}
 proc vqStreamStopSending(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_stop_sending".}
@@ -149,6 +150,8 @@ type
     isHead*: bool
     isWsConnect*: bool
     ws*: RootRef
+    wsFinished: bool         ## the server closed this stream's WebSocket and
+                             ## queued its FIN; only the client's side is open
     rs*: RequestState        ## per-request state shared with h1/h2 (responded,
                              ## lazy caches, pathParams, streaming flags/callbacks)
     dispatched: bool
@@ -257,7 +260,16 @@ proc h3StreamRejected*(conn: H3Conn, sid: uint64): bool =
   ## finishes before the ready list is drained, so without this a request the
   ## server already rejected would still reach a streaming route (#237).
   sid in conn.streams and conn.streams[sid].rejected
-proc h3StreamCount*(conn: H3Conn): int = conn.streams.len
+
+proc h3Drained*(conn: H3Conn): bool =
+  ## Nothing on this connection is still worth waiting for in a graceful
+  ## shutdown. A WebSocket the server has closed does not count once the client
+  ## has acknowledged the close frame: the stream itself stays open until the
+  ## client ends its side, which it may never do (#437).
+  for sid, st in conn.streams.mpairs:   # mpairs: no per-stream value copy
+    if not st.wsFinished: return false
+    if conn.vq != nil and vqStreamUnacked(conn.vq, int64(sid)) > 0: return false
+  true
 
 # --- header validation (RFC 9114 pseudo-header rules; pure) -----------------
 type H3HeaderKind* = enum h3hInvalid, h3hRequest, h3hWebSocket
@@ -585,6 +597,16 @@ proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
   let usid = uint64(sid)
   if usid in h3c.streams:
     template st: H3Stream = h3c.streams[usid]
+    if st.ws != nil:
+      # Conclude what the send backlog was holding up: a close waiting to send
+      # its FIN and deliver onClose, or an onDrain. Nothing else revisits the
+      # WebSocket, so a server-initiated close used to wait for the client's next
+      # frame, or for ever (#437). Contained: a user callback must not unwind
+      # across the C++ boundary.
+      let w = WsConn(st.ws)
+      try: w.flush(h3c.core, nil, w)
+      except Exception: discard
+      if usid notin h3c.streams: return
     if st.rs.onRespDrain != nil and vqStreamBacklog(h3c.vq, sid) == 0:
       # One-shot: clear the callback before firing. nghttp3's acked_stream_data
       # can fire on_stream_writable more than once while the backlog is 0 (before
@@ -1152,7 +1174,9 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   if backlog == 0:
     if w.wantClose:
       wsStreamClosed(core, nil, w)
-      if sid in conn.streams: conn.streams[sid].ws = nil
+      if sid in conn.streams:
+        conn.streams[sid].ws = nil
+        conn.streams[sid].wsFinished = true
       vqStreamFinish(conn.vq, int64(sid))
     elif w.backedUp:
       w.backedUp = false

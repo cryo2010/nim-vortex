@@ -278,6 +278,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/3 `ws.blocking` body (use-after-free). An endless HTTP/1.1 stream (SSE)
   now holds the drain until the grace ends, as it did on HTTP/2 and HTTP/3. An
   idle server stops in about 2 ms instead of 12.
+- Graceful shutdown sent no close frame to WebSockets over HTTP/2 and HTTP/3:
+  they got a GOAWAY, waited out `shutdownGrace` and were cut, so the client saw
+  1006. Each now gets one 1001 (going away), as over HTTP/1.1, and the connection
+  closes once those have left and its other requests are done. A handshake
+  accepted during the drain gets one too; a running `ws.blocking:` body finishes
+  first, or up to the grace period, on HTTP/1.1 as well, and the loop no longer
+  exits (and frees its state) under such a body on HTTP/2 or HTTP/3. HTTP/2
+  connections in general no longer sit out the grace period after their last
+  response (the final GOAWAY was queued but not written), nor when a `blocking:`
+  body held them as the drain began. Over HTTP/3, a close the server starts now ends its stream, and
+  `ws.onDrain` fires, on the client's acknowledgement rather than on its next
+  frame, and a connection still open when the grace period ends gets a
+  CONNECTION_CLOSE. (#437)
 - An idle WebSocket over HTTP/2 was closed by `bodyTimeout` (30 s by default),
   with every other stream on its connection, before any keepalive ping was sent.
   An accepted Extended CONNECT never ends its request side, so it was counted as

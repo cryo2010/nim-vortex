@@ -141,7 +141,7 @@ blasting (`tests/test_h3_udp_flood.nim` asserts it, with a 5 s bound).
 | `keepAliveTimeout` | 60 s | Idle time between requests; 0 disables |
 | `responseTimeout` | 0 (off) | End of request to first response byte (stuck handler) |
 | `writeTimeout` | 30 s | Idle time the socket may stay unwritable with output pending (slow-read client that never drains its response); re-armed on every partial write, so a response that keeps moving is never cut off; 0 disables |
-| `shutdownGrace` | 10 s | Drain window on graceful shutdown. Requests in flight run to completion in it, including new `blocking:` work they dispatch; what is still open when it ends (an endless SSE stream, say) is closed, and closed connections can dispatch nothing more |
+| `shutdownGrace` | 10 s | Drain window on graceful shutdown. It is an upper bound: the server exits as soon as in-flight requests finish and every WebSocket (HTTP/1.1, 2 and 3) has been sent its 1001 close. Requests in flight run to completion in it, including new `blocking:` work they dispatch; what is still open when it ends (an endless SSE stream, say) is closed, and closed connections can dispatch nothing more |
 | `shutdownHardTimeout` | `shutdownGrace` + 5 s | Upper bound on `close`/`waitFor`; covers the drain and the worker pool's stop together. A thread still inside a never-returning `blocking:` body is detached (leaked) so shutdown cannot hang |
 
 ### TLS

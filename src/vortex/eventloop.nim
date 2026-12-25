@@ -927,7 +927,10 @@ proc closeWithGoaway(loop: Loop, c: ptr Connection, err: uint32) =
   ## stopped reading must not hold the close. A pinned connection is left alone,
   ## as in markDrain: materializing H2Conn(c.h2) here would race the worker
   ## holding the same ref under ORC's non-atomic refcounts.
-  if c.h2 != nil and c.totalPins == 0:
+  ##
+  ## One already lingering (csDraining, after a drain that closed WebSockets) has
+  ## sent its GOAWAY and its FIN: nothing more to say.
+  if c.h2 != nil and c.totalPins == 0 and c.state != csDraining:
     h2Goaway(c, err)
     loop.flushOut(c)
     if c.state == csFree: return      # the flush found the socket dead and closed
@@ -2055,6 +2058,13 @@ proc applyFileMessage(loop: Loop, m: OutMsg) =
   else:
     applyFileChunk(res, m.buf, int(m.code), m.aux, m.user, m.last)
 
+proc resumeWsStream(loop: Loop, c: ptr Connection, w: WsConn) =
+  ## A `ws.blocking:` worker is done with an h2/h3 WebSocket stream (`c` is nil
+  ## for h3). During a graceful shutdown the messages buffered behind it are not
+  ## started: the stream is only unpinned, and drainSweep closes it (#437).
+  if loop.draining: wsReleaseStreamPin(addr loop.core, w)
+  else: wsResume(addr loop.core, c, w)
+
 proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
   ## An awaitable req.blocking worker finished. Release the boxed result and
   ## complete the future *regardless of connection state* -- on shutdown or after
@@ -2106,7 +2116,7 @@ when not defined(plainHttp):
           # release -- per-stream pinnedByWorker instead).
           doAssert m.release == prNone
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
-          if w != nil: wsResume(addr loop.core, nil, w)
+          if w != nil: loop.resumeWsStream(nil, w)
         else:
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
           if w != nil: wsFlushRaw(addr loop.core, nil, w, m.data, m.kind == omWsClose)
@@ -2177,7 +2187,7 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
       doAssert m.release == prNone
       let w = wsConnForStream(addr loop.core, c, m.stream)
       if w != nil:
-        wsResume(addr loop.core, c, w)
+        loop.resumeWsStream(c, w)
     return
   # An HTTP/1 response or file message names the request it answers by serial.
   # One whose request has already finished (a late send through a kept handle,
@@ -2550,6 +2560,47 @@ proc h1InFlight(c: ptr Connection): bool {.inline.} =
   ## response is owed or mid-stream, or the body is still streaming in.
   c.awaitingResponse or c.rs.reqStreaming
 
+proc closeDrainingWs(loop: Loop, force = false) =
+  ## Graceful shutdown: send every open HTTP/2 and HTTP/3 WebSocket its 1001
+  ## (going away) close, as markDrain does for HTTP/1.1 (#437). beginDrain calls
+  ## this and drainSweep repeats it, for one that could not be closed yet or was
+  ## accepted since; a WebSocket already closing is skipped, so each is sent one
+  ## close frame. As on any close the server starts, the stream ends once that
+  ## frame has left: only a peer that will not take it (a shut window) lasts
+  ## until the grace period runs out.
+  ##
+  ## One held by a running `ws.blocking:` body waits for it, so the reply the
+  ## body is computing still goes out ahead of the close. `force` (the grace
+  ## period is over) stops waiting.
+  ##
+  ## The handles are collected first: a close can deliver onClose, whose code may
+  ## send on, close or accept other WebSockets, or drop the connection. close()
+  ## resolves its handle again, so one that went away meanwhile is a no-op.
+  var open: seq[WebSocket]
+  for r in loop.core.wsIdle:
+    let w = WsConn(r)
+    if not w.isClosing and (force or not w.pinnedByWorker):
+      open.add WebSocket(core: addr loop.core, fd: w.fd, gen: w.gen,
+                         stream: w.stream)
+  if open.len == 0: return
+  for ws in open:
+    if ws.fd >= 0:
+      let c = conn(addr loop.core, ws.fd, ws.gen)
+      # A blocking: worker reading this connection's h2 state: next pass (see
+      # markDrain). A file-chunk pin never touches it, and a long download must
+      # not hold the close back, hence inputPausePins.
+      if c == nil or c.state != csActive or c.inputPausePins > 0: continue
+      # The peer may be sending on these WebSockets right now. Closing the socket
+      # with its bytes unread makes the kernel send RST and drop our send queue,
+      # the close frames in it, so half-close and drain it instead.
+      c.lingerClose = true
+      loop.deferBatchFlush(c)     # one send() for all its WebSockets
+    else:
+      let slot = addr loop.core.h3slots[h3SlotOf(ws.fd)]
+      if slot.totalPins > slot.pins[pkFileChunk]: continue
+    wscodec.close(ws, 1001, "going away")
+  loop.releaseBatchFlushes()
+
 proc markDrain(loop: Loop, c: ptr Connection) =
   ## Signal one TCP connection to finish its in-flight work and close.
   if c.state != csActive: return
@@ -2598,6 +2649,9 @@ proc beginDrain(loop: Loop) =
     except CatchableError: discard
     discard posix.close(cint(loop.listenFd))   # free the port for a replacement
     loop.listenFd = -1
+  # Ahead of markDrain: a connection whose WebSockets were all it had is then
+  # already without streams, and markDrain closes it at once.
+  loop.closeDrainingWs()
   for c in loop.core.conns.slots:
     loop.markDrain(c)
   when not defined(plainHttp):
@@ -2612,6 +2666,8 @@ proc beginDrain(loop: Loop) =
 
 proc drainSweep(loop: Loop) =
   ## Close connections that finished their in-flight work this iteration.
+  let fires = loop.core.drainFires
+  loop.closeDrainingWs()
   for c in loop.core.conns.slots:
     if c.state != csActive: continue
     if c.totalPins > 0: continue
@@ -2622,12 +2678,19 @@ proc drainSweep(loop: Loop) =
       # count. forceCloseAll (deferred) closes it once the worker unpins.
     if c.ws != nil:
       # One that was pinned by ws.blocking when the drain began (markDrain
-      # skipped it) starts its 1001 close now; a no-op once that was sent.
+      # skipped it), or was accepted since, starts its 1001 close now; a no-op
+      # once that was sent.
       loop.markDrain(c)
     elif c.h2 != nil:
       # An h2 connection that has drained its in-flight streams: send the final
       # GOAWAY(lastStreamId) (the real cutoff, if only the notice went out) so a
       # client can retry any request above it, then close.
+      #
+      # Both GOAWAYs are flushed here. Neither has anything else to push it: with
+      # the last response already written, write interest is not armed, so the
+      # connection used to sit out the grace period with the final one in wbuf
+      # (#437). markDrain skipped a connection pinned at the time, so its notice
+      # may still be owed as well.
       let h2 = h2Conn(c)
       if not h2.drainNoticeSent and not h2.goingAway:
         # Pinned by a blocking: worker when the drain began (markDrain skipped
@@ -2635,8 +2698,8 @@ proc drainSweep(loop: Loop) =
         # stream until the grace expired (#435). Linger, as below.
         c.lingerClose = true
         loop.markDrain(c)
-      elif h2ActiveStreams(c) == 0:
-        if not h2.goingAway: h2Goaway(c)
+      elif h2ActiveStreams(c) == 0 and not c.closeAfterFlush:
+        h2Goaway(c)                       # a no-op when already sent
         # Linger: the last response may still be in the kernel's send queue with
         # the client's WINDOW_UPDATEs for it unread, and a bare close() then
         # sends a RST that truncates it.
@@ -2658,13 +2721,19 @@ proc drainSweep(loop: Loop) =
         # iteration: completes the RFC 9114 5.2 two-step drain so the peer learns
         # the last-accepted stream id before the connection closes.
         h3Shutdown(h3c)
-        if h3c.h3StreamCount == 0:
+        if h3c.h3Drained:
           # No in-flight request streams left: close cleanly. The shim flushes
           # the queued final GOAWAY, then emits CONNECTION_CLOSE and reaps the
           # connection, which fires on_conn_close -> the slot is freed. (Freeing
           # the slot here instead would set c->closed immediately and the GOAWAY
           # /CONNECTION_CLOSE would never reach the wire -- the old bug.)
           h3GracefulClose(h3c)
+    if loop.h3FlushPending and loop.udpFd >= 0:
+      # Put the close frames on the wire now rather than after the next wait.
+      try: loop.h3Drive()
+      except Exception: discard
+  if loop.core.drainFires != fires and loop.core.hooks.pumpHook != nil:
+    loop.pumpOwed = true                  # an onClose may have completed a Future
 
 proc forceCloseAll(loop: Loop) =
   ## Grace expired: drop whatever is still open. A connection still pinned by a
@@ -2674,14 +2743,21 @@ proc forceCloseAll(loop: Loop) =
   ## the protocol object we would free. The run loop keeps spinning (still
   ## processing the outbox) until those pins clear, so we never free a slot or
   ## the loop itself under a worker. Idempotent, so re-calling each tick is fine.
+  loop.closeDrainingWs(force = true)      # 1001 even with a ws.blocking: running
   for c in loop.core.conns.slots:
     if c.state != csFree:
       # h2: GOAWAY(NO_ERROR) before the drop, as on the timeout paths. Idempotent
       # (h2Goaway is a no-op once goingAway), so re-calling each tick is fine.
       loop.closeWithGoaway(c, errNoError)
   when not defined(plainHttp):
-    for i in 0 ..< loop.core.h3slots.len:
-      loop.h3FreeSlot(i)
+    if loop.udpFd >= 0 and loop.activeH3Conns > 0:
+      # The loop may exit right after this, so pump the close frames out first,
+      # then the CONNECTION_CLOSE each freed connection queues. Without the second
+      # the peer is left to its idle timeout.
+      ngPump()
+      for i in 0 ..< loop.core.h3slots.len:
+        loop.h3FreeSlot(i)
+      ngPump()
 
 proc drainDone(loop: Loop): bool {.inline.} =
   loop.connCount == 0 and loop.activeH3Conns == 0

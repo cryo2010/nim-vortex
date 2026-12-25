@@ -16,7 +16,7 @@ from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import StopSendingReceived
+from aioquic.quic.events import ConnectionTerminated, StopSendingReceived
 
 OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x2, 0x8, 0x9, 0xA
 H3_NO_ERROR = 0x100
@@ -65,6 +65,9 @@ class WsClient(QuicConnectionProtocol):
         self._got_data = asyncio.Event()
         self._stops = {}                    # stream id -> STOP_SENDING code
         self._got_stop = asyncio.Event()
+        self._by_stream = {}                # stream id -> every DATA byte on it
+        self._ended = set()                 # stream ids the server has ended
+        self.terminated = asyncio.Event()   # the server closed the connection
 
     def quic_event_received(self, event):
         if self._http is None:
@@ -72,7 +75,13 @@ class WsClient(QuicConnectionProtocol):
         if isinstance(event, StopSendingReceived):
             self._stops[event.stream_id] = event.error_code
             self._got_stop.set()
+        if isinstance(event, ConnectionTerminated):
+            self.terminated.set()
         for e in self._http.handle_event(event):
+            if isinstance(e, DataReceived):
+                self._by_stream.setdefault(e.stream_id, bytearray()).extend(e.data)
+            if getattr(e, "stream_ended", False):
+                self._ended.add(e.stream_id)
             if isinstance(e, HeadersReceived) and e.stream_id == self._sid:
                 self._headers = dict(e.headers)
                 for k, v in e.headers:
@@ -123,6 +132,16 @@ class WsClient(QuicConnectionProtocol):
         self.transmit()
         await asyncio.wait_for(self._got_headers.wait(), timeout=5)
         return self._status
+
+    def get(self, authority, path):
+        """Send an ordinary GET without waiting; return its stream id."""
+        sid = self._quic.get_next_available_stream_id()
+        self._http.send_headers(sid, [
+            (b":method", b"GET"), (b":scheme", b"https"),
+            (b":authority", authority.encode()), (b":path", path.encode()),
+        ], end_stream=True)
+        self.transmit()
+        return sid
 
     async def stop_sending(self, sid, timeout=5):
         """The STOP_SENDING error code the server sent for stream `sid`."""
@@ -281,6 +300,52 @@ async def run_idle(host, port):
         print("idle past the client's QUIC idle timeout OK")
 
 
+async def run_drain(host, port):
+    """A graceful shutdown closes every WebSocket with one 1001 (#437).
+
+    In flight when it starts: an idle WebSocket, one held by a `ws.blocking:`
+    body (its reply comes first), one whose handshake is accepted only later, and
+    an ordinary request, which completes. The client neither answers the close
+    frames nor ends its streams, and the server closes the connection as soon as
+    all that is done, long before its 60 s grace period. A second connection has
+    nothing but an idle WebSocket. Runs last: the server is gone afterwards.
+    """
+    async with client_ctx(host, port) as client, client_ctx(host, port) as other:
+        sids = []
+        assert await other.open_ws("server", "/") == "200"
+        for _ in range(2):
+            assert await client.open_ws("server", "/") == "200"
+            sids.append(client._sid)
+        held = client._sid
+        client.send_ws(OP_TEXT, b"work")
+        slow = client.get("server", "/slow")
+        late = asyncio.ensure_future(client.open_ws("server", "/late"))
+        await asyncio.sleep(0.4)            # all of it has reached the server
+        sids.append(client._sid)
+
+        loop = asyncio.get_event_loop()
+        started = loop.time()
+        client._http.send_data(sids[0], ws_frame(OP_TEXT, b"shutdown"),
+                               end_stream=False)
+        client.transmit()
+        assert await late == "200", "handshake accepted during the drain"
+        await asyncio.wait_for(client.terminated.wait(), timeout=30)
+        await asyncio.wait_for(other.terminated.wait(), timeout=30)
+        elapsed = loop.time() - started
+
+        close = (OP_CLOSE, b"\x03\xe9going away")
+        for sid in sids:
+            frames, _ = parse_ws(client._by_stream.get(sid, bytearray()))
+            want = [(OP_TEXT, b"worked"), close] if sid == held else [close]
+            assert frames == want, f"stream {sid} during the drain: {frames}"
+            assert sid in client._ended, f"stream {sid} was not ended"
+        frames, _ = parse_ws(other._by_stream.get(other._sid, bytearray()))
+        assert frames == [close], f"second connection: {frames}"
+        body = bytes(client._by_stream.get(slow, b""))
+        assert body == b"slow done", f"request during the drain: {body!r}"
+        print(f"graceful shutdown: one 1001 each, closed after {elapsed:.1f}s OK")
+
+
 async def run(host, port):
     async with client_ctx(host, port) as client:
         status = await client.open_ws("server", "/", ["chat", "json"])
@@ -321,6 +386,7 @@ async def run(host, port):
     await run_async_send(host, port)
     await run_bad_version(host, port)
     await run_idle(host, port)
+    await run_drain(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 
 

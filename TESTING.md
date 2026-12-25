@@ -132,7 +132,8 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_ws_messages.nim` | `ws.messages` async iterator, from a plain async handler / `router.ws`; both legs `router.ws` registers (h1 GET upgrade, h2 Extended CONNECT) and `wsToHandler` on a hand-registered route; the refusals on both legs (426 + `Sec-WebSocket-Version` for a bad/missing version, 400 for no handshake intent) and `acceptWebSocket`'s dead handle |
 | `test_ws_idle.nim` | Idle keepalive sweep for h2/h3 WebSocket streams |
 | `test_ws_origin.nim` | Origin allowlisting (SEC4, CSWSH defense) |
-| `test_shutdown_ws.nim` | Server-initiated WebSocket close (1001) on graceful shutdown |
+| `test_shutdown_ws.nim` | Server-initiated WebSocket close (1001) on graceful shutdown, over HTTP/1.1, also for one held by a `ws.blocking:` body |
+| `test_shutdown_ws_h2.nim` | The same over HTTP/2 (#437): one 1001 per stream and a prompt exit; beside an async and a `blocking:` request that still complete; for a handshake accepted during the drain, a `ws.blocking:` body that ends within or outlasts the grace period, a shut flow-control window, an `onClose` that calls back into other WebSockets, racing off-loop sends, and a peer still sending |
 
 ### TLS
 
@@ -274,7 +275,7 @@ finding or failure. All need Docker; `interop` also needs host `openssl`.
 | `nimble h1spec` | **yes** (`h1spec`) | [h1spec](https://github.com/dropseed/h1spec) | HTTP/1.1 request/header/body/framing cases |
 | `nimble h2spec` | **yes** (`h2spec`) | [h2spec](https://github.com/summerwind/h2spec) | HTTP/2 conformance over TLS |
 | `nimble h3spec` | **yes** (`h3spec`) | [h3spec](https://github.com/kazu-yamamoto/h3spec) | HTTP/3 + QPACK error-case group (QUIC transport group excluded) |
-| `nimble h3websocket` | **yes** (`h3websocket`) | [aioquic](https://github.com/aiortc/aioquic) | HTTP/3 WebSockets (RFC 9220) echo/handshake; an idle one outliving the client's QUIC idle timeout (#436) |
+| `nimble h3websocket` | **yes** (`h3websocket`) | [aioquic](https://github.com/aiortc/aioquic) | HTTP/3 WebSockets (RFC 9220) echo/handshake; an idle one outliving the client's QUIC idle timeout (#436); one 1001 per WebSocket and a prompt close on graceful shutdown (#437) |
 | `nimble autobahn` | local (paused) | [Autobahn](https://github.com/crossbario/autobahn-testsuite) | Full RFC 6455 WebSocket suite; paused in CI for runtime (see `ci.yml`) |
 | `nimble zap` | **yes** (`zap`) | [OWASP ZAP](https://www.zaproxy.org/) | Passive baseline scan; gates against dropping a security header |
 | `nimble testssl` | **yes** (`testssl`) | [testssl.sh](https://testssl.sh/) | TLS protocols/ciphers/vulnerabilities; fails on HIGH/CRITICAL |

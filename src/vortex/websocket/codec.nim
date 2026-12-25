@@ -643,14 +643,19 @@ proc wsPeerClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   if w.flush != nil:
     w.flush(core, c, w)
 
+proc isClosing*(w: WsConn): bool {.inline.} =
+  ## A close frame is queued or sent, or onClose was delivered: nothing more may
+  ## be sent on this WebSocket.
+  w.closeSent or w.closeNotified
+
 proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn): bool =
   ## Per-stream WebSocket keepalive for h2/h3, called ~once a second by the loop
   ## for each tracked WsConn. After `wsPingInterval` idle seconds it sends a
   ## ping; if no frame arrives within `wsPongTimeout` after that, it closes the
   ## stream (1011) as an unresponsive peer. Returns true when the caller should
-  ## stop tracking this ws (it timed out, or already closed). h1 uses the
+  ## stop tracking this ws (it timed out, or is closing). h1 uses the
   ## connection deadline wheel instead. `c` is the h2 connection, nil for h3.
-  if w.closeNotified: return true            # already closed: reap
+  if w.isClosing: return true                # nothing may follow the close frame
   if core.config.wsPingInterval <= 0: return false  # keepalive disabled
   if w.pingSent:
     if core.nowSec - w.pingAt >= int64(core.config.wsPongTimeout):

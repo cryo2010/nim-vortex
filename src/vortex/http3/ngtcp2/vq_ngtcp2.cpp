@@ -2106,6 +2106,12 @@ size_t vq_stream_backlog(VqConn *conn, int64_t stream_id) {
   return s ? s->body.backlog() : 0;
 }
 
+size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  Stream *s = c->stream(stream_id);
+  return s ? static_cast<size_t>(s->body.end - s->acked) : 0;
+}
+
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
   if (c->conn) ngtcp2_conn_shutdown_stream(c->conn, 0, stream_id, app_error);

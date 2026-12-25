@@ -249,6 +249,8 @@ void   vq_submit_trailers(VqConn *conn, int64_t stream_id,
                           const VqHeader *hdrs, size_t n);
 void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
+/* Body bytes written that the peer has not acknowledged yet (0 if gone). */
+size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
 
 /* Abort a single stream with an HTTP/3 application error (RESET_STREAM). */
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error);

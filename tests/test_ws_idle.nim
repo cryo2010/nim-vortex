@@ -59,6 +59,19 @@ suite "WebSocket idle sweep (h2/h3)":
     w.closeNotified = true
     check wsSweepIdle(addr core, nil, w)     # true => drop from tracking
 
+  test "a ws whose close frame is queued is not pinged behind it":
+    # The close can sit behind a shut send window for longer than the ping
+    # interval; a ping appended after it would break RFC 6455 5.5.1 (#437).
+    var core = LoopCore(config: LoopConfig(wsPingInterval: 5, wsPongTimeout: 3), nowSec: 100)
+    let w = mkWs(100)
+    flushLog = ""
+    wsPeerClosed(addr core, nil, w)          # queues the close frame
+    check (flushLog[0].ord and 0x0f) == 0x8
+    flushLog = ""
+    core.nowSec = 105
+    check wsSweepIdle(addr core, nil, w)     # true => drop from tracking
+    check flushLog.len == 0
+
   test "disabled when wsPingInterval is 0":
     var core = LoopCore(config: LoopConfig(wsPingInterval: 0, wsPongTimeout: 3), nowSec: 100)
     let w = mkWs(0)
