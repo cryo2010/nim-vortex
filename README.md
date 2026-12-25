@@ -1393,8 +1393,9 @@ are handled for you, and text is validated as UTF-8. After `wsPingInterval`
 seconds without a frame the server pings, and closes the connection if no reply
 arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). Over
 HTTP/2 and HTTP/3 a close frame the peer will not take is also given up on after
-`wsPongTimeout`, and `onClose` reports 1006. No other
-idle timeout applies to an accepted WebSocket, on any protocol. A graceful
+`wsPongTimeout`, and `onClose` reports 1006. A large response on the same
+connection does not hold up a WebSocket of the same urgency. No other idle
+timeout applies to an accepted WebSocket, on any protocol. A graceful
 shutdown closes every WebSocket with 1001 (going away), after a running
 `ws.blocking:` body has replied (messages buffered behind it are not started);
 like any close the server starts, it does not

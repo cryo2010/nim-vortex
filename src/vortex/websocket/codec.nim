@@ -89,9 +89,12 @@ type
     # Idle keepalive for h2/h3 streams (h1 uses the connection deadline wheel).
     lastRx*: int64           ## nowSec of the last inbound frame (activity)
     pingSent*: bool          ## a keepalive ping is outstanding, awaiting any frame
-    pingAt*: int64           ## nowSec the outstanding ping was sent
-    closeAt*: int64          ## nowSec a queued close last made progress towards
-                             ## the peer (0 = not looked at yet)
+    pingQueued: bool         ## and has not left the stream's own backlog yet
+    pingAt*: int64           ## nowSec of the sweep the wait for its answer counts
+                             ## from; 0 = the next one
+    closeAt*: int64          ## the same for a queued close the peer has to take
+    outSeen*: uint64         ## the connection's output count at the last sweep,
+                             ## see h2WsHeld / h3WsHeld
     when defined(wsDeflate):
       pmd: bool              ## permessage-deflate negotiated on this connection
       pmdClosed: bool        ## the zlib contexts have been freed. Teardown can
@@ -666,7 +669,16 @@ type WsSweep* = enum
   wsGone                   ## finished: stop tracking it
   wsCloseStalled           ## the peer will not take our close: reset the stream
 
-proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn): WsSweep =
+proc wsOutputMoved*(w: WsConn, backlog: int) =
+  ## Output of an h2/h3 WebSocket left for the connection, `backlog` bytes are
+  ## still queued: the clocks of a close and of a ping that was among it start over.
+  w.closeAt = 0
+  if w.pingQueued:
+    w.pingAt = 0
+    w.pingQueued = backlog > 0
+
+proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
+                  held = false): WsSweep =
   ## Per-stream WebSocket keepalive for h2/h3, called ~once a second by the loop
   ## for each tracked WsConn. After `wsPingInterval` idle seconds it sends a
   ## ping; if no frame arrives within `wsPongTimeout` after that, it closes the
@@ -678,22 +690,31 @@ proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn): WsSweep =
   ## never takes the close, so the stream stayed open and onClose never fired.
   ## `wsPongTimeout` bounds that too, counted from the last byte the peer took,
   ## and whether or not the keepalive is enabled.
+  ##
+  ## Neither clock runs while the frame waits behind other streams (`held`): that
+  ## is our doing. Both count from a sweep, and with `>`, as the seconds are whole:
+  ## they are never early, and up to two seconds late.
   if w.ended: return wsGone
+  if held:
+    w.closeAt = 0
+    w.pingAt = 0
   if w.isClosing:
     if w.closeAt == 0: w.closeAt = core.nowSec
-    if core.nowSec - w.closeAt >= int64(max(1, core.config.wsPongTimeout)):
+    if core.nowSec - w.closeAt > int64(max(1, core.config.wsPongTimeout)):
       return wsCloseStalled
     return wsKeep
   if core.config.wsPingInterval <= 0: return wsKeep  # keepalive disabled
   if w.pingSent:
-    if core.nowSec - w.pingAt >= int64(core.config.wsPongTimeout):
+    if w.pingAt == 0: w.pingAt = core.nowSec
+    if core.nowSec - w.pingAt > int64(core.config.wsPongTimeout):
       failClose(core, c, w, 1011)            # no reply: peer is gone
       if w.flush != nil: w.flush(core, c, w) # push the close / conclude the stream
   elif core.nowSec - w.lastRx >= int64(core.config.wsPingInterval):
     wsOut(c, w)[].appendFrame(opPing, "")
     w.pingSent = true
-    w.pingAt = core.nowSec
+    w.pingQueued = true
     if w.flush != nil: w.flush(core, c, w)
+    w.pingAt = core.nowSec
   wsKeep
 
 proc wsRestartIdle*(core: ptr LoopCore, w: WsConn) =
@@ -710,7 +731,7 @@ proc wsCreditStall*(w: WsConn, gap: int64) =
   ## flight (wsPongTimeout defaults to 10 s). Shift the stamps by the time we
   ## were away so the keepalive measures peer silence while we could hear it.
   w.lastRx += gap
-  if w.pingSent: w.pingAt += gap
+  if w.pingAt != 0: w.pingAt += gap
   if w.closeAt != 0: w.closeAt += gap
 
 proc wsClosed*(core: ptr LoopCore, c: ptr Connection) =

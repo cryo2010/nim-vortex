@@ -131,12 +131,14 @@ type
 
   StallClock* = object
     ## How long a multiplexed (h2, h3) peer has kept us from sending what we owe
-    ## it (stallExpired). Coarse monotonic seconds, 0 = never. Only bytes the peer
-    ## takes move it, never the frames it sends: those cost it nothing.
-    since*: int64             ## the peer began to hold output back
-    moved*: int64             ## an ordinary stream last moved: response bytes were
-                              ## taken, or request body bytes came in
-    wsMoved*: int64           ## the same for WebSocket output
+    ## it (stallExpired). Only bytes the peer takes move it, never the frames it
+    ## sends: those cost it nothing.
+    since*: int64             ## the sweep it counts from, in coarse monotonic
+                              ## seconds; 0 = not held back
+    moved*: bool              ## since the last sweep an ordinary stream moved:
+                              ## response bytes were taken, or request body bytes
+                              ## came in
+    wsMoved*: bool            ## the same for WebSocket output
     queueLeft*: int           ## lowest send queue seen while stalled, plus one,
                               ## see socketStillDraining (h2; 0 = not looked yet)
 
@@ -269,6 +271,9 @@ type
     deadline*: int64          ## coarse monotonic seconds; 0 = no timeout
     dlKind*: DeadlineKind
     stall*: StallClock        ## h2: output held back by the peer's window
+    outMoves*: uint64         ## h2: counts the times DATA left for the socket or
+                              ## wbuf; a WebSocket frame still queued while this
+                              ## grows waits for its turn, not for the peer
     respUnsent*: int          ## bytes of wbuf up to the end of its last response
                               ## DATA, and
     wsUnsent*: int            ## of its last h2 WebSocket DATA: while the socket
@@ -1099,22 +1104,26 @@ const respHighWater* = 64 * 1024
 
 proc stallExpired*(s: var StallClock, now, limit: int64,
                    owesResponse, owesWs: bool): bool =
-  ## Asked about once a second: has the peer held back what we owe it for `limit`
-  ## seconds? A stalled response is not excused by a busy WebSocket beside it,
-  ## only by an ordinary stream that moves; a stalled WebSocket by either.
+  ## Asked by the sweep, about once a second: has the peer held back what we owe
+  ## it for `limit` seconds? Counted between sweeps, from the first one after it
+  ## last moved, and `>` because the seconds are whole: it is never early, and up
+  ## to two seconds late. A stalled response is not excused by a busy WebSocket
+  ## beside it, only by an ordinary stream that moves; a stalled WebSocket by
+  ## either.
+  let moved = s.moved or (s.wsMoved and not owesResponse)
+  s.moved = false
+  s.wsMoved = false
   if not (owesResponse or owesWs):
     s.since = 0
     return false
-  if s.since == 0: s.since = now
-  var last = max(s.since, s.moved)
-  if not owesResponse: last = max(last, s.wsMoved)
-  now - last >= limit
+  if s.since == 0 or moved:
+    s.since = now
+    s.queueLeft = 0
+  now - s.since > limit
 
 proc credit*(s: var StallClock, gap: int64) =
   ## The loop was away for `gap` seconds: not the peer's doing.
   if s.since != 0: s.since += gap
-  if s.moved != 0: s.moved += gap
-  if s.wsMoved != 0: s.wsMoved += gap
 
 proc pendingOut*(c: ptr Connection): int {.inline.} =
   c.wbuf.len - c.wpos

@@ -35,6 +35,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -133,6 +134,7 @@ struct Stream {
   bool writeShut = false;     // the peer sent STOP_SENDING (or we reset the
                               // stream): nothing more is delivered on it
   bool tunnel = false;        // an accepted WebSocket, see Conn::ackedTunnel
+  uint32_t urgency = 0;       // of a tunnel: what the client asked for
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
   // request header accumulation (owned copies; borrowed to on_headers)
@@ -163,6 +165,8 @@ struct Conn {
   uint64_t ackedBody = 0;             // response body bytes the peer has
                                       // acknowledged, over all streams ever
   uint64_t ackedTunnel = 0;           // the same for WebSocket streams
+  std::vector<int64_t> tunnelsBehind; // WebSocket streams that have had their
+                                      // turn, see takeTurn
   uint64_t reset_count = 0;           // client request streams closed via reset
                                       // (rapid-reset budget, #251)
   ngtcp2_ccerr ccerr{};               // application error for the close
@@ -980,6 +984,36 @@ void sendConnClose(Conn *c, uint64_t now_ns) {
   c->closed = true;
 }
 
+void setUrgency(Conn *c, int64_t sid, uint32_t urgency) {
+  nghttp3_pri pri{};
+  pri.urgency = urgency;
+  pri.inc = 1;
+  nghttp3_conn_set_server_stream_priority(c->h3, sid, &pri);
+}
+
+// nghttp3 sends a non-incremental response (the default) to its end before it
+// turns to another stream of the same urgency, so a WebSocket beside a download
+// got neither its handshake answered nor a ping or a close out until that was
+// over. So WebSockets take turns with ordinary responses: one is served a level
+// ahead of its urgency, then a level behind it until an ordinary stream has sent
+// something. (At urgency 0 there is no level ahead: it waits among its equals.)
+// Called after each write on stream `sid`.
+void takeTurn(Conn *c, int64_t sid) {
+  if (sid & 3) return;                  // control and QPACK streams
+  Stream *s = c->stream(sid);
+  if (s && s->tunnel) {
+    auto &behind = c->tunnelsBehind;
+    if (std::find(behind.begin(), behind.end(), sid) != behind.end()) return;
+    behind.push_back(sid);
+    setUrgency(c, sid, std::min<uint32_t>(s->urgency + 1, NGHTTP3_URGENCY_LOW));
+  } else if (!c->tunnelsBehind.empty()) {
+    for (int64_t t : c->tunnelsBehind)
+      if (Stream *w = c->stream(t))
+        setUrgency(c, t, w->urgency > 0 ? w->urgency - 1 : 0);
+    c->tunnelsBehind.clear();
+  }
+}
+
 void writeConn(Conn *c, uint64_t now_ns) {
   if (!c->conn || c->closed) return;
   uint8_t buf[kMaxUdpPayload];
@@ -1024,8 +1058,10 @@ void writeConn(Conn *c, uint64_t now_ns) {
     if (nw < 0) {
       switch (nw) {
       case NGTCP2_ERR_WRITE_MORE:
-        if (c->h3 && sid >= 0)
+        if (c->h3 && sid >= 0) {
           nghttp3_conn_add_write_offset(c->h3, sid, static_cast<size_t>(ndatalen));
+          if (ndatalen > 0) takeTurn(c, sid);
+        }
         continue;
       case NGTCP2_ERR_STREAM_DATA_BLOCKED:
       case NGTCP2_ERR_STREAM_SHUT_WR:
@@ -1038,8 +1074,10 @@ void writeConn(Conn *c, uint64_t now_ns) {
         c->closed = true; return;
       }
     }
-    if (ndatalen >= 0 && c->h3 && sid >= 0)
+    if (ndatalen >= 0 && c->h3 && sid >= 0) {
       nghttp3_conn_add_write_offset(c->h3, sid, static_cast<size_t>(ndatalen));
+      if (ndatalen > 0) takeTurn(c, sid);
+    }
     if (nw == 0) {
       // Nothing left to send. For a graceful close (vq_conn_close): the queued
       // h3 control frames -- notably the final GOAWAY submitted by
@@ -2148,7 +2186,19 @@ size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {
 
 void vq_stream_tunnel(VqConn *conn, int64_t stream_id) {
   auto *c = reinterpret_cast<Conn *>(conn);
-  if (Stream *s = c->stream(stream_id)) s->tunnel = true;
+  Stream *s = c->stream(stream_id);
+  if (!s) return;
+  s->tunnel = true;
+  nghttp3_pri pri;
+  if (c->h3 && nghttp3_conn_get_stream_priority(c->h3, &pri, stream_id) == 0) {
+    s->urgency = pri.urgency;
+    setUrgency(c, stream_id, pri.urgency > 0 ? pri.urgency - 1 : 0);
+  }
+}
+
+uint64_t vq_stream_window(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  return c->conn ? ngtcp2_conn_get_max_stream_data_left(c->conn, stream_id) : 0;
 }
 
 uint64_t vq_conn_acked(VqConn *conn, int tunnels) {

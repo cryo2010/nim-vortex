@@ -124,6 +124,7 @@ proc vqStreamBacklog(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_strea
 proc vqStreamUnacked(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unacked".}
 proc vqStreamTunnel(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_tunnel".}
 proc vqConnAcked(conn: ptr VqConn, tunnels: cint): uint64 {.importc: "vq_conn_acked".}
+proc vqStreamWindow(conn: ptr VqConn, sid: int64): uint64 {.importc: "vq_stream_window".}
 proc vqStreamWriteShut(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_write_shut".}
 proc vqStreamReset(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_reset".}
 proc vqStreamConsume(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_consume".}
@@ -288,11 +289,11 @@ proc h3Stalled*(conn: H3Conn, now, limit: int64): bool =
   let body = vqConnAcked(conn.vq, 0)
   if body != conn.ackedBody:
     conn.ackedBody = body
-    conn.stall.moved = now
+    conn.stall.moved = true
   let ws = vqConnAcked(conn.vq, 1)
   if ws != conn.ackedWs:
     conn.ackedWs = ws
-    conn.stall.wsMoved = now
+    conn.stall.wsMoved = true
   var owesResponse, owesWs = false
   for sid, st in conn.streams.mpairs:
     if vqStreamUnacked(conn.vq, int64(sid)) == 0 or
@@ -528,7 +529,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
     h3c.streams.del(usid)
     return
-  if len > 0: h3c.stall.moved = h3c.core.nowSec   # an upload in progress (h3Stalled)
+  if len > 0: h3c.stall.moved = true   # an upload in progress (h3Stalled)
   let old = st.body.len
   st.body.setLen(old + int(len))
   if len > 0: copyMem(addr st.body[old], data, int(len))
@@ -1248,14 +1249,14 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   # The client stopped reading this stream: its frames go nowhere, and a close
   # has nothing to wait for.
   let shut = vqStreamWriteShut(conn.vq, int64(sid)) != 0
+  let queued = w.h2Pending + w.outBuf.len
   if w.outBuf.len > 0:
     if not shut:
       discard vqStreamWrite(conn.vq, int64(sid),
                             cast[ptr uint8](addr w.outBuf[0]), csize_t(w.outBuf.len))
     w.outBuf.setLen 0
   let backlog = if shut: 0 else: int(vqStreamBacklog(conn.vq, int64(sid)))
-  if w.isClosing and backlog != w.h2Pending:
-    w.closeAt = core.nowSec              # moving: the close is not stalled
+  if backlog < queued: wsOutputMoved(w, backlog)
   w.h2Pending = backlog
   if backlog == 0:
     if w.wantClose:
@@ -1272,6 +1273,16 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
         w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
   else:
     w.backedUp = true
+
+proc h3WsHeld*(w: WsConn): bool =
+  ## h3 twin of h2WsHeld: queued behind other streams, not held back by the peer.
+  let conn = H3Conn(w.h3conn)
+  if conn == nil or conn.vq == nil: return false
+  let acked = vqConnAcked(conn.vq, 0) + vqConnAcked(conn.vq, 1)
+  let moved = acked != w.outSeen
+  w.outSeen = acked
+  moved and vqStreamBacklog(conn.vq, int64(w.stream)) > 0 and
+    vqStreamWindow(conn.vq, int64(w.stream)) > 0
 
 proc h3WsAbort*(w: WsConn) =
   ## Reset a WebSocket stream whose peer does not take our close frame, and

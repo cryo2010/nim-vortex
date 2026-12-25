@@ -908,15 +908,17 @@ const h2MaxRefillRounds = 16
   ## ~1 MiB per loop iteration instead of the 64 KiB an arm/wait/disarm round
   ## trip per chunk used to allow.
 
-proc noteSocketTook(loop: Loop, c: ptr Connection, n: int) {.inline.} =
+proc noteSocketTook(c: ptr Connection, n: int) {.inline.} =
   ## `n` bytes of wbuf left for the socket. While h2 DATA is among them its
   ## client is reading, even if its window has been shut since (h2WindowStalled).
   if c.respUnsent > 0:
     c.respUnsent -= n
-    c.stall.moved = loop.core.nowSec
+    c.stall.moved = true
+    inc c.outMoves
   if c.wsUnsent > 0:
     c.wsUnsent -= n
-    c.stall.wsMoved = loop.core.nowSec
+    c.stall.wsMoved = true
+    inc c.outMoves
 
 proc flushOut(loop: Loop, c: ptr Connection) =
   ## Write as much pending output as the socket accepts; arm write
@@ -954,7 +956,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
           case st
           of tlsOk:
             c.wpos += n
-            loop.noteSocketTook(c, n)
+            noteSocketTook(c, n)
             progress = true
             continue
           of tlsWantWrite:
@@ -986,7 +988,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
                    c.pendingOut, sendFlags)
       if n > 0:
         c.wpos += n
-        loop.noteSocketTook(c, n)
+        noteSocketTook(c, n)
         progress = true
       else:
         let err = cint(osLastError())
@@ -2766,8 +2768,8 @@ proc socketStillDraining(c: ptr Connection, now: int64): bool =
   ## The window has been shut for the whole timeout, but a slow client may still
   ## be reading what the kernel took from us before that: it returns credit only
   ## for bytes that have reached it. It gets another period each time the send
-  ## queue is lower than ever since the last DATA frame. Frames we send in answer
-  ## to its own cannot keep that up: they only add to the queue.
+  ## queue is lower than ever since the response last moved. Frames we send in
+  ## answer to its own cannot keep that up: they only add to the queue.
   let left = unsentInKernel(c.fd)
   if left < 0: return false                      # unknown
   if left >= (if c.stall.queueLeft == 0: high(int) else: c.stall.queueLeft - 1):
@@ -2875,8 +2877,12 @@ proc sweepWsIdle(loop: Loop) =
       survivors.add r
       continue
     if w.fd < 0: h3Touched = true
+    var held = false
+    if c != nil: held = h2WsHeld(c, w)
+    else:
+      when not defined(plainHttp): held = h3WsHeld(w)
     try:
-      if wsSweepIdle(addr loop.core, c, w) == wsCloseStalled:
+      if wsSweepIdle(addr loop.core, c, w, held) == wsCloseStalled:
         if c != nil: h2WsAbort(c, w.stream)
         else:
           when not defined(plainHttp): h3WsAbort(w)

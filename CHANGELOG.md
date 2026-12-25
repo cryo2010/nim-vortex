@@ -255,6 +255,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A WebSocket no longer waits for the end of a download on the same connection.
+  A response keeps its turn among those of the same urgency until it is complete
+  (RFC 9218, unless it is incremental), and over HTTP/2 and HTTP/3 that held for
+  WebSocket messages, pings and closes too, over HTTP/3 even for the answer to
+  the handshake. They take turns now, and the order of ordinary responses is
+  unchanged. A healthy client was closed with 1011 for a ping it had never been
+  sent, or lost its close frame to a reset. Nor does `wsPongTimeout` run while a
+  frame still waits behind other streams. (#437)
+- `wsPongTimeout` over HTTP/2 and HTTP/3, and the bound on a client that takes no
+  response bytes, could fire up to a second early. They are now never early, and
+  up to about two seconds late. (#437)
 - A client that never opened its flow-control window could hold a connection and
   the response parked on it for as long as it liked. Over HTTP/2 `bodyTimeout`
   ended such a stall only if the client was silent: a PING, a SETTINGS, a window

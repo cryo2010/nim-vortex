@@ -187,6 +187,11 @@ type
     # re-enqueue at the back (interleave), non-incremental at the front (deliver
     # sequentially, one stream at a time within its level).
     sendQ*: array[8, Deque[uint32]]
+    wsQ: array[8, Deque[uint32]]   ## ready WebSocket streams, which take every
+                                   ## other turn within their level: behind a
+                                   ## non-incremental download, a frame (a ping, a
+                                   ## close) would wait for the end of it
+    wsTurn: bool                   ## the next turn is theirs
     scheduling*: bool         ## reentrancy guard for h2Schedule
     resuming*: bool           ## reentrancy guard for h2ResumeProducers
     # Deadline counters (#339): h2Input recomputes the connection's timeout
@@ -877,17 +882,18 @@ proc h2Enqueue(h2: H2Conn, sid: uint32) =
   template st: H2Stream = h2.streams[sid]
   if not st.inSendQ and h2.h2Sendable(st):
     st.inSendQ = true
-    h2.sendQ[st.urgency].addLast(sid)
+    if st.ws != nil: h2.wsQ[st.urgency].addLast(sid)
+    else: h2.sendQ[st.urgency].addLast(sid)
 
 proc noteDataSent(h2: H2Conn, c: ptr Connection, isWs: bool) {.inline.} =
   ## A DATA frame just went into wbuf: the peer's window let it through.
-  c.stall.queueLeft = 0
+  inc c.outMoves
   if isWs:
-    c.stall.wsMoved = h2.core.nowSec
+    c.stall.wsMoved = true
     c.wsUnsent = pendingOut(c)
   else:
     h2.bodyProgress = true
-    c.stall.moved = h2.core.nowSec
+    c.stall.moved = true
     c.respUnsent = pendingOut(c)
 
 proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
@@ -938,6 +944,18 @@ proc expectWsTail(h2: H2Conn, sid: uint32) {.raises: [].} =
   h2.streams.withValue(sid, st):
     if not st.endStreamSeen: h2.recordServerReset(sid, st.recvRemaining)
 
+proc h2WsHeld*(c: ptr Connection, w: WsConn): bool =
+  ## Asked by the keepalive sweep: is output of this WebSocket queued behind other
+  ## streams of the connection, rather than held back by its peer? Then its clocks
+  ## must not run. The peer has left this stream's window open, and DATA has gone
+  ## out on the connection since the last sweep, so the turn will come.
+  let h2 = h2Conn(c)
+  if h2 == nil: return false
+  let moved = c.outMoves != w.outSeen
+  w.outSeen = c.outMoves
+  h2.streams.withValue(w.stream, st):
+    result = moved and st.pendingBody.len > st.pendingPos and st.sendWindow > 0
+
 proc h2WsAbort*(c: ptr Connection, sid: uint32) =
   ## Reset a WebSocket stream whose peer does not take our close frame, and
   ## deliver onClose (1006) if it is still owed.
@@ -970,7 +988,7 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   template st: H2Stream = h2.streams[sid]
   let backlog = st.pendingBody.len - st.pendingPos
   w.h2Pending = backlog
-  if w.isClosing: w.closeAt = h2.core.nowSec   # moving: the close is not stalled
+  wsOutputMoved(w, backlog)
   if backlog == 0:
     if w.wantClose:
       h2WsFinalize(h2, c, sid)
@@ -987,8 +1005,8 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
     # can be drained by an entirely unrelated stream -- cancelling here dropped
     # the queued frames and the close frame for a merely-slow peer. Leave them to
     # drain gracefully; a genuinely stuck stream is reaped by the clock
-    # that bounds a window the peer keeps shut (h2WindowStalled, #236) or by sweepWsIdle, which bounds a ping's answer and a queued close
-    # alike (#240.9).
+    # that bounds a window the peer keeps shut (h2WindowStalled, #236) or by
+    # sweepWsIdle, which bounds a ping's answer and a queued close alike (#240.9).
 
 proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## Resume streamed-response producers parked on the connection write-buffer
@@ -1028,14 +1046,16 @@ proc h2NextUrgency(h2: H2Conn): int =
   ## Lowest non-empty urgency level (the highest-priority ready streams), or -1
   ## when nothing is queued. RFC 9218: urgency is the primary ordering key.
   for u in 0 .. 7:
-    if h2.sendQ[u].len > 0: return u
+    if h2.sendQ[u].len > 0 or h2.wsQ[u].len > 0: return u
   -1
 
 proc h2Schedule(h2: H2Conn, c: ptr Connection) =
   ## RFC 9218 write pass: serve the lowest non-empty urgency level, pop a stream,
   ## emit ONE frame, and requeue it. Incremental streams go to the BACK of their
   ## level (interleave/round-robin); non-incremental go to the FRONT so a single
-  ## stream is delivered sequentially within its level before the next. Bounded
+  ## stream is delivered sequentially within its level before the next. The
+  ## WebSockets of a level alternate with its other streams, whose order among
+  ## themselves they leave alone. Bounded
   ## by the connection send window and the write-buffer cap (respHighWater) so no
   ## level monopolises the wire or buffers a whole response in RAM. When the pass
   ## ends with room, resume any producer parked on the buffer cap.
@@ -1044,7 +1064,9 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
   while h2.connSendWindow > 0 and pendingOut(c) < respHighWater:
     let u = h2.h2NextUrgency()
     if u < 0: break
-    let sid = h2.sendQ[u].popFirst()
+    let ws = h2.wsQ[u].len > 0 and (h2.wsTurn or h2.sendQ[u].len == 0)
+    h2.wsTurn = not ws
+    let sid = if ws: h2.wsQ[u].popFirst() else: h2.sendQ[u].popFirst()
     if sid notin h2.streams: continue
     template st: H2Stream = h2.streams[sid]
     st.inSendQ = false
@@ -1913,7 +1935,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       dataLen -= 1 + padLen
     template st: H2Stream = h2.streams[sid]
     if dataLen > 0 and st.ws == nil and not st.isWsConnect:
-      c.stall.moved = h2.core.nowSec      # an upload in progress (h2WindowStalled)
+      c.stall.moved = true                # an upload in progress (h2WindowStalled)
     if st.ws != nil:
       # RFC 8441 WebSocket stream: DATA payload is WebSocket framing.
       wsFeed(h2.core, c, WsConn(st.ws),

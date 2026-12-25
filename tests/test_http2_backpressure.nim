@@ -385,7 +385,7 @@ suite "HTTP/2 zero-window response stall (#236)":
 
   proc cutWhileSending(c: var H2TestConn, noise: proc(i: int): string): bool =
     ## Sends `noise` every 100 ms: does the server still end the connection?
-    let limit = epochTime() + 12
+    let limit = epochTime() + 15
     var i = 0
     while epochTime() < limit:
       if not c.rawSend(noise(i)) or c.readFrames(100).goawayError() != -1:

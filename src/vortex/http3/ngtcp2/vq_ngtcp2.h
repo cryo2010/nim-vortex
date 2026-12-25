@@ -251,7 +251,10 @@ void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
-/* Mark a stream as an accepted WebSocket. */
+/* What the peer's stream flow control still lets us send on this stream. */
+uint64_t vq_stream_window(VqConn *conn, int64_t stream_id);
+/* Mark a stream as an accepted WebSocket: it takes turns with the
+ * ordinary responses of its urgency. */
 void   vq_stream_tunnel(VqConn *conn, int64_t stream_id);
 /* Body bytes the peer has acknowledged on this connection so far, over every
  * stream: of WebSocket streams if `tunnels`, of the others if not. */
