@@ -3073,9 +3073,10 @@ type RequestGoneError* = object of CatchableError
   ## request is over (#433). `answered` says which way: false when the client
   ## went away first (it disconnected, or reset its HTTP/2 or HTTP/3 stream),
   ## true when the response was already complete (or left to `res.sendFile`),
-  ## whatever its size and however much of it is still being written. Uncaught it
-  ## unwinds the handler (running each `finally`) and sends nothing; with
-  ## `answered` it is also logged, since work the handler meant to do was dropped.
+  ## whatever its size, however much of it is still being written, and even if the
+  ## client leaves before the rest is out. Uncaught it unwinds the handler
+  ## (running each `finally`) and sends nothing; with `answered` it is also
+  ## logged, since work the handler meant to do was dropped.
   ##
   ## Do not retry on it: a request that is over stays over, so every further
   ## `req.blocking` raises it again.
@@ -3320,14 +3321,17 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
   ## Like dispatchBlocking, but moves `data` into the worker task so the
   ## capture-free `fn` can read per-request config from it. Call from the
   ## owning loop thread. The pin/enqueue bookkeeping mirrors dispatchBlocking.
-  ## Its callers all answer with a file, which is over for `req.blocking` from
-  ## here on (RequestState.fileAnswer).
-  if currentThreadId() == req.core.threadId:
-    try:
-      let rs = reqState(req)
-      if rs != nil and not rs.responded: rs.fileAnswer = true
-    except KeyError: discard                # unreachable: the lookup is checked
-  dispatchBlockingDataPin(req, fn, data, pkBlocking)
+  ## Its callers all answer with a file, so a task taken on ends the request for
+  ## `req.blocking` (RequestState.fileAnswer). One refused by a saturated pool
+  ## was answered 503 instead, which ends it too; one refused because the
+  ## connection is closing answered nothing: the client left first.
+  if not dispatchBlockingDataPin(req, fn, data, pkBlocking) or
+      currentThreadId() != req.core.threadId: return
+  try:
+    # The worker's answer comes back through the outbox, so it is not in yet.
+    let rs = reqState(req)
+    if rs != nil and not rs.responded: rs.fileAnswer = true
+  except KeyError: discard                  # unreachable: the lookup is checked
 
 type
   BlockingArgsBox[T] = ref object

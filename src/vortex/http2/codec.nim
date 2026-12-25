@@ -510,7 +510,8 @@ proc noteIfClientLeft(h2: H2Conn, c: ptr Connection, sid: uint32,
   ## was complete, so a handler's later `req.blocking` knows why (#433).
   if st.dispatched and
       (if st.ws != nil: not WsConn(st.ws).appClosed
-       else: not st.rs.responded or st.respPhase == rpStreaming):
+       else: not st.rs.fileAnswer and
+         (not st.rs.responded or st.respPhase == rpStreaming)):
     noteClientLeft(h2.core, reqKey(c.fd, c.gen, sid, 0))
 
 proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises: [].} =

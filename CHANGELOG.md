@@ -1991,9 +1991,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - An awaitable `req.blocking(...)` called once the response is complete (after
-  `res.send`, `res.finish`, `res.abort` or `res.sendFile`) now always raises `RequestGoneError`,
-  with `answered` true, and its body never runs. Before, whether it ran depended
-  on the protocol, the response's size and timing, and over HTTP/2 and HTTP/3 it
+  `res.send`, `res.finish`, `res.abort` or `res.sendFile`) now always raises
+  `RequestGoneError`, with `answered` true even if the client leaves before the
+  rest is out, and its body never runs. Before, whether it ran depended on the
+  protocol, the response's size and timing, and over HTTP/2 and HTTP/3 it
   could run against an empty request. Left uncaught this is logged, as the work
   is dropped: do it before answering, or on a thread of your own. A response
   still open (`sendHead`, `req.blocking`, `write`) is unaffected, and so is the

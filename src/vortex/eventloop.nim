@@ -606,6 +606,7 @@ proc closeConn(loop: Loop, c: ptr Connection) =
   c.closeRequested = true
   if (if c.ws != nil: not WsConn(c.ws).appClosed
       else: c.h2 == nil and (c.awaitingResponse or c.rs.reqStreaming) and
+            not c.rs.fileAnswer and
             (not c.rs.responded or c.rs.respStreaming)):
     # Gone before the response was complete (h2 notes it per stream) (#433).
     noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))

@@ -186,7 +186,8 @@ type
     responded*: bool          ## current request has been answered
     fileAnswer*: bool         ## a worker is answering with a file (sendFile): the
                               ## request is over for an awaited `req.blocking`,
-                              ## whatever the file's size (#433)
+                              ## and stays answered if the client leaves before
+                              ## the file is out (#433)
     urlCached*: bool          ## lazy per-request caches (see request.url)
     queryCached*: bool
     jsonCached*: bool

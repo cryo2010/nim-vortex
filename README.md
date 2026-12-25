@@ -586,8 +586,10 @@ ways to get there, and the error's `answered` field tells them apart:
   `finally` runs, and sends and logs nothing.
 - **The response is already complete** (`answered` is true): `res.send`,
   `res.finish`, `res.abort` or `res.sendFile` came first, or a `sendHead` for a
-  HEAD request. This holds whatever the response's size and however much of it is
-  still being written. Uncaught, it is also logged (at most one line every few
+  HEAD request. This holds whatever the response's size, however much of it is
+  still being written, and if the client leaves before the rest is out. A
+  `sendFile` counts from the call, whether it ends as the file, a `404` or a
+  `503` from a full worker pool. Uncaught, it is also logged (at most one line every few
   seconds per loop thread), because work you meant to do was dropped. Do worker
   work before answering, or run it on a thread of your own.
 

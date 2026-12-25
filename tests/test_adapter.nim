@@ -2011,6 +2011,8 @@ type GoneOutcome = enum
 var goneOutcome: Atomic[int]             # GoneOutcome of the last scenario
 var goneFinally: Atomic[int]
 var goneBodies: Atomic[int]              # worker bodies that started
+var goneHogging: Atomic[int]             # /hog requests under way
+var goneEnded: Atomic[int]               # handlers past their answer
 var goneStarted: Atomic[int]             # handlers that got their first chunk
 var goneStop, goneRetryDone, goneGate: Atomic[bool]
 var goneInSink {.threadvar.}: bool       # inside the raw onBody callback
@@ -2021,6 +2023,8 @@ proc goneReset() =
   goneFinally.store(0)
   goneBodies.store(0)
   goneStarted.store(0)
+  goneEnded.store(0)
+  goneHogging.store(0)
   goneStop.store(false)
   goneGate.store(false)
   goneResumedInSink.store(false)
@@ -2090,11 +2094,17 @@ proc hGoneAnswered(req: Request, res: Response) {.async.} =
 let goneFile = getTempDir() / ("vortex_gone_file_" & $getCurrentProcessId())
 writeFile(goneFile, 'f'.repeat(3_000_000))
 addExitProc(proc() = removeFile(goneFile))
+let goneHuge = goneFile & "_huge"          # more than any socket buffer takes
+writeFile(goneHuge, "")
+doAssert truncate(goneHuge.cstring, 64 * 1024 * 1024) == 0
+addExitProc(proc() = removeFile(goneHuge))
 
 proc hGoneAfter(req: Request, res: Response) {.async.} =
   ## Complete the response one way or another, then call req.blocking at once.
   ## Whatever the transport still has to write, the outcome is the same.
+  ## Under /left it first waits until its client has left (or its stream ended).
   let how = req.param("how")
+  let left = req.path.startsWith("/left/")
   if how != "inline": await sleepMs(5)
   goneStarted.atomicInc
   case how
@@ -2109,13 +2119,36 @@ proc hGoneAfter(req: Request, res: Response) {.async.} =
   of "file", "file-later":               # still being read, or being sent
     {.gcsafe.}: res.sendFile(goneFile)
     if how == "file-later": await sleepMs(150)
+  of "huge":
+    {.gcsafe.}: res.sendFile(goneHuge)
+  of "missing": res.sendFile("/nonexistent/vortex")
+  of "sse":
+    let s = res.sse()
+    discard s.send("event")
+    s.close()
+  of "sse-open":                         # still open at the call
+    discard res.sse().send("event")
   of "drain":
     while not goneGate.load: await sleepMs(5)
     res.send(Http200, "small")
   of "gate":                             # its client leaves first
     while not goneGate.load: await sleepMs(5)
   else: res.send(Http200, "small")
+  goneEnded.atomicInc
+  if left:
+    let until = epochTime() + 10.0
+    while req.isAlive and epochTime() < until: await sleepMs(2)
+    doAssert not req.isAlive
   await goneBlock(req, 0)
+  if how == "sse-open": res.finish()
+
+proc hGoneHog(req: Request, res: Response) {.async.} =
+  ## Hold a worker, or a place in its queue, until the gate opens.
+  goneHogging.atomicInc
+  discard req.blocking:
+    while not goneGate.load: sleep(2)
+    1
+  res.send(Http200, "hog")
 
 proc hGoneOpen(req: Request, res: Response) {.async.} =
   ## The response is still open, so the call is part of answering.
@@ -2138,6 +2171,7 @@ proc hGonePinned(req: Request, res: Response) {.async.} =
     discard req.blocking:
       while not goneGate.load: sleep(2)
       1
+  let file = req.path == "/pinned-file"
   detach hold(req)
   goneStarted.atomicInc
   let until = epochTime() + 10.0
@@ -2146,6 +2180,8 @@ proc hGonePinned(req: Request, res: Response) {.async.} =
     else: conn(req.core, req.fd, req.gen).closeRequested
   while not closing() and epochTime() < until: await sleepMs(5)
   doAssert closing() and req.isAlive     # the state the test is about
+  if file:                               # refused: this answers nothing
+    {.gcsafe.}: res.sendFile(goneFile)
   try: await goneBlock(req, 0)
   finally: goneGate.store(true)
 
@@ -2195,6 +2231,9 @@ goneRouter.post("/after/{how}", hGoneAfter, streaming = true)
 goneRouter.get("/after-detached", hGoneAfterDetached)
 goneRouter.get("/open", hGoneOpen)
 goneRouter.get("/pinned", hGonePinned)
+goneRouter.get("/pinned-file", hGonePinned)
+goneRouter.get("/left/{how}", hGoneAfter)
+goneRouter.get("/hog", hGoneHog)
 goneRouter.ws("/ws/{who}", hGoneWs)
 goneRouter.get("/lookalike/{kind}", hLookalike)
 goneRouter.get("/slow", hGoneSlow)
@@ -2214,6 +2253,44 @@ proc resetSock(s: Socket) =
   discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr l,
                      SockLen(sizeof(l)))
   s.close()
+
+proc h2Body(c: var H2TestConn, sid: uint32, path: string): string =
+  var req = ""
+  req.addRequest(sid, {":method": "GET", ":scheme": "http",
+                       ":path": path, ":authority": "localhost"})
+  c.sendRaw(req)
+  let frames = c.readFrames(6000, until = proc(f: seq[Frame]): bool =
+    for x in f:
+      if x.streamId == sid and (x.flags and flagEndStream) != 0: return true
+    false)
+  for f in frames:
+    if f.streamId == sid and f.typ == uint8(ftData): result.add f.payload
+
+type Hogs = tuple[socks: seq[Socket], curls: seq[Process]]
+
+proc goneHogs(port: Port, curlBin = ""): Hogs =
+  ## Fill a 1-worker, 1-place pool until goneRelease. With `curlBin` the server
+  ## speaks TLS. One at a time: the second must find the first one running.
+  for i in 1 .. 2:
+    if curlBin.len > 0:
+      result.curls.add startProcess(curlBin, args = ["-sk", "--http1.1", "-m",
+        "30", "https://localhost:" & $port & "/hog"],
+        options = {poStdErrToStdOut})
+    else:
+      let s = connectTimeout(port, 3000)
+      s.send("GET /hog HTTP/1.1\r\nHost: x\r\n\r\n")
+      result.socks.add s
+    check waitCount(goneHogging, i)
+    sleep(50)                            # the worker has picked it up
+
+proc goneRelease(h: Hogs) =
+  goneGate.store(true)
+  for s in h.socks:
+    check s.readHttpResponse(3000).body == "hog"
+    s.close()
+  for p in h.curls:
+    check p.waitForExit(10_000) == 0
+    p.close()
 
 block:
   var gsrv = newVortex(goneRouter.toHandler, initVortexConfig(
@@ -2279,18 +2356,6 @@ block:
       let p = s.readHttpResponse(3000)       # no stray response in between
       check p.ok and p.body == "0"
 
-    proc h2Body(c: var H2TestConn, sid: uint32, path: string): string =
-      var req = ""
-      req.addRequest(sid, {":method": "GET", ":scheme": "http",
-                           ":path": path, ":authority": "localhost"})
-      c.sendRaw(req)
-      let frames = c.readFrames(6000, until = proc(f: seq[Frame]): bool =
-        for x in f:
-          if x.streamId == sid and (x.flags and flagEndStream) != 0: return true
-        false)
-      for f in frames:
-        if f.streamId == sid and f.typ == uint8(ftData): result.add f.payload
-
     proc h2Upload(c: var H2TestConn, sid: uint32, path: string) =
       var req = ""
       req.addRequest(sid, {":method": "POST", ":scheme": "http",
@@ -2319,7 +2384,7 @@ block:
       check c.h2Body(3, "/pins") == "0"
 
     const completions = ["inline", "small", "big", "finish", "abort", "worker",
-                         "file", "file-later"]
+                         "file", "file-later", "huge", "missing", "sse"]
 
     for how in completions:
       test "h1: a complete response ends the request for blocking (" & how & ")":
@@ -2339,6 +2404,64 @@ block:
                            ":path": "/after/" & how, ":authority": "localhost"})
         c.sendRaw(req)
         checkGone(goAnswered)
+
+    # The same endings, but the client leaves before the call; one it left with
+    # the response still open is the control.
+    for how in @completions & "sse-open":
+      let why = if how == "sse-open": goGone else: goAnswered
+      test "h1: why it is over survives the client leaving (" & how & ")":
+        goneReset()
+        let s = connectTimeout(gsrv.port, 3000)
+        s.send("GET /left/" & how & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        check waitCount(goneEnded, 1)
+        sleep(50)                        # a file is on its way by now
+        s.resetSock()
+        checkGone(why)
+
+      for rst in [true, false]:
+        test "h2: why it is over survives the " &
+            (if rst: "stream's reset (" else: "connection's loss (") & how & ")":
+          goneReset()
+          var c = newH2TestConn(gsrv.port)
+          var req = ""
+          req.addRequest(1, {":method": "GET", ":scheme": "http",
+                             ":path": "/left/" & how, ":authority": "localhost"})
+          c.sendRaw(req)
+          check waitCount(goneEnded, 1)
+          sleep(50)
+          if rst:
+            c.sendRst(1)
+            checkGone(why)
+          c.close()
+          checkGone(why)
+
+    test "an open SSE stream may use blocking, h1 and h2":
+      goneReset()
+      check "event" in oneGet("/after/sse-open")
+      check GoneOutcome(goneOutcome.load) == goValue
+      goneReset()
+      var c = newH2TestConn(gsrv.port)
+      defer: c.close()
+      check "event" in c.h2Body(1, "/after/sse-open")
+      check waitCount(goneFinally, 1)
+      check GoneOutcome(goneOutcome.load) == goValue
+
+    test "a sendFile after the client left answers nothing, h1 and h2":
+      goneReset()
+      let s = connectTimeout(gsrv.port, 3000)
+      s.send("GET /pinned-file HTTP/1.1\r\nHost: x\r\n\r\n")
+      check waitCount(goneStarted, 1)
+      s.resetSock()
+      checkGone()
+      goneReset()
+      var c = newH2TestConn(gsrv.port)
+      var req = ""
+      req.addRequest(1, {":method": "GET", ":scheme": "http",
+                         ":path": "/pinned-file", ":authority": "localhost"})
+      c.sendRaw(req)
+      check waitCount(goneStarted, 1)
+      c.close()
+      checkGone()
 
     for how in ["inline", "small"]:
       test "h1: an answer ahead of the request body ends it too (" & how & ")":
@@ -2490,6 +2613,52 @@ suite suiteName & " (dropped blocking work is reported, #433)":
         check log.count("a req.blocking body was dropped") == 1
         check "do worker work before answering" in log
         check "a detached task failed" notin log
+
+  test "dropped work is logged again once the interval has passed":
+    withGoneServer(lsrv):
+      goneReset()
+      let log = captureStderr:
+        for i in 1 .. 3:
+          if i == 3: sleep(5_200)          # the log interval is 5 s
+          check plainGet(lsrv.port, "/after/small")
+          check waitCount(goneFinally, i)
+        check plainGet(lsrv.port, "/alive")
+      check log.count("a req.blocking body was dropped") == 2
+      check "[1 on this loop thread so far]" in log
+      check "[3 on this loop thread so far]" in log
+
+  test "a download the client gave up on is still reported":
+    withGoneServer(lsrv):
+      goneReset()
+      let log = captureStderr:
+        let s = connectTimeout(lsrv.port, 3000)
+        s.send("GET /left/huge HTTP/1.1\r\nHost: x\r\n\r\n")
+        check waitCount(goneEnded, 1)
+        s.resetSock()
+        checkGone(goAnswered)
+        check plainGet(lsrv.port, "/alive")
+      check log.count("a req.blocking body was dropped") == 1
+
+  test "h1 and h2: a sendFile the saturated pool refused is an answer":
+    for path in ["/after/file", "/left/file"]:
+      withServer(goneRouter.toHandler,
+                 initVortexConfig(numThreads = 1, workerThreads = 1,
+                                  maxBlockingQueue = 1),
+                 goneRouter.streamPredicate, hsrv):
+        goneReset()
+        let hogs = goneHogs(hsrv.port)
+        defer: goneRelease(hogs)
+        let s = connectTimeout(hsrv.port, 3000)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        check s.readHttpResponse(3000).head.startsWith("HTTP/1.1 503")
+        s.resetSock()
+        checkGone(goAnswered)
+        goneFinally.store(0)
+        goneOutcome.store(0)
+        var c = newH2TestConn(hsrv.port)
+        check c.h2Body(1, path) == "503 Service Unavailable"
+        c.close()
+        checkGone(goAnswered)
 
   test "h2: a freed stream's dropped work is logged, a reset one's is not":
     withGoneServer(lsrv):
@@ -3542,7 +3711,7 @@ else:
           checkGone(goAnswered)
 
         for how in ["inline", "small", "big", "finish", "abort", "worker",
-                    "file", "file-later"]:
+                    "file", "file-later", "huge", "missing", "sse"]:
           test "h3: a complete response ends the request for blocking (" &
               how & ")":
             goneReset()
@@ -3554,6 +3723,36 @@ else:
             p.terminate()
             discard p.waitForExit(5000)
             p.close()
+
+        for how in ["huge", "big", "missing", "sse", "sse-open"]:
+          test "h3: why it is over survives the client leaving (" & how & ")":
+            goneReset()
+            discard execCmdEx(h3curlBin & " -sk --http3-only -m 1 " &
+              "--limit-rate 64K -o /dev/null " & base3 & "/left/" & how)
+            check goneEnded.load == 1
+            checkGone(if how == "sse-open": goGone else: goAnswered)
+
+        test "h3: a sendFile after the client left answers nothing":
+          goneReset()
+          discard execCmdEx(h3curlBin & " -sk --http3-only -m 1 " & base3 &
+            "/pinned-file")
+          checkGone()
+
+        test "h3: a sendFile the saturated pool refused is an answer":
+          for path in ["/after/file", "/left/file"]:
+            withServer(goneRouter.toHandler,
+                       initVortexConfig(numThreads = 1, workerThreads = 1,
+                                        maxBlockingQueue = 1,
+                                        certFile = certFile, keyFile = keyFile),
+                       goneRouter.streamPredicate, hsrv3):
+              goneReset()
+              let hogs = goneHogs(hsrv3.port, h3curlBin)
+              defer: goneRelease(hogs)
+              let (output, _) = execCmdEx(h3curlBin & " -sk --http3-only -m 5 " &
+                "-w '%{http_code}' -o /dev/null https://localhost:" &
+                $hsrv3.port & path)
+              check output.strip == "503"
+              checkGone(goAnswered)
 
         test "h3: a response still open may use blocking":
           goneReset()

@@ -390,7 +390,8 @@ proc noteIfClientLeft(h3c: H3Conn, sid: uint64, st: H3Stream) =
   ## its WebSocket) was complete.
   if st.dispatched and
       (if st.ws != nil: not WsConn(st.ws).appClosed
-       else: not st.rs.responded or st.rs.respStreaming):
+       else: not st.rs.fileAnswer and
+         (not st.rs.responded or st.rs.respStreaming)):
     noteClientLeft(h3c.core, reqKey(h3SlotFd(h3c.slot),
       h3c.core.h3slots[h3c.slot].gen, uint32(sid), 0))
 
