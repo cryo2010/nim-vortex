@@ -1625,7 +1625,10 @@ proc h2DeliverBody(h2: H2Conn, c: ptr Connection, sid: uint32, last: bool) =
     # the buffer out and clear it *before* the call, and touch nothing on `st`
     # afterwards.
     let cb = st.rs.onBodyCb
-    let manualAck = st.bodyManualAck
+    # Only a streaming body's windows are credited on delivery; a buffered one's
+    # were as it arrived.
+    let manualAck = st.bodyManualAck or not st.rs.reqStreaming
+    st.rs.bodyTaken = true
     if last: st.rs.onBodyCb = nil   # one end of body: teardownStream must not
                                     # fire a second, truncated one (#434)
     var buf: string
@@ -1672,6 +1675,13 @@ proc h2SetOnBody*(c: ptr Connection, sid: uint32, cb: BodyCb,
   if h2 == nil or sid notin h2.streams: return
   h2.streams[sid].rs.onBodyCb = cb
   h2.streams[sid].bodyManualAck = manualAck
+  if h2.streams[sid].isWsConnect:
+    # A handshake has no request body: the DATA buffered here is WebSocket
+    # frames, which are not the sink's.
+    h2.streams[sid].rs.onBodyCb = nil
+    h2.streams[sid].rs.bodyTaken = true
+    cb(toOpenArray("", 0, -1), true)
+    return
   h2DeliverBody(h2, c, sid, h2.streams[sid].endStreamSeen)
 
 # --- request validation / dispatch -----------------------------------------

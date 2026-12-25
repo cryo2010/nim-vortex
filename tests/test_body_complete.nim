@@ -269,15 +269,30 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
         check s.readHttpResponse(5000).body == want
         s.close()
 
-    test "a sink registered after the body ended is not told it is complete":
-      # It was never given the bytes, so it must not commit an empty upload.
+    test "a sink registered after the body ended gets all of it":
       reset()
       let s = connectTimeout(srv.port)
       s.send(post("/stash-stream", "Content-Length: 5") & "hello")
       check waitFor(opened, 1)
       check srv.port.get("/register") == "registered"
+      checkWhole()
+      check bytes.load == 5
       s.resetClose()
-      checkCut()
+      checkWhole()                   # and the disconnect ends it no second time
+
+    test "a sink registered after the request is gone is ended, as truncated":
+      # Even on a buffered handle, whose own answer stays true: this sink got
+      # nothing, so it must not commit an empty upload.
+      for path in ["/stash-stream", "/stash"]:
+        reset()
+        let s = connectTimeout(srv.port)
+        s.send(post(path, "Content-Length: 5") & "hello")
+        check waitFor(opened, 1)
+        s.resetClose()
+        discard srv.port.probeDead
+        check srv.port.get("/register") == "registered"
+        checkCut()
+        check bytes.load == 0
 
   suite "req.bodyComplete over HTTP/2 (#434)":
     test "a whole upload is complete, ended by DATA, an empty DATA or trailers":

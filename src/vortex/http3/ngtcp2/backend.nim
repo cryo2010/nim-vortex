@@ -403,7 +403,10 @@ proc deliverBody(h3c: H3Conn, usid: uint64, last: bool) =
     # the buffer out and capture manualAck *before* the call, and touch nothing
     # on `st` afterwards -- re-check membership before crediting flow control.
     let cb = st.rs.onBodyCb
-    let manualAck = st.bodyManualAck
+    # Only a streaming body's windows are credited on delivery; a buffered one's
+    # were as it arrived.
+    let manualAck = st.bodyManualAck or not st.rs.reqStreaming
+    st.rs.bodyTaken = true
     if last: st.rs.onBodyCb = nil   # single EOF: cbStreamClose must not re-fire (#256)
     var buf: string
     swap(buf, st.body)
@@ -1126,6 +1129,11 @@ proc h3SetOnBody*(conn: H3Conn, sid: uint64, cb: BodyCb, manualAck = false) =
   if sid notin conn.streams: return
   conn.streams[sid].rs.onBodyCb = cb
   conn.streams[sid].bodyManualAck = manualAck
+  if conn.streams[sid].isWsConnect:        # as in h2SetOnBody
+    conn.streams[sid].rs.onBodyCb = nil
+    conn.streams[sid].rs.bodyTaken = true
+    cb(toOpenArray("", 0, -1), true)
+    return
   deliverBody(conn, sid, conn.streams[sid].finSeen)
 
 proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) =
@@ -1135,7 +1143,8 @@ proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) =
   ## drive), so a manualAck consumer must ack what it reads or the peer stalls
   ## once the initial window fills. Mirrors h2AckBody's WINDOW_UPDATE; the
   ## auto-ack default replenishes in deliverBody instead.
-  if conn.vq != nil and n > 0 and sid in conn.streams:
+  if conn.vq != nil and n > 0 and sid in conn.streams and
+      conn.streams[sid].rs.reqStreaming:   # a buffered body was credited already
     vqStreamConsume(conn.vq, int64(sid), csize_t(n))
     conn.streams[sid].uncredited = max(0, conn.streams[sid].uncredited - n)
 

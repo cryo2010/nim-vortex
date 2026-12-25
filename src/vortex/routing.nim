@@ -208,6 +208,12 @@ proc matchPath(router: Router, req: Request,
   if q >= 0: path.setLen(q)
   router.root.match(path, 0, params)
 
+proc slotFor(node: ptr RouteNodeObj, meth: HttpMethod): HttpMethod {.inline.} =
+  ## The method slot that serves `meth` here: its own, but HEAD falls back to GET
+  ## (the codec drops the body). Dispatch and `streamPredicate` both use it, or a
+  ## HEAD for a streaming GET route would run a streaming handler as buffered.
+  if meth == HttpHead and node.handlers[HttpHead] == nil: HttpGet else: meth
+
 proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   ## Look up and invoke the handler for a request; captured route
   ## parameters become req.params.
@@ -216,9 +222,7 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   if node == nil:
     router.notFound(req, res)
     return
-  var h {.cursor.} = node.handlers[req.method]
-  if h == nil and req.method == HttpHead:
-    h = node.handlers[HttpGet]   # HEAD falls back to GET; the codec drops the body
+  var h {.cursor.} = node.handlers[node.slotFor(req.method)]
   if h == nil:
     # Path exists but not for this method. Build the Allow header (RFC 9110
     # 10.2.1 / 15.5.6): the methods this resource supports, plus HEAD wherever
@@ -285,4 +289,4 @@ proc streamPredicate*(router: Router): StreamRouteCb =
       var params: PathParams
       let node = r.matchPath(req, params)   # ptr into the pinned trie
       if node == nil: return false
-      node.streaming[req.method]
+      node.streaming[node.slotFor(req.method)]

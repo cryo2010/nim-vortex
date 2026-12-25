@@ -209,6 +209,9 @@ type
                               ## declared length matched. Set by the codec before
                               ## it delivers that end or dispatches a handler;
                               ## a teardown never sets it
+    bodyTaken*: bool          ## a sink was given body bytes, or the body's end
+    bodySplit*: bool          ## a second sink took over after that: no sink sees
+                              ## the whole body, so req.bodyComplete stays false
     bodyManualAck*: bool      ## defer flow-control credit to req.ackBody (the
                               ## async adapters set this; HTTP/1 then read-ahead-
                               ## bounds the socket, HTTP/2 the stream window)
@@ -475,6 +478,11 @@ type
       ## body: subtract `n` consumed bytes from the connection's read-ahead
       ## debt and, if reads were paused at the high-water, resume them. Set by
       ## the event loop; the HTTP/2/3 windows have their own ack paths.
+    feedBodyHook*: proc (loopPtr: pointer, fd: int32, gen: uint32)
+                         {.nimcall, gcsafe.}
+      ## HTTP/1: a sink was registered (req.onBody) with the body still arriving.
+      ## Give it what is already buffered, unless the dispatch now running does
+      ## so on its return. Set by the event loop.
     wsStreamLookup*: proc (c: pointer, stream: uint32): RootRef
                        {.nimcall, gcsafe.}
       ## Resolve an HTTP/2 (RFC 8441) WebSocket stream's WsConn from a
@@ -1077,6 +1085,8 @@ proc resetRequest*(rs: var RequestState) =
   rs.reqStreaming = false
   rs.onBodyCb = nil
   rs.bodyEnded = false        # never carried into the next request (#434)
+  rs.bodyTaken = false
+  rs.bodySplit = false
   rs.bodyManualAck = false
   rs.fwdCached = false        # keep cachedForwarded storage; overwritten on next use
 

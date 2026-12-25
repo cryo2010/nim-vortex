@@ -1085,6 +1085,7 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   let cb = c.rs.onBodyCb
   let gen = c.gen
   template give(data: openArray[char], isLast: bool) =
+    c.rs.bodyTaken = true
     cb(data, isLast)
     if c.gen != gen: return      # a write in the sink closed the connection
   if last: c.rs.onBodyCb = nil   # one end of body: closeConn must not fire a
@@ -1896,6 +1897,21 @@ proc resumeBodyImpl(loopPtr: pointer, fd: int32, gen: uint32,
     if not c.bodyReadPaused or c.bodyUnacked >= streamBodyLowWater: return
     loop.clearBodyPause(c)            # below the low-water: let the recv loop pull
     loop.sslResumeCheck(c)            # TLS: plaintext may be waiting in OpenSSL
+
+proc feedBodyImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
+  ## LoopCore.hooks.feedBodyHook: a sink registered after an await gets the bytes
+  ## that came before it now, not with the client's next ones, which the client
+  ## may be holding back until it hears from the handler.
+  {.gcsafe.}:
+    let loop = cast[Loop](loopPtr)
+    let c = conn(addr loop.core, fd, gen)
+    if c == nil or c.closeRequested or c.state != csActive or
+        c.inStreamCall or not c.rs.reqStreaming or c.rs.bodyEnded:
+      return
+    if c.inputPausePins > 0: return    # the unpin re-runs processInput
+    streamCall(c): loop.feedBody(c, last = false)
+    if c.gen == gen and c.endedEarly and loop.finishEarly(c):
+      loop.flushOut(c)
 
 proc driveSslReady(loop: Loop) =
   ## Read the connections queueSslReady flagged: OpenSSL is holding decrypted
@@ -3103,6 +3119,7 @@ proc run*(loop: Loop) =
   loop.core.hooks.flushHook = flushImpl
   loop.core.hooks.flushNowHook = flushNowImpl
   loop.core.hooks.resumeBodyHook = resumeBodyImpl
+  loop.core.hooks.feedBodyHook = feedBodyImpl
   installWsHooks(addr loop.core)   # h2 WebSocket (RFC 8441) stream lookup
   when not defined(plainHttp):
     installH3WsHooks(addr loop.core)   # h3 WebSocket (RFC 9220) stream lookup

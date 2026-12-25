@@ -509,6 +509,55 @@ proc hBufferedLate(req: Request, res: Response) {.async.} =
   if req.bodyComplete: upWhole.atomicInc
   else: upCut.atomicInc
 
+# Async sinks where the body does not stream in: registered after an await, or
+# on a request dispatched as buffered (a server without the stream predicate).
+
+proc hSinkRead(req: Request, res: Response) {.async.} =
+  upOpened.atomicInc
+  var n = 0
+  while true:
+    let chunk = await req.read()
+    if chunk.len == 0: break
+    n += chunk.len
+  res.send(Http200, $n & "," & $req.bodyComplete)
+
+proc hSinkStream(req: Request, res: Response) {.async.} =
+  var n = 0
+  req.stream(chunk):
+    n += chunk.len
+    if n == 5: res.send(Http200, $n & "," & $req.bodyComplete)
+
+proc countSink(req: Request, onEnd: proc(n: int) {.gcsafe.}) {.raises: [].} =
+  ## req.onBody can run the sink there and then, so chronos's async procs, which
+  ## track exceptions, cannot call it bare.
+  try:
+    var n = 0
+    req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      n += chunk.len
+      upBytes.atomicInc(chunk.len)
+      if last: onEnd(n)
+  except Exception: discard
+
+proc hSinkLate(req: Request, res: Response) {.async.} =
+  ## A sync sink registered by a continuation, on a route with no reader.
+  upOpened.atomicInc
+  await sleepMs(50)
+  countSink(req, proc(n: int) {.gcsafe.} =
+    res.send(Http200, $n & "," & $req.bodyComplete))
+
+proc hSinkSecond(req: Request, res: Response) {.async.} =
+  ## The reader has the whole body; a sink on top of it gets none.
+  var n = 0
+  while true:
+    let chunk = await req.read()
+    if chunk.len == 0: break
+    n += chunk.len
+  let own = req.bodyComplete
+  var late = "unset"
+  countSink(req, proc(n: int) {.gcsafe.} =
+    late = $n & "," & $req.bodyComplete)
+  res.send(Http200, $n & "," & $own & ";" & late)
+
 proc hCutBlocking(req: Request, res: Response) {.async.} =
   let early = req.blocking: req.bodyComplete
   upOpened.atomicInc
@@ -648,6 +697,11 @@ appRouter.post("/early/thread", hEarlyThread, streaming = true)
 appRouter.get("/early/canary", hEarlyCanary)
 appRouter.post("/cut-read", hCutRead, streaming = true)
 appRouter.post("/cut-stream", hCutStream, streaming = true)
+appRouter.post("/sink/read", hSinkRead, streaming = true)
+appRouter.get("/sink/read", hSinkRead, streaming = true)
+appRouter.post("/sink/stream", hSinkStream, streaming = true)
+appRouter.addRoute(HttpPost, "/sink/late", toHandler(hSinkLate), streaming = true)
+appRouter.post("/sink/second", hSinkSecond, streaming = true)
 appRouter.post("/cut-late", hCutLate, streaming = true)
 appRouter.post("/cut-buffered", hBufferedLate)
 appRouter.post("/cut-blocking", hCutBlocking, streaming = true)
@@ -2547,10 +2601,10 @@ withServer(appRouter.toHandler,
       defer: client.close()
       check client.post(base & "/upload-boom", "x").code == Http500
 
-    proc openUpload(path, headers, body: string): Socket =
+    proc openUpload(path, headers, body: string, meth = "POST"): Socket =
       resetUploads()
       result = connectTimeout(srv.port, 5000)
-      result.send("POST " & path & " HTTP/1.1\r\nHost: x\r\n" & headers &
+      result.send(meth & " " & path & " HTTP/1.1\r\nHost: x\r\n" & headers &
                   "\r\n\r\n" & body)
       check waitCount(upOpened, 1)
 
@@ -2645,6 +2699,74 @@ withServer(appRouter.toHandler,
       s.send("POST /no-reader HTTP/1.1\r\nHost: x\r\n" &
              "Content-Length: 5\r\n\r\nhe")
       check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 400")
+
+    test "a body read on a request dispatched as buffered is whole (body sink)":
+      let plain = newVortex(appRouter.toHandler, initVortexConfig(numThreads = 1)).start(0)
+      defer: plain.close()
+      for port in [plain.port, srv.port]:
+        for path in ["/sink/read", "/sink/stream"]:
+          let s = connectTimeout(port, 5000)
+          defer: s.close()
+          for _ in 0 .. 1:                     # keep-alive goes on
+            s.send("POST " & path & " HTTP/1.1\r\nHost: x\r\n" &
+                   "Content-Length: 5\r\n\r\nhello")
+            check s.readHttpResponse(5000).body == "5,true"
+          let (output, rc) = execCmdEx("curl -s -m 10 --http2-prior-knowledge " &
+            "-d hello http://127.0.0.1:" & $port & path)
+          check rc == 0
+          check output.strip == "5,true"
+
+    test "HEAD on a streaming GET route reads its body (body sink)":
+      let s = openUpload("/sink/read", "Content-Length: 5", "he", "HEAD")
+      defer: s.close()
+      s.send("llo")
+      let raw = s.recvAvailable(5000)
+      check raw.startsWith("HTTP/1.1 200") and "Content-Length: 6\r\n" in raw
+
+    test "onBody after an await gets every byte, before and after (body sink)":
+      for (headers, first, rest) in [
+          ("Content-Length: 5", "hello", ""), ("Content-Length: 5", "he", "llo"),
+          ("Transfer-Encoding: chunked", "2\r\nhe\r\n", "3\r\nllo\r\n0\r\n\r\n"),
+          ("Expect: 100-continue\r\nContent-Length: 5", "", "hello")]:
+        let s = openUpload("/sink/late", headers, first)
+        defer: s.close()
+        if first.len == 0:
+          check s.recvAvailable(5000) == "HTTP/1.1 100 Continue\r\n\r\n"
+        elif rest.len > 0:
+          check waitCount(upBytes, 2)          # not held for the next bytes
+        if rest.len > 0: s.send(rest)
+        check s.readHttpResponse(5000).body == "5,true"
+      # The client leaves before the registration, or with part of the body sent.
+      let a = openUpload("/cut-late", "Content-Length: 5", "he")
+      a.resetClose()
+      check waitCount(upCut, 1)
+      check upWhole.load == 0
+
+    test "Expect: 100-continue: reads prompt, and a cut is a cut (body sink)":
+      for part in ["", "he", "hello"]:
+        resetUploads()
+        let s = connectTimeout(srv.port, 5000)
+        s.send("POST /cut-read HTTP/1.1\r\nHost: x\r\n" &
+               "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+        check s.recvAvailable(5000) == "HTTP/1.1 100 Continue\r\n\r\n"
+        if part.len > 0:
+          s.send(part)
+          check waitCount(upBytes, part.len)
+        if part == "hello":
+          check s.readHttpResponse(5000).body == "stored"
+          check upWhole.load == 1 and upCut.load == 0
+          s.close()
+        else:
+          s.close()
+          check waitCount(upCut, 1)
+          check upWhole.load == 0
+
+    test "a sink on top of a finished reader is told it has nothing (body sink)":
+      let s = connectTimeout(srv.port, 5000)
+      defer: s.close()
+      s.send("POST /sink/second HTTP/1.1\r\nHost: x\r\n" &
+             "Content-Length: 5\r\n\r\nhello")
+      check s.readHttpResponse(5000).body == "5,true;0,false"
 
     for (path, status, tail) in [
         ("/early/send", "403", "denied"), ("/early/inline", "403", "denied"),

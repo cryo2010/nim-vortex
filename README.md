@@ -1042,7 +1042,15 @@ app.serve(8080)                     # serve wires the streaming predicate for yo
 
 (If you build the server by hand instead of `app.serve`, pass
 `router.streamPredicate` to `newVortex` so the loop dispatches streaming routes
-early.)
+early. Without it the handler still works, but runs once the whole body has been
+buffered, and its sink gets the body in one call.) A streaming `get` route also
+serves `HEAD` as a streaming route.
+
+Register one sink per request. It may be registered late, after an `await` or
+from a timer: it is given what has already arrived at once. A second sink
+registered partway gets only the rest of the body, and one registered when the
+body has already been read, or after the request is gone or answered, gets a
+single empty `last` call; `req.bodyComplete` is false in both.
 
 A handler may answer before the whole body is in (a 403, a 413). The response is
 sent at once, the reader ends with `req.bodyComplete` false, and the rest of the
@@ -1063,7 +1071,7 @@ was malformed or the declared length did not match, or the server shut down.
   A body that arrived whole before the disconnect stays true, even while you are
   still draining queued chunks.
 - inside `req.blocking:`: the value when the block was dispatched.
-- on a buffered route: always true.
+- on a buffered route: true, except in a sink that was not given the body (above).
 
 When it cannot know (later than that, or on another thread) it reports false.
 

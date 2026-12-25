@@ -288,6 +288,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose own write finds the client gone no longer has its connection touched
   afterwards either, limits and timeouts now saturate on every protocol, and an
   error in the drain, a response's delivery or a timeout sweep stays contained.
+- `req.onBody` over HTTP/1.1 on a request dispatched as buffered (a `streaming =
+  true` route on a server built without `router.streamPredicate`) was never
+  given the body, and then ended with `req.bodyComplete` true. It now gets the
+  whole body at once, as over HTTP/2 and HTTP/3. A sink registered after an
+  `await` gets what has already arrived at once, and a sink that cannot be given
+  the whole body (a second one, or one on a request that is over) is ended with
+  `req.bodyComplete` false. HTTP/2 and HTTP/3 also returned flow-control credit
+  twice for a body delivered that way. (#434)
+- `HEAD` on a streaming `router.get` route was dispatched as a buffered request.
+  `router.streamPredicate` now falls back to the GET route as dispatch does. (#434)
 - An awaitable `req.blocking(...)` called after the client had gone never
   completed: the handler stayed suspended for good, its `finally` never ran,
   and whatever it held leaked (typically an upload handler that hashes or

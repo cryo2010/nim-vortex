@@ -212,6 +212,9 @@ template reqState(req: Request): ptr RequestState =
 template reqState(res: Response): ptr RequestState =
   reqStateOf(res.core, res.fd, res.gen, res.stream, res.serial)
 
+var endingSink {.threadvar.}: bool          ## endSink is running, for the request
+var endingSinkKey {.threadvar.}: ReqKey     ## this names
+
 proc bodyComplete*(req: Request): bool {.raises: [].} =
   ## True once the whole request body has really arrived: the chunked
   ## terminator, the full `Content-Length`, or the end of the HTTP/2 or HTTP/3
@@ -249,14 +252,33 @@ proc bodyComplete*(req: Request): bool {.raises: [].} =
   ## or from any other thread.
   if req.snap != nil: return req.snap.bodyComplete
   if currentThreadId() != req.core.threadId: return false
-  if req.bodyWhole: return true
+  if endingSink and endingSinkKey ==
+      reqKey(req.fd, req.gen, req.stream, req.serial):
+    return false                 # asked by a sink that came after the body
   try:
+    # The live state first: it also knows when no one sink got the whole body.
     let rs = reqState(req)
-    if rs != nil: return rs.bodyEnded
+    if rs != nil: return rs.bodyEnded and not rs.bodySplit
+    if req.bodyWhole: return true
     let hook = req.core.hooks.bodyCompleteHook
     hook != nil and hook(reqKey(req.fd, req.gen, req.stream, req.serial))
   except Exception:
     false
+
+proc endSink(req: Request, cb: BodyCb) =
+  ## End a sink that can no longer get the body (it was delivered to another one,
+  ## or the request is gone): one empty `last` call, in which `req.bodyComplete`
+  ## is false. Never nested for one request, so a sink that registers another
+  ## from that call does not recurse.
+  let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+  if endingSink and endingSinkKey == key: return
+  let (was, wasKey) = (endingSink, endingSinkKey)
+  endingSink = true
+  endingSinkKey = key
+  try: cb(toOpenArray("", 0, -1), true)
+  finally:
+    endingSink = was
+    endingSinkKey = wasKey
 
 template offLoopNoSnap(req: Request): bool =
   ## The fail-closed rule of `withCarrier` (#413), for the accessors that read
@@ -626,6 +648,13 @@ proc len*(h: RequestTrailers): int =
   ## Number of trailer fields received.
   for _ in h: inc result
 
+proc h1RawBody(c: ptr Connection): string =
+  if c.parser.chunked:
+    result = c.chunkBody
+  elif c.parser.bodyLen > 0:
+    result = c.rbuf.substr(c.parser.bodyStart,
+                           c.parser.bodyStart + c.parser.bodyLen - 1)
+
 proc body*(req: Request): string =
   withCarrier(req, c, h3c):
     result = req.snap.body
@@ -638,11 +667,8 @@ proc body*(req: Request): string =
   do:
     if c.bodyDecodedSet:
       result = c.bodyDecoded          # decompressed request body (see decodeRequestBody)
-    elif c.parser.chunked:
-      result = c.chunkBody
-    elif c.parser.bodyLen > 0:
-      result = c.rbuf.substr(c.parser.bodyStart,
-                             c.parser.bodyStart + c.parser.bodyLen - 1)
+    else:
+      result = h1RawBody(c)
 
 proc remoteAddress*(req: Request): string =
   ## The peer IP of the connection, captured at accept (access logging, rate
@@ -1906,6 +1932,16 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## went away, the stream was reset, a timeout): check `req.bodyComplete`
   ## there before storing or acknowledging the upload.
   ##
+  ## Bytes that arrived before the registration are delivered, so it may follow
+  ## an `await`. If the whole body is already here (always so in a buffered
+  ## handler), `cb` runs once, inside this call, with all of it and `last` true.
+  ##
+  ## One sink per request. A second call takes over the rest of the body; once
+  ## the first sink was given any of it, no sink sees all of it and
+  ## `req.bodyComplete` is false. One made after the body was delivered, or after
+  ## the request is gone, gets a single empty `last` call with
+  ## `req.bodyComplete` false.
+  ##
   ## With `manualAck` the consumer must call `req.ackBody(n)` for each chunk it
   ## has processed; the HTTP/2 stream flow-control window (and HTTP/3 stream
   ## reads) are only replenished on ack, so a slow consumer throttles the peer.
@@ -1914,6 +1950,11 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## adapters use `manualAck` and ack on `read()`. Loop-thread only: a no-op
   ## from any other thread (#420).
   if currentThreadId() != req.core.threadId: return
+  let rs = reqState(req)
+  if rs == nil or (rs.bodyTaken and rs.bodyEnded):
+    req.endSink(cb)
+    return
+  if rs.bodyTaken: rs.bodySplit = true
   if req.fd < 0:
     when not defined(plainHttp):
       let h3c = h3ConnOf(req.core, req.fd, req.gen)
@@ -1924,6 +1965,18 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   if c == nil: return
   if req.stream != 0:
     h2SetOnBody(c, req.stream, cb, manualAck)
+    return
+  if c.rs.bodyEnded and not (c.rs.reqStreaming and c.inStreamCall):
+    # The whole body is in and nothing further will deliver it: a request
+    # dispatched as buffered, or a streaming handler registering after an await.
+    # A copy, so what the sink sends cannot move the buffer under it. (In the
+    # dispatch of a streaming route the loop delivers when the handler returns.)
+    c.rs.bodyTaken = true
+    let data = if c.rs.reqStreaming: h1RawBody(c) else: req.body
+    cb(data, true)
+    return
+  if c.closeRequested or c.state != csActive:
+    req.endSink(cb)              # answered early, or closing: no more body
     return
   c.rs.onBodyCb = cb
   c.rs.bodyManualAck = manualAck
@@ -1937,6 +1990,8 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
     c.wbuf.add continue100
     try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
     except Exception: discard
+  if req.core.hooks.feedBodyHook != nil:
+    req.core.hooks.feedBodyHook(req.core.loopPtr, req.fd, req.gen)
 
 proc ackBody*(req: Request, n: int) =
   ## Grant flow-control credit for `n` consumed request-body bytes on a
