@@ -269,6 +269,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Over HTTP/2, frames sent on a WebSocket the server had closed kept a stalled
   upload beside another WebSocket alive past `bodyTimeout`. They no longer do, and
   empty ones are charged to `maxControlFrames`. (#436)
+- Over HTTP/3, a `req.blocking:` begun after the client had closed the WebSocket
+  failed with `RequestGoneError.answered` set, as if the application had closed
+  it. It is false now, as on the other protocols. (#433)
 - A client that never opened its flow-control window could hold a connection and
   the response parked on it for as long as it liked. Over HTTP/2 `bodyTimeout`
   ended such a stall only if the client was silent: a PING, a SETTINGS, a window

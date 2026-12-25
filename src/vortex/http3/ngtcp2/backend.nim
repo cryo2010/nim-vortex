@@ -1261,7 +1261,9 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   if backlog == 0:
     if w.wantClose:
       # The stream is settled before onClose runs: a callback that raised here
-      # left it open and unfinished.
+      # left it open and unfinished. As on h2, a close the application did not ask
+      # for counts as the client leaving, for a later req.blocking (#433).
+      noteIfClientLeft(conn, sid, conn.streams[sid])
       conn.streams[sid].ws = nil
       conn.streams[sid].wsFinished = true
       vqStreamFinish(conn.vq, int64(sid))
@@ -1291,6 +1293,7 @@ proc h3WsAbort*(w: WsConn) =
   let sid = uint64(w.stream)
   if conn == nil or conn.vq == nil or sid notin conn.streams or
       conn.streams[sid].ws != w: return
+  noteIfClientLeft(conn, sid, conn.streams[sid])
   conn.streams[sid].ws = nil
   conn.streams[sid].wsFinished = true
   vqStreamReset(conn.vq, int64(sid), 0x010c)          # H3_REQUEST_CANCELLED

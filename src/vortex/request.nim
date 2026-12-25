@@ -3491,10 +3491,11 @@ proc requestGone(req: Request): GoneWhy =
     raise newException(ValueError,
       "an awaited req.blocking belongs on the request's own loop thread")
   let rs = reqState(req)
-  if rs == nil:
-    let key = reqKey(req.fd, req.gen, req.stream, req.serial)
-    return if key in req.core.clientLefts: gwLeft else: gwAnswered
-  if rs.fileAnswer or response(req).ended: gwAnswered else: gwOpen
+  if rs != nil and not rs.fileAnswer and not response(req).ended: return gwOpen
+  # Asked while the state exists as well: an h3 stream whose WebSocket the client
+  # closed stays until the client has ended its side.
+  let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+  if key in req.core.clientLefts: gwLeft else: gwAnswered
 
 proc dispatchBlockingResult*[A, R](req: Request,
                                    box: BlockingResultBox[A, R]) {.raises: [].} =
