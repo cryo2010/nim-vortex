@@ -1348,6 +1348,7 @@ proc processInput(loop: Loop, c: ptr Connection) =
       # evaluates the predicate and sets reqStreaming only for a stream route).
       if not c.rs.reqStreaming and hasStreamRoute(addr loop.core):
         loop.startStreamingDispatch(c)
+        if c.state == csFree: return       # as below
       if c.rs.reqStreaming:
         # Streaming handler already ran (early or just now): deliver the tail.
         streamCall(c): loop.feedBody(c, last = true)
@@ -1367,6 +1368,10 @@ proc processInput(loop: Loop, c: ptr Connection) =
             # partial response rather than parking it forever (below).
             c.rs.respStreaming = false
             c.closeAfterFlush = true
+      # The handler closed its own WebSocket and the flush freed the connection.
+      # Going on would mark the free slot closing and close its fd number again,
+      # by now perhaps another connection's or the async dispatcher's own.
+      if c.state == csFree: return
       if not c.rs.responded:
         # Deferred response (worker pool / adapter); pause until respond.
         c.awaitingResponse = true

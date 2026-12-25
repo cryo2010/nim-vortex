@@ -265,6 +265,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against an empty request; do worker work that must happen before answering.
   Left uncaught the error sends nothing and is not logged, in a detached task
   either. Any other failure to dispatch the body now fails the await too. (#433)
+- An HTTP/1.1 async handler that closed its own WebSocket before returning had
+  the connection's file descriptor closed twice. The second close could hit
+  whatever had been given that number since: another connection, or the async
+  dispatcher's own selector, after which no suspended handler on that loop
+  thread was ever resumed. (#433)
 - A graceful drain no longer fails the requests it is draining (#435). The
   worker pool stopped with the stop request, so a request in flight could not
   use it for the rest of `shutdownGrace`: an awaitable `req.blocking` raised
