@@ -251,6 +251,11 @@ void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
+/* Mark a stream as an accepted WebSocket. */
+void   vq_stream_tunnel(VqConn *conn, int64_t stream_id);
+/* Body bytes the peer has acknowledged on this connection so far, over every
+ * stream: of WebSocket streams if `tunnels`, of the others if not. */
+uint64_t vq_conn_acked(VqConn *conn, int tunnels);
 /* 1 once nothing more can reach the peer on this stream: it sent STOP_SENDING,
  * or the stream was reset. on_stream_writable fires when a stop is learnt of. */
 int vq_stream_write_shut(VqConn *conn, int64_t stream_id);

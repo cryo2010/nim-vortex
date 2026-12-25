@@ -59,15 +59,19 @@ proc slow(req: Request, res: Response) {.async.} =
   await sleepAsync(1500)
   res.send(Http200, "slow done")
 
+proc big(req: Request, res: Response) {.async.} =
+  res.send(Http200, repeat('b', 200_000))
+
 when isMainModule:
   var rt = newRouter()
   rt.ws("/", handler)                         # h1 GET upgrade + Extended CONNECT
   rt.ws("/late", handler)
   rt.ws("/raise", handler)
   rt.get("/slow", slow)
+  rt.get("/big", big)
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
-  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, wsPongTimeout = 1, shutdownGrace = 60)).start(4433)
+  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60)).start(4433)
   echo "listening on ", int(app.port)
   app.waitFor()

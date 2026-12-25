@@ -129,6 +129,17 @@ type
     csClosing,   ## flush pending output, then close
     csDraining   ## half-closed; read and discard peer bytes, then close
 
+  StallClock* = object
+    ## How long a multiplexed (h2, h3) peer has kept us from sending what we owe
+    ## it (stallExpired). Coarse monotonic seconds, 0 = never. Only bytes the peer
+    ## takes move it, never the frames it sends: those cost it nothing.
+    since*: int64             ## the peer began to hold output back
+    moved*: int64             ## an ordinary stream last moved: response bytes were
+                              ## taken, or request body bytes came in
+    wsMoved*: int64           ## the same for WebSocket output
+    queueLeft*: int           ## lowest send queue seen while stalled, plus one,
+                              ## see socketStillDraining (h2; 0 = not looked yet)
+
   DeadlineKind* = enum
     dkNone, dkHeader, dkBody, dkIdle, dkDrain,
     dkResponse, ## request fully read, waiting for a deferred/async response
@@ -257,6 +268,11 @@ type
     ws*: RootRef              ## websocket.codec.WsConn; nil = not upgraded
     deadline*: int64          ## coarse monotonic seconds; 0 = no timeout
     dlKind*: DeadlineKind
+    stall*: StallClock        ## h2: output held back by the peer's window
+    respUnsent*: int          ## bytes of wbuf up to the end of its last response
+                              ## DATA, and
+    wsUnsent*: int            ## of its last h2 WebSocket DATA: while the socket
+                              ## takes these the peer is not stalled
     writeDeadline*: int64     ## coarse monotonic seconds; 0 = none. Independent
                               ## of `deadline`: set when output is pending but the
                               ## socket is unwritable, so a slow-reading client
@@ -1080,6 +1096,25 @@ const respHighWater* = 64 * 1024
   ## smaller app-level high-water keeps the wire full while cutting the retained
   ## per-connection wbuf and per-stream pendingBody backlog ~4x (streamdownload
   ## RSS). Well above one segment batch, so streaming throughput is unaffected.
+
+proc stallExpired*(s: var StallClock, now, limit: int64,
+                   owesResponse, owesWs: bool): bool =
+  ## Asked about once a second: has the peer held back what we owe it for `limit`
+  ## seconds? A stalled response is not excused by a busy WebSocket beside it,
+  ## only by an ordinary stream that moves; a stalled WebSocket by either.
+  if not (owesResponse or owesWs):
+    s.since = 0
+    return false
+  if s.since == 0: s.since = now
+  var last = max(s.since, s.moved)
+  if not owesResponse: last = max(last, s.wsMoved)
+  now - last >= limit
+
+proc credit*(s: var StallClock, gap: int64) =
+  ## The loop was away for `gap` seconds: not the peer's doing.
+  if s.since != 0: s.since += gap
+  if s.moved != 0: s.moved += gap
+  if s.wsMoved != 0: s.wsMoved += gap
 
 proc pendingOut*(c: ptr Connection): int {.inline.} =
   c.wbuf.len - c.wpos

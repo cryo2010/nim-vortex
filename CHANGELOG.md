@@ -255,6 +255,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A client that never opened its flow-control window could hold a connection and
+  the response parked on it for as long as it liked. Over HTTP/2 `bodyTimeout`
+  ended such a stall only if the client was silent: a PING, a SETTINGS, a window
+  update that freed nothing or a message on a WebSocket beside it started the
+  timeout again. Over HTTP/3 nothing ended it at all. Now only progress counts:
+  response bytes the client takes (acknowledges, over HTTP/3), or other requests
+  moving on the same connection. A slow reader is not cut off, not even one that
+  spends longer than the timeout on what the kernel had already buffered for it
+  (Linux and macOS). The same bound covers WebSocket output.
 - When a graceful shutdown finds a `ws.blocking:` body running, every protocol now
   follows one rule: the body finishes and its reply is sent, no message buffered
   behind it is started, and the client gets a single 1001. Over HTTP/1.1 the

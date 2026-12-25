@@ -132,6 +132,7 @@ struct Stream {
                               // complete response (#404): not a reset-class close
   bool writeShut = false;     // the peer sent STOP_SENDING (or we reset the
                               // stream): nothing more is delivered on it
+  bool tunnel = false;        // an accepted WebSocket, see Conn::ackedTunnel
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
   // request header accumulation (owned copies; borrowed to on_headers)
@@ -159,6 +160,9 @@ struct Conn {
   bool wantClose = false;             // emit CONNECTION_CLOSE(ccerr) then close
   bool wantGracefulClose = false;     // flush pending h3 frames (final GOAWAY)
                                       // first, THEN emit CONNECTION_CLOSE(ccerr)
+  uint64_t ackedBody = 0;             // response body bytes the peer has
+                                      // acknowledged, over all streams ever
+  uint64_t ackedTunnel = 0;           // the same for WebSocket streams
   uint64_t reset_count = 0;           // client request streams closed via reset
                                       // (rapid-reset budget, #251)
   ngtcp2_ccerr ccerr{};               // application error for the close
@@ -384,6 +388,7 @@ int h3AckedStreamData(nghttp3_conn *, int64_t stream_id, uint64_t datalen,
   auto *c = static_cast<Conn *>(cud);
   if (Stream *s = c->stream(stream_id)) {
     s->acked += datalen;
+    (s->tunnel ? c->ackedTunnel : c->ackedBody) += datalen;
     s->body.ack(s->acked);
     auto &cb = c->engine->cfg.cb;
     if (cb.on_stream_writable)
@@ -2139,6 +2144,16 @@ size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {
   auto *c = reinterpret_cast<Conn *>(conn);
   Stream *s = c->stream(stream_id);
   return s ? static_cast<size_t>(s->body.end - s->acked) : 0;
+}
+
+void vq_stream_tunnel(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  if (Stream *s = c->stream(stream_id)) s->tunnel = true;
+}
+
+uint64_t vq_conn_acked(VqConn *conn, int tunnels) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  return tunnels ? c->ackedTunnel : c->ackedBody;
 }
 
 int vq_stream_write_shut(VqConn *conn, int64_t stream_id) {

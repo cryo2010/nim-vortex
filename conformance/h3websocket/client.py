@@ -334,6 +334,68 @@ async def run_shut_window(host, port):
         print("close behind a shut window given up on OK")
 
 
+async def run_stalled_reader(host, port):
+    """A client that takes no response bytes is cut off, however lively it is.
+
+    Its stream window stays shut on a large response while it sends QUIC PINGs
+    and WebSocket messages; its stack acknowledges everything. The server ends
+    the connection after its `bodyTimeout` (3 s here). A client that does open
+    its window, slowly, gets the whole response over several timeouts.
+    """
+    for busy in (False, True):
+        async with client_ctx(host, port, max_stream_data=20000) as client:
+            client._quic._write_stream_limits = lambda *a, **k: None
+            if busy:
+                assert await client.open_ws("server", "/") == "200"
+            sid = client.get("server", "/big")
+            start = asyncio.get_running_loop().time()
+            for uid in range(100):
+                await asyncio.sleep(0.1)
+                if client.terminated.is_set():
+                    break
+                if busy:
+                    client.send_ws(OP_TEXT, b"x")
+                else:
+                    client._quic.send_ping(uid)
+                    client.transmit()
+            took = asyncio.get_running_loop().time() - start
+            assert client.terminated.is_set(), "a stalled reader was never cut"
+            assert sid not in client._ended, "it got the response?"
+            assert took > 2, f"cut after only {took:.1f}s"
+    async with client_ctx(host, port, max_stream_data=20000) as client:
+        grant = client._quic._write_stream_limits
+        start = last = asyncio.get_running_loop().time()
+
+        def slowly(builder, space, stream):    # the window doubles every 2 s
+            nonlocal last
+            now = asyncio.get_running_loop().time()
+            if stream.stream_id == 0 and now - last > 2.0:
+                last = now
+                grant(builder=builder, space=space, stream=stream)
+
+        client._quic._write_stream_limits = slowly
+        sid = client.get("server", "/big")     # stream 0
+        while sid not in client._ended:
+            assert not client.terminated.is_set(), "a slow reader was cut off"
+            await asyncio.sleep(0.2)
+            client._quic.send_ping(1)
+            # aioquic raises the limits of queued streams only, and one it has
+            # nothing to send or receive on has left the queue.
+            queue = client._quic._streams_queue
+            stream = client._quic._streams.get(sid)     # None once finished
+            if stream is None:
+                pass
+            elif isinstance(queue, dict):
+                queue.setdefault(sid, stream)
+            elif stream not in queue:
+                queue.append(stream)
+            client.transmit()
+        assert len(client._by_stream[sid]) == 200_000
+        took = asyncio.get_running_loop().time() - start
+        assert took > 6, f"not slow enough to tell: {took:.1f}s"
+    print("stalled response cut off, slow one completed OK")
+
+
 async def run_drain(host, port):
     """A graceful shutdown closes every WebSocket with one 1001 (#437).
 
@@ -430,6 +492,7 @@ async def run(host, port):
     await run_bad_version(host, port)
     await run_idle(host, port)
     await run_shut_window(host, port)
+    await run_stalled_reader(host, port)
     await run_drain(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 

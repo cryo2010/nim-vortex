@@ -122,6 +122,8 @@ proc vqSubmitTrailers(conn: ptr VqConn, sid: int64, hdrs: ptr VqHeader, n: csize
 proc vqStreamFinish(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_finish".}
 proc vqStreamBacklog(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_backlog".}
 proc vqStreamUnacked(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unacked".}
+proc vqStreamTunnel(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_tunnel".}
+proc vqConnAcked(conn: ptr VqConn, tunnels: cint): uint64 {.importc: "vq_conn_acked".}
 proc vqStreamWriteShut(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_write_shut".}
 proc vqStreamReset(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_reset".}
 proc vqStreamConsume(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_consume".}
@@ -195,6 +197,8 @@ type
                             ## aggregate is what caps per-connection memory (#254)
     lastStreamId: uint64
     goneAway: bool          ## initial GOAWAY notice sent
+    stall*: StallClock      ## output the client does not take, see h3Stalled
+    ackedBody, ackedWs: uint64   ## vq_conn_acked when h3Stalled last looked
     finalGoaway: bool       ## final GOAWAY (nghttp3_conn_shutdown) sent
 
 # One engine + core + UDP fd per loop thread.
@@ -275,6 +279,29 @@ proc h3Drained*(conn: H3Conn): bool =
     if conn.vq != nil and vqStreamUnacked(conn.vq, int64(sid)) > 0 and
         vqStreamWriteShut(conn.vq, int64(sid)) == 0: return false
   true
+
+proc h3Stalled*(conn: H3Conn, now, limit: int64): bool =
+  ## Asked by the timeout sweep: has the client left body bytes we owe it
+  ## unacknowledged for `limit` seconds, with none acknowledged in that time? One
+  ## that shuts a flow-control window does, however lively its connection is.
+  if conn.vq == nil: return false
+  let body = vqConnAcked(conn.vq, 0)
+  if body != conn.ackedBody:
+    conn.ackedBody = body
+    conn.stall.moved = now
+  let ws = vqConnAcked(conn.vq, 1)
+  if ws != conn.ackedWs:
+    conn.ackedWs = ws
+    conn.stall.wsMoved = now
+  var owesResponse, owesWs = false
+  for sid, st in conn.streams.mpairs:
+    if vqStreamUnacked(conn.vq, int64(sid)) == 0 or
+        vqStreamWriteShut(conn.vq, int64(sid)) != 0: continue
+    if st.ws != nil or st.wsFinished: owesWs = true
+    else:
+      owesResponse = true
+      break
+  stallExpired(conn.stall, now, limit, owesResponse, owesWs)
 
 proc h3BodyWhole*(conn: H3Conn, sid: uint64): bool =
   ## Whether `sid` is dispatched with nothing more of its body to come: a
@@ -501,6 +528,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
     h3c.streams.del(usid)
     return
+  if len > 0: h3c.stall.moved = h3c.core.nowSec   # an upload in progress (h3Stalled)
   let old = st.body.len
   st.body.setLen(old + int(len))
   if len > 0: copyMem(addr st.body[old], data, int(len))
@@ -1271,6 +1299,7 @@ proc h3WsAccept*(core: ptr LoopCore, conn: H3Conn, sid: uint64, fd: int32,
   w.flush = wsFlushH3ng
   w.h3conn = conn
   st.ws = w
+  vqStreamTunnel(conn.vq, int64(sid))
   # Hand over any frames the client pipelined with the Extended CONNECT
   # handshake. An Extended-CONNECT stream dispatches on headers, so DATA that
   # arrived in the same packet burst landed in st.body while st.ws was nil; move

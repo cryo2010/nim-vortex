@@ -879,6 +879,17 @@ proc h2Enqueue(h2: H2Conn, sid: uint32) =
     st.inSendQ = true
     h2.sendQ[st.urgency].addLast(sid)
 
+proc noteDataSent(h2: H2Conn, c: ptr Connection, isWs: bool) {.inline.} =
+  ## A DATA frame just went into wbuf: the peer's window let it through.
+  c.stall.queueLeft = 0
+  if isWs:
+    c.stall.wsMoved = h2.core.nowSec
+    c.wsUnsent = pendingOut(c)
+  else:
+    h2.bodyProgress = true
+    c.stall.moved = h2.core.nowSec
+    c.respUnsent = pendingOut(c)
+
 proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   ## Emit exactly one DATA frame for a stream, bounded by the peer max frame
   ## size and both flow-control windows. Returns true if a body frame went out.
@@ -908,7 +919,7 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   let oldLen = c.wbuf.len
   c.wbuf.setLen(oldLen + chunk)
   copyMem(addr c.wbuf[oldLen], addr st.pendingBody[st.pendingPos], chunk)
-  if st.ws == nil: h2.bodyProgress = true
+  h2.noteDataSent(c, st.ws != nil)
   st.pendingPos += chunk
   st.sendWindow -= int32(chunk)
   h2.connSendWindow -= int32(chunk)
@@ -975,9 +986,8 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
     # A later WINDOW_UPDATE resumes the drain via h2Enqueue, and connSendWindow
     # can be drained by an entirely unrelated stream -- cancelling here dropped
     # the queued frames and the close frame for a merely-slow peer. Leave them to
-    # drain gracefully; a genuinely stuck stream is reaped by the body deadline
-    # (its backlog is blocked on a peer window, so h2BlockedOnPeerWindow arms it,
-    # #236) or by sweepWsIdle, which bounds a ping's answer and a queued close
+    # drain gracefully; a genuinely stuck stream is reaped by the clock
+    # that bounds a window the peer keeps shut (h2WindowStalled, #236) or by sweepWsIdle, which bounds a ping's answer and a queued close
     # alike (#240.9).
 
 proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
@@ -1103,7 +1113,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     # frames, not just bytes: the per-frame credit floor is only honest if the
     # count is (#234, #335). A small-chunk producer flushing through this path
     # provokes one client WINDOW_UPDATE pair per frame, like any other.
-    h2.bodyProgress = true
+    h2.noteDataSent(c, isWs = false)
     h2.noteDataProgress(off, frames)
     h2.syncSendState(st)       # the send window moved (#339)
   off
@@ -1458,9 +1468,8 @@ proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   ## is waiting on the client to grant window (WINDOW_UPDATE); a client that
   ## absorbs the initial window then stays silent would otherwise pin the fd, the
   ## connection slot, and the multi-MB pendingBody buffers forever -- zero
-  ## traffic, no timeout (the slow-read / zero-window attack, #236). The loop
-  ## arms a body deadline while this holds so a genuinely stalled reader is cut
-  ## off; a client that keeps reading re-arms it on every pass that drains bytes.
+  ## traffic, no timeout (the slow-read / zero-window attack, #236).
+  ## h2WindowStalled times it while this holds.
   ## O(1) (#339): windowBlockedStreams counts the streams blocked on their OWN
   ## send window; the connection window is one value, so "backlog exists and the
   ## connection window is shut" covers the rest without a scan.
@@ -1468,6 +1477,24 @@ proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   let h2 = h2Conn(c)
   h2.windowBlockedStreams > 0 or
     (h2.connSendWindow <= 0 and h2.backlogStreams > 0)
+
+proc h2WindowStalled*(c: ptr Connection, now, limit: int64): bool =
+  ## Asked by the timeout sweep: has this client kept a send window shut on bytes
+  ## we owe it for `limit` seconds, and taken none in that time? What it sends
+  ## meanwhile does not matter. PINGs, SETTINGS, window updates that free nothing
+  ## and a busy WebSocket used to re-arm the deadline, for ever.
+  let blocked = h2BlockedOnPeerWindow(c)
+  var owesResponse = blocked
+  if blocked and h2Conn(c).wsStreams > 0:
+    # Whose bytes are they? Once a second at most, and only while blocked.
+    let h2 = h2Conn(c)
+    owesResponse = false
+    for st in h2.streams.mvalues:
+      if st.ws == nil and st.hadBacklog and
+          (st.wasWindowBlocked or h2.connSendWindow <= 0):
+        owesResponse = true
+        break
+  stallExpired(c.stall, now, limit, owesResponse, blocked)
 
 proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
                  extensionsOffer, protocolsOffer: string,
@@ -1486,8 +1513,7 @@ proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
                                 serverProtocols)
   w.flush = wsFlushH2
   attachWs(h2, st, w)
-  if c.dlKind == dkBody and h2.awaitingClientStreams == 0 and
-      not h2BlockedOnPeerWindow(c):
+  if c.dlKind == dkBody and h2.awaitingClientStreams == 0:
     # The body deadline was armed for this handshake. Disarm it here and not on
     # the next inbound event: an accept that comes late, after an `await`, may be
     # followed by a long legitimate silence (#436). The h2 twin of the armWsPing
@@ -1886,6 +1912,8 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       dataStart += 1
       dataLen -= 1 + padLen
     template st: H2Stream = h2.streams[sid]
+    if dataLen > 0 and st.ws == nil and not st.isWsConnect:
+      c.stall.moved = h2.core.nowSec      # an upload in progress (h2WindowStalled)
     if st.ws != nil:
       # RFC 8441 WebSocket stream: DATA payload is WebSocket framing.
       wsFeed(h2.core, c, WsConn(st.ws),
