@@ -1366,13 +1366,17 @@ block:
   hsrv.close()
   removeFile(halfPath)
 
-# --- a paused upload --------------------------------------------------------
+# --- a paused upload, and a batch of awaitable results ---------------------
 #
 # An upload whose reader falls a full read-ahead behind is not read until the
 # debt is paid, by an ack that may come while a worker holds the connection, or
-# until another sink takes over. The sync side is in test_upload_pause.nim.
+# until another sink takes over. And one connection that fails when its worker's
+# result is applied (what it had buffered runs then) must not take the other
+# results of the batch with it. The sync side of both is in test_upload_pause.nim
+# and test_outbox_batch.nim.
 
 const pauseMark = 1024 * 1024
+var pauseSeen, pauseGo, pauseDone: Atomic[int]
 
 proc pauseSink(req: Request, manualAck: bool,
                cb: proc(chunk: openArray[char], last: bool) {.gcsafe.})
@@ -1411,10 +1415,41 @@ proc hAckWhileBusy(req: Request, res: Response) {.async.} =
   while not done: await sleepMs(5)
   res.send(Http200, $total)
 
+proc hBatchCulprit(req: Request, res: Response) {.async.} =
+  let work = (proc(): Future[void] {.async.} =   # started, awaited below
+    req.blocking:
+      while pauseGo.load == 0: sleep(2)
+      pauseDone.store(1))()
+  await sleepMs(5)                         # what is buffered waits for the worker
+  req.pauseSink(false, proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+    if chunk.len > 0: raise newException(ValueError, "the sink failed"))
+  pauseSeen.atomicInc
+  await work
+  await sleepMs(50)                        # an answer now would end the body
+  res.send(Http200, "culprit")
+
+proc hBatchVictim(req: Request, res: Response) {.async.} =
+  pauseSeen.atomicInc
+  let n = req.blocking:
+    while pauseDone.load == 0: sleep(2)
+    sleep(20)
+    42
+  res.send(Http200, $n)
+
+proc hBatchHold(req: Request, res: Response) {.async.} =
+  pauseGo.store(1)
+  sleep(600)                               # the loop: one batch for them all
+  res.send(Http200, "held")
+
 block:
   let pauseRouter = newRouter()
   pauseRouter.post("/discard", hReadThenDiscard, streaming = true)
   pauseRouter.post("/ack-busy", hAckWhileBusy, streaming = true)
+  # Without the reader an async route gets, which would take the first bytes.
+  pauseRouter.addRoute(HttpPost, "/culprit", toHandler(hBatchCulprit),
+                       streaming = true)
+  pauseRouter.get("/victim", hBatchVictim)
+  pauseRouter.get("/hold", hBatchHold)
   let (pauseCert, pauseKey) = makeCertPair("vortex_adapter_pause_")
 
   proc pauseServer(tls: bool): auto =
@@ -1457,7 +1492,7 @@ block:
         off += n
     s.pauseText
 
-  suite suiteName & " (paused uploads)":
+  suite suiteName & " (paused uploads and batched results)":
     for tls in [false, true]:
       let kind = if tls: " over TLS" else: ""
       let srv = pauseServer(tls)
@@ -1483,6 +1518,31 @@ block:
             check rc == 0
             check output.strip == "all true"
       srv.close()
+
+    test "a failing sink costs no other awaitable its answer (upload pause)":
+      pauseSeen.store(0)
+      let srv = pauseServer(false)
+      let bad = pauseConn(srv.port, "POST /culprit HTTP/1.1\r\nHost: x\r\n" &
+                          "Content-Length: 9\r\n\r\npart", false)
+      check until(proc(): bool = pauseSeen.load >= 1)
+      var victims: seq[Socket]
+      for _ in 0 .. 2:
+        victims.add pauseConn(srv.port, "GET /victim HTTP/1.1\r\nHost: x\r\n\r\n",
+                              false)
+      check until(proc(): bool = pauseSeen.load >= 4)
+      sleep(100)
+      let hold = pauseConn(srv.port, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n",
+                           false)
+      check hold.pauseText.endsWith("held")
+      for v in victims:
+        check v.pauseText.endsWith("42")
+        v.close()
+      hold.close()
+      bad.close()
+      # A pin that was not released holds the shutdown to its hard timeout.
+      let t0 = getMonoTime()
+      srv.close()
+      check (getMonoTime() - t0).inMilliseconds < 8000
   removeDir(pauseCert.parentDir)
 
 # --- an awaitable blocking body that raises a Defect (#416) ----------------

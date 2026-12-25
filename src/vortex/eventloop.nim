@@ -2433,7 +2433,9 @@ proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
   ## a client drop the connection may be gone, and a dead-conn skip would leak the
   ## box + future.
   let base = cast[BlockingResultBase](m.user)
-  if base.onDone != nil: base.onDone(base)   # complete/fail the future (loop)
+  if base.onDone != nil:
+    try: base.onDone(base)                   # complete/fail the future (loop)
+    except Exception: discard                # what follows must be settled
   GC_unref(base)                             # release the box
   if loop.core.pendingBlockingResults > 0:   # this task is no longer outstanding
     dec loop.core.pendingBlockingResults
@@ -2665,6 +2667,22 @@ proc releaseBatchFlushes(loop: Loop): bool {.discardable.} =
     loop.pendingFlush.setLen(0)
   raised or loop.core.drainFires != fires
 
+proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
+  ## Applying `m` raised. That is user code: a handler, body sink or message
+  ## callback run when the release of the message's pin resumed the connection's
+  ## input (so the pin itself is already settled). Close that connection, as
+  ## run() does for a read that raises.
+  try:
+    if m.fd < 0:
+      when not defined(plainHttp):
+        let h3c = h3ConnOf(addr loop.core, m.fd, m.gen)
+        if h3c != nil: h3GracefulClose(h3c)
+        h3Touched = true
+    else:
+      let c = conn(addr loop.core, m.fd, m.gen)
+      if c != nil: loop.closeConn(c)
+  except Exception: discard
+
 proc processOutbox(loop: Loop) =
   ## Apply worker-produced responses: unpin, write out, resume parsing. Each
   ## message is dispatched to a per-transport handler (see applyBlockingDone /
@@ -2675,21 +2693,18 @@ proc processOutbox(loop: Loop) =
   var h3Touched = false
   try:
     for m in loop.outboxScratch.mitems:
-      if m.kind == omBlockingDone:
-        loop.applyBlockingDone(m, h3Touched)
-      elif m.fd < 0:
-        when not defined(plainHttp):
-          loop.applyOutboxH3(m, h3Touched)
+      # One guard for every kind: the rest of the batch still has pins to
+      # release and responses to deliver.
+      try:
+        if m.kind == omBlockingDone:
+          loop.applyBlockingDone(m, h3Touched)
+        elif m.fd < 0:
+          when not defined(plainHttp):
+            loop.applyOutboxH3(m, h3Touched)
         else:
-          discard
-      else:
-        try: loop.applyOutboxConn(m)
-        except Exception:
-          # Resuming input can run handlers and body sinks. One that raises
-          # closes its own connection, as in run(); the rest of the batch still
-          # has pins to release and responses to deliver.
-          let c = conn(addr loop.core, m.fd, m.gen)
-          if c != nil: loop.closeConn(c)
+          loop.applyOutboxConn(m)
+      except Exception:
+        loop.dropFailed(m, h3Touched)
   finally:
     # A flush here that completes a Future needs no pumpOwed: processOutbox runs
     # from the selector's event branch, ahead of this iteration's pump, which

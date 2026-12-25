@@ -289,6 +289,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uploads stalled in the second case too. The new sink now takes over with the
   old one's debt forgiven, and an acknowledgement never returns more flow-control
   credit than is owed. (#434)
+- A handler, body sink or WebSocket callback that raised while the result of an
+  earlier `req.blocking` was being applied took every other worker result
+  waiting with it: those clients got no answer, and shutdown waited for them
+  until `shutdownHardTimeout`. Only the connection it ran for is closed now.
 - When a graceful shutdown finds a `ws.blocking:` body running, every protocol now
   follows one rule: the body finishes and its reply is sent, no message buffered
   behind it is started, and the client gets a single 1001. Over HTTP/1.1 the
