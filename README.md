@@ -1376,7 +1376,8 @@ HTTP/2 and HTTP/3 a close frame the peer will not take is also given up on after
 `wsPongTimeout`, and `onClose` reports 1006. No other
 idle timeout applies to an accepted WebSocket, on any protocol. A graceful
 shutdown closes every WebSocket with 1001 (going away), after a running
-`ws.blocking:` body has replied; like any close the server starts, it does not
+`ws.blocking:` body has replied (messages buffered behind it are not started);
+like any close the server starts, it does not
 wait for the peer's close frame, so `onClose` reports 1006. Building
 with `-d:wsDeflate` (links zlib) adds permessage-deflate (RFC 7692) message
 compression, negotiated automatically.

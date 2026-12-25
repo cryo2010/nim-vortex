@@ -255,6 +255,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When a graceful shutdown finds a `ws.blocking:` body running, every protocol now
+  follows one rule: the body finishes and its reply is sent, no message buffered
+  behind it is started, and the client gets a single 1001. Over HTTP/1.1 the
+  buffered messages were started one after another, so a busy WebSocket used up
+  `shutdownGrace` and was then cut without a close frame. A body that outlasts
+  the grace period no longer costs an HTTP/1.1 client its 1001 either, nor does a
+  `blocking:` request that shares the WebSocket's HTTP/2 or HTTP/3 connection.
+  An HTTP/1.1 client still sending when the shutdown begins is no longer at risk
+  of a TCP reset that discards the 1001: the connection half-closes and drains
+  for up to 5 s. (#437)
 - An HTTP/2 or HTTP/3 WebSocket the application closed stayed open, and `onClose`
   was not called, for as long as the client would not take the close frame (its
   flow-control window shut). It is now given `wsPongTimeout`, counted from the
@@ -288,8 +298,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worker pool stopped with the stop request, so a request in flight could not
   use it for the rest of `shutdownGrace`: an awaitable `req.blocking` raised
   `PoolSaturatedError` (a 500 if uncaught), a sync one answered 503, a
-  `sendFile` download was cut short at its next chunk, and a `ws.blocking`
-  message was never handled. The pool now takes work until every event loop has
+  `sendFile` download was cut short at its next chunk, and a `ws.blocking` body
+  still in the queue never ran. The pool now takes work until every event loop has
   exited, then stops; `shutdownHardTimeout` still bounds the two together, and
   `maxBlockingQueue` still sheds. Also fixed in the drain: an HTTP/1.1 request
   with no worker on it at the stop (between two awaits, a download waiting for
@@ -305,9 +315,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they got a GOAWAY, waited out `shutdownGrace` and were cut, so the client saw
   1006. Each now gets one 1001 (going away), as over HTTP/1.1, and the connection
   closes once those have left and its other requests are done. A handshake
-  accepted during the drain gets one too; a running `ws.blocking:` body finishes
-  first, or up to the grace period, on HTTP/1.1 as well, and the loop no longer
-  exits (and frees its state) under such a body on HTTP/2 or HTTP/3. HTTP/2
+  accepted during the drain gets one too, and the loop no longer exits (and frees
+  its state) under a `ws.blocking:` body on HTTP/2 or HTTP/3. HTTP/2
   connections in general no longer sit out the grace period after their last
   response (the final GOAWAY was queued but not written), nor when a `blocking:`
   body held them as the drain began. Over HTTP/3, a close the server starts now ends its stream, and

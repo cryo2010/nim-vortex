@@ -2,6 +2,7 @@
 ## close frame with code 1001 (going away). HTTP/2: test_shutdown_ws_h2.
 
 import std/[unittest, monotimes, net, os, times]
+from std/posix import nil
 import vortex/[settings, request, server]
 import ./wsclient
 
@@ -49,5 +50,26 @@ suite "graceful shutdown: WebSocket":
     s.close()
     held.waitFor()
     check getMonoTime() - t0 < initDuration(seconds = 30)
+
+  test "a peer still sending when the drain begins gets its 1001":
+    # Its bytes are unread when the connection closes. A plain close() answers
+    # them with a RST, which drops whatever of our output is still unsent.
+    let busy = newVortex(RequestHandler(handler),
+      initVortexConfig(numThreads = 1, shutdownGrace = 60)).start(0)
+    let s = openWs(busy.port, timeoutMs = 20_000).sock
+    busy.requestShutdown()
+    var sent = true
+    for _ in 0 ..< 200:
+      if sent:
+        # Not Socket.send: on a reset connection that retries for ever.
+        let ping = buildFrame(0x9, "x")
+        sent = posix.send(s.getFd, cstring(ping), ping.len, 0) == ping.len
+      sleep(1)
+    check sent                             # half-closed, never reset
+    var last = s.recvFrame()
+    while last.op != 0x08: last = s.recvFrame()
+    check last.payload == "\x03\xe9going away"
+    s.close()
+    busy.waitFor()
 
 echo "server shut down cleanly"

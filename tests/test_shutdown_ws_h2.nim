@@ -43,6 +43,12 @@ proc handler(req: Request, res: Response) {.async.} =
       "worker done"
     res.send(Http200, done)
     return
+  of "/longworker":
+    let done = req.blocking():
+      sleep(4000)
+      "worker done"
+    res.send(Http200, done)
+    return
   of "/late": await sleepAsync(1200)
   else: discard
   let path = req.path
@@ -189,6 +195,19 @@ suite "graceful shutdown: HTTP/2 WebSockets (#437)":
     check frames.body(3) == "worker done"
     check frames.count(ftGoaway) == 2             # the notice was still owed
     checkPromptExit(srv, c, t0)
+
+  test "nor does it lose the 1001 when the request outlasts the grace period":
+    let srv = startServer(1)
+    var c = newH2TestConn(srv.port)
+    check c.extendedConnect(1, "/ws") == "200"
+    c.get(3, "/longworker")
+    sleep(400)
+    srv.requestShutdown()
+    var frames: seq[Frame]
+    c.collect(frames)
+    checkGoingAway(frames, 1)
+    c.close()
+    srv.waitFor()
 
   test "what the peer still sends after the close costs its other requests nothing":
     # Each such frame used to draw a RST_STREAM and a charge to

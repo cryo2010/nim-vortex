@@ -1,7 +1,7 @@
 ## Blocking work during a graceful drain (#435). A request in flight when the
 ## server is asked to stop may still dispatch to the worker pool: a sync
 ## `req.blocking:` that was queued behind another, the next chunk of a
-## `sendFile`, the next `ws.blocking` message. The pool used to stop with the
+## `sendFile`, a queued `ws.blocking` body. The pool used to stop with the
 ## stop request, so those failed (503, a truncated download, a WebSocket that
 ## never got its reply) inside `shutdownGrace`. The awaitable form is covered on
 ## both backends in test_adapter.nim.
@@ -23,6 +23,7 @@ var
   gate: Atomic[bool]          ## lets them finish
   finished: Atomic[int]       ## bodies that ran to their end
   lateStop: Atomic[bool]      ## ends the /outlive body
+  unstall: Atomic[bool]       ## ends the /stall handler
 let bigPath = getTempDir() / ("vortex_drain_" & $getCurrentProcessId() & ".bin")
 const bigLen = 12 * 1024 * 1024
 let bigBody = block:
@@ -36,6 +37,7 @@ proc reset() =
   gate.store(false)
   finished.store(0)
   lateStop.store(false)
+  unstall.store(false)
 
 proc waitGate() {.gcsafe.} =
   discard entered.fetchAdd(1)
@@ -63,6 +65,12 @@ proc outlive(req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, "too late")          # dropped, but routed via the loop
     discard finished.fetchAdd(1)
 
+proc stall(req: Request, res: Response) {.gcsafe.} =
+  # Holds the event loop itself, so what happens meanwhile piles up for it.
+  discard entered.fetchAdd(1)
+  while not unstall.load: sleep(2)
+  res.send(Http200, "stalled")
+
 proc upload(req: Request, res: Response) {.gcsafe.} =
   let total = new(int)
   req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
@@ -85,6 +93,7 @@ let router = newRouter()
 router.get("/gated", gated)
 router.get("/quick", quick)
 router.get("/file", download)
+router.get("/stall", stall)
 router.get("/outlive", outlive)
 router.post("/up", upload, streaming = true)
 
@@ -261,24 +270,76 @@ suite "graceful drain: sendFile (#435)":
           "https://localhost:" & $srv.port & "/file"])
 
 suite "graceful drain: ws.blocking (#435)":
-  test "h1: a message buffered behind a running one is still handled":
+  # The rule on every protocol: the running body finishes and its reply goes
+  # out, no message buffered behind it is started, and one 1001 follows.
+  # HTTP/3: conformance/h3websocket.
+  test "h1: the running body replies, those behind it do not start, one 1001":
     let srv = server(workers = 1)
     let (s, _) = openWs(srv.port, "/ws", timeoutMs = 10_000)
     s.sendText("gated")
     check until(proc(): bool = entered.load == 1)
-    s.sendText("second")
+    for _ in 0 ..< 5: s.sendText("gated")
     var k: Closer
     k.beginClose(srv)
     gate.store(true)
-    # Both replies, then the 1001 close the pinned connection was owed.
-    check s.recvFrame().payload == "echo gated"
-    check s.recvFrame().payload == "echo second"
-    let bye = s.recvFrame()
-    check bye.op == 0x8
-    check bye.payload.startsWith("\x03\xE9")     # 1001
-    s.sendClose(bye.payload)
+    let (frames, _) = parseFrames(s.recvUntilClose(10_000))
     s.close()
+    check frames.len == 2
+    if frames.len == 2:
+      check frames[0].payload == "echo gated"
+      check frames[1].op == 0x8
+      check frames[1].payload == "\x03\xE9going away"    # 1001
     check k.finishClose() < prompt
+    check finished.load == 1
+
+  test "h2: the same, with a peer that keeps sending":
+    let srv = server(workers = 1)
+    var c = newH2TestConn(srv.port)
+    check c.extendedConnect(1, "/ws") == "200"
+    for _ in 0 ..< 5: c.sendData(1, buildFrame(0x1, "gated"))
+    check until(proc(): bool = entered.load == 1)
+    # Hold the loop from another connection, so that when it comes back the stop,
+    # the end of the body and one more message wait for it in that order: the
+    # message must not set off the ones buffered ahead of it.
+    var other = newH2TestConn(srv.port)
+    other.h2get(1, "/stall")
+    check until(proc(): bool = entered.load == 2)
+    srv.requestShutdown()
+    gate.store(true)
+    check until(proc(): bool = finished.load == 1)
+    sleep(50)                       # the worker reports back
+    c.sendData(1, buildFrame(0x1, "more"))
+    sleep(50)
+    unstall.store(true)
+    var k: Closer
+    k.beginClose(srv)
+    let (frames, _) = parseFrames(c.readFrames(10_000).body(1))
+    c.close()
+    other.close()
+    check frames.len == 2
+    if frames.len == 2:
+      check frames[0].payload == "echo gated"
+      check frames[1].payload == "\x03\xE9going away"
+    check k.finishClose() < prompt
+    check finished.load == 1
+
+  test "h1: a body still running at the forced close does not cost the 1001":
+    # Its connection is pinned, so it is only closed once the body returns: the
+    # close frame and the end of the stream must not wait for that.
+    let srv = server(workers = 1, grace = 1)
+    let (s, _) = openWs(srv.port, "/ws", timeoutMs = 10_000)
+    s.sendText("gated")
+    check until(proc(): bool = entered.load == 1)
+    s.sendText("gated")
+    var k: Closer
+    k.beginClose(srv)
+    let (frames, _) = parseFrames(s.recvUntilClose(10_000))
+    check frames.len == 1 and frames[0].payload == "\x03\xE9going away"
+    check finished.load == 0        # the body was running all along
+    gate.store(true)
+    check k.finishClose() < prompt
+    check finished.load == 1
+    s.close()
 
   test "h2: a body still running at the forced close is waited for":
     # An h2 ws.blocking holds only its stream, never the connection, so the
