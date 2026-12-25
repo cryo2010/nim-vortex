@@ -12,7 +12,7 @@ when not defined(httpGzip) and not defined(httpBrotli) and not defined(httpZstd)
   quit 0
 
 import std/[unittest, os, osproc, strutils, httpcore, net]
-import vortex/[settings, request, server]
+import vortex/[settings, request, server, routing]
 import ./helper
 when defined(httpGzip): import vortex/gzip
 when defined(httpBrotli): import vortex/brotli
@@ -74,6 +74,46 @@ suite "request-body decompression":
     test "decompression bomb over the cap -> 413 (" & enc & ")":
       let (status, _) = post(false, enc, tmp / ("bomb." & enc))
       check status == 413
+
+  test "a streaming route gets the encoded bytes, on every protocol":
+    # Dispatched before its body, so there is nothing to decode at that point:
+    # a head that arrived ahead of the body used to be refused with a 400.
+    when defined(httpGzip):
+      let wire = gzip(expected)
+      proc up(req: Request, res: Response) {.gcsafe.} =
+        var got = ""
+        req.stream(chunk, last):
+          for ch in chunk: got.add ch
+          if last: res.send(Http200, got)
+      var rt = newRouter()
+      rt.post("/up", up, streaming = true)
+      let (certFile, keyFile) = makeCertPair("vortex_reqdecomp_tls_")
+      withServer(rt.toHandler, initVortexConfig(numThreads = 1,
+          decompressRequest = true, certFile = certFile, keyFile = keyFile),
+          rt.streamPredicate, tls):
+        for proto in ["--http1.1", "--http2", "--http3-only"]:
+          let bin = if proto == "--http3-only": findH3Curl() else: curlBin
+          if bin.len == 0: continue
+          let (_, rc) = execCmdEx(bin & " -sk -m 20 " & proto & " -o " &
+            tmp / "stream.bin" & " --data-binary @" & tmp / "ok.gzip" &
+            " -H 'Content-Encoding: gzip' https://localhost:" & $tls.port & "/up")
+          check rc == 0
+          check readFile(tmp / "stream.bin") == wire
+      withServer(rt.toHandler, initVortexConfig(numThreads = 1,
+          decompressRequest = true), rt.streamPredicate, plain):
+        # The head alone, part of the body, and everything in one read.
+        for first in [0, 10, wire.len]:
+          let s = connectTimeout(plain.port, 5000)
+          s.send("POST /up HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\n" &
+                 "Content-Length: " & $wire.len & "\r\n\r\n" & wire[0 ..< first])
+          if first < wire.len:
+            sleep(100)
+            s.send(wire[first .. ^1])
+          let r = s.readHttpResponse(5000)
+          check r.head.startsWith("HTTP/1.1 200")
+          check r.body == wire
+          s.close()
+      removeDir(certFile.parentDir)
 
   test "corrupt gzip body -> 400":
     when defined(httpGzip):

@@ -298,6 +298,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   twice for a body delivered that way. (#434)
 - `HEAD` on a streaming `router.get` route was dispatched as a buffered request.
   `router.streamPredicate` now falls back to the GET route as dispatch does. (#434)
+- With `decompressRequest`, an upload to a streaming route that carried a
+  `Content-Encoding` got a 400 when its head arrived before its body. Streaming
+  routes are no longer decoded: their handlers read the encoded bytes.
 - An awaitable `req.blocking(...)` called after the client had gone never
   completed: the handler stayed suspended for good, its `finally` never ran,
   and whatever it held leaked (typically an upload handler that hashes or

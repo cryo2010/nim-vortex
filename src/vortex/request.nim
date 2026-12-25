@@ -1629,10 +1629,14 @@ when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
     ## decompression bomb can't exhaust memory. Returns false (having sent 413
     ## for an over-cap body or 400 for a corrupt one) to skip the handler; true
     ## otherwise (including the no-op cases: feature off, no/other encoding,
-    ## empty body). Called once at dispatch (loop thread) before the handler;
-    ## a no-op (true) from any other thread (#420).
+    ## empty body). A streaming route is never decoded, on any protocol: it is
+    ## dispatched before its body, whose bytes go to the sink as sent. Called
+    ## once at dispatch (loop thread) before the handler; a no-op (true) from any
+    ## other thread (#420).
     if not req.core.config.decompressRequest: return true
     if currentThreadId() != req.core.threadId: return true
+    let rs = reqState(req)
+    if rs != nil and rs.reqStreaming: return true
     let enc = req.header("content-encoding").strip.toLowerAscii
     var isGzip, isBr, isZstd = false
     when defined(httpGzip):

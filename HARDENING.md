@@ -171,7 +171,7 @@ blasting (`tests/test_h3_udp_flood.nim` asserts it, with a 5 s bound).
 | `serverHeader` | "vortex" | `Server` header value; set "" to omit |
 | `proxyProtocol` | `Disabled` | HAProxy PROXY header: `Disabled` / `Optional` / `Require` |
 | `trustedProxies` | `@[]` | IPs/CIDRs allowed to supply a PROXY header, and whose `X-Forwarded-*` / RFC 7239 `Forwarded` headers `req.scheme` / `req.host` / `req.clientIp` will believe. Empty = a PROXY header is trusted from any direct peer (safe only if the listener isn't public), but forwarded **headers** are ignored entirely (fail-safe), so `req.clientIp` can't be spoofed without a configured proxy |
-| `decompressRequest` | `false` | Decode gzip/br/zstd request bodies, bounded by `maxBodySize` |
+| `decompressRequest` | `false` | Decode gzip/br/zstd request bodies, bounded by `maxBodySize`. Buffered routes only: a streaming route's handler reads the encoded bytes, and must bound what it decodes itself |
 | `compress` | `false` | gzip/brotli-compress eligible responses |
 
 Both cipher settings are enforced as the server's preference order
