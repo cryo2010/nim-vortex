@@ -135,6 +135,7 @@ struct Stream {
                               // stream): nothing more is delivered on it
   bool tunnel = false;        // an accepted WebSocket, see Conn::ackedTunnel
   uint32_t urgency = 0;       // of a tunnel: what the client asked for
+  bool behind = false;        // in Conn::tunnelsBehind
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
   // request header accumulation (owned copies; borrowed to on_headers)
@@ -166,7 +167,7 @@ struct Conn {
                                       // acknowledged, over all streams ever
   uint64_t ackedTunnel = 0;           // the same for WebSocket streams
   std::vector<int64_t> tunnelsBehind; // WebSocket streams that have had their
-                                      // turn, see takeTurn
+                                      // turn, see takeTurn. Only open ones
   uint64_t reset_count = 0;           // client request streams closed via reset
                                       // (rapid-reset budget, #251)
   ngtcp2_ccerr ccerr{};               // application error for the close
@@ -373,6 +374,11 @@ int h3StreamClose(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code,
   if (cb.on_stream_close)
     cb.on_stream_close(c->engine->cfg.user, c->conn_ud, stream_id,
                        app_error_code);
+  if (Stream *s = c->stream(stream_id); s && s->behind) {
+    auto &behind = c->tunnelsBehind;
+    behind.erase(std::remove(behind.begin(), behind.end(), stream_id),
+                 behind.end());
+  }
   c->streams.erase(stream_id);
   return 0;
 }
@@ -1002,14 +1008,16 @@ void takeTurn(Conn *c, int64_t sid) {
   if (sid & 3) return;                  // control and QPACK streams
   Stream *s = c->stream(sid);
   if (s && s->tunnel) {
-    auto &behind = c->tunnelsBehind;
-    if (std::find(behind.begin(), behind.end(), sid) != behind.end()) return;
-    behind.push_back(sid);
+    if (s->behind) return;
+    s->behind = true;
+    c->tunnelsBehind.push_back(sid);
     setUrgency(c, sid, std::min<uint32_t>(s->urgency + 1, NGHTTP3_URGENCY_LOW));
   } else if (!c->tunnelsBehind.empty()) {
     for (int64_t t : c->tunnelsBehind)
-      if (Stream *w = c->stream(t))
+      if (Stream *w = c->stream(t)) {
+        w->behind = false;
         setUrgency(c, t, w->urgency > 0 ? w->urgency - 1 : 0);
+      }
     c->tunnelsBehind.clear();
   }
 }
