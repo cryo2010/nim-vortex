@@ -3522,8 +3522,11 @@ else:
             check waitS < 0.6
 
     suite suiteName & " over HTTP/3 (blocking on a gone request, #433)":
+      # curl says goodbye in a single UDP datagram, which a busy machine may drop.
+      # The idle timeout then ends the connection, inside checkGone's wait.
       withServer(goneRouter.toHandler,
                  initVortexConfig(numThreads = 1, workerThreads = 1,
+                                  keepAliveTimeout = 5,
                                   certFile = certFile, keyFile = keyFile),
                  goneRouter.streamPredicate, gsrv3):
         let base3 = "https://localhost:" & $gsrv3.port
