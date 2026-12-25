@@ -620,8 +620,6 @@ proc closeConn(loop: Loop, c: ptr Connection) =
   c.dlKind = dkNone
   c.writeDeadline = 0
   c.stall = default(StallClock)
-  c.respUnsent = 0
-  c.wsUnsent = 0
   if c.totalPins > 0:
     # A worker still holds a Request handle into this slot: keep the fd
     # open (reserving the fd number and the slot) until it unpins.
@@ -943,16 +941,8 @@ const h2MaxRefillRounds = 16
   ## trip per chunk used to allow.
 
 proc noteSocketTook(c: ptr Connection, n: int) {.inline.} =
-  ## `n` bytes of wbuf left for the socket. While h2 DATA is among them its
-  ## client is reading, even if its window has been shut since (h2WindowStalled).
-  if c.respUnsent > 0:
-    c.respUnsent -= n
-    c.stall.moved = true
-    inc c.outMoves
-  if c.wsUnsent > 0:
-    c.wsUnsent -= n
-    c.stall.wsMoved = true
-    inc c.outMoves
+  ## `n` bytes of wbuf left for the socket.
+  if c.stall.noteTaken(n): inc c.outMoves
 
 proc flushOut(loop: Loop, c: ptr Connection) =
   ## Write as much pending output as the socket accepts; arm write
@@ -1136,7 +1126,7 @@ proc h2Deadline(c: ptr Connection): DeadlineKind =
   ##    and with wsPingInterval = 0 nothing does, as on HTTP/1.1.
   ##  - dkNone: nothing to time here. Response bytes parked on a send window the
   ##    client keeps shut (#236) are not a deadline of this kind, since frames of
-  ##    any sort re-arm these: sweepTimeouts asks h2WindowStalled.
+  ##    any sort re-arm these: sweepTimeouts asks h2SweepStall.
   ##
   ## Both questions are answered from counters maintained at the state
   ## transitions (#339). This runs on every input event, and the two predicates
@@ -2768,11 +2758,12 @@ proc creditStall(loop: Loop, gap: int64) =
     if c.deadline != 0: c.deadline += gap
     if c.writeDeadline != 0: c.writeDeadline += gap
     c.stall.credit(gap)
+    h2CreditStall(c, gap)
   when not defined(plainHttp):
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
       if slot.conn != nil and slot.totalPins == 0:
-        H3Conn(slot.conn).stall.credit(gap)
+        h3CreditStall(H3Conn(slot.conn), gap)
   for r in loop.core.wsIdle:
     wsCreditStall(WsConn(r), gap)   # h2/h3 ws keepalive stamps (h1 rides above)
   # ngtcp2's idle and loss timers are absolute stamps of the same kind, but they
@@ -2801,36 +2792,30 @@ proc unsentInKernel(fd: int32): int =
                   addr size) == 0: return int(n)
   -1
 
-proc socketStillDraining(c: ptr Connection, now: int64): bool =
-  ## The window has been shut for the whole timeout, but a slow client may still
-  ## be reading what the kernel took from us before that: it returns credit only
-  ## for bytes that have reached it. It gets another period each time the send
-  ## queue is lower than ever since the response last moved. Frames we send in
-  ## answer to its own cannot keep that up: they only add to the queue.
-  let left = unsentInKernel(c.fd)
-  if left < 0: return false                      # unknown
-  if left >= (if c.stall.queueLeft == 0: high(int) else: c.stall.queueLeft - 1):
-    return false
-  if left == 0 and c.stall.queueLeft == 0: return false   # empty all along
-  c.stall.queueLeft = left + 1
-  c.stall.since = now
-  true
-
 when not defined(plainHttp):
   proc sweepH3Stalls(loop: Loop) =
-    ## The HTTP/3 side of h2WindowStalled. QUIC's idle timeout does not end such a
+    ## The HTTP/3 side of h2SweepStall. QUIC's idle timeout does not end such a
     ## connection: our own keep-alive PINGs, which the client's stack answers by
     ## itself, hold it open.
     let limit = loop.settings.bodyTimeout
     if limit <= 0 or loop.udpFd < 0: return
-    var closed = false
+    var acted = false
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
-      if slot.conn == nil or slot.totalPins > 0: continue
-      if h3Stalled(H3Conn(slot.conn), loop.core.nowSec, limit):
+      if slot.conn == nil: continue
+      if slot.totalPins > 0:
+        slot.stallSkipped = true               # conn is not ours to touch now
+        continue
+      if slot.stallSkipped:                    # nobody looked meanwhile: start over
+        slot.stallSkipped = false
+        H3Conn(slot.conn).stall.since = 0
+      case h3SweepStall(H3Conn(slot.conn), loop.core.nowSec, limit)
+      of ssNone: discard
+      of ssReset: acted = true
+      of ssClose:
         loop.h3FreeSlot(i)
-        closed = true
-    if closed: loop.h3Drive()      # their CONNECTION_CLOSE
+        acted = true
+    if acted: loop.h3Drive()       # their CONNECTION_CLOSE or RESET_STREAM
 
 proc sweepTimeouts(loop: Loop) =
   for c in loop.core.conns.slots:
@@ -2844,13 +2829,21 @@ proc sweepTimeouts(loop: Loop) =
     if c.h2 != nil and c.state == csActive and loop.settings.bodyTimeout > 0:
       if c.inputPausePins > 0:
         c.stall.since = 0          # a WINDOW_UPDATE may sit unread: start over
-      elif h2WindowStalled(c, loop.core.nowSec, loop.settings.bodyTimeout) and
-          not socketStillDraining(c, loop.core.nowSec):
-        # The client keeps its window shut on a response (#236). Asked from the
-        # sweep, as the stall can begin outside the input path: a streamed
+      else:
+        # Does the client keep its window shut on a response (#236)? Asked from
+        # the sweep, as the stall can begin outside the input path: a streamed
         # sendFile parks its bytes from the outbox.
-        loop.closeWithGoaway(c, errNoError)
-        continue
+        if h2BlockedOnPeerWindow(c):
+          let queued = unsentInKernel(c.fd)
+          if queued >= 0: c.stall.noteDelivered(queued)
+        case h2SweepStall(c, loop.core.nowSec, loop.settings.bodyTimeout)
+        of ssNone: discard
+        of ssReset:
+          loop.flushOut(c)
+          if c.state != csActive: continue
+        of ssClose:
+          loop.closeWithGoaway(c, errNoError)
+          continue
     if (c.deadline == 0 or c.dlKind == dkBody) and c.state == csActive and
         c.h2 != nil and c.inputPausePins == 0:
       # Re-derive the policy where the last inbound event may have left it stale.

@@ -74,6 +74,15 @@ proc slow(req: Request, res: Response) {.async.} =
   await sleepAsync(1500)
   res.send(Http200, "slow done")
 
+proc idle(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200)                       # an event stream with no events yet
+  await sleepAsync(60_000)
+
+proc work(req: Request, res: Response) {.async.} =
+  req.blocking():                             # outlasts bodyTimeout
+    sleep(4500)
+  await sleepAsync(60_000)
+
 proc big(req: Request, res: Response) {.async.} =
   res.send(Http200, repeat('b', if req.path == "/huge": 8_000_000 else: 200_000))
 
@@ -84,6 +93,8 @@ when isMainModule:
   rt.ws("/raise", handler)
   rt.ws("/gone", handler)
   rt.get("/slow", slow)
+  rt.get("/idle", idle)
+  rt.get("/work", work)
   rt.get("/big", big)
   rt.get("/huge", big)
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client

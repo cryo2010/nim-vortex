@@ -80,6 +80,7 @@ type
     # a call from a site that changed nothing is free and idempotent.
     hadBacklog*: bool                ## counted in H2Conn.backlogStreams
     wasWindowBlocked*: bool          ## counted in H2Conn.windowBlockedStreams
+    owedAt*: int64                   ## nowSec at which either last became true
     awaitsClient*: bool              ## counted in H2Conn.awaitingClientStreams
     urgency*: uint8                  ## RFC 9218 priority: 0 (highest) .. 7, default 3
     incremental*: bool               ## RFC 9218: true = interleave (round-robin),
@@ -461,11 +462,17 @@ proc syncSendState(h2: H2Conn, st: var H2Stream) {.inline.} =
   let backlog = st.pendingBody.len > st.pendingPos
   if backlog != st.hadBacklog:
     st.hadBacklog = backlog
-    if backlog: inc h2.backlogStreams else: dec h2.backlogStreams
+    if backlog:
+      inc h2.backlogStreams
+      st.owedAt = h2.core.nowSec
+    else: dec h2.backlogStreams
   let blocked = backlog and st.sendWindow <= 0
   if blocked != st.wasWindowBlocked:
     st.wasWindowBlocked = blocked
-    if blocked: inc h2.windowBlockedStreams else: dec h2.windowBlockedStreams
+    if blocked:
+      inc h2.windowBlockedStreams
+      st.owedAt = h2.core.nowSec
+    else: dec h2.windowBlockedStreams
 
 proc stopAwaiting(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## Drop this stream from awaitingClientStreams. Idempotent.
@@ -890,11 +897,11 @@ proc noteDataSent(h2: H2Conn, c: ptr Connection, isWs: bool) {.inline.} =
   inc c.outMoves
   if isWs:
     c.stall.wsMoved = true
-    c.wsUnsent = pendingOut(c)
+    c.stall.wsEnd = c.stall.taken + pendingOut(c)
   else:
     h2.bodyProgress = true
     c.stall.moved = true
-    c.respUnsent = pendingOut(c)
+    c.stall.respEnd = c.stall.taken + pendingOut(c)
 
 proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   ## Emit exactly one DATA frame for a stream, bounded by the peer max frame
@@ -1005,7 +1012,7 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
     # can be drained by an entirely unrelated stream -- cancelling here dropped
     # the queued frames and the close frame for a merely-slow peer. Leave them to
     # drain gracefully; a genuinely stuck stream is reaped by the clock
-    # that bounds a window the peer keeps shut (h2WindowStalled, #236) or by
+    # that bounds a window the peer keeps shut (h2SweepStall, #236) or by
     # sweepWsIdle, which bounds a ping's answer and a queued close alike (#240.9).
 
 proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
@@ -1491,7 +1498,7 @@ proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   ## absorbs the initial window then stays silent would otherwise pin the fd, the
   ## connection slot, and the multi-MB pendingBody buffers forever -- zero
   ## traffic, no timeout (the slow-read / zero-window attack, #236).
-  ## h2WindowStalled times it while this holds.
+  ## h2SweepStall times it while this holds.
   ## O(1) (#339): windowBlockedStreams counts the streams blocked on their OWN
   ## send window; the connection window is one value, so "backlog exists and the
   ## connection window is shut" covers the rest without a scan.
@@ -1500,23 +1507,59 @@ proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   h2.windowBlockedStreams > 0 or
     (h2.connSendWindow <= 0 and h2.backlogStreams > 0)
 
-proc h2WindowStalled*(c: ptr Connection, now, limit: int64): bool =
+proc h2SweepStall*(c: ptr Connection, now, limit: int64): StallSweep =
   ## Asked by the timeout sweep: has this client kept a send window shut on bytes
   ## we owe it for `limit` seconds, and taken none in that time? What it sends
   ## meanwhile does not matter. PINGs, SETTINGS, window updates that free nothing
   ## and a busy WebSocket used to re-arm the deadline, for ever.
+  ##
+  ## If something else on the connection is alive, a WebSocket or a request we
+  ## have yet to answer, only the stalled responses are reset: a page may pause a
+  ## download and still use its WebSocket. Otherwise the connection has to go.
   let blocked = h2BlockedOnPeerWindow(c)
-  var owesResponse = blocked
-  if blocked and h2Conn(c).wsStreams > 0:
-    # Whose bytes are they? Once a second at most, and only while blocked.
-    let h2 = h2Conn(c)
-    owesResponse = false
+  if not blocked:
+    discard stallExpired(c.stall, now, limit, false, false)
+    return ssNone
+  # Once a second at most, and only while blocked.
+  let h2 = h2Conn(c)
+  # A response behind its own shut window is the client's doing whatever the
+  # WebSockets do. With only the connection's window shut, a busy WebSocket is
+  # what uses that up: the response waits for its turn, not for the client.
+  var ownWindow = false
+  if h2.wsStreams > 0:
     for st in h2.streams.mvalues:
-      if st.ws == nil and st.hadBacklog and
-          (st.wasWindowBlocked or h2.connSendWindow <= 0):
-        owesResponse = true
+      if st.ws == nil and st.wasWindowBlocked:
+        ownWindow = true
         break
-  stallExpired(c.stall, now, limit, owesResponse, blocked)
+  if not stallExpired(c.stall, now, limit,
+                      ownWindow or h2.wsStreams == 0, true): return ssNone
+  var stalled: seq[uint32]
+  var alive, fresh = false
+  for sid, st in h2.streams.mpairs:
+    if st.ws != nil:
+      if not WsConn(st.ws).isClosing: alive = true
+    elif st.hadBacklog and
+        (st.wasWindowBlocked or (h2.connSendWindow <= 0 and not ownWindow)):
+      # One that began while the clock was running for another has not had its
+      # time: a new response can meet a shut window at once and never move.
+      if st.owedAt <= c.stall.since: stalled.add sid
+      else: fresh = true
+    elif not st.awaitsClient:            # one that does has bodyTimeout itself
+      alive = true
+  if stalled.len == 0 and fresh:
+    c.stall.since = now
+    return ssNone
+  if stalled.len == 0 or not (alive or fresh): return ssClose
+  c.stall.since = 0
+  for sid in stalled:
+    if sid in h2.streams: h2.streamError(c, sid, errCancel)
+  ssReset
+
+proc h2CreditStall*(c: ptr Connection, gap: int64) =
+  ## The loop thread did not run for `gap` seconds (see the loop's creditStall).
+  if c.stall.since == 0 or c.h2 == nil or c.inputPausePins > 0: return
+  for st in h2Conn(c).streams.mvalues:
+    if st.hadBacklog: st.owedAt += gap
 
 proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
                  extensionsOffer, protocolsOffer: string,
@@ -1948,7 +1991,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       dataLen -= 1 + padLen
     template st: H2Stream = h2.streams[sid]
     if dataLen > 0 and st.ws == nil and not st.isWsConnect:
-      c.stall.moved = true                # an upload in progress (h2WindowStalled)
+      c.stall.moved = true                # an upload in progress (h2SweepStall)
     if st.ws != nil:
       # RFC 8441 WebSocket stream: DATA payload is WebSocket framing.
       wsFeed(h2.core, c, WsConn(st.ws),

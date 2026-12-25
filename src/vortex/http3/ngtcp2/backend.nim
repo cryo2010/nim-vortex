@@ -127,6 +127,7 @@ proc vqConnAcked(conn: ptr VqConn, tunnels: cint): uint64 {.importc: "vq_conn_ac
 proc vqStreamWindow(conn: ptr VqConn, sid: int64): uint64 {.importc: "vq_stream_window".}
 proc vqStreamWriteShut(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_write_shut".}
 proc vqStreamReset(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_reset".}
+proc vqStreamCut(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_cut".}
 proc vqStreamConsume(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_consume".}
 proc vqStreamStopSending(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_stop_sending".}
 template vqConnConsume(conn: ptr VqConn, n: csize_t) =
@@ -179,6 +180,10 @@ type
                              ## credited to QUIC flow control
     bufferedCounted: int     ## bytes this un-dispatched buffered body currently
                              ## contributes to H3Conn.bufferedBytes (#254)
+    owedAt: int64            ## nowSec of the sweep that first saw the client owed
+                             ## body bytes, or its window shut or opened since;
+                             ## 0 = it is owed none
+    windowShut: bool         ## the last sweep saw the client's window shut on them
 
   H3Conn* = ref object of RootObj
     core*: ptr LoopCore
@@ -198,8 +203,8 @@ type
                             ## aggregate is what caps per-connection memory (#254)
     lastStreamId: uint64
     goneAway: bool          ## initial GOAWAY notice sent
-    stall*: StallClock      ## output the client does not take, see h3Stalled
-    ackedBody, ackedWs: uint64   ## vq_conn_acked when h3Stalled last looked
+    stall*: StallClock      ## output the client does not take, see h3SweepStall
+    ackedBody, ackedWs: uint64   ## vq_conn_acked when h3SweepStall last looked
     finalGoaway: bool       ## final GOAWAY (nghttp3_conn_shutdown) sent
 
 # One engine + core + UDP fd per loop thread.
@@ -280,29 +285,6 @@ proc h3Drained*(conn: H3Conn): bool =
     if conn.vq != nil and vqStreamUnacked(conn.vq, int64(sid)) > 0 and
         vqStreamWriteShut(conn.vq, int64(sid)) == 0: return false
   true
-
-proc h3Stalled*(conn: H3Conn, now, limit: int64): bool =
-  ## Asked by the timeout sweep: has the client left body bytes we owe it
-  ## unacknowledged for `limit` seconds, with none acknowledged in that time? One
-  ## that shuts a flow-control window does, however lively its connection is.
-  if conn.vq == nil: return false
-  let body = vqConnAcked(conn.vq, 0)
-  if body != conn.ackedBody:
-    conn.ackedBody = body
-    conn.stall.moved = true
-  let ws = vqConnAcked(conn.vq, 1)
-  if ws != conn.ackedWs:
-    conn.ackedWs = ws
-    conn.stall.wsMoved = true
-  var owesResponse, owesWs = false
-  for sid, st in conn.streams.mpairs:
-    if vqStreamUnacked(conn.vq, int64(sid)) == 0 or
-        vqStreamWriteShut(conn.vq, int64(sid)) != 0: continue
-    if st.ws != nil or st.wsFinished: owesWs = true
-    else:
-      owesResponse = true
-      break
-  stallExpired(conn.stall, now, limit, owesResponse, owesWs)
 
 proc h3BodyWhole*(conn: H3Conn, sid: uint64): bool =
   ## Whether `sid` is dispatched with nothing more of its body to come: a
@@ -531,7 +513,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
     h3c.streams.del(usid)
     return
-  if len > 0: h3c.stall.moved = true   # an upload in progress (h3Stalled)
+  if len > 0: h3c.stall.moved = true   # an upload in progress (h3SweepStall)
   let old = st.body.len
   st.body.setLen(old + int(len))
   if len > 0: copyMem(addr st.body[old], data, int(len))
@@ -630,9 +612,8 @@ proc creditRemainder(h3c: H3Conn, st: var H3Stream) =
     vqConnConsume(h3c.vq, csize_t(st.uncredited))
     st.uncredited = 0
 
-proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
-  let h3c = cast[H3Conn](connUd)
-  let usid = uint64(sid)
+proc dropStream(h3c: H3Conn, usid: uint64) =
+  ## A stream is over: take it out of the table and tell whoever waits on it.
   if usid notin h3c.streams: return
   template st: H3Stream = h3c.streams[usid]
   # Snapshot the WebSocket + parked callbacks and reconcile flow-control credit
@@ -667,6 +648,63 @@ proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} 
     try: drainCb(h3c.core, h3SlotFd(h3c.slot),
                  h3c.core.h3slots[h3c.slot].gen, uint32(usid))
     except Exception: discard
+
+proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
+  dropStream(cast[H3Conn](connUd), uint64(sid))
+
+proc h3SweepStall*(conn: H3Conn, now, limit: int64): StallSweep =
+  ## h3 twin of h2SweepStall: has the client left body bytes we owe it
+  ## unacknowledged for `limit` seconds, with none acknowledged in that time? One
+  ## that shuts a flow-control window does, however lively its connection is.
+  if conn.vq == nil: return ssNone
+  let body = vqConnAcked(conn.vq, 0)
+  if body != conn.ackedBody:
+    conn.ackedBody = body
+    conn.stall.moved = true
+  let ws = vqConnAcked(conn.vq, 1)
+  if ws != conn.ackedWs:
+    conn.ackedWs = ws
+    conn.stall.wsMoved = true
+  var owesResponse, owesWs, ownWindow = false
+  for sid, st in conn.streams.mpairs:
+    let owes = vqStreamUnacked(conn.vq, int64(sid)) > 0 and
+               vqStreamWriteShut(conn.vq, int64(sid)) == 0
+    let shut = owes and vqStreamWindow(conn.vq, int64(sid)) == 0
+    if not owes: st.owedAt = 0
+    elif st.owedAt == 0 or shut != st.windowShut: st.owedAt = now
+    st.windowShut = shut
+    if not owes: continue
+    if st.ws != nil or st.wsFinished: owesWs = true
+    else:
+      owesResponse = true
+      if shut: ownWindow = true
+  if not stallExpired(conn.stall, now, limit, ownWindow, owesResponse or owesWs):
+    return ssNone
+  var stalled: seq[uint64]
+  var alive, fresh = false
+  for sid, st in conn.streams.mpairs:
+    if st.wsFinished: discard
+    elif st.ws != nil:
+      if not WsConn(st.ws).isClosing: alive = true
+    elif st.owedAt != 0 and (st.windowShut or not ownWindow):
+      if st.owedAt <= conn.stall.since: stalled.add sid
+      else: fresh = true
+    elif st.dispatched and st.rs.bodyEnded: alive = true
+  if stalled.len == 0 and fresh:
+    conn.stall.since = now
+    return ssNone
+  if stalled.len == 0 or not (alive or fresh): return ssClose
+  conn.stall.since = 0
+  for sid in stalled:
+    vqStreamCut(conn.vq, int64(sid), 0x010c)         # H3_REQUEST_CANCELLED
+    dropStream(conn, sid)
+  ssReset
+
+proc h3CreditStall*(conn: H3Conn, gap: int64) =
+  ## h3 twin of h2CreditStall.
+  conn.stall.credit(gap)
+  for st in conn.streams.mvalues:
+    if st.owedAt != 0: st.owedAt += gap
 
 proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)

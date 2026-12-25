@@ -293,6 +293,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   earlier `req.blocking` was being applied took every other worker result
   waiting with it: those clients got no answer, and shutdown waited for them
   until `shutdownHardTimeout`. Only the connection it ran for is closed now.
+  (Linux and macOS), nor for the time a `blocking:` body held the connection, nor
+  for a response that waits behind busy WebSockets. The same bound covers
+  WebSocket output. If the connection also carries a live WebSocket, or an answer
+  the server has not finished, only the stalled responses are reset
+  (`CANCEL`, `H3_REQUEST_CANCELLED`) and it stays open, so a page may pause a
+  download and go on using its WebSocket. Otherwise it is closed.
 - When a graceful shutdown finds a `ws.blocking:` body running, every protocol now
   follows one rule: the body finishes and its reply is sent, no message buffered
   behind it is started, and the client gets a single 1001. Over HTTP/1.1 the

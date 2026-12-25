@@ -139,8 +139,19 @@ type
                               ## response bytes were taken, or request body bytes
                               ## came in
     wsMoved*: bool            ## the same for WebSocket output
-    queueLeft*: int           ## lowest send queue seen while stalled, plus one,
-                              ## see socketStillDraining (h2; 0 = not looked yet)
+    # The rest is h2 only: positions in the bytes written to the socket.
+    taken*: int64             ## how many the socket has accepted
+    respEnd*, wsEnd*: int64   ## where the last DATA of a response ends, and the
+                              ## last DATA of a WebSocket
+    respGone*, wsGone*: int64 ## how far of that the peer's kernel had
+                              ## acknowledged when last looked, see noteDelivered
+
+  StallSweep* = enum
+    ## What the timeout sweep found out about such a peer, and what is to be done
+    ## (h2SweepStall, h3SweepStall).
+    ssNone                    ## nothing overdue
+    ssReset                   ## its stalled responses were reset: send that
+    ssClose                   ## nothing else on the connection is alive: close it
 
   DeadlineKind* = enum
     dkNone, dkHeader, dkBody, dkIdle, dkDrain,
@@ -274,10 +285,6 @@ type
     outMoves*: uint64         ## h2: counts the times DATA left for the socket or
                               ## wbuf; a WebSocket frame still queued while this
                               ## grows waits for its turn, not for the peer
-    respUnsent*: int          ## bytes of wbuf up to the end of its last response
-                              ## DATA, and
-    wsUnsent*: int            ## of its last h2 WebSocket DATA: while the socket
-                              ## takes these the peer is not stalled
     writeDeadline*: int64     ## coarse monotonic seconds; 0 = none. Independent
                               ## of `deadline`: set when output is pending but the
                               ## socket is unwritable, so a slow-reading client
@@ -422,6 +429,7 @@ type
                               ## type as Connection for one code path; the h3
                               ## shim is driven by h3Drive (no input pause), so
                               ## only totalPins is ever consulted here.
+    stallSkipped*: bool       ## the last stall sweep found the slot pinned
     closeReq*: bool           ## free deferred until unpinned
 
   ChunkPool* = object
@@ -1116,10 +1124,31 @@ proc stallExpired*(s: var StallClock, now, limit: int64,
   if not (owesResponse or owesWs):
     s.since = 0
     return false
-  if s.since == 0 or moved:
-    s.since = now
-    s.queueLeft = 0
+  if s.since == 0 or moved: s.since = now
   now - s.since > limit
+
+proc noteTaken*(s: var StallClock, n: int): bool {.inline.} =
+  ## The socket accepted `n` more bytes. While h2 DATA is among them the client is
+  ## reading, even if its window has been shut since: that is movement, and true.
+  let resp = s.respEnd > s.taken
+  let ws = s.wsEnd > s.taken
+  s.taken += n
+  if resp: s.moved = true
+  if ws: s.wsMoved = true
+  resp or ws
+
+proc noteDelivered*(s: var StallClock, queued: int) =
+  ## `queued` bytes of what the socket accepted are still in its send queue. A
+  ## slow client may read from there long after the last DATA left us, and returns
+  ## credit only for bytes that have reached it, so DATA leaving the queue is
+  ## movement too. Frames sent in answer to its own are not DATA and do not count.
+  let gone = s.taken - queued
+  if min(gone, s.respEnd) > s.respGone:
+    s.respGone = min(gone, s.respEnd)
+    s.moved = true
+  if min(gone, s.wsEnd) > s.wsGone:
+    s.wsGone = min(gone, s.wsEnd)
+    s.wsMoved = true
 
 proc credit*(s: var StallClock, gap: int64) =
   ## The loop was away for `gap` seconds: not the peer's doing.
