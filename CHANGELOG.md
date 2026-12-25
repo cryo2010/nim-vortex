@@ -281,6 +281,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   moving on the same connection. A slow reader is not cut off, not even one that
   spends longer than the timeout on what the kernel had already buffered for it
   (Linux and macOS). The same bound covers WebSocket output.
+- HTTP/1.1 uploads read with `req.onBody(cb, manualAck = true)` or `req.read()`
+  could stall for good, with no timeout left running to end them: after a
+  partial `req.ackBody` made while a `blocking:` body held the connection, and
+  when another sink was registered with the first one's bytes unacknowledged
+  (`req.read()`, then `req.onBody` to discard the rest). HTTP/2 and HTTP/3
+  uploads stalled in the second case too. The new sink now takes over with the
+  old one's debt forgiven, and an acknowledgement never returns more flow-control
+  credit than is owed. (#434)
 - When a graceful shutdown finds a `ws.blocking:` body running, every protocol now
   follows one rule: the body finishes and its reply is sent, no message buffered
   behind it is started, and the client gets a single 1001. Over HTTP/1.1 the

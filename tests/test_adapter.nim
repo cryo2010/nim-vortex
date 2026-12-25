@@ -1366,6 +1366,125 @@ block:
   hsrv.close()
   removeFile(halfPath)
 
+# --- a paused upload --------------------------------------------------------
+#
+# An upload whose reader falls a full read-ahead behind is not read until the
+# debt is paid, by an ack that may come while a worker holds the connection, or
+# until another sink takes over. The sync side is in test_upload_pause.nim.
+
+const pauseMark = 1024 * 1024
+
+proc pauseSink(req: Request, manualAck: bool,
+               cb: proc(chunk: openArray[char], last: bool) {.gcsafe.})
+              {.raises: [].} =
+  try: req.onBody(cb, manualAck)
+  except Exception: discard
+
+proc busy(req: Request, ms: int) {.async.} =
+  req.blocking(ms): sleep(ms)
+
+proc hReadThenDiscard(req: Request, res: Response) {.async.} =
+  var total = 0
+  for _ in 0 ..< 2: total += (await req.read()).len
+  await sleepMs(200)                       # behind by now: reads are paused
+  req.pauseSink(false, proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+    total += chunk.len
+    if last: res.send(Http200, "all " & $(total > 0 and not req.bodyComplete)))
+
+proc hAckWhileBusy(req: Request, res: Response) {.async.} =
+  ## Pays most of the debt while a worker holds the connection, keeping back
+  ## more than the mark at which a pause is lifted, and then what comes as it
+  ## comes.
+  var total, owed = 0
+  var asItComes, done = false
+  req.pauseSink(true, proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+    total += chunk.len
+    if asItComes: req.ackBody(chunk.len) else: owed += chunk.len
+    if last: done = true)
+  while owed < pauseMark: await sleepMs(5)
+  await sleepMs(100)
+  asItComes = true
+  let work = busy(req, 200)
+  await sleepMs(20)
+  {.cast(raises: [CatchableError]).}: req.ackBody(owed - 600_000)
+  await work
+  while not done: await sleepMs(5)
+  res.send(Http200, $total)
+
+block:
+  let pauseRouter = newRouter()
+  pauseRouter.post("/discard", hReadThenDiscard, streaming = true)
+  pauseRouter.post("/ack-busy", hAckWhileBusy, streaming = true)
+  let (pauseCert, pauseKey) = makeCertPair("vortex_adapter_pause_")
+
+  proc pauseServer(tls: bool): auto =
+    newVortex(pauseRouter.toHandler, initVortexConfig(
+      numThreads = 1, workerThreads = 6, shutdownGrace = 1,
+      shutdownHardTimeout = 20, maxBodySize = 64 * pauseMark,
+      certFile = (if tls: pauseCert else: ""),
+      keyFile = (if tls: pauseKey else: "")),
+      pauseRouter.streamPredicate).start(0)
+
+  proc pauseConn(port: Port, data: string, tls: bool): Socket =
+    result = connectTimeout(port, 15_000)
+    var tv = Timeval(tv_sec: posix.Time(10))  # a stall fails, not hangs
+    discard setsockopt(result.getFd, SOL_SOCKET, SO_SNDTIMEO, addr tv,
+                       SockLen(sizeof(tv)))
+    if tls: newContext(verifyMode = CVerifyNone).wrapConnectedSocket(
+      result, handshakeAsClient, "localhost")
+    result.send(data)
+
+  proc pauseText(s: Socket): string =
+    result = newString(4096)
+    var n = 0
+    try: n = s.recv(addr result[0], result.len)
+    except CatchableError: discard
+    result.setLen(max(0, n))
+
+  proc pauseUpload(port: Port, path: string, size: int, tls: bool): string =
+    let s = pauseConn(port, "POST " & path & " HTTP/1.1\r\nHost: x\r\n" &
+      "Content-Length: " & $size & "\r\n\r\n", tls)
+    defer: s.close()
+    let data = repeat('u', size)
+    var off = 0
+    if tls:
+      try: s.send(data)
+      except CatchableError: return "stalled"
+    else:
+      while off < size:
+        let n = posix.send(s.getFd, unsafeAddr data[off], size - off, cint(0))
+        if n <= 0: return "stalled"
+        off += n
+    s.pauseText
+
+  suite suiteName & " (paused uploads)":
+    for tls in [false, true]:
+      let kind = if tls: " over TLS" else: ""
+      let srv = pauseServer(tls)
+      test "another sink after a read gets the rest" & kind & " (upload pause)":
+        # Well past the mark; and all of it here, the tail maybe inside OpenSSL.
+        for size in [8 * pauseMark, pauseMark + 5000]:
+          check pauseUpload(srv.port, "/discard", size, tls).endsWith("all true")
+
+      test "a partial ack under a worker reads on" & kind & " (upload pause)":
+        for size in [8 * pauseMark, pauseMark + 5000]:
+          check pauseUpload(srv.port, "/ack-busy", size, tls).endsWith($size)
+
+      if tls:
+        test "another sink after a read, HTTP/2 and HTTP/3 (upload pause)":
+          let up = pauseCert.parentDir / "up.bin"
+          writeFile(up, repeat('u', 8 * pauseMark))
+          for proto in ["--http2", "--http3-only"]:
+            let bin = if proto == "--http2": "curl" else: findH3Curl()
+            if bin.len == 0: continue
+            let (output, rc) = execCmdEx(bin & " -sk -m 20 " & proto &
+              " --data-binary @" & up & " https://localhost:" & $srv.port &
+              "/discard")
+            check rc == 0
+            check output.strip == "all true"
+      srv.close()
+  removeDir(pauseCert.parentDir)
+
 # --- an awaitable blocking body that raises a Defect (#416) ----------------
 #
 # Its own server, so the last test can time its shutdown. The awaitable

@@ -513,6 +513,27 @@ proc setDeadline(c: ptr Connection, loop: Loop, kind: DeadlineKind) =
     of dkNone: 0
   c.deadline = if secs > 0: satAdd(int(loop.core.nowSec), secs) else: 0
 
+const
+  streamBodyHighWater = 1024 * 1024
+    ## HTTP/1 manualAck read-ahead ceiling (one streamRecvBufferCap worth): pause
+    ## the socket recv loop once this many delivered-but-unacked body bytes are
+    ## outstanding. An async pull-reader (await req.read) drains the delivered
+    ## chunks into its own queue and acks on consume; without this bound the loop
+    ## reads (and copies into that queue) the whole upload far faster than the
+    ## handler hashes it -- ~maxBodySize buffered per connection, gigabytes across
+    ## many concurrent uploads (OOM). The sync auto-ack path hashes inline and
+    ## never accrues debt, so it is unaffected.
+  streamBodyLowWater = streamBodyHighWater div 4
+    ## Resume reading once ackBody brings the debt back below this (hysteresis so
+    ## a resume isn't immediately re-paused after one small ack).
+
+func bodyBehind(c: ptr Connection): bool {.inline.} =
+  ## A manualAck body's consumer is a full read-ahead behind: nothing more is
+  ## read until it acks. The live debt, where bodyReadPaused is its state as of
+  ## the last read: an ack that brings it under the mark has to count at once.
+  c.rs.reqStreaming and c.rs.bodyManualAck and
+    c.bodyUnacked >= streamBodyHighWater
+
 proc unparkReads(loop: Loop, c: ptr Connection) {.gcsafe.}
   ## Forward declaration; next to setInterest.
 
@@ -526,7 +547,7 @@ proc clearBodyPause(loop: Loop, c: ptr Connection) {.inline.} =
   if c.bodyReadPaused:
     c.bodyReadPaused = false
     if loop.bodyPausedConns > 0: dec loop.bodyPausedConns
-    loop.unparkReads(c)
+  loop.unparkReads(c)
 
 proc checkBodyPause(loop: Loop) =
   ## Debug-only audit of bodyPausedConns against a full scan of the connection
@@ -540,6 +561,17 @@ proc checkBodyPause(loop: Loop) =
         inc paused
     assert paused == loop.bodyPausedConns,
       "bodyPausedConns drift: " & $loop.bodyPausedConns & " vs " & $paused
+
+proc checkParked(loop: Loop) =
+  ## Debug-only audit, once a second: a connection whose reads are parked must
+  ## have something left to unpark it, a worker pin or an unpaid body debt.
+  ## Nothing else would: no readable event is reported and no deadline runs.
+  when not defined(release):
+    for c in loop.core.conns.slots:
+      if c.state == csActive and c.readParked:
+        assert c.totalPins > 0 or c.bodyBehind,
+          "reads parked with no pin and no body debt (unacked " &
+          $c.bodyUnacked & ")"
 
 proc queueSslReady(loop: Loop, c: ptr Connection) =
   ## Queue a connection for a re-drive on this loop pass: OpenSSL holds decrypted
@@ -560,7 +592,7 @@ proc noteSslPending(loop: Loop, c: ptr Connection) =
     if not tlsPending(c.ssl):
       c.sslPending = false
       return
-    if c.bodyReadPaused or c.totalPins > 0:
+    if c.bodyBehind or c.totalPins > 0:
       c.sslPending = true
     else:
       loop.queueSslReady(c)
@@ -573,11 +605,10 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## where a second recv loop would corrupt rbuf mid-move -- the queue defers it
   ## to the loop. The same paths let the selector report what waits in the kernel
   ## again (unparkReads).
-  if not c.bodyReadPaused and c.totalPins == 0: loop.unparkReads(c)
+  if c.totalPins > 0 or c.bodyBehind: return
+  loop.unparkReads(c)
   when not defined(plainHttp):
-    if c.sslPending and c.state == csActive and not c.bodyReadPaused and
-        c.totalPins == 0:
-      loop.queueSslReady(c)
+    if c.sslPending and c.state == csActive: loop.queueSslReady(c)
 
 proc closeConn(loop: Loop, c: ptr Connection) =
   c.readParked = false           # nothing to unpark for
@@ -783,6 +814,8 @@ proc parkReads(loop: Loop, c: ptr Connection) =
   if c.dlKind in {dkBody, dkWsPing, dkWsPong}: c.deadline = 0
   loop.refreshInterest(c)
 
+proc armWrite(loop: Loop, c: ptr Connection, progress = false) {.gcsafe.}
+
 proc unparkReads(loop: Loop, c: ptr Connection) =
   if not c.readParked: return
   c.readParked = false
@@ -790,6 +823,7 @@ proc unparkReads(loop: Loop, c: ptr Connection) =
     if c.ws != nil: armWsPing(addr loop.core, c)
     elif c.dlKind == dkBody: c.setDeadline(loop, dkBody)
   loop.refreshInterest(c)
+  if c.sslReadWantsWrite: loop.armWrite(c)   # see flushOut
 
 proc peerReset(c: ptr Connection): bool =
   ## Is a connection whose reads are quiet gone altogether? recv alone cannot
@@ -1003,11 +1037,12 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         return
     c.wbuf.setLen(0)
     c.wpos = 0
-    if not c.sslReadWantsWrite:
+    if not c.sslReadWantsWrite or c.readParked:
       # No-op once already disarmed, so looping is free. Held while the SSL
       # layer owes a write-driven SSL_read retry: that retry is what flushes
       # OpenSSL's own write buffer, and it only runs while the loop still
-      # watches writability (#372). Always false on a plaintext connection.
+      # watches writability (#372). Always false on a plaintext connection. A
+      # parked connection reads nothing, so there the retry waits for unparkReads.
       loop.disarmWrite(c)
     if c.closeAfterFlush:
       # Close gracefully after writing a response on an HTTP/1 connection: a bare
@@ -1177,20 +1212,6 @@ proc initH2(loop: Loop, c: ptr Connection) =
                    loop.settings.maxControlFrames,
                    loop.settings.h2StreamWindow,
                    loop.settings.h2ConnWindow)
-
-const
-  streamBodyHighWater = 1024 * 1024
-    ## HTTP/1 manualAck read-ahead ceiling (one streamRecvBufferCap worth): pause
-    ## the socket recv loop once this many delivered-but-unacked body bytes are
-    ## outstanding. An async pull-reader (await req.read) drains the delivered
-    ## chunks into its own queue and acks on consume; without this bound the loop
-    ## reads (and copies into that queue) the whole upload far faster than the
-    ## handler hashes it -- ~maxBodySize buffered per connection, gigabytes across
-    ## many concurrent uploads (OOM). The sync auto-ack path hashes inline and
-    ## never accrues debt, so it is unaffected.
-  streamBodyLowWater = streamBodyHighWater div 4
-    ## Resume reading once ackBody brings the debt back below this (hysteresis so
-    ## a resume isn't immediately re-paused after one small ack).
 
 proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   ## Deliver newly-arrived request-body bytes to a streaming handler's onBody.
@@ -1654,7 +1675,9 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind): bool {.discardable.}
     # drainSweep: the frames of a busy peer would be dispatched first, each
     # pinning the connection again, until the grace period ran out.
     loop.goingAway(c, WebSocket(core: addr loop.core, fd: c.fd, gen: c.gen))
-    return c.state != csFree
+    if c.state == csFree: return false
+    loop.sslResumeCheck(c)         # the peer's close frame is still to be read
+    return true
   if c.inputPausePins == 0 and c.rlen > 0:
     loop.processInput(c)
     if c.state == csClosing and c.closeAfterFlush and c.pendingOut == 0:
@@ -1783,7 +1806,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # branch rather than after the read loop). Flush the pending output here before
   # unwinding. csFree means processInput already closed the slot: nothing to
   # flush -- just return.
-  if c.peerHalfClosed or (c.readParked and not c.sslReadWantsWrite):
+  if c.peerHalfClosed or c.readParked:
     # The EOF was read already (plaintext HTTP/1, or a WebSocket accepted since:
     # see below) or the bytes have to wait, so this wake is one of those again,
     # which kqueue's edge-triggered filter allows, or a reset.
@@ -1809,7 +1832,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     if c.rlen < c.rbuf.len: continue
   var pinnedFull = false       # a worker pin stopped the recv loop, see parkReads
   while true:
-    if c.rs.bodyManualAck and c.bodyUnacked >= streamBodyHighWater:
+    if c.bodyBehind:
       # A manualAck streaming body (an async await-req.read consumer) has fallen
       # behind: >= high-water bytes are delivered-but-unacked (its queue is full).
       # Stop pulling more -- the unread tail waits in the kernel as TCP
@@ -1941,8 +1964,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # here. While paused, bodyPausedConns caps the selector wait so the async pump
   # keeps draining the consumer even though this fd has no new readable event; the
   # recv loop above stops pulling until ackBody's resume drains the debt.
-  let nowPaused = c.state == csActive and c.rs.reqStreaming and
-      c.rs.bodyManualAck and c.bodyUnacked >= streamBodyHighWater
+  let nowPaused = c.state == csActive and c.bodyBehind
   if nowPaused and not c.bodyReadPaused:
     c.bodyReadPaused = true
     inc loop.bodyPausedConns
@@ -2022,18 +2044,12 @@ proc resumeBodyImpl(loopPtr: pointer, fd: int32, gen: uint32,
     if fd < 0: return
     let c = conn(addr loop.core, fd, gen)
     if c == nil: return
-    c.bodyUnacked -= n
-    if c.bodyUnacked < 0: c.bodyUnacked = 0
-    if not c.bodyReadPaused: return
-    if c.bodyUnacked >= streamBodyLowWater:
-      # Below the mark that paused it, handleRead reads on (and lifts the pause)
-      # as soon as the selector reports the fd: a consumer that acks in part and
-      # waits for more must get it.
-      if c.bodyUnacked < streamBodyHighWater and c.totalPins == 0:
-        loop.unparkReads(c)
-      return
-    loop.clearBodyPause(c)            # below the low-water: let the recv loop pull
-    loop.sslResumeCheck(c)            # TLS: plaintext may be waiting in OpenSSL
+    c.bodyUnacked = max(0, c.bodyUnacked - n)
+    if c.bodyUnacked < streamBodyLowWater: loop.clearBodyPause(c)
+    # Below the mark that paused it, handleRead reads on (and lifts the pause) as
+    # soon as the selector reports the fd: a consumer that acks in part and waits
+    # for more must get it. With a worker on the connection, its unpin does this.
+    loop.sslResumeCheck(c)
 
 proc feedBodyImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
   ## LoopCore.hooks.feedBodyHook: a sink registered after an await gets the bytes
@@ -2043,8 +2059,14 @@ proc feedBodyImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} 
     let loop = cast[Loop](loopPtr)
     let c = conn(addr loop.core, fd, gen)
     if c == nil or c.closeRequested or c.state != csActive or
-        c.inStreamCall or not c.rs.reqStreaming or c.rs.bodyEnded:
+        not c.rs.reqStreaming or c.rs.bodyEnded:
       return
+    # A sink that took over from a manualAck one: nobody will ack what that one
+    # was given, so its debt goes with it, and the pause.
+    c.bodyUnacked = 0
+    loop.clearBodyPause(c)
+    loop.sslResumeCheck(c)
+    if c.inStreamCall: return          # the caller goes on with the new sink
     if c.inputPausePins > 0: return    # the unpin re-runs processInput
     streamCall(c): loop.feedBody(c, last = false)
     if c.gen == gen and c.endedEarly and loop.finishEarly(c):
@@ -2061,7 +2083,7 @@ proc driveSslReady(loop: Loop) =
   for (fd, gen) in loop.sslReadyScratch:
     let c = conn(addr loop.core, fd, gen)   # nil once closed or recycled
     if c == nil or c.state != csActive or c.ssl == nil: continue
-    if c.bodyReadPaused or c.totalPins > 0:
+    if c.bodyBehind or c.totalPins > 0:
       c.sslPending = true
       continue
     try:
@@ -2947,7 +2969,6 @@ proc tick(loop: Loop) =
     let gap = now - loop.core.nowSec
     loop.core.nowSec = now
     loop.refreshDate()
-    when not defined(release): loop.checkBodyPause()
     if gap >= stallCreditGapSec:
       # We did not run for `gap` seconds; only the last of them is time the
       # deadlines should be charged for (see creditStall).
@@ -3308,6 +3329,8 @@ template contained(body: untyped) =
   except Exception: discard
 
 proc run*(loop: Loop) =
+  when not defined(release):
+    var auditedSec = 0'i64
   loop.core.threadId = getThreadId()
   loop.core.hooks.kick = kickImpl
   loop.core.hooks.flushHook = flushImpl
@@ -3504,6 +3527,11 @@ proc run*(loop: Loop) =
     if loop.adapterFd == -1 and loop.core.hooks.ioFdHook != nil:
       loop.registerAdapterFd()
     contained: loop.tick()
+    when not defined(release):
+      if loop.core.nowSec != auditedSec:   # not contained: a failure must show
+        auditedSec = loop.core.nowSec
+        loop.checkBodyPause()
+        loop.checkParked()
     when not defined(plainHttp):
       # Anything that ran after this iteration's h3Drive (a continuation the
       # async pump resumed, a timeout sweep) may have sent or closed on an h3

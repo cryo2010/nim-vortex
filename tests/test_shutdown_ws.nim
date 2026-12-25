@@ -1,10 +1,12 @@
 ## On graceful shutdown, an open HTTP/1.1 WebSocket receives a server-initiated
 ## close frame with code 1001 (going away). HTTP/2: test_shutdown_ws_h2.
 
-import std/[unittest, monotimes, net, os, times]
+import std/[unittest, monotimes, net, os, strutils, times]
 from std/posix import nil
 import vortex/[settings, request, server]
 import ./wsclient
+
+const bigReply = 8 * 1024 * 1024
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
   let ws = req.acceptWebSocket()
@@ -13,6 +15,10 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
       ws.blocking(data):
         sleep(800)
         ws.send("worked")
+    elif data == "work, big reply":
+      ws.blocking(data):
+        sleep(800)
+        ws.send(repeat('r', bigReply))
     else: ws.send(data)
 
 var srv = newVortex(RequestHandler(handler), initVortexConfig(numThreads = 1, shutdownGrace = 5)).start(0)
@@ -49,6 +55,26 @@ suite "graceful shutdown: WebSocket":
     check f.payload == "\x03\xe9going away"
     s.close()
     held.waitFor()
+    check getMonoTime() - t0 < initDuration(seconds = 30)
+
+  test "one that is neither read nor reading gets its last reply and the 1001":
+    # Its buffer filled up while the worker ran, so the server stopped reading;
+    # the reply fills the socket, so the close waits. Once the worker is done
+    # the server must read it again (debug builds audit that once a second).
+    let full = newVortex(RequestHandler(handler),
+      initVortexConfig(numThreads = 1, workerThreads = 1, shutdownGrace = 60,
+                       shutdownHardTimeout = 90)).start(0)
+    let s = openWs(full.port, timeoutMs = 20_000).sock
+    s.sendText("work, big reply")
+    sleep(200)                             # let it reach the worker
+    for _ in 0 ..< 100: s.sendText(repeat('x', 1000))
+    full.requestShutdown()
+    sleep(3500)
+    check s.recvFrame().payload.len == bigReply
+    check s.recvFrame().payload == "\x03\xe9going away"
+    s.close()
+    let t0 = getMonoTime()
+    full.waitFor()
     check getMonoTime() - t0 < initDuration(seconds = 30)
 
   test "a peer still sending when the drain begins gets its 1001":

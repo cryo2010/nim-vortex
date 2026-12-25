@@ -1061,7 +1061,9 @@ Register one sink per request. It may be registered late, after an `await` or
 from a timer: it is given what has already arrived at once. A second sink
 registered partway gets only the rest of the body, and one registered when the
 body has already been read, or after the request is gone or answered, gets a
-single empty `last` call; `req.bodyComplete` is false in both.
+single empty `last` call; `req.bodyComplete` is false in both. Taking over from a
+sink that had not acknowledged everything (`req.read`, or `manualAck`) forgives
+that debt, so `req.onBody` with an empty body is how to discard the rest.
 
 A handler may answer before the whole body is in (a 403, a 413). The response is
 sent at once, the reader ends with `req.bodyComplete` false, and the rest of the

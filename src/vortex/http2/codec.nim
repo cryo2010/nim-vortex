@@ -1704,6 +1704,11 @@ proc h2BodyWhole*(c: ptr Connection, sid: uint32): bool =
   h2.streams.withValue(sid, st):
     result = st.rs.bodyEnded and not st.rs.reqStreaming
 
+proc unackedBody(h2: H2Conn, sid: uint32): int =
+  ## Body bytes `sid`'s manualAck sink was given and has not acked.
+  template st: H2Stream = h2.streams[sid]
+  if st.rs.reqStreaming: max(0, st.connDeferred - st.body.len) else: 0
+
 proc h2AckBody*(c: ptr Connection, sid: uint32, n: int) =
   ## Replenish `n` consumed body bytes of a streaming stream's flow-control
   ## window (req.ackBody). Credits both the stream and the connection window:
@@ -1712,8 +1717,10 @@ proc h2AckBody*(c: ptr Connection, sid: uint32, n: int) =
   let h2 = h2Conn(c)
   if h2 == nil or sid notin h2.streams or not h2.streams[sid].rs.reqStreaming:
     return
-  h2.creditStream(c, sid, n)
-  h2.creditConnFor(c, sid, n)   # drops n from connDeferred, then credits conn
+  # Never more than is owed: a sink that was taken over may still ack.
+  let owed = min(n, h2.unackedBody(sid))
+  h2.creditStream(c, sid, owed)
+  h2.creditConnFor(c, sid, owed)   # drops it from connDeferred, credits conn
 
 proc h2SetOnBody*(c: ptr Connection, sid: uint32, cb: BodyCb,
                   manualAck = false) =
@@ -1722,6 +1729,11 @@ proc h2SetOnBody*(c: ptr Connection, sid: uint32, cb: BodyCb,
   ## already half-closed).
   let h2 = h2Conn(c)
   if h2 == nil or sid notin h2.streams: return
+  # Taking over from a manualAck sink: nobody will ack what that one was given,
+  # and an exhausted window would leave the rest of the body unsent.
+  let owed = h2.unackedBody(sid)
+  h2.creditStream(c, sid, owed)
+  h2.creditConnFor(c, sid, owed)
   h2.streams[sid].rs.onBodyCb = cb
   h2.streams[sid].bodyManualAck = manualAck
   if h2.streams[sid].isWsConnect:

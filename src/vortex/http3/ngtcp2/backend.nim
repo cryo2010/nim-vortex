@@ -423,6 +423,8 @@ proc noteIfClientLeft(h3c: H3Conn, sid: uint64, st: H3Stream) =
     noteClientLeft(h3c.core, reqKey(h3SlotFd(h3c.slot),
       h3c.core.h3slots[h3c.slot].gen, uint32(sid), 0))
 
+proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) {.gcsafe.}
+
 proc deliverBody(h3c: H3Conn, usid: uint64, last: bool) =
   if usid notin h3c.streams: return
   template st: H3Stream = h3c.streams[usid]
@@ -446,8 +448,8 @@ proc deliverBody(h3c: H3Conn, usid: uint64, last: bool) =
       # flow control (only framing); replenish the consumed body bytes so the
       # peer's stream/connection window reopens. manualAck defers this to
       # req.ackBody so a slow consumer throttles the peer. Mirrors h2DeliverBody.
-      vqStreamConsume(h3c.vq, int64(usid), csize_t(buf.len))
-      h3c.streams[usid].uncredited -= buf.len
+      # Nothing if cb registered another sink: h3SetOnBody credited it then.
+      h3AckBody(h3c, usid, buf.len)
 
 proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
@@ -1157,6 +1159,7 @@ proc h3SetRespComp*(conn: H3Conn, sid: uint64, comp: RootRef, enc: string) =
 
 proc h3SetOnBody*(conn: H3Conn, sid: uint64, cb: BodyCb, manualAck = false) =
   if sid notin conn.streams: return
+  h3AckBody(conn, sid, high(int))   # a replaced sink's bytes, as in h2SetOnBody
   conn.streams[sid].rs.onBodyCb = cb
   conn.streams[sid].bodyManualAck = manualAck
   if conn.streams[sid].isWsConnect:        # as in h2SetOnBody
@@ -1166,17 +1169,21 @@ proc h3SetOnBody*(conn: H3Conn, sid: uint64, cb: BodyCb, manualAck = false) =
     return
   deliverBody(conn, sid, conn.streams[sid].finSeen)
 
-proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) =
+proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) {.gcsafe.} =
   ## Replenish `n` consumed request-body bytes of a streaming h3 stream by
   ## extending QUIC stream+connection flow control. nghttp3_conn_read_stream
   ## does not credit DATA-frame payload (RFC 9000 flow control is the app's to
   ## drive), so a manualAck consumer must ack what it reads or the peer stalls
   ## once the initial window fills. Mirrors h2AckBody's WINDOW_UPDATE; the
   ## auto-ack default replenishes in deliverBody instead.
-  if conn.vq != nil and n > 0 and sid in conn.streams and
+  ## Never more than the sink was given and has not acked: one that was taken
+  ## over (h3SetOnBody) may still ack.
+  if conn.vq != nil and sid in conn.streams and
       conn.streams[sid].rs.reqStreaming:   # a buffered body was credited already
-    vqStreamConsume(conn.vq, int64(sid), csize_t(n))
-    conn.streams[sid].uncredited = max(0, conn.streams[sid].uncredited - n)
+    let owed = min(n, conn.streams[sid].uncredited - conn.streams[sid].body.len)
+    if owed > 0:
+      vqStreamConsume(conn.vq, int64(sid), csize_t(owed))
+      conn.streams[sid].uncredited -= owed
 
 proc h3Goaway*(conn: H3Conn) =
   ## Initial GOAWAY notice (RFC 9114 5.2): "shutting down", max stream id.

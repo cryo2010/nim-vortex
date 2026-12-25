@@ -1947,7 +1947,9 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## the first sink was given any of it, no sink sees all of it and
   ## `req.bodyComplete` is false. One made after the body was delivered, or after
   ## the request is gone, gets a single empty `last` call with
-  ## `req.bodyComplete` false.
+  ## `req.bodyComplete` false. What a replaced `manualAck` sink had not
+  ## acknowledged is credited to the peer then; its later acks count for nothing
+  ## over HTTP/2 and HTTP/3.
   ##
   ## With `manualAck` the consumer must call `req.ackBody(n)` for each chunk it
   ## has processed; the HTTP/2 stream flow-control window (and HTTP/3 stream
