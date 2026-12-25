@@ -247,8 +247,16 @@ process), and serve an HTTPS request that curl makes to it.
 
 | Script | CI | Verifies |
 |--------|----|----------|
-| `bash tests/packaging/installed_build.sh [--chronos]` | **yes** (`macos`, `macos-latest` and `macos-15-intel`) | Installs the working tree as a nimble package into a scratch nimble dir, checks every non-.nim build input (the ngtcp2 shim's `.cpp`/`.h`) was installed, then builds a sync, asyncdispatch and (with `--chronos`) chronos consumer against the install. On macOS it also requires exactly one libssl image in the process (`DYLD_PRINT_LIBRARIES`, ignoring the shared-cache images dyld reports as delayed); on Linux, that libssl resolves from pkg-config's libdir. Needs `curl` and `openssl` on PATH, and `pkg-config` on Linux. |
+| `bash tests/packaging/installed_build.sh [--chronos]` | **yes** (`macos`, `macos-latest`) | Installs the working tree as a nimble package into a scratch nimble dir, checks every non-.nim build input (the ngtcp2 shim's `.cpp`/`.h`) was installed, then builds a sync, asyncdispatch and (with `--chronos`) chronos consumer against the install. On macOS it also requires exactly one libssl image in the process (`DYLD_PRINT_LIBRARIES`, ignoring the shared-cache images dyld reports as delayed); on Linux, that libssl resolves from pkg-config's libdir. Needs `curl` and `openssl` on PATH, and `pkg-config` on Linux. |
 | `docker run --rm -v "$PWD:/vortex:ro" <image> sh /vortex/tests/packaging/distro_smoke.sh [--h3-from-source]` | **yes** (`distros`: Fedora 43 and latest (OpenSSL 4), Ubuntu 26.04, Arch, Debian 13 and Alpine 3.23 from source) | A stock image with distro packages only, Nim built from the release tarball. `--h3-from-source` builds nghttp3 + ngtcp2 into `/opt/h3`, which only `PKG_CONFIG_PATH` names, and requires the binary to resolve them through its own RUNPATH. |
+
+**Intel Macs: limited support.** Apple dropped Intel x86_64 in macOS Golden
+Gate, and Homebrew's Intel support is Tier 3 (no bottles: OpenSSL, ngtcp2 and
+nghttp3 all build from source, which ran past the CI job budget), so Intel macOS
+is not tested in CI; the `macos` job runs on Apple Silicon only. vortex may
+still build there, since `transport/ossl_link.nim` still searches the
+`/usr/local` Homebrew prefix, but nothing verifies it. Reports and fixes are
+welcome; they are not prioritized.
 
 ---
 

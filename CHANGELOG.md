@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with no loader variables set. `tests/packaging/distro_smoke.sh` does the same in a
   stock Linux image from distro packages alone, or with nghttp3 + ngtcp2 built
   into a prefix only pkg-config knows (`--h3-from-source`). CI runs the first
-  on `macos-latest` and `macos-15-intel` (new `macos` job) and the second on
+  on `macos-latest` (new `macos` job) and the second on
   Fedora 43 and latest (OpenSSL 4), Ubuntu 26.04, Arch, Debian 13 and Alpine 3.23 (new `distros` job).
 
 - `BlockingDefectError` is new public API: the exported `CatchableError` an
@@ -1824,6 +1824,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only and every TLS 1.3 suite is AEAD. (#375)
 
 ### Changed
+
+- Intel macOS now has limited support. Apple dropped Intel x86_64 in macOS
+  Golden Gate, and Homebrew's Intel formulae (OpenSSL, ngtcp2, nghttp3) build
+  from source, which ran past the CI job budget, so CI tests macOS on Apple
+  Silicon only. The `/usr/local` Homebrew prefix is still searched, but nothing
+  verifies it. See TESTING.md.
 
 - OpenSSL is now linked rather than dlopened: `transport/tls.nim` and
   `hwcrypto.nim` bind their symbols at link time, from the same libssl and
