@@ -1,0 +1,64 @@
+---
+description: "Serving directories and single files with conditional requests and byte ranges."
+---
+
+# Static files
+
+`staticHandler(rootDir)` returns a handler that serves a directory, keyed off a
+route's trailing `*` wildcard. Register it on `/prefix/*` (and the bare
+`/prefix` for the directory index):
+
+```nim
+var app = newVortex()
+let assets = staticHandler("public")
+app.get("/assets", assets)     # /assets and /assets/ -> public/index.html
+app.get("/assets/*", assets)   # /assets/<path> -> public/<path>
+```
+
+`/assets/app.js` maps to `public/app.js`; `/assets/` and `/assets` serve the
+directory's `index.html` (configurable). It runs on the worker pool (file I/O
+blocks, so it never stalls the event loop), and the same code path serves over
+HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
+
+- **Content-Type** from a built-in extension → MIME table (text types carry
+  `charset=utf-8`); unknown extensions get `application/octet-stream`.
+- **Conditional requests**: `ETag` + `Last-Modified`, answering `304 Not Modified` to `If-None-Match` / `If-Modified-Since` without resending the body,
+  and `412 Precondition Failed` to a non-matching `If-Match` / `If-Unmodified-Since` (RFC 9110 13.2.2). (For a dynamic in-memory body, `req.serveContent`
+  applies the same rules.)
+- **Byte ranges**: `Range` yields `206 Partial Content` with `Content-Range`
+  (single range; `If-Range` honored), `416` when unsatisfiable, and
+  `Accept-Ranges: bytes` is always advertised. (Multiple ranges on a streamed
+  file serve the full `200`; `req.serveContent` emits `multipart/byteranges`.)
+- **Traversal safety**: the request path is percent-decoded and normalized, any
+  `..` escape or NUL is refused, and the resolved path (symlinks included) must
+  stay within `rootDir`.
+
+## Options
+
+Tune it with `staticOptions` (index file, `Cache-Control`, ETag/Last-Modified
+toggles):
+
+```nim
+let assets = staticHandler("public",
+                           staticOptions(index = "index.html",
+                                         cacheControl = "public, max-age=3600"))
+app.get("/assets/*", assets)
+```
+
+## A single file
+
+To serve one specific file from any handler, use `res.sendFile(path)` (a
+trusted path, no traversal resolution):
+
+```nim
+app.get("/favicon.ico", proc(req: Request, res: Response) =
+  res.sendFile("public/favicon.ico"))
+```
+
+## Large files
+
+Large `GET` responses, whole files and ranges over 512 KiB alike, are
+**streamed** from the worker pool in bounded chunks (memory stays flat no matter how big the file is) with `Content-Length`
+preserved (length-delimited, keep-alive intact). Smaller ones
+are read in one shot, and `HEAD` never reads the file. `sendfile(2)` is intentionally not used: it composes with
+neither TLS nor the readiness event loop.

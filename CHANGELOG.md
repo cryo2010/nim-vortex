@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   really arrived. Check it before storing or acknowledging a streamed upload; it
   is false for a body that was cut short, and whenever the answer is not known.
   See the README's Upload section for how long it holds. (#434)
+- Documentation site at <https://cryo2010.github.io/nim-vortex/>: a VitePress
+  project in `docs/` with the README's content split into guide pages and local
+  search. The new `Docs` workflow builds it on pull requests and deploys it to
+  GitHub Pages from `main`.
 - `tests/packaging/installed_build.sh` installs the working tree as a nimble
   package and builds a consumer of each entry (sync, asyncdispatch, chronos)
   outside the checkout; each must link OpenSSL >= 3.5, share it with ngtcp2's

@@ -1,0 +1,9 @@
+/* The doc layout already pads the page, so drop the hero's own spacing. */
+.home-intro .VPHero {
+  margin-top: 0;
+  padding: 0 0 48px;
+}
+
+.home-intro .VPFeatures {
+  padding: 0;
+}
