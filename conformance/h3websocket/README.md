@@ -30,7 +30,8 @@ docker network (QUIC is UDP):
   refused with a 426 carrying `Sec-WebSocket-Version: 13` and followed by
   `STOP_SENDING(H3_NO_ERROR)` on that stream (RFC 9114 4.1, #404), 600 times
   over on one connection (more than the rapid-reset budget and the stream
-  credit), while leaving the connection usable for a proper handshake. It
+  credit), while leaving the connection usable for a proper handshake, and an
+  idle WebSocket outliving the client's own (shorter) QUIC idle timeout. It
   exits non-zero (failing the run) on any mismatch.
 
 The WebSocket framing in `client.py` is hand-rolled so the test owns exactly

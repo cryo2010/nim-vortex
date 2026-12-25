@@ -948,6 +948,8 @@ proc h2Deadline(c: ptr Connection): DeadlineKind =
   ##    silent SSE/download (#236). A stream the client finished while the server
   ##    streams a long response back (endStreamSeen) is excluded by
   ##    h2AwaitingClient, so a legitimately-silent client is never wrongly reaped.
+  ##    So is an accepted WebSocket (#436): sweepWsIdle's ping/pong governs it,
+  ##    and with wsPingInterval = 0 nothing does, as on HTTP/1.1.
   ##  - dkNone: nothing to time.
   ##
   ## All three questions are answered from counters maintained at the state
@@ -1007,6 +1009,11 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     if dk == dkNone:
       c.deadline = 0
       c.dlKind = dkNone
+    elif dk == dkBody and c.dlKind == dkBody and c.deadline != 0 and
+        h2AwaitingClient(c) and not h2Conn(c).requestInput:
+      # A request body is outstanding and this pass brought nothing of it, only
+      # frames of a WebSocket on the same connection: its deadline stands (#436).
+      discard
     else:
       c.setDeadline(loop, dk)
 
@@ -2385,11 +2392,12 @@ proc sweepTimeouts(loop: Loop) =
       # 0 for a mid-stream or active-h2 connection).
       loop.closeConn(c)
       continue
-    if c.deadline == 0 and c.state == csActive and c.h2 != nil and
-        c.inputPausePins == 0 and h2BlockedOnPeerWindow(c):
-      # Nothing to time, yet a stream owes response bytes it cannot send because
-      # a peer send window is shut: the #236 stall, armed from the sweep because
-      # the stall can begin outside the input path. h2Input's deadline tail runs
+    if (c.deadline == 0 or c.dlKind == dkBody) and c.state == csActive and
+        c.h2 != nil and c.inputPausePins == 0:
+      # Re-derive the policy where the last inbound event may have left it stale.
+      # A stream can owe response bytes it cannot send because a peer send window
+      # is shut: the #236 stall, armed from the sweep because the stall can begin
+      # outside the input path. h2Input's deadline tail runs
       # only on an inbound event, and a streamed sendFile parks its bytes from
       # the outbox instead (a chunk read holds pkFileChunk, which deliberately
       # does not pause input, and its release re-processes input only when bytes
@@ -2397,12 +2405,20 @@ proc sweepTimeouts(loop: Loop) =
       # absorbed the initial window and went quiet reached this loop with
       # deadline 0 and was pinned for the life of the process.
       #
-      # Same predicate h2Deadline uses, so this can arm nothing that an inbound
+      # Likewise the last stream can end outside the input path, a WebSocket the
+      # application closed or the keepalive reaped being the usual one, and the
+      # connection must then become idle rather than untimed; and a body deadline
+      # can outlive the request it was armed for (answered early, from a worker
+      # or a continuation) and must not take the WebSockets left on the
+      # connection with it (#436).
+      #
+      # Same predicate h2Input uses, so this can arm nothing that an inbound
       # frame would not have armed; it just does not need one. The gate is
       # inputPausePins rather than totalPins, as h2Input's own is: a file-chunk
       # worker never touches the h2 stream table, so reading its counters here
       # cannot race one.
-      c.setDeadline(loop, dkBody)
+      let dk = h2Deadline(c)
+      if c.deadline == 0 or dk != c.dlKind: c.setDeadline(loop, dk)
     if c.deadline == 0 or c.deadline > loop.core.nowSec:
       continue
     if c.dlKind == dkWsPing:
@@ -2432,6 +2448,14 @@ proc sweepWsIdle(loop: Loop) =
     # stream through the WsConn. A vanished h2 connection means the ws is gone.
     let c = if w.fd >= 0: conn(addr loop.core, w.fd, w.gen) else: nil
     if w.fd >= 0 and c == nil: continue
+    if c != nil and c.inputPausePins > 0:
+      # A blocking: worker holds this connection for another stream. Its input is
+      # paused, so a pong would sit unread in rbuf and the peer be reaped for our
+      # own silence, and the worker may be reading the h2 state a ping would
+      # write to. Start the keepalive over once it is released.
+      wsRestartIdle(addr loop.core, w)
+      survivors.add r
+      continue
     let done = wsSweepIdle(addr loop.core, c, w)
     if w.fd < 0: h3Touched = true
     elif c != nil and pendingOut(c) > 0:

@@ -476,6 +476,22 @@ int cbHandshakeCompleted(ngtcp2_conn *, void *user_data) {
   // connection (#362).
   if (c->wantClose || c->closed) return 0;
   if (!c->h3 && setupHttpConn(c) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  // The idle timeout in force is min(ours, the peer's) (RFC 9000 10.1), and the
+  // peer's is only known now. acceptConn armed the keep-alive from ours alone, so
+  // a keepAliveTimeout more than three times the peer's window let the connection
+  // expire between two PINGs, and an idle WebSocket with it, before its own ping
+  // was ever due (#436). The floor keeps a tiny advertised window from turning
+  // the keep-alive into a PING flood.
+  const ngtcp2_transport_params *peer =
+      ngtcp2_conn_get_remote_transport_params(c->conn);
+  const ngtcp2_transport_params *ours =
+      ngtcp2_conn_get_local_transport_params(c->conn);
+  if (peer && ours && peer->max_idle_timeout > 0 &&
+      peer->max_idle_timeout < ours->max_idle_timeout) {
+    ngtcp2_duration every = peer->max_idle_timeout / 3;
+    if (every < NGTCP2_SECONDS) every = NGTCP2_SECONDS;
+    ngtcp2_conn_set_keep_alive_timeout(c->conn, every);
+  }
   return 0;
 }
 

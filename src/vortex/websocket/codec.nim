@@ -664,6 +664,11 @@ proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn): bool =
     if w.flush != nil: w.flush(core, c, w)
   false
 
+proc wsRestartIdle*(core: ptr LoopCore, w: WsConn) =
+  ## Restart the h2/h3 keepalive clock: the peer could not be heard until now.
+  w.lastRx = core.nowSec
+  w.pingSent = false
+
 proc wsCreditStall*(w: WsConn, gap: int64) =
   ## The loop thread did not run for `gap` seconds (see the loop's creditStall).
   ## Both keepalive decisions above are "how long since nowSec", so without this

@@ -1327,7 +1327,8 @@ Works over `ws://` and, with a cert, `wss://`. Fragmented messages are
 reassembled (bounded by `maxWsMessageSize`), ping/pong and the close handshake
 are handled for you, and text is validated as UTF-8. After `wsPingInterval`
 seconds without a frame the server pings, and closes the connection if no reply
-arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). Building
+arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). No other
+idle timeout applies to an accepted WebSocket, on any protocol. Building
 with `-d:wsDeflate` (links zlib) adds permessage-deflate (RFC 7692) message
 compression, negotiated automatically.
 

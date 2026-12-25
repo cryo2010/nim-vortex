@@ -162,9 +162,11 @@ class WsClient(QuicConnectionProtocol):
             await asyncio.wait_for(self._got_data.wait(), timeout=remaining)
 
 
-def client_ctx(host, port):
+def client_ctx(host, port, idle_timeout=None):
     """A fresh QUIC connection (async context manager) to the server."""
     config = QuicConfiguration(alpn_protocols=["h3"], is_client=True)
+    if idle_timeout is not None:
+        config.idle_timeout = idle_timeout
     config.verify_mode = ssl.CERT_NONE
     return connect(host, port, configuration=config, create_protocol=WsClient)
 
@@ -261,6 +263,24 @@ async def run_bad_version(host, port):
               "(H3_NO_ERROR), 600 more refusals, connection OK")
 
 
+async def run_idle(host, port):
+    """An idle WebSocket must outlive the client's own QUIC idle timeout.
+
+    QUIC applies the shorter of the two advertised windows (RFC 9000 10.1), so
+    the server's keep-alive PINGs have to follow this client's 4 s and not only
+    its own 60 s (#436). The silence is shorter than the server's WebSocket ping
+    interval, so nothing else is on the wire.
+    """
+    async with client_ctx(host, port, idle_timeout=4.0) as client:
+        status = await client.open_ws("server", "/")
+        assert status == "200", f"handshake status {status!r}"
+        await asyncio.sleep(9)
+        client.send_ws(OP_TEXT, b"still here")
+        fr = (await client.recv_ws())[0]
+        assert fr == (OP_TEXT, b"still here"), f"echo after idling: {fr}"
+        print("idle past the client's QUIC idle timeout OK")
+
+
 async def run(host, port):
     async with client_ctx(host, port) as client:
         status = await client.open_ws("server", "/", ["chat", "json"])
@@ -300,6 +320,7 @@ async def run(host, port):
     await run_early_fin(host, port)
     await run_async_send(host, port)
     await run_bad_version(host, port)
+    await run_idle(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 
 

@@ -80,6 +80,7 @@ type
     # a call from a site that changed nothing is free and idempotent.
     hadBacklog*: bool                ## counted in H2Conn.backlogStreams
     wasWindowBlocked*: bool          ## counted in H2Conn.windowBlockedStreams
+    awaitsClient*: bool              ## counted in H2Conn.awaitingClientStreams
     urgency*: uint8                  ## RFC 9218 priority: 0 (highest) .. 7, default 3
     incremental*: bool               ## RFC 9218: true = interleave (round-robin),
                                      ## false (default) = deliver sequentially
@@ -195,7 +196,13 @@ type
     # WINDOW_UPDATE on a 256-stream download. These are maintained at the state
     # transitions instead; a debug build asserts them against a full scan
     # (h2CheckCounters) so drift is caught by the test suite.
-    awaitingClientStreams*: int    ## streams with endStreamSeen == false
+    awaitingClientStreams*: int    ## streams whose request has not ended (no
+                                   ## END_STREAM) and that are not an accepted
+                                   ## WebSocket, which never ends (#436)
+    wsStreams*: int                ## accepted WebSocket streams
+    requestInput*: bool            ## the last h2Feed pass carried request frames,
+                                   ## so the body deadline may be re-armed. Always
+                                   ## true while wsStreams == 0; see h2Feed (#436)
     backlogStreams*: int           ## streams with unsent pendingBody bytes
     windowBlockedStreams*: int     ## of those, the ones with sendWindow <= 0
                                    ## (the connection window is a single value,
@@ -450,21 +457,41 @@ proc syncSendState(h2: H2Conn, st: var H2Stream) {.inline.} =
     st.wasWindowBlocked = blocked
     if blocked: inc h2.windowBlockedStreams else: dec h2.windowBlockedStreams
 
+proc stopAwaiting(h2: H2Conn, st: var H2Stream) {.inline.} =
+  ## Drop this stream from awaitingClientStreams. Idempotent.
+  if st.awaitsClient:
+    st.awaitsClient = false
+    dec h2.awaitingClientStreams
+
 proc noteEndStream(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## The client half-closed this stream: it no longer awaits client bytes, so it
   ## drops out of awaitingClientStreams (#339). Idempotent.
-  if not st.endStreamSeen:
-    st.endStreamSeen = true
-    dec h2.awaitingClientStreams
+  st.endStreamSeen = true
+  stopAwaiting(h2, st)
+
+proc attachWs(h2: H2Conn, st: var H2Stream, w: WsConn) =
+  ## The stream is an accepted WebSocket from here on. It has no request body
+  ## left to wait for (its END_STREAM is the end of the WebSocket), so it leaves
+  ## awaitingClientStreams: the ping/pong keepalive governs it instead (#436).
+  st.ws = w
+  inc h2.wsStreams
+  stopAwaiting(h2, st)
+
+proc detachWs(h2: H2Conn, st: var H2Stream): WsConn =
+  ## Take the WsConn off a stream that is ending; nil if it has none. The only
+  ## way `ws` is cleared, so wsStreams stays exact.
+  if st.ws != nil:
+    result = WsConn(st.ws)
+    st.ws = nil
+    dec h2.wsStreams
 
 proc dropStreamCounters(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## Remove a stream from every deadline counter just before it leaves the
   ## table (#339). Idempotent, so every removal path can call it blindly; it
   ## must run AFTER teardownStream's recordEarlyClosed, which still needs to see
   ## the real endStreamSeen.
-  if not st.endStreamSeen:
-    st.endStreamSeen = true
-    dec h2.awaitingClientStreams
+  st.endStreamSeen = true
+  stopAwaiting(h2, st)
   if st.hadBacklog:
     st.hadBacklog = false
     dec h2.backlogStreams
@@ -507,9 +534,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
     if st.bufferedCounted > 0:            # release its buffered-memory reservation
       h2.bufferedBytes -= st.bufferedCounted
       st.bufferedCounted = 0
-    if st.ws != nil:
-      w = WsConn(st.ws)
-      st.ws = nil
+    w = detachWs(h2, st[])
     bodyCb = st.rs.onBodyCb
     st.rs.onBodyCb = nil
     drainCb = st.rs.onRespDrain
@@ -885,7 +910,7 @@ proc h2WsFinalize(h2: H2Conn, c: ptr Connection, sid: uint32, w: WsConn) =
   c.wbuf.addFrameHeader(0, ftData, flagEndStream, sid)
   wsStreamClosed(h2.core, c, w)
   if sid in h2.streams:
-    h2.streams[sid].ws = nil
+    discard detachWs(h2, h2.streams[sid])
     dropStreamCounters(h2, h2.streams[sid])   # leaves the table here, not via
     h2.streams.del(sid)                       # teardownStream (#339)
     dec h2.activeStreams
@@ -918,8 +943,8 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
     # can be drained by an entirely unrelated stream -- cancelling here dropped
     # the queued frames and the close frame for a merely-slow peer. Leave them to
     # drain gracefully; a genuinely stuck stream is reaped by the body deadline
-    # (a ws stream has no END_STREAM, so h2AwaitingClient arms it, #236) or the
-    # WebSocket ping/pong idle timeout (#240.9).
+    # (its backlog is blocked on a peer window, so h2BlockedOnPeerWindow arms it,
+    # #236) or the WebSocket ping/pong idle timeout (#240.9).
 
 proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## Resume streamed-response producers parked on the connection write-buffer
@@ -1354,9 +1379,8 @@ proc h2WsTeardownAll*(c: ptr Connection) =
   if c.h2 == nil: return
   let h2 = H2Conn(c.h2)
   for sid, st in h2.streams.mpairs:
-    if st.ws != nil:
-      wsStreamClosed(h2.core, c, WsConn(st.ws))
-      st.ws = nil
+    let w = detachWs(h2, st)
+    if w != nil: wsStreamClosed(h2.core, c, w)
 
 proc h2NotifyClosed*(c: ptr Connection) =
   ## Deliver a final onBody(last=true) AND fire any parked onRespDrain for every
@@ -1392,6 +1416,23 @@ proc h2NotifyClosed*(c: ptr Connection) =
     try: cb(h2.core, c.fd, c.gen, sid)
     except Exception: discard
 
+proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
+  ## True if any open stream owes response bytes (queued in pendingBody) it
+  ## cannot send because a flow-control send window is exhausted. Such a stream
+  ## is waiting on the client to grant window (WINDOW_UPDATE); a client that
+  ## absorbs the initial window then stays silent would otherwise pin the fd, the
+  ## connection slot, and the multi-MB pendingBody buffers forever -- zero
+  ## traffic, no timeout (the slow-read / zero-window attack, #236). The loop
+  ## arms a body deadline while this holds so a genuinely stalled reader is cut
+  ## off; a client that keeps reading re-arms it on every pass that drains bytes.
+  ## O(1) (#339): windowBlockedStreams counts the streams blocked on their OWN
+  ## send window; the connection window is one value, so "backlog exists and the
+  ## connection window is shut" covers the rest without a scan.
+  if c.h2 == nil: return false
+  let h2 = h2Conn(c)
+  h2.windowBlockedStreams > 0 or
+    (h2.connSendWindow <= 0 and h2.backlogStreams > 0)
+
 proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
                  extensionsOffer, protocolsOffer: string,
                  serverProtocols: openArray[string],
@@ -1408,7 +1449,15 @@ proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
                                 extensionsOffer, protocolsOffer,
                                 serverProtocols)
   w.flush = wsFlushH2
-  st.ws = w
+  attachWs(h2, st, w)
+  if c.dlKind == dkBody and h2.awaitingClientStreams == 0 and
+      not h2BlockedOnPeerWindow(c):
+    # The body deadline was armed for this handshake. Disarm it here and not on
+    # the next inbound event: an accept that comes late, after an `await`, may be
+    # followed by a long legitimate silence (#436). The h2 twin of the armWsPing
+    # call that ends the HTTP/1.1 accept.
+    c.dlKind = dkNone
+    c.deadline = 0
   # Hand over any frames the client pipelined with the CONNECT handshake
   # (buffered in st.body before acceptance). They are pumped once the handler
   # installs onMessage (see h2Input), not here, so no message is dispatched
@@ -2001,7 +2050,8 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     if refuseErr == 0:
       h2.streams[sid] = H2Stream(
         sendWindow: h2.peerInitialWindow, contentLength: -1,
-        recvRemaining: h2.streamRecvWindow, urgency: defaultUrgency)
+        recvRemaining: h2.streamRecvWindow, urgency: defaultUrgency,
+        awaitsClient: true)
       inc h2.activeStreams
       inc h2.awaitingClientStreams   # no END_STREAM yet (#339); finishHeaders
                                      # clears it if this HEADERS carried one
@@ -2315,6 +2365,13 @@ proc handleFrame(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   of ftGoaway: h2.handleGoaway(c, fh)
   of ftPushPromise: h2.connError(c, errProtocol)     # clients cannot push
 
+const requestFrameTypes = {uint8(ftData), uint8(ftHeaders),
+                           uint8(ftContinuation)}
+
+proc isWsStream(h2: H2Conn, sid: uint32): bool =
+  h2.streams.withValue(sid, st):
+    result = st.ws != nil
+
 proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
   ## Consume the connection preface and all complete frames from the
   ## receive buffer; append stream ids ready for handler dispatch.
@@ -2329,10 +2386,19 @@ proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
     h2.parsePos += connectionPreface.len
     h2.prefaceDone = true
     sendOurSettings(c)
+  # Did this pass carry anything of an ordinary request? With no WebSocket on the
+  # connection every pass counts, as it always has. With one, its frames (a pong
+  # is enough) and connection-level ones must not: they would keep re-arming the
+  # body deadline of a stalled upload sharing the connection (#436).
+  h2.requestInput = h2.wsStreams == 0
   while c.state != csClosing:
     let avail = c.rlen - h2.parsePos
     if avail < frameHeaderLen: break
     let fh = parseFrameHeader(c.rbuf, h2.parsePos)
+    if not h2.requestInput and fh.typ in requestFrameTypes:
+      # Ahead of the completeness check: a large DATA frame arriving slowly is
+      # an upload in progress.
+      h2.requestInput = not h2.isWsStream(fh.streamId)
     if fh.length > ourMaxFrameSize:
       h2.connError(c, errFrameSize)
       break
@@ -2366,27 +2432,13 @@ proc h2AwaitingClient*(c: ptr Connection): bool =
   ## slowloris vector, so the loop arms a read-idle deadline while it is true.
   ## A stream the client has finished (endStreamSeen) while the server streams a
   ## long response back is NOT counted -- read-timing it would kill a legitimate
-  ## SSE/download where the client is silent by design.
+  ## SSE/download where the client is silent by design. Nor is an accepted
+  ## WebSocket, whose stream only ends with the WebSocket itself: the keepalive
+  ## (wsPingInterval / wsPongTimeout) reaps a dead one, as on HTTP/1.1, while a
+  ## CONNECT nobody accepted still counts (#436).
   ## O(1): a maintained counter, not a table scan (#339).
   if c.h2 == nil: return false
   h2Conn(c).awaitingClientStreams > 0
-
-proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
-  ## True if any open stream owes response bytes (queued in pendingBody) it
-  ## cannot send because a flow-control send window is exhausted. Such a stream
-  ## is waiting on the client to grant window (WINDOW_UPDATE); a client that
-  ## absorbs the initial window then stays silent would otherwise pin the fd, the
-  ## connection slot, and the multi-MB pendingBody buffers forever -- zero
-  ## traffic, no timeout (the slow-read / zero-window attack, #236). The loop
-  ## arms a body deadline while this holds so a genuinely stalled reader is cut
-  ## off; a client that keeps reading re-arms it on every pass that drains bytes.
-  ## O(1) (#339): windowBlockedStreams counts the streams blocked on their OWN
-  ## send window; the connection window is one value, so "backlog exists and the
-  ## connection window is shut" covers the rest without a scan.
-  if c.h2 == nil: return false
-  let h2 = h2Conn(c)
-  h2.windowBlockedStreams > 0 or
-    (h2.connSendWindow <= 0 and h2.backlogStreams > 0)
 
 proc h2CheckCounters*(c: ptr Connection) =
   ## Debug-only audit of the per-connection aggregates against a full scan: the
@@ -2400,11 +2452,12 @@ proc h2CheckCounters*(c: ptr Connection) =
   when not defined(release):
     if c.h2 == nil: return
     let h2 = h2Conn(c)
-    var awaiting, backlogged, blocked, parked = 0
+    var awaiting, backlogged, blocked, parked, websockets = 0
     var buffered = 0
     var orphaned = -1
     for sid, st in h2.streams.mpairs:   # mpairs: no per-stream value copy
-      if not st.endStreamSeen: inc awaiting
+      if not st.endStreamSeen and st.ws == nil: inc awaiting
+      if st.ws != nil: inc websockets
       if st.pendingBody.len > st.pendingPos:
         inc backlogged
         if st.sendWindow <= 0: inc blocked
@@ -2428,6 +2481,8 @@ proc h2CheckCounters*(c: ptr Connection) =
       buffered += st.bufferedCounted
     assert awaiting == h2.awaitingClientStreams,
       "h2 awaitingClientStreams drift: " & $h2.awaitingClientStreams & " vs " & $awaiting
+    assert websockets == h2.wsStreams,
+      "h2 wsStreams drift: " & $h2.wsStreams & " vs " & $websockets
     assert backlogged == h2.backlogStreams,
       "h2 backlogStreams drift: " & $h2.backlogStreams & " vs " & $backlogged
     assert blocked == h2.windowBlockedStreams,

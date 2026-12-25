@@ -278,6 +278,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/3 `ws.blocking` body (use-after-free). An endless HTTP/1.1 stream (SSE)
   now holds the drain until the grace ends, as it did on HTTP/2 and HTTP/3. An
   idle server stops in about 2 ms instead of 12.
+- An idle WebSocket over HTTP/2 was closed by `bodyTimeout` (30 s by default),
+  with every other stream on its connection, before any keepalive ping was sent.
+  An accepted Extended CONNECT never ends its request side, so it was counted as
+  a body still arriving. `wsPingInterval` / `wsPongTimeout` govern it now, as on
+  HTTP/1.1, and with pings disabled nothing times it out. A CONNECT nobody has
+  accepted and a stalled upload are still cut off by `bodyTimeout`, and a
+  WebSocket's own frames (its pongs, say) no longer keep re-arming that timeout
+  for a stalled upload on the same connection. The connection becomes idle, and
+  subject to `keepAliveTimeout`, when a WebSocket the application closes or the
+  keepalive reaps was its last stream, and the keepalive no longer reaps a peer
+  whose pong could not be read because a `blocking:` body held the connection.
+  Over HTTP/3, a `keepAliveTimeout` more than three times the client's own QUIC
+  idle timeout let the connection expire between two keep-alive PINGs; their
+  interval now follows whichever of the two windows is shorter. (#436)
 - `acceptDrops()` could trail the drop it reports: the connection-cap and TLS
   setup paths closed the accepted socket before counting it, so a client that
   had already seen the close could read a count one short (the sanitize job's

@@ -108,6 +108,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_http2_priority.nim` | RFC 9218 prioritization: urgency ordering, incremental interleaving, PRIORITY_UPDATE, `res.setPriority` override |
 | `test_connect_disconnect.nim` | Half-open stream closed by the read-idle deadline (slowloris, #201); two-step GOAWAY on graceful shutdown (RFC 9113 6.8, #208) |
 | `test_http2_websocket.nim` | HTTP/2 Extended CONNECT WebSockets (RFC 8441), frame level; a close queued behind an exhausted send window drains on the next WINDOW_UPDATE instead of RST_STREAM(CANCEL) (#240.9) |
+| `test_http2_ws_timeout.nim` | Which timeout governs an HTTP/2 WebSocket (#436): an idle one outlives `bodyTimeout` and `keepAliveTimeout` and is pinged, including when accepted late after an `await`, and is left alone with `wsPingInterval = 0`; an unaccepted CONNECT and a stalled body are still timed out, the latter also beside a WebSocket that answers its pings; a partial frame then silence is caught by the pong timeout; the connection turns idle when a WebSocket ends outside the input path; a `blocking:` body on the connection does not cost the WebSocket its pong |
 
 ### HTTP/3
 
@@ -273,7 +274,7 @@ finding or failure. All need Docker; `interop` also needs host `openssl`.
 | `nimble h1spec` | **yes** (`h1spec`) | [h1spec](https://github.com/dropseed/h1spec) | HTTP/1.1 request/header/body/framing cases |
 | `nimble h2spec` | **yes** (`h2spec`) | [h2spec](https://github.com/summerwind/h2spec) | HTTP/2 conformance over TLS |
 | `nimble h3spec` | **yes** (`h3spec`) | [h3spec](https://github.com/kazu-yamamoto/h3spec) | HTTP/3 + QPACK error-case group (QUIC transport group excluded) |
-| `nimble h3websocket` | **yes** (`h3websocket`) | [aioquic](https://github.com/aiortc/aioquic) | HTTP/3 WebSockets (RFC 9220) echo/handshake |
+| `nimble h3websocket` | **yes** (`h3websocket`) | [aioquic](https://github.com/aiortc/aioquic) | HTTP/3 WebSockets (RFC 9220) echo/handshake; an idle one outliving the client's QUIC idle timeout (#436) |
 | `nimble autobahn` | local (paused) | [Autobahn](https://github.com/crossbario/autobahn-testsuite) | Full RFC 6455 WebSocket suite; paused in CI for runtime (see `ci.yml`) |
 | `nimble zap` | **yes** (`zap`) | [OWASP ZAP](https://www.zaproxy.org/) | Passive baseline scan; gates against dropping a security header |
 | `nimble testssl` | **yes** (`testssl`) | [testssl.sh](https://testssl.sh/) | TLS protocols/ciphers/vulnerabilities; fails on HIGH/CRITICAL |
