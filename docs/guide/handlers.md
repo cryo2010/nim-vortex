@@ -1,0 +1,122 @@
+---
+description: "Writing sync and async handlers, and moving blocking work to the worker pool."
+---
+
+# Handlers
+
+A handler is a plain `proc (req: Request, res: Response)` or `proc (req: Request, res: Response) {.async.}`. It runs
+**inline on the event loop**, so it must never block (no sync DB calls, no
+`sleep`). Read the request through `req`, reply through `res`.
+
+## Blocking work
+
+For synchronous work (a sync DB driver, file IO, CPU-bound work), `req.blocking:`
+moves the body to a worker pool. Inside it, `req`/`res` are injected and the
+block must call `res.send`. The block runs on another thread, so it **cannot
+capture surrounding locals**; instead, name the values you need in the call and
+they are **moved** into the worker, usable by name inside:
+
+```nim
+import std/tables
+
+proc handler(req: Request, res: Response) =
+  let limit = req.query.getOrDefault("limit")
+  req.blocking(limit):                          # `limit` moved into the worker
+    let rows = db.getAllRows(sql"select … limit ?", limit)
+    res.send(Http200, rows)   # seq -> JSON array, application/json automatically
+```
+
+Pass several values (`req.blocking(a, b, c):`); they ride in as a tuple, each
+usable by name. Capturing any other surrounding local is a compile error (that
+is the guardrail that keeps loop-thread state off the worker). Globals are not
+covered by it: a global used in the block, like `db` above, is shared by every
+worker, so it must be thread-safe. With no values, `req.blocking:` just runs the block on a worker.
+
+### Pool size and load shedding
+
+The pool is bounded by `workerThreads` (default `numThreads * 2`). By default
+work queues without limit behind busy workers; set `maxBlockingQueue` to shed
+load instead: once every worker is busy and that many tasks are already
+waiting, a new `req.blocking:` answers `503 Service Unavailable` and the
+awaitable `req.blocking(...)` raises `PoolSaturatedError`, so one slow or stuck
+endpoint cannot back up the whole server. Keep `blocking:` bodies bounded and
+give them their own timeouts: Nim cannot cancel a running thread, so a body
+that never returns holds its worker until shutdown, where `shutdownHardTimeout`
+(default `shutdownGrace + 5` seconds) detaches it rather than hanging `close`.
+
+### What may cross to the worker
+
+Only **value data** may cross to the worker. A `ref`, `ptr`, or `closure` (or a
+value that has one nested in a field, e.g. an object with a `ref` field) is
+**rejected at compile time**: it would be *shared* with the worker, not copied,
+so mutating it there races the loop thread. Value types are deep-copied and
+safe, including `string`, `seq`, `Table`, and objects/tuples built from them. To
+move a *uniquely-owned* reference in, wrap it with `isolate(...)` (from the
+re-exported `std/isolation`) as a `var`; inside the block it is the plain type:
+
+```nim
+var user = isolate(loadUser(id))   # compiler-checked proof of unique ownership
+req.blocking(user):                # allowed; `user` is a User inside the block
+  res.send(Http200, render(user))
+```
+
+Otherwise, pass the value data the block needs and return the result rather than
+sharing a reference across the boundary.
+
+### In an async handler
+
+In an async handler (`import vortex/asyncdispatch` or `vortex/chronos`),
+`req.blocking` is *awaitable and returns the block's value*: the handler
+suspends until the worker finishes (the loop keeps serving others), then resumes
+with the result moved back. The `await` is implicit, so it reads the same as the
+sync form:
+
+```nim
+proc report(req: Request, res: Response) {.async.} =
+  let user = await loadUser(req.param("id"))
+  let data = req.blocking(user):     # runs on a worker; handler suspends here
+    buildReport(user)                # whatever the block returns...
+  res.send(Http200, data)            # ...is available back on the loop
+```
+
+Returning a value is async-only: a pure sync handler can't suspend, so there
+`req.blocking` is terminal (the block sends the response itself).
+
+### Exceptions
+
+An exception the block raises fails the awaited call, so it re-raises in the
+handler at the `req.blocking` line; left uncaught it answers `500` like any
+other handler exception. A `Defect` (a failed `doAssert`, an `IndexDefect`;
+catchable under the default `--panics:off`) cannot fail a future, so it arrives
+as a `BlockingDefectError` whose message names the Defect
+(`"AssertionDefect: ..."`), followed by a `Stack trace:` line and the trace (a
+full trace on a debug build, the raise site only with stack traces off).
+
+## Answering from a detached task
+
+An async handler does not have to answer before its future completes. It can
+hand `res` to a task it does not await (an `asyncCheck`ed or `asyncSpawn`ed
+producer, a timer) and return; that task's `res.send` answers the request
+whenever it runs, flushes it at once and moves the connection on to the next
+request. A loop-thread `send` that answers a request after the handler
+suspended does this wherever it runs, so the request is over at the `send`,
+not when the handler returns: read what you still need from `req` before
+answering, since its reads come back empty after that, and the handler's
+later calls on `res` are no-ops. This works even when the handler returns
+without ever suspending.
+
+A detached task is not watched by the server, so nothing answers for it if it
+fails: an exception that escapes an `asyncCheck`ed (or `asyncSpawn`ed)
+producer is logged (`vortex: async adapter: a detached task failed (the loop
+carries on): ...`) and the loop keeps serving, but that request gets no answer
+until `responseTimeout`, which is off by default. Under `--panics:on` a failed
+`asyncSpawn`ed task aborts the process. Catch errors inside the producer and
+answer them yourself:
+
+```nim
+proc producer(res: Response) {.async.} =
+  try:
+    res.send(Http200, await fetchReport())
+  except CatchableError:
+    res.send(Http500, "report failed")
+```

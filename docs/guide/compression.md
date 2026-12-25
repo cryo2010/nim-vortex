@@ -1,0 +1,47 @@
+---
+description: "gzip, brotli and zstd response compression and request decompression."
+---
+
+# Compression
+
+vortex supports gzip, brotli and zstd compression for requests and responses when built with the matching flags ([below](#build-flags)). **Request decompression** is off by default and generally not recommended. **Response compression** is recommended and enabled via `VortexConfig.compress` (boolean).
+
+## Responses
+
+An eligible response is compressed with the best encoding `Accept-Encoding` offers, 
+adding `Content-Encoding` + `Vary: Accept-Encoding`. Negotiation honors q-values (`gzip;q=0` opts out);
+on a tie the server prefers **br**, then **zstd**, then **gzip**. A `blocking:` body negotiates from its own request, but a kept `Response` answered from a worker or a thread your application owns has no request to read `Accept-Encoding` from, so it negotiates nothing and goes out as identity.
+
+## Requests
+
+The **inbound** direction is opt-in with `config.decompressRequest`: a request
+whose `Content-Encoding` is `gzip`, `br`, or `zstd` is transparently decoded into `req.body`. 
+
+```nim
+var config = initVortexConfig()
+config.compress = true              # Enables response compression
+config.maxBodySize = 8*1024*1024    # Defends against decompression bomb attacks
+config.decompressRequest = true     # Enables request decompression
+# ... app.serve(8080, config = config)
+```
+
+## Build flags
+
+| Algorithm | Compiler Flags | 
+|-----------|---------------|
+| brotli    | `-d:httpBrotli --passL:"-lbrotlienc -lbrotlicommon"` |
+| gzip      | `-d:httpGzip --passL:-lz` |
+| zstd      | `-d:httpZstd --passL:-lzstd`|
+
+With all three:
+
+```sh
+nim c -d:httpBrotli -d:httpGzip -d:httpZstd --passL:"-lbrotlienc -lbrotlicommon" \
+  --passL:-lz --passL:-lzstd --threads:on app.nim
+```
+
+> [!TIP]
+> Build with multiple compression options and let the client choose.
+
+> [!CAUTION]
+> vortex disables request decompression by default in accordance with OWASP guidelines for attack-surface reduction. Enable at your own risk.
