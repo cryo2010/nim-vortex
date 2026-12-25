@@ -1230,6 +1230,12 @@ thread, `s.alive` is false and `s.bufferedAmount` is 0, and `s.send` /
 backpressure. Hand the payload to the loop thread and send it there.
 `req.lastEventId` gives the `Last-Event-ID` a client echoes on reconnect.
 
+Send a heartbeat on a stream that can go quiet, every 15 to 30 seconds say. Over
+HTTP/1.1 a client that closes its connection normally looks the same as one that
+has only finished sending and still reads, so an idle stream stays open, with
+`s.alive` true, until the next write finds the client gone. No timeout ends it
+either: `writeTimeout` runs only while output is waiting.
+
 An empty `data` is emitted as two empty `data:` fields, so a payload-free event
 still dispatches: a client appends an LF per `data:` field and strips one
 trailing LF before dispatch, so a single empty field would leave the data buffer

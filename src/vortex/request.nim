@@ -2834,8 +2834,9 @@ proc sse*(res: Response, headers: openArray[(string, string)] = [],
   ## Begin a Server-Sent Events stream: sends `200 text/event-stream` with
   ## `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` (so
   ## intermediary proxies don't buffer the stream), then returns a handle to
-  ## push events. Loop-thread only. `retry > 0` emits an initial `retry:` field
-  ## setting the client's reconnection delay (ms).
+  ## push events. Loop-thread only. Send heartbeats (`comment`): over HTTP/1.1 a
+  ## client that closed normally is only noticed at the next write. `retry > 0`
+  ## emits an initial `retry:` field setting the client's reconnection delay (ms).
   var h = @[("Cache-Control", "no-cache, no-transform"),
             ("X-Accel-Buffering", "no")]
   for kv in headers: h.add kv
