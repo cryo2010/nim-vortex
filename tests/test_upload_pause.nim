@@ -227,7 +227,8 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
         check sent < size                     # out of window: nothing acked
         check waitFor(got, sent)
         check ctl(srv.port, how) == "taken"
-        check ctl(srv.port, "/late-ack") == "acked"
+        if how.endsWith("manual"):       # not in the other: an ack flushes
+          check ctl(srv.port, "/late-ack") == "acked"
         var done = false
         while not done:
           let fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
@@ -330,7 +331,8 @@ when not defined(plainHttp):
               check waitFor(opened, 1)
               check got.settled < size
               check ctl(srvT.port, how, true) == "taken"
-              check ctl(srvT.port, "/late-ack", true) == "acked"
+              if how.endsWith("manual"):       # not in the other: an ack flushes
+                check ctl(srvT.port, "/late-ack", true) == "acked"
             let rc = p.waitForExit
             let output = p.outputStream.readStr(64)
             p.close()

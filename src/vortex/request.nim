@@ -1974,6 +1974,10 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   if c == nil: return
   if req.stream != 0:
     h2SetOnBody(c, req.stream, cb, manualAck)
+    # Credit returned for what the replaced sink still owed must leave now: a
+    # client out of window sends nothing that would flush it later.
+    try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
+    except Exception: discard
     return
   if c.rs.bodyEnded and not (c.rs.reqStreaming and c.inStreamCall):
     # The whole body is in and nothing further will deliver it: a request
