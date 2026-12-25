@@ -284,7 +284,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   response bytes the client takes (acknowledges, over HTTP/3), or other requests
   moving on the same connection. A slow reader is not cut off, not even one that
   spends longer than the timeout on what the kernel had already buffered for it
-  (Linux and macOS). The same bound covers WebSocket output.
+  (Linux and macOS), nor for the time a `blocking:` body held the connection, nor
+  for a response that waits behind busy WebSockets. The same bound covers
+  WebSocket output. If the connection also carries a live WebSocket, or an answer
+  the server has not finished, only the stalled responses are reset
+  (`CANCEL`, `H3_REQUEST_CANCELLED`) and it stays open, so a page may pause a
+  download and go on using its WebSocket. Otherwise it is closed.
 - HTTP/1.1 uploads read with `req.onBody(cb, manualAck = true)` or `req.read()`
   could stall for good, with no timeout left running to end them: after a
   partial `req.ackBody` made while a `blocking:` body held the connection, and
@@ -297,12 +302,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   earlier `req.blocking` was being applied took every other worker result
   waiting with it: those clients got no answer, and shutdown waited for them
   until `shutdownHardTimeout`. Only the connection it ran for is closed now.
-  (Linux and macOS), nor for the time a `blocking:` body held the connection, nor
-  for a response that waits behind busy WebSockets. The same bound covers
-  WebSocket output. If the connection also carries a live WebSocket, or an answer
-  the server has not finished, only the stalled responses are reset
-  (`CANCEL`, `H3_REQUEST_CANCELLED`) and it stays open, so a page may pause a
-  download and go on using its WebSocket. Otherwise it is closed.
 - When a graceful shutdown finds a `ws.blocking:` body running, every protocol now
   follows one rule: the body finishes and its reply is sent, no message buffered
   behind it is started, and the client gets a single 1001. Over HTTP/1.1 the
@@ -382,8 +381,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reading its upload. (#434)
 - `writeTimeout` never fired for a client that did not read its response but
   kept sending (a body, pipelined bytes, HTTP/2 frames), or that had
-  half-closed: every attempt to write restarted it. Only bytes the socket
-  accepts restart it now. (#434)
+  half-closed: every attempt to write restarted it. Only bytes the client takes
+  restart it now. They count also while they come out of the socket's send
+  buffer (Linux and macOS), so a client that reads slowly and steadily is no
+  longer cut off because the socket had no room for more. (#434)
 - An awaitable `req.blocking(...)` called after the client had gone never
   completed: the handler stayed suspended for good, its `finally` never ran,
   and whatever it held leaked (typically an upload handler that hashes or

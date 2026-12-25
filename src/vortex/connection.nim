@@ -290,6 +290,9 @@ type
                               ## socket is unwritable, so a slow-reading client
                               ## that stalls the write is closed (writeTimeout)
                               ## without clobbering the request/idle deadline.
+    writeQueued*: int         ## the socket's send queue as the timeout sweep last
+                              ## saw it while writeDeadline ran, plus one; 0 = not
+                              ## looked since the socket last took bytes
     writeArmed*: bool         ## selector currently watching writability
     sslReadWantsWrite*: bool  ## TLS: the last SSL_read returned WANT_WRITE, so
                               ## OpenSSL owes the *same* call a retry once the

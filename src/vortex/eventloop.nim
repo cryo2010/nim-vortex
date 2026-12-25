@@ -842,7 +842,8 @@ proc armWriteDeadline(loop: Loop, c: ptr Connection, progress: bool) {.inline.} 
   # It is an idle timeout, so only bytes the socket took (`progress`) push it
   # back: a response that keeps moving is never cut off, while a flush that was
   # merely tried again (every read tries one) leaves the clock running, or a
-  # client could hold the connection by sending a byte now and then. Independent
+  # client could hold the connection by sending a byte now and then. The sweep
+  # adds what the socket does not report: noteWriteDrain. Independent
   # of c.deadline so it doesn't clobber a request/idle/response deadline.
   # sweepTimeouts enforces it. (No-op if off.)
   # Separate from armWrite because a flush can stall on something other than
@@ -850,6 +851,7 @@ proc armWriteDeadline(loop: Loop, c: ptr Connection, progress: bool) {.inline.} 
   # watch the socket for writability, but it must still be reaped.
   if loop.settings.writeTimeout > 0 and (progress or c.writeDeadline == 0):
     c.writeDeadline = satAdd(int(loop.core.nowSec), loop.settings.writeTimeout)
+    c.writeQueued = 0
 
 proc armWrite(loop: Loop, c: ptr Connection, progress = false) =
   loop.armWriteDeadline(c, progress)
@@ -2817,9 +2819,23 @@ when not defined(plainHttp):
         acted = true
     if acted: loop.h3Drive()       # their CONNECTION_CLOSE or RESET_STREAM
 
+proc noteWriteDrain(loop: Loop, c: ptr Connection) =
+  ## The socket turns writable only once a good part of its send buffer (which
+  ## can be megabytes) has drained, so a slow client may read all through
+  ## writeTimeout without it taking another byte from us. What the client's
+  ## kernel has acknowledged tells the two apart: a send queue that shrinks is a
+  ## client that reads. One that does not read fills its receive buffer, and the
+  ## queue then stays as it is, whatever it sends us meanwhile.
+  let queued = unsentInKernel(c.fd)
+  if queued < 0: return                    # unknown: only the socket's word then
+  if c.writeQueued > queued + 1:
+    c.writeDeadline = satAdd(int(loop.core.nowSec), loop.settings.writeTimeout)
+  c.writeQueued = queued + 1
+
 proc sweepTimeouts(loop: Loop) =
   for c in loop.core.conns.slots:
     if c.state == csFree: continue
+    if c.writeDeadline != 0: loop.noteWriteDrain(c)
     if c.writeDeadline != 0 and c.writeDeadline <= loop.core.nowSec:
       # Output pending but the socket stayed unwritable past writeTimeout: a
       # slow/stalled reader. Close regardless of the request deadline (which is

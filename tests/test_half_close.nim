@@ -371,8 +371,20 @@ suite "writeTimeout bounds a client that never reads (HTTP/1 and HTTP/2)":
       except OSError: discard
     c.close()
 
+  proc slowReader(port: Port): Socket =
+    ## With a small receive buffer. In a large one the client's reading stays
+    ## invisible to the server, for seconds: no window update leaves until a good
+    ## part of it is free, and writeTimeout is only a few seconds here.
+    result = newSocket(buffered = false)
+    var size = cint(64 * 1024)
+    discard setsockopt(result.getFd, SOL_SOCKET, SO_RCVBUF, addr size,
+                       SockLen(sizeof(size)))
+    result.connect("127.0.0.1", port)
+    result.setRecvTimeout(20_000)
+    result.send("GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+
   test "but not a slow one that keeps reading":
-    let s = request(port4, "/slow", extra = "Connection: close\r\n")
+    let s = slowReader(port4)
     let t0 = getMonoTime()
     var got = ""
     var buf = newString(medLen div 40)     # at least 40 reads, 6 s: 3 timeouts
@@ -383,6 +395,24 @@ suite "writeTimeout bounds a client that never reads (HTTP/1 and HTTP/2)":
       sleep(150)
     s.close()
     check (getMonoTime() - t0).inMilliseconds > stallTimeout * 1000
+    checkWhole(got)
+
+  test "nor one so slow that the socket takes nothing for longer than that":
+    # The kernel asks for more only once much of its send buffer is gone, which
+    # at this pace takes over four seconds on Linux (megabytes of it). The rest
+    # is then read at full speed.
+    var srv5 = start(4)
+    let s = slowReader(srv5.port)
+    let t0 = getMonoTime()
+    var got = ""
+    var buf = newString(32 * 1024)
+    while true:
+      let k = recv(s.getFd, addr buf[0], buf.len, cint(0))
+      if k <= 0: break
+      got.add buf[0 ..< k]
+      if (getMonoTime() - t0).inMilliseconds < 12_000: sleep(200)
+    s.close()
+    srv5.close()
     checkWhole(got)
 
   srv4.close()
