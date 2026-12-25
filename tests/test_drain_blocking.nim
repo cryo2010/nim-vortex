@@ -71,6 +71,18 @@ proc stall(req: Request, res: Response) {.gcsafe.} =
   while not unstall.load: sleep(2)
   res.send(Http200, "stalled")
 
+proc sized(req: Request, res: Response) {.gcsafe.} =
+  ## /sized/BYTES, answered by a worker once the gate opens.
+  let n = req.param("n")
+  req.blocking(n):
+    waitGate()
+    res.send(Http200, repeat('z', parseInt(n)))
+
+const filledLen = 3_000_000
+proc filled(req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, repeat('f', filledLen))
+  discard entered.fetchAdd(1)
+
 proc upload(req: Request, res: Response) {.gcsafe.} =
   let total = new(int)
   req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
@@ -94,6 +106,8 @@ router.get("/gated", gated)
 router.get("/quick", quick)
 router.get("/file", download)
 router.get("/stall", stall)
+router.get("/filled", filled)
+router.get("/sized/{n}", sized)
 router.get("/outlive", outlive)
 router.post("/up", upload, streaming = true)
 
@@ -268,6 +282,70 @@ suite "graceful drain: sendFile (#435)":
           shutdownHardTimeout = 60, certFile = cert, keyFile = key)).start(0)
         curlDownload(srv, curl, @["-k", "--http3-only",
           "https://localhost:" & $srv.port & "/file"])
+
+suite "graceful drain: an HTTP/2 connection ends with a FIN (#435)":
+  # The end of the response is in the server's send queue when the connection
+  # closes, and frames of the client's arrive after that. A plain close()
+  # answers those with a RST, which throws the queue away.
+  proc slowClient(c: var H2TestConn, srv: Vortex) =
+    ## A small receive buffer, set before the connect that announces it, keeps
+    ## the bytes on the server's side.
+    c.sock = newSocket(buffered = false)
+    setSockOptInt(c.sock.getFd, SOL_SOCKET.int, SO_RCVBUF.int, 8 * 1024)
+    c.sock.connect("127.0.0.1", srv.port)
+    var hello = connectionPreface
+    hello.addSettingFrame(setInitialWindowSize, 0x7fffffff'u32)
+    hello.addWindowUpdate(0, 0x7fffffff - 65535)
+    c.sendRaw(hello)
+
+  proc readAll(c: var H2TestConn): int =
+    ## Every DATA byte of stream 1, pinging all along; -1 if it did not end.
+    template ping() =
+      var p = ""
+      p.addPing()
+      c.sendAll(p)
+    for _ in 0 ..< 40:                # the server closes in the meantime
+      ping()
+      sleep(10)
+    var got = 0
+    var ended = false
+    while not ended:
+      ping()
+      let fr = c.readFrames(10_000, maxFrames = 1)
+      if fr.len == 0: break
+      for x in fr:
+        if x.typ == uint8(ftData): got += x.payload.len
+        if x.streamId == 1 and (x.flags and flagEndStream) != 0: ended = true
+    if ended: got else: -1
+
+  test "one whose response ends after the drain began":
+    # The response outgrows the socket, so the stream is open at the stop.
+    let srv = server()
+    var c: H2TestConn
+    slowClient(c, srv)
+    c.h2get(1, "/filled")
+    check until(proc(): bool = entered.load == 1)
+    sleep(100)
+    var k: Closer
+    k.beginClose(srv)
+    check readAll(c) == filledLen
+    c.close()
+    check k.finishClose() < prompt
+
+  test "one a worker held as the drain began":
+    # Small enough for the socket to take whole (on macOS, at least), so the
+    # stream has ended by the time the drain first gets to the connection.
+    let srv = server()
+    var c: H2TestConn
+    slowClient(c, srv)
+    c.h2get(1, "/sized/500000")
+    check until(proc(): bool = entered.load == 1)
+    var k: Closer
+    k.beginClose(srv)
+    gate.store(true)
+    check readAll(c) == 500_000
+    c.close()
+    check k.finishClose() < prompt
 
 suite "graceful drain: ws.blocking (#435)":
   # The rule on every protocol: the running body finishes and its reply goes

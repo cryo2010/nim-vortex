@@ -11,6 +11,7 @@ import std/[unittest, net, httpcore, strutils, os, osproc, posix, atomics,
 import std/httpclient except Response
 import std/times except milliseconds        # chronos exports its own
 import vortex/[settings, server, routing]   # not `request`: its (sync) blocking
+from vortex/request as syncreq import nil
 import vortex/staticfiles                    # res.sendFile (fresh-server suite)
 import ./drainhelper
 import ./helper                              # macro would clash with the async
@@ -893,6 +894,8 @@ var
   drainHold: Atomic[bool]                 # lets the shed test's bodies end
   drainShed: Atomic[int]                  # dispatches refused as saturated
   drainRounds: Atomic[int]                # bodies /forever completed
+  drainLate: Atomic[int]                  # /late dispatches after the grace
+  drainLateRan: Atomic[int]               # bodies of those that ran
 
 proc hDrainTwo(req: Request, res: Response) {.async.} =
   let n = 1
@@ -934,8 +937,33 @@ proc hDrainForever(req: Request, res: Response) {.async.} =
       pause
     discard drainRounds.fetchAdd(1)
 
+proc hDrainHold(req: Request, res: Response) {.async.} =
+  let n = 1
+  discard req.blocking(n):
+    discard drainEntered.fetchAdd(1)
+    while not drainGate.load: sleep(2)
+    n
+
+proc hDrainLate(req: Request, res: Response) {.async.} =
+  # Waits for the forced close of its connection, which another request's
+  # worker defers, then dispatches the way the sync `req.blocking:` does. That
+  # has no check of its own for a request that is gone, as the awaitable form
+  # has: only taking the pin can refuse it.
+  proc closing(): bool =
+    if req.fd < 0: req.core.h3slots[h3SlotOf(req.fd)].closeReq
+    else: conn(req.core, req.fd, req.gen).closeRequested
+  discard drainEntered.fetchAdd(1)
+  while not closing(): await sleepMs(5)
+  discard drainLate.fetchAdd(1)
+  syncreq.dispatchBlocking(req, proc(req: Request, res: Response)
+                                    {.nimcall, gcsafe.} =
+    discard drainLateRan.fetchAdd(1)
+    res.send(Http200, "late"))
+
 block:
   let drainRouter = newRouter()
+  drainRouter.get("/hold", hDrainHold)
+  drainRouter.get("/late", hDrainLate)
   drainRouter.get("/two", hDrainTwo)
   drainRouter.get("/await", hDrainAwait)
   drainRouter.get("/shed", hDrainShed)
@@ -948,6 +976,8 @@ block:
     drainHold.store(false)
     drainShed.store(0)
     drainRounds.store(0)
+    drainLate.store(0)
+    drainLateRan.store(0)
     newVortex(drainRouter.toHandler, initVortexConfig(
       numThreads = 1, workerThreads = workers, maxBlockingQueue = queue,
       shutdownGrace = grace, shutdownHardTimeout = 60,
@@ -1027,6 +1057,29 @@ block:
       check k.finishClose() < 30_000
       s.close()
 
+    template lateDispatchRefused(srv: Vortex) =
+      ## Both requests are in, on one connection.
+      check until(proc(): bool = drainEntered.load == 2)
+      var k: Closer
+      k.beginClose(srv)
+      check until(proc(): bool = drainLate.load == 1)
+      sleep(200)                          # an idle worker had time to run it
+      check drainLateRan.load == 0
+      drainGate.store(true)
+      check k.finishClose() < 30_000
+
+    test "h2: nothing is dispatched for a connection the grace has closed":
+      let srv = drainServer(grace = 1)
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      # /late first: a worker's pin holds back the input behind it.
+      for (sid, path) in [(1'u32, "/late"), (3'u32, "/hold")]:
+        f.addRequest(sid, {":method": "GET", ":scheme": "http",
+                           ":authority": "x", ":path": path})
+      c.sendRaw(f)
+      lateDispatchRefused(srv)
+      c.close()
+
     let h3bin = findH3Curl()
     if h3bin.len == 0:
       echo "SKIP: drain over HTTP/3 (no HTTP/3-capable curl found)"
@@ -1045,6 +1098,16 @@ block:
         check p.outputStream.readAll() == "two=2"
         p.close()
         check k.finishClose() < promptMs
+
+      test "h3: nothing is dispatched for a connection the grace has closed":
+        let srv = drainServer(grace = 1, cert = cert)
+        let base = "https://localhost:" & $srv.port
+        let p = startProcess(h3bin, args = ["-sk", "-Z", "--http3-only", "-m",
+          "60", base & "/late", base & "/hold"], options = {poStdErrToStdOut})
+        lateDispatchRefused(srv)
+        p.terminate()
+        discard p.waitForExit(10_000)
+        p.close()
 
       test "h3: streams dispatching in turn do not outlast the grace":
         # One stream's task holds the connection pinned while another dispatches
