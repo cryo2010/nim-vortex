@@ -626,12 +626,10 @@ later calls on `res` are no-ops. This works even when the handler returns
 without ever suspending.
 
 A detached task is not watched by the server, so nothing answers for it if it
-fails: an exception that escapes an `asyncCheck`ed (or `asyncSpawn`ed)
-producer is unhandled, and it takes the loop thread down (`vortex: event-loop
-thread exited on error`). That thread closes its listener as it exits, so it
-takes no new connections (a server with one loop thread refuses them), and the
-keep-alive connections it already holds hang without an answer. Catch
-errors inside the producer and answer them yourself:
+fails. The loop carries on serving and logs the failure (`vortex: async adapter:
+a detached task failed ...`, at most every few seconds per loop thread), but the
+request the task was meant to answer gets no response, and its client waits.
+Catch errors inside the producer and answer them yourself:
 
 ```nim
 proc producer(res: Response) {.async.} =
