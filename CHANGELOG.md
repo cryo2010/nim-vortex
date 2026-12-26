@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `newRateLimiter(ratePerSec, burst, maxKeys = 100_000)` is new public API: a
+  rate limiter with its own policy that holds for the whole process, where
+  `rateLimit` allows its rate once per event loop. `limiter.allow(key)` consumes a
+  token and may be called from any thread, a `req.blocking:` body included;
+  `limiter.trackedKeys` reads how many keys it holds, at most `maxKeys`. (#432)
 - `RequestGoneError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` raises when its body was not run because the
   request is over. Its `answered` field tells a complete response (true) from a

@@ -8,8 +8,12 @@
 ## up to `rate x numThreads`. Call it at the top of the handler (on the loop
 ## thread), before any `req.blocking:` -- inside a worker it would use that
 ## worker's own table.
+##
+## `newRateLimiter(ratePerSec, burst)` makes a limiter with one policy and one
+## set of buckets for the whole process: the limit holds however many loops
+## there are, at the cost of a lock (split over the keys) per call.
 
-import std/[tables, hashes, monotimes]
+import std/[tables, hashes, monotimes, locks, atomics, math]
 import nimcrypto/sha2
 
 type
@@ -104,3 +108,165 @@ proc rateLimitTrackedKeys*(): int =
   ## currently tracking. For metrics and tests; the table is bounded by an
   ## internal size cap so a distinct-key flood cannot grow it without limit.
   buckets.len
+
+# --- process-wide limiter ----------------------------------------------------
+#
+# Everything lives in shared memory and holds no GC'd value: handlers on several
+# loops use one limiter at once, and neither ORC's refcounts nor refc's
+# per-thread heaps allow a Table to be shared like that.
+
+const
+  maxShards = 64
+  minShardKeys = 256
+
+type
+  Node = object
+    next: ptr Node
+    hash: Hash
+    bucket: Bucket
+    keyLen: int
+    key: UncheckedArray[char]
+
+  Shard = object
+    lock: Lock
+    count: int                ## guarded by `lock`, like the rest
+    lastPrune: int64
+    slots: ptr UncheckedArray[ptr Node]
+
+  LimiterState = object
+    refs: Atomic[int]
+    ratePerSec: float
+    burst: int
+    keysPerShard: int
+    shardMask, slotMask: int  ## both counts are powers of two
+    shards: ptr UncheckedArray[Shard]
+
+  RateLimiter* = object
+    ## A token-bucket limiter shared by every thread of the process (see
+    ## `newRateLimiter`). A cheap handle: copies refer to the same buckets, and
+    ## the last copy to go frees them.
+    state: ptr LimiterState
+
+proc free(st: ptr LimiterState) =
+  for i in 0 .. st.shardMask:
+    let sh = addr st.shards[i]
+    for j in 0 .. st.slotMask:
+      var n = sh.slots[j]
+      while n != nil:
+        let next = n.next
+        deallocShared(n)
+        n = next
+    deallocShared(sh.slots)
+    deinitLock(sh.lock)
+  deallocShared(st.shards)
+  deallocShared(st)
+
+proc `=destroy`(x: var RateLimiter) =    # var: refc takes no other signature
+  if x.state != nil and x.state.refs.fetchSub(1, moAcquireRelease) == 1:
+    free(x.state)
+
+proc `=copy`(dest: var RateLimiter, src: RateLimiter) =
+  if dest.state == src.state: return
+  `=destroy`(dest)
+  dest.state = src.state
+  if src.state != nil: discard src.state.refs.fetchAdd(1, moRelaxed)
+
+proc newRateLimiter*(ratePerSec: float, burst: int,
+                     maxKeys = 100_000): RateLimiter =
+  ## A limiter whose policy (`ratePerSec` refill, `burst` capacity, per key)
+  ## holds for the whole process, however many loops and worker threads call it.
+  ## Create it once, before serving, and share it with the handlers, as a global
+  ## or captured by a closure:
+  ##
+  ##   let loginLimit = newRateLimiter(ratePerSec = 0.1, burst = 5)
+  ##
+  ##   proc login(req: Request, res: Response) {.gcsafe.} =
+  ##     if not loginLimit.allow(req.remoteAddress):
+  ##       res.send(Http429, "slow down"); return
+  ##
+  ## At most `maxKeys` keys are tracked at once. Idle ones are dropped; while the
+  ## table is full of busy ones a new key is allowed and not tracked, so a
+  ## distinct-key flood costs neither memory nor the limits already in force.
+  ## `ratePerSec <= 0` or `burst <= 0` makes a limiter that allows everything.
+  ## For the per-loop default, which takes no lock, see `rateLimit`.
+  if maxKeys < 1:
+    raise newException(ValueError, "maxKeys must be at least 1")
+  let shards = min(maxShards, nextPowerOfTwo(maxKeys div minShardKeys + 1))
+  let st = createShared(LimiterState)
+  st.refs.store(1, moRelaxed)
+  st.ratePerSec = ratePerSec
+  st.burst = burst
+  st.keysPerShard = max(1, maxKeys div shards)
+  st.shardMask = shards - 1
+  st.slotMask = nextPowerOfTwo(st.keysPerShard div 2 + 1) - 1
+  st.shards = cast[ptr UncheckedArray[Shard]](
+    allocShared0(shards * sizeof(Shard)))
+  for i in 0 ..< shards:
+    initLock(st.shards[i].lock)
+    st.shards[i].slots = cast[ptr UncheckedArray[ptr Node]](
+      allocShared0((st.slotMask + 1) * sizeof(ptr Node)))
+  RateLimiter(state: st)
+
+proc pruneShard(st: ptr LimiterState, sh: ptr Shard, now: int64) =
+  ## Lock held. Same rule as pruneStale.
+  sh.lastPrune = now
+  for j in 0 .. st.slotMask:
+    var link = addr sh.slots[j]
+    while link[] != nil:
+      let n = link[]
+      if refilled(n.bucket, now, st.ratePerSec, st.burst) >= float(st.burst):
+        link[] = n.next
+        deallocShared(n)
+        dec sh.count
+      else:
+        link = addr n.next
+
+proc find(head: ptr Node, h: Hash, key: string): ptr Node =
+  result = head
+  while result != nil:
+    if result.hash == h and result.keyLen == key.len and
+        (key.len == 0 or equalMem(addr result.key[0], unsafeAddr key[0], key.len)):
+      return
+    result = result.next
+
+proc allow*(limiter: RateLimiter, key: string): bool =
+  ## Consume one token for `key`. Returns true if the request is allowed, false
+  ## if `key` is over the limit (answer 429 then). Callable from any thread, a
+  ## `req.blocking:` body included.
+  let st = limiter.state
+  doAssert st != nil, "RateLimiter used without newRateLimiter"
+  if disabled(st.ratePerSec, st.burst): return true
+  let stored = storedKey(key)
+  let h = hash(stored)
+  let sh = addr st.shards[(h shr 32) and st.shardMask]
+  let slot = h and st.slotMask
+  acquire(sh.lock)
+  defer: release(sh.lock)
+  let now = getMonoTime().ticks         # under the lock, so it never runs back
+  if sh.count > 0 and now - sh.lastPrune >= pruneIntervalNs:
+    pruneShard(st, sh, now)
+  var n = find(sh.slots[slot], h, stored)
+  if n == nil:
+    if sh.count >= st.keysPerShard:
+      if now - sh.lastPrune >= pruneRetryNs: pruneShard(st, sh, now)
+      if sh.count >= st.keysPerShard: return true
+    n = cast[ptr Node](allocShared(sizeof(Node) + stored.len))
+    n.hash = h
+    n.bucket = Bucket(tokens: float(st.burst), last: now)
+    n.keyLen = stored.len
+    if stored.len > 0: copyMem(addr n.key[0], unsafeAddr stored[0], stored.len)
+    n.next = sh.slots[slot]
+    sh.slots[slot] = n
+    inc sh.count
+  n.bucket.take(now, st.ratePerSec, st.burst)
+
+proc trackedKeys*(limiter: RateLimiter): int =
+  ## Number of keys the limiter is currently tracking, at most its `maxKeys`.
+  ## For metrics and tests.
+  let st = limiter.state
+  if st == nil: return 0
+  for i in 0 .. st.shardMask:
+    let sh = addr st.shards[i]
+    acquire(sh.lock)
+    result += sh.count
+    release(sh.lock)

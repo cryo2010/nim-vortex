@@ -334,9 +334,9 @@ proc handler(req: Request, res: Response) =
 
 ### Public edge (no proxy in front)
 
-Rate-limit on the direct peer and enable the baseline headers. Note the
-per-thread limiter caveat: for a strict global cap run one loop thread or front
-the server (see [THREAT_MODEL.md](THREAT_MODEL.md) "Out of scope").
+Rate-limit on the direct peer and enable the baseline headers. `rateLimit` counts
+per loop thread; use `newRateLimiter` where the limit must hold for the whole
+process (see [Rate limiting](#rate-limiting)).
 
 ```nim
 var cfg = initVortexConfig(
@@ -420,14 +420,34 @@ real client IP: `req.remoteAddress` when you use PROXY protocol from a trusted
 proxy, otherwise validate `req.forwardedFor()` yourself, or the direct peer if
 there is no proxy. It returns `false` (deny, reply 429) when over budget; passing
 `ratePerSec <= 0` or `burst <= 0` disables it. Buckets are pruned when idle and
-their number is capped, so memory stays bounded. Remember the per-loop-thread
-caveat above for strict global limits.
+their number is capped, so memory stays bounded. Because the state is per loop
+thread, a client whose connections spread over the loops can get up to
+`rate x numThreads`.
 
 Limits with different policies are independent even on the same key: a generous
 limit on every request and a strict one on the login route can both be keyed on
 `req.remoteAddress`. Two call sites with the same key *and* the same policy share
 one bucket; put a prefix in the key (`"login:" & req.remoteAddress`) to separate
 them. Use fixed policies: a changed rate or burst starts a new, full bucket.
+
+`newRateLimiter(ratePerSec, burst, maxKeys = 100_000)` makes a limiter with its
+own policy that holds for the whole process, whatever `numThreads` is, and that
+may be called from any thread, a `req.blocking:` body included:
+
+```nim
+let loginLimit = newRateLimiter(ratePerSec = 0.1, burst = 5)   # once, at startup
+
+proc login(req: Request, res: Response) {.gcsafe.} =
+  if not loginLimit.allow(req.remoteAddress):
+    res.send(Http429, "slow down"); return
+  ...
+```
+
+It takes a lock per call (split over the keys, so loops rarely wait for each
+other). It tracks at most `maxKeys` keys. As with `rateLimit`, a new key that
+arrives while the table is full of busy ones is allowed without being tracked:
+a flood of distinct keys costs neither memory nor the limits already in force. It
+does not span processes or hosts; enforce those limits at your proxy.
 
 ## Verify your deployment
 

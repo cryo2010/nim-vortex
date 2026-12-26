@@ -146,8 +146,11 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #    exits, and the pool stopping after the last loop (#435).
   #  - test_shutdown_threads: sends from an app thread while loops exit. It
   #    detaches one loop on purpose, hence report_thread_leaks=0.
+  #  - test_ratelimit_shared: one RateLimiter called from several loops, workers
+  #    and plain threads at once (#432).
   for t in ["test_thread_race", "test_blocking_race", "test_blocking_args",
-            "test_router_race", "test_drain_blocking", "test_shutdown_threads"]:
+            "test_router_race", "test_drain_blocking", "test_shutdown_threads",
+            "test_ratelimit_shared"]:
     exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"
