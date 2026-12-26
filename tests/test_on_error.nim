@@ -39,7 +39,7 @@ proc app(): Router =
     res.onDrain(proc (res: Response) {.gcsafe.} =
       raise newException(ValueError, "secret in onDrain")))
   for (path, writes) in [("/drain-sent", 10), ("/drain-later", 100)]:
-    capture writes:
+    capture path, writes:
       r.get(path, proc (req: Request, res: Response) {.gcsafe.} =
         res.sendHead(Http200, "text/plain")
         for i in 1 .. writes: res.write(repeat('d', 30_000))
