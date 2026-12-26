@@ -120,7 +120,8 @@ suite suiteName & "an awaited req.blocking":
   test "takes, returns and raises refs that may be in a cycle":
     ticks.store(0)
     let srv = newVortex(app.toHandler,
-      initVortexConfig(numThreads = 2, workerThreads = 4)).start(0)
+      # One loop: std/asyncfutures numbers its futures in a plain global.
+      initVortexConfig(numThreads = 1, workerThreads = 4)).start(0)
     var threads: array[4, Thread[Port]]
     for t in threads.mitems: createThread(t, crossings, srv.port)
     joinThreads threads

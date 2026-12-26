@@ -60,7 +60,7 @@ var stashed: Atomic[int]         # handles written to `stash` so far
 var target: Atomic[int]          # answer up to this many once all are stashed
 var answeredCount: Atomic[int]   # handles the app thread has answered
 var stopApp: Atomic[bool]
-var appThread: Thread[void]
+var appThread: Thread[int]   # not void: joinThread copies one that small
 
 var keptRes: Response            # the kept handle the worker bodies answer
 var keptReady: Atomic[bool]
@@ -267,7 +267,7 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   else:
     res.send(Http200, "pong")
 
-proc appMain() {.thread.} =
+proc appMain(id: int) {.thread.} =
   ## The application's own thread: never a vortex worker, so no worker task
   ## is ever latched on it. It answers every stashed handle in turn, each one
   ## twice (the loop must drop the second response).
@@ -405,7 +405,7 @@ template ownThenKept(port: Port, useH2: bool, path: string) =
   check a.readAll(3000, 100).endsWith("pong")
 
 probeSlot.store(-1)
-createThread(appThread, appMain)
+createThread(appThread, appMain, 0)
 
 withServer(RequestHandler(handler),
            initVortexConfig(numThreads = 1, workerThreads = 4), srv):

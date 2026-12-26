@@ -42,10 +42,11 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
 proc reset() =
   entered.store(0); finished.store(0); gate.store(false)
 
-proc openLater() {.thread.} =
-  ## Opens the gate some time after a body reached it.
+proc openLater(ms: int) {.thread.} =
+  ## Opens the gate some time after a body reached it. With an argument, as
+  ## joinThread copies a Thread[void], which races its last writes under TSan.
   while entered.load == 0: sleep(5)
-  sleep(1500)
+  sleep(ms)
   gate.store(true)
 
 proc request(path: string, body = ""): seq[(string, string)] =
@@ -139,8 +140,8 @@ suite "HTTP/2: other streams go on beside blocking work (#430)":
       var f = ""
       f.addFull(3, "/size", repeat('b', 3 * mib))
       f.addFull(5, "/healthz")
-      var opener: Thread[void]
-      createThread(opener, openLater)
+      var opener: Thread[int]
+      createThread(opener, openLater, 1500)
       check c.rawSend(f, 15.0)           # blocks until the gate opens
       joinThread(opener)
       let fr = c.readFrames(15_000, until = proc(fr: seq[Frame]): bool =
@@ -227,8 +228,8 @@ suite "HTTP/2: other streams go on beside blocking work (#430)":
           f.addFull(1, "/gated", repeat('a', 4 * mib))
           s.send(f)
           check until(proc(): bool = entered.load == 1)
-          var opener: Thread[void]
-          createThread(opener, openLater)
+          var opener: Thread[int]
+          createThread(opener, openLater, 1500)
           f = ""
           f.addFull(3, "/size", repeat('b', mib + extra))
           f.addFull(5, "/healthz")

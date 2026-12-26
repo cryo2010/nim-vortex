@@ -26,6 +26,7 @@ var
   closes: Atomic[int]
   closeCode: Atomic[int]
   named: Atomic[bool]            ## the last onClose reason named the setting
+  held: Atomic[bool]             ## see hold
 
 proc flood(ws: WebSocket) {.gcsafe.} =
   ## A producer that pays no attention to its backlog, a message per loop pass.
@@ -58,7 +59,12 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
 
 proc resume(ws: WebSocket) {.gcsafe.} = ws.resumeReading()
 proc bye(ws: WebSocket) {.gcsafe.} = ws.close(4001, "bye")
-proc nap(ms: int) {.gcsafe.} = sleep(ms)
+proc hold(ms: int) {.gcsafe.} =
+  ## Keep the loop busy until the test lets go, `ms` at most.
+  held.store(true)
+  for i in 0 ..< ms:
+    if not held.load: break
+    sleep(1)
 proc look(ws: WebSocket) {.gcsafe.} = peak.store(ws.bufferedAmount)
 
 proc start(cert = "", key = "", limit = cap, ping = 0, message = 1024 * 1024): Vortex =
@@ -140,11 +146,12 @@ suite "maxWsSendBacklog (#431)":
     let srv = start()
     let s = openWs(srv.port, timeoutMs = 10_000).sock
     let ws = s.identify()
-    check ws.loop.post(300, nap)                  # so that all share one pass
-    sleep(50)
+    check ws.loop.post(20_000, hold)              # so that all share one pass
+    check until(proc(): bool = held.load)
     for i in 0 ..< 10: ws.send(repeat('x', 1000))
     peak.store(-1)
     check ws.loop.post(ws, look)
+    held.store(false)
     check until(proc(): bool = peak.load >= 0)
     check peak.load <= 10 * 1004
     s.close()
@@ -176,17 +183,19 @@ suite "maxWsSendBacklog (#431)":
     let srv = start()
     let s = openWs(srv.port, timeoutMs = 10_000).sock
     let ws = s.identify()
-    ws.loop.post(700, nap)
-    sleep(100)                            # the loop is asleep in it
+    ws.loop.post(20_000, hold)
+    check until(proc(): bool = held.load)
     for i in 0 ..< 100: ws.send(repeat('z', 1000))
     check ws.bufferedAmount == 100 * 1004
+    held.store(false)
     for i in 0 ..< 100: check s.recvFrame().payload.len == 1000
     check until(proc(): bool = ws.bufferedAmount == 0)
     # Past the cap while the loop sleeps: what was queued arrives, without a gap.
-    ws.loop.post(700, nap)
-    sleep(100)
+    ws.loop.post(20_000, hold)
+    check until(proc(): bool = held.load)
     for i in 0 ..< 1000: ws.send(numbered(i, 10_000))
     check ws.bufferedAmount in cap - 20_000 .. cap
+    held.store(false)
     var n = 0
     try:
       while true:
