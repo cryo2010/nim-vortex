@@ -31,7 +31,8 @@ proc await*(g: ptr StartGate): string =
   release g.lock
 
 proc freeStartGate*(g: ptr StartGate) =
-  ## Only once every thread that reports here has, or has been joined.
+  ## Only once every thread that reports here has been joined: one may still be
+  ## inside `release` when `await` returns, which Helgrind reports as a race.
   deinitLock g.lock
   deinitCond g.cond
   reset g.err
