@@ -293,7 +293,7 @@ type
     ## stream and its place under maxConcurrentStreams, but not this. At the bound
     ## HTTP/2 stops processing input (inputPausePins), and HTTP/3 stops giving the
     ## client credit for data and streams (h3SyncHold).
-    bodies*: seq[(uint32, int)]     ## (stream, bytes), one entry per task with a body
+    bodies*: seq[(uint32, int)]     ## (stream, bytes), one entry per task
     bytes*: int                     ## their sum
     maxBytes*, maxTasks*: int       ## input pauses at either; maxTasks 0 = no limit
 
@@ -1259,9 +1259,10 @@ func readsHeld*(c: ptr Connection): bool {.inline.} =
   if c.h2 != nil: c.inputPausePins > 0 else: c.totalPins > 0
 
 proc hold*(h: var HeldWork, stream: uint32, bytes: int) =
-  if bytes > 0:
-    h.bodies.add (stream, bytes)
-    h.bytes += bytes
+  ## An empty body too: `drop` takes one entry per task, and must not take that of
+  ## another task of the stream.
+  h.bodies.add (stream, bytes)
+  h.bytes += bytes
 
 proc drop*(h: var HeldWork, stream: uint32) =
   for i, (sid, bytes) in h.bodies:
