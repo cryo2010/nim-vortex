@@ -1,7 +1,10 @@
 ## `res.sendFile` over HTTP/1.1, HTTP/2 and HTTP/3 (one TLS server, a curl that
-## speaks all three): the content type of small and streamed files (#428).
+## speaks all three): the content type of small and streamed files (#428), one
+## descriptor per response, closed however it ends, and one consistent file when
+## it is replaced mid-download (#429).
 
-import std/[unittest, os, osproc, net, strutils, sequtils]
+import std/[unittest, os, osproc, net, strutils, sequtils, monotimes, times]
+from std/posix import nil
 import vortex/[settings, request, server, routing, staticfiles]
 import ./helper
 
@@ -90,6 +93,119 @@ suite "sendFile content type (#428)":
         check bigPart.status == 206
         check bigPart.header("content-type") == want
         check bigPart.body == big[1 .. ^1]
+
+# --- one descriptor per response ----------------------------------------------
+
+const hugeLen = 24 * 1024 * 1024
+let hugeDir = dir / "huge"
+createDir(hugeDir)
+let huge = hugeDir / "file"
+let hugeReal = expandFilename(hugeDir)
+proc writeHuge(to: string, c: char) = writeFile(to, c.repeat(hugeLen))
+writeHuge(huge, 'a')
+writeFile(hugeDir / "tiny", small)
+rt.get("/huge/*", staticHandler(hugeDir))
+
+proc openFiles(): int =
+  ## Descriptors this process, the server's, holds on files in `hugeDir`.
+  for fd in 0 ..< 512:
+    when defined(macosx):
+      var buf: array[1025, char]
+      if posix.fcntl(cint(fd), cint(50), addr buf) != 0: continue  # F_GETPATH
+      let path = $cast[cstring](addr buf)
+    else:
+      var path: string
+      try: path = expandSymlink("/proc/self/fd/" & $fd)
+      except OSError: continue
+    if path.startsWith(hugeReal): inc result
+
+proc waitOpen(want: int, seconds = 8): bool =
+  let t0 = getMonoTime()
+  while (getMonoTime() - t0).inSeconds < seconds:
+    if openFiles() == want: return true
+    sleep 10
+
+proc download(port: Port, proto, rate: string, outFile: string): Process =
+  ## A client that takes the file at `rate` bytes per second.
+  startProcess(curlBin, args = ["-sk", "-m", "60", proto, "--limit-rate", rate,
+    "-o", outFile, "https://localhost:" & $port & "/huge/file"])
+
+suite "sendFile holds one descriptor (#429)":
+  let outFile = dir / "download"
+  # Writing over a stalled socket must not end the download first.
+  let slowCfg = initVortexConfig(numThreads = 1, workerThreads = 2,
+                                 certFile = certs.cert, keyFile = certs.key,
+                                 shutdownGrace = 1, keepAliveTimeout = 4)
+  withServer(rt.toHandler, slowCfg, srv):
+    for proto in protos:
+      test "closed after every kind of answer " & proto:
+        let whole = fetch(srv.port, proto, "/huge/file")
+        check whole.body.len == hugeLen
+        let etag = whole.header("etag")
+        check waitOpen(0)
+        for (args, status, length) in {
+            "-I": (200, 0), "-r 10-19": (206, 10),
+            "-r 1000000-9999999": (206, 9_000_000),
+            "-r 999999999-": (416, 0),
+            "-H 'If-None-Match: " & etag & "'": (304, 0),
+            "-H 'If-Match: \"other\"'": (412, 0)}.mapIt((it[0], it[1][0], it[1][1])):
+          let g = fetch(srv.port, proto, "/huge/file", args)
+          checkpoint args
+          check g.status == status
+          if status == 206: check g.body.len == length
+          check waitOpen(0)
+        check fetch(srv.port, proto, "/huge/tiny").body == small
+        check fetch(srv.port, proto, "/huge/none").status == 404
+        check waitOpen(0)
+
+      test "closed when the client goes away " & proto:
+        let p = download(srv.port, proto, "200k", outFile)
+        check waitOpen(1)
+        sleep 300
+        check openFiles() == 1                 # one, however many chunks went out
+        p.kill()
+        discard p.waitForExit()
+        p.close()
+        check waitOpen(0, 40)
+
+      test "closed when the file is truncated under it, and the body cut " & proto:
+        let p = download(srv.port, proto, "2M", outFile)
+        check waitOpen(1)
+        discard posix.truncate(cstring(huge), posix.Off(1000))
+        check p.waitForExit() != 0
+        p.close()
+        check waitOpen(0)
+        writeHuge(huge, 'a')
+
+      test "a file replaced mid-download arrives as it was " & proto:
+        let p = download(srv.port, proto, "12M", outFile)
+        check waitOpen(1)
+        writeHuge(huge & ".new", 'b')
+        moveFile(huge & ".new", huge)
+        check p.peekExitCode() == -1           # replaced under the transfer
+        check p.waitForExit() == 0
+        p.close()
+        let got = readFile(outFile)
+        check got.len == hugeLen
+        check got.count('a') == hugeLen
+        check fetch(srv.port, proto, "/huge/file").body == 'b'.repeat(hugeLen)
+        writeHuge(huge, 'a')
+
+  for proto in protos:
+    test "closed when the server shuts down " & proto:
+      var srv = newVortex(rt.toHandler, slowCfg).start(0)
+      let p = download(srv.port, proto, "200k", outFile)
+      check waitOpen(1)
+      srv.close()
+      check waitOpen(0)
+      p.kill()
+      discard p.waitForExit()
+      p.close()
+
+  test "a FIFO is no file, and does not hang the worker":
+    check posix.mkfifo(cstring(hugeDir / "fifo"), 0o600) == 0
+    withServer(rt.toHandler, slowCfg, srv):
+      check fetch(srv.port, "--http1.1", "/huge/fifo").status == 404
 
 removeDir(dir)
 removeDir(certs.cert.parentDir)

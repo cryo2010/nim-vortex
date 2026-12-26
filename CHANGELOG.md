@@ -347,6 +347,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An exception that left an awaitable `req.blocking` body could corrupt the
   cycle collector's state and crash the server later: it was registered with the
   worker thread's collector and freed by the loop thread. (#430)
+- `res.sendFile` and `staticHandler` read the whole response from one open file.
+  They used to open the path again for every chunk, so a file replaced during a
+  download arrived as a mix of the old and the new one, under the old `ETag`. A
+  streamed download now holds one descriptor until it ends, however it does. A
+  FIFO or device is a 404 and no longer blocks a worker. (#429)
 - An HTTP/1.1 chunked upload to a streaming route is no longer refused or cut
   when a single chunk, or what arrived in one read, is larger than `maxBodySize`,
   and one whose handler calls `req.onBody` late waits in the socket instead of

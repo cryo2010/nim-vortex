@@ -36,6 +36,7 @@ import ./lifecycle
 import ./oplog
 import ./request
 import ./workerpool
+import ./filesource
 import ./proxyprotocol
 import ./http1/parser as h1parser
 import ./http1/codec as h1codec
@@ -2452,9 +2453,9 @@ proc applyFileMessage(loop: Loop, m: OutMsg) =
     let bodyStart = unpackResponseInto(m.data, loop.unpackCt, loop.unpackHeaders)
     applyFileStart(res, int(m.code), loop.unpackCt, loop.unpackHeaders, m.n64,
                    m.data.toOpenArray(bodyStart, m.data.len - 1),
-                   m.aux, m.user, m.last)
+                   m.file)
   else:
-    applyFileChunk(res, m.buf, int(m.code), m.aux, m.user, m.last)
+    applyFileChunk(res, m.buf, int(m.code), m.file)
 
 proc resumeWsStream(loop: Loop, c: ptr Connection, w: WsConn) =
   ## A `ws.blocking:` worker is done with an h2/h3 WebSocket stream (`c` is nil
@@ -2628,7 +2629,7 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
     # Only while the connection is still on this message's request: the
     # finish() inside the apply may already have kicked the pipeline on to the
     # next one, and resuming again would reset that request under its handler.
-    if m.last and not staleConn(c, m.gen) and
+    if m.file.isNil and not staleConn(c, m.gen) and
         (m.stream != 0 or c.reqSerial == m.serial):
       loop.resumeAfterRespond(c, m.stream)
     # Otherwise the batch tail flushes: the write scheduler fills c.wbuf up to
@@ -2753,9 +2754,12 @@ proc processOutbox(loop: Loop) =
   # Recycle every sendFile read buffer from this batch back to the pool -- once,
   # here, so a buffer is returned exactly once whether its stream was alive (the
   # data was copied above) or the connection had died (the data is discarded).
-  for m in loop.outboxScratch:
+  # The messages stay in the scratch buffer until the next batch, which may be
+  # long in coming: let go of their files now.
+  for m in loop.outboxScratch.mitems:
     if m.kind == omFileChunk and m.buf != nil:
       loop.core.chunkPool.chunkReturn(m.buf)
+    m.file = FileSource()
   when not defined(plainHttp):
     if h3Touched and loop.udpFd >= 0:
       loop.h3Drive()             # flush unpinned conns, dispatch new work

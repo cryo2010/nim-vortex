@@ -10,6 +10,7 @@
 
 import std/[locks, deques, httpcore, atomics]
 import ./lifecycle
+import ./filesource
 
 type
   ReqSnapshot* = object
@@ -51,6 +52,7 @@ type
                               ## messages (#407)
     data*: string             ## moved-in payload (a WebSocket message); "" for HTTP
     snap*: ReqSnapshot        ## request snapshot for an HTTP blocking body
+    file*: FileSource         ## the file a sendFile chunk read continues
 
   # Set by the worker loop to the running task's snapshot, so a blocking
   # trampoline can point its Request at it without changing the trampoline ABI.
@@ -72,6 +74,8 @@ type
 
 var workerSnapshot* {.threadvar.}: ptr ReqSnapshot
   ## The current task's snapshot on a worker thread (see ReqSnapshot).
+var workerFile* {.threadvar.}: ptr FileSource
+  ## The current task's file, likewise.
 
 proc workerLoop(pool: ptr WorkerPool) {.thread.} =
   var slot = -1                  # this worker's entry in pool.running
@@ -93,6 +97,7 @@ proc workerLoop(pool: ptr WorkerPool) {.thread.} =
     pool.running[slot] = task.core
     release pool.lock
     workerSnapshot = addr task.snap   # the trampoline reads this (nil off-pool)
+    workerFile = addr task.file
     {.gcsafe.}:
       try:
         task.fn(task.user, task.core, task.fd, task.gen, task.stream,
@@ -103,6 +108,7 @@ proc workerLoop(pool: ptr WorkerPool) {.thread.} =
         # server. The trampoline already responded and released the pin.
         discard
     workerSnapshot = nil            # don't dangle at a freed task between runs
+    workerFile = nil
   # The same rule as runLoopThread's post-run collection: under ORC a cyclic
   # object decref'd on this thread (a task's closure, the result box the
   # blocking trampoline hands back) is only queued in this thread's cycle-root

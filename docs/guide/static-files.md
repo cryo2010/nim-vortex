@@ -67,3 +67,10 @@ Large `GET` responses, whole files and ranges over 512 KiB alike, are
 preserved (length-delimited, keep-alive intact). Smaller ones
 are read in one shot, and `HEAD` never reads the file. `sendfile(2)` is intentionally not used: it composes with
 neither TLS nor the readiness event loop.
+
+Each response reads one open file, so a file replaced by renaming a new one over it
+(the way to publish: write a temporary file, then rename) reaches clients that are
+already downloading it as it was. A streamed download therefore holds one file
+descriptor besides its connection's until it ends: allow for both in the process's
+descriptor limit. A file rewritten or truncated in place cannot be protected that
+way; if it gets shorter mid-download the response is cut.

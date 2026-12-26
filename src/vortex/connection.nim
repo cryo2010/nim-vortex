@@ -9,6 +9,7 @@ from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
 import ./lifecycle
 import ./oplog
+import ./filesource
 
 type
   PathParams* = seq[(string, string)]
@@ -95,13 +96,12 @@ type
     code*: int32
     data*: string             ## packed response, WS frame, or a file chunk
     # File-streaming (omFileStart/omFileChunk): the loop-pull mechanism carries
-    # the next read request + the worker proc that services it, so the loop
-    # stays stateless between chunks.
-    aux*: string              ## next read request ("path\0off\0len\0remaining")
-    user*: pointer            ## the chunk-reader proc (a BlockingDataProc)
+    # the open file, so the loop stays stateless between chunks.
+    file*: FileSource         ## positioned at the next read; nil once this
+                              ## message completes the file (or gives it up)
+    user*: pointer            ## omBlockingDone: the boxed result
     buf*: pointer             ## omFileChunk: the pooled read buffer (code = bytes read)
     n64*: int64               ## total Content-Length (omFileStart)
-    last*: bool               ## this chunk completes the file
     release*: PinRelease      ## the pin this message releases when applied
                               ## (prNone = none). Exactly one message per pin
                               ## acquisition carries a non-prNone release: a

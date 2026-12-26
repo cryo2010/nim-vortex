@@ -348,7 +348,9 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   if st.rs.respStreaming:
     st.rejected = true
     st.body.setLen(0)
-    if h3c.vq != nil: vqStreamReset(h3c.vq, int64(usid), 0x010c)  # CANCELLED
+    endLife(h3c.core, st.rs, RequestOutcome.Aborted)
+    if h3c.vq != nil and usid in h3c.streams:
+      vqStreamReset(h3c.vq, int64(usid), 0x010c)  # CANCELLED
     return
   st.refused = true
   h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)

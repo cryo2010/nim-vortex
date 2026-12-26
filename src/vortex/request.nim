@@ -26,6 +26,7 @@ export signing        # CookieMac + sign/verify for signed cookies (and app use)
 
 export PathParams, ResponseHeaders
 import ./workerpool
+import ./filesource
 import ./http1/parser as h1parser
 import ./http1/codec as h1codec
 import ./http2/codec as h2codec
@@ -3552,74 +3553,17 @@ type
     ## task (config the capture-free body cannot close over). Used by static
     ## file serving to carry the resolved path + options to the worker.
 
-proc blockingDataImpl(user, core: pointer, fd: int32, gen: uint32,
-                      stream: uint32, serial: uint32, data: string,
-                      rel: PinRelease) {.gcsafe.} =
-  let fn = cast[BlockingDataProc](user)
-  let lc = cast[ptr LoopCore](core)
-  let req = workerReq(lc, fd, gen, stream, serial)
-  let res = workerResponse(req, rel)
-  runWorkerBody(lc, req, res):
-    fn(req, res, data)
-
 proc blockingDataTrampoline(user, core: pointer, fd: int32, gen: uint32,
                             stream: uint32, serial: uint32,
                             data: string) {.nimcall, gcsafe.} =
   ## Sync data body (incl. the sendFile initial read): holds pkBlocking, so
   ## the one message it emits releases prBlocking.
-  blockingDataImpl(user, core, fd, gen, stream, serial, data, prBlocking)
-
-proc fileChunkTrampoline(user, core: pointer, fd: int32, gen: uint32,
-                         stream: uint32, serial: uint32,
-                         data: string) {.nimcall, gcsafe.} =
-  ## sendFile chunk read (dispatchNextRead): holds pkFileChunk. Its normal
-  ## omFileChunk stamps prFileChunk itself (emitFileChunk); relKind matters
-  ## for the error fallback (a reader that raises answers 500 via omHttp,
-  ## which must then release the pkFileChunk pin this task holds).
-  blockingDataImpl(user, core, fd, gen, stream, serial, data, prFileChunk)
-
-proc dispatchBlockingDataPin(req: Request, fn: BlockingDataProc,
-                             data: sink string,
-                             pin: PinKind): bool {.discardable, raises: [].} =
-  ## Internal: dispatchBlockingData with the pin kind named by the caller --
-  ## pkBlocking for handler bodies (incl. the sendFile INITIAL read, which
-  ## reads request headers/preconditions and must pause input), pkFileChunk
-  ## for dispatchNextRead's chunk reads (file-only workers that must not).
-  ## A refusal releases the same kind, and the matching trampoline stamps the
-  ## same kind as its message's release, so the counters cannot diverge.
-  ##
-  ## Returns true once the task is owned downstream -- a worker took it, or it
-  ## ran inline (no pool). Returns false when the dispatch did NOT happen: a
-  ## dead connection, or a saturated pool. The caller still owns anything it
-  ## embedded in `data` (e.g. a borrowed chunk-pool buffer) and must reclaim it.
-  ## The synchronous pkBlocking path sheds load with a 503 on refusal; the
-  ## pkFileChunk continuation path returns false WITHOUT a 503 -- the response
-  ## is already mid-stream, so a 503 would be a silent no-op (rs.responded).
-  ## Its caller (dispatchNextRead) truncates the stream and reclaims the buffer.
-  let tramp = if pin == pkFileChunk: fileChunkTrampoline
-              else: blockingDataTrampoline
-  try:
-    if currentThreadId() != req.core.threadId: return false   # as acquireDispatchPin
-    if req.core.pool == nil:
-      tramp(cast[pointer](fn), cast[pointer](req.core),
-            req.fd, req.gen, req.stream, req.serial, data)  # no pool: inline
-      return true
-    if not acquireDispatchPin(req, pin): return false
-    if not tryEnqueue(cast[ptr WorkerPool](req.core.pool),
-            WorkerTask(fn: tramp, user: cast[pointer](fn),
-                       core: cast[pointer](req.core), fd: req.fd,
-                       gen: req.gen, stream: req.stream, serial: req.serial,
-                       data: data,
-                       snap: snapshotRequest(req))):
-      # Pool saturated: release the pin we just took. Shed load with a 503 for
-      # the synchronous path; the file-chunk continuation only releases the pin
-      # and reports failure so its caller can truncate + reclaim the buffer.
-      if pin == pkFileChunk: undoPin(req, pin)
-      else: undoPinAnd503(req, pin)
-      return false
-    return true
-  except Exception:
-    return false
+  let fn = cast[BlockingDataProc](user)
+  let lc = cast[ptr LoopCore](core)
+  let req = workerReq(lc, fd, gen, stream, serial)
+  let res = workerResponse(req, prBlocking)
+  runWorkerBody(lc, req, res):
+    fn(req, res, data)
 
 proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
                            data: sink string) {.raises: [].} =
@@ -3630,13 +3574,27 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
   ## `req.blocking` (RequestState.fileAnswer). One refused by a saturated pool
   ## was answered 503 instead, which ends it too; one refused because the
   ## connection is closing answered nothing: the client left first.
-  if not dispatchBlockingDataPin(req, fn, data, pkBlocking) or
-      currentThreadId() != req.core.threadId: return
   try:
+    if currentThreadId() != req.core.threadId: return   # as acquireDispatchPin
+    if req.core.pool == nil:
+      blockingDataTrampoline(cast[pointer](fn), cast[pointer](req.core),
+                             req.fd, req.gen, req.stream, req.serial,
+                             data)                      # no pool: inline
+    else:
+      if not acquireDispatchPin(req, pkBlocking): return
+      if not tryEnqueue(cast[ptr WorkerPool](req.core.pool),
+              WorkerTask(fn: blockingDataTrampoline, user: cast[pointer](fn),
+                         core: cast[pointer](req.core), fd: req.fd,
+                         gen: req.gen, stream: req.stream, serial: req.serial,
+                         data: data,
+                         snap: snapshotRequest(req))):
+        undoPinAnd503(req, pkBlocking) # pool saturated: shed load with 503
+        return
     # The worker's answer comes back through the outbox, so it is not in yet.
     let rs = reqState(req)
     if rs != nil and not rs.responded: rs.fileAnswer = true
-  except KeyError: discard                  # unreachable: the lookup is checked
+  except Exception:
+    discard
 
 type
   BlockingArgsBox[T] = ref object
@@ -3860,27 +3818,26 @@ proc dispatchBlockingResult*[A, R](req: Request,
 # --- file streaming (loop-pull; large static files, see staticfiles.nim) ----
 # The worker reads one chunk and hands it back via the outbox (emitFile*); the
 # loop writes it and pulls the next read (applyFile*), throttled by write
-# backpressure. Memory stays bounded to ~one chunk; state travels in the
-# messages, so the loop keeps no per-stream table.
+# backpressure. Memory stays bounded to ~one chunk; the open file travels in the
+# messages (FileSource), so the loop keeps no per-stream table.
 
 proc emitFileStart*(res: Response, status: int, contentType: string,
                     headers: openArray[(string, string)], totalLen: int64,
-                    firstChunk: openArray[char], nextRead: string,
-                    reader: pointer, last: bool) =
+                    firstChunk: openArray[char], file: sink FileSource) =
   ## Worker-side: send the head (with Content-Length) plus the first chunk back
-  ## to the loop. Marks the task as having responded (no fallback 500).
-  ## Releases res.relKind -- prBlocking for the initial-read task
-  ## (serveResolved), whose pin this message ends.
+  ## to the loop. `file` supplies the rest; nil if there is none. Marks the task
+  ## as having responded (no fallback 500). Releases res.relKind -- prBlocking
+  ## for the initial-read task (serveResolved), whose pin this message ends.
   push(res.core.outbox, OutMsg(
     kind: omFileStart, fd: res.fd, gen: res.gen, stream: res.stream,
     serial: res.serial,
     code: int32(status), data: packResponse(contentType, headers, firstChunk),
-    aux: nextRead, user: reader, n64: totalLen, last: last,
+    file: file, n64: totalLen,
     release: res.relKind))
   res.markWorkerAnswered()
 
 const fileChunkFailed* = -1
-  ## `n` sentinel for emitFileChunk: this hop could not read the bytes the
+  ## byte count of an omFileChunk whose hop could not read the bytes the
   ## response still owes its declared Content-Length, so the loop must ABORT the
   ## body (applyFileChunk) instead of terminating it. A short read reported as
   ## end-of-body would close a length-delimited response at a length that
@@ -3888,33 +3845,33 @@ const fileChunkFailed* = -1
   ## before content-length bytes (the peer's h2 stack raises), over HTTP/1 it
   ## desyncs keep-alive framing.
 
-proc emitFileChunk*(res: Response, buf: pointer, n: int, nextRead: string,
-                    reader: pointer, last: bool) =
-  ## Worker-side: hand back a filled pool buffer (no data copy). `n` = bytes
-  ## read; the loop copies `buf[0..<n]` into the response and recycles `buf`, or
-  ## `fileChunkFailed` to abort the response (`last` must then be true).
-  ## Always releases prFileChunk: chunk-read tasks are always pkFileChunk, and
-  ## each emits exactly one omFileChunk (readChunkTramp).
-  push(res.core.outbox, OutMsg(
-    kind: omFileChunk, fd: res.fd, gen: res.gen, stream: res.stream,
-    serial: res.serial,
-    buf: buf, code: int32(n), aux: nextRead, user: reader, last: last,
+proc fileChunkTrampoline(user, core: pointer, fd: int32, gen: uint32,
+                         stream: uint32, serial: uint32,
+                         data: string) {.nimcall, gcsafe.} =
+  ## Worker: read the next chunk of the task's file into the pool buffer `user`
+  ## and hand it back (no allocation, no data copy); the loop copies it into the
+  ## response and recycles the buffer. Always pushes exactly one omFileChunk,
+  ## which releases the task's pkFileChunk pin. `code` is the byte count, or
+  ## `fileChunkFailed`: a read that came up short must never be reported as the
+  ## end of the body.
+  let want = int(min(int64(fileChunkCap), workerFile[].remaining))
+  let ok = workerFile[].readNext(user, want)
+  push(cast[ptr LoopCore](core).outbox, OutMsg(
+    kind: omFileChunk, fd: fd, gen: gen, stream: stream, serial: serial,
+    buf: user, code: (if ok: int32(want) else: fileChunkFailed),
+    file: (if ok and workerFile[].remaining > 0: move workerFile[]
+           else: FileSource()),
     release: prFileChunk))
-  res.markWorkerAnswered()
 
-proc dispatchNextRead(res: Response, nextRead: string, reader: pointer) =
-  ## Loop-side: borrow a pool buffer and enqueue the next chunk read INTO it
-  ## (the pointer rides in the read request; the worker fills it, never
-  ## allocates). The chunk-read worker only reads a file (never the h2 stream
-  ## table), so it acquires a pkFileChunk pin: h2Input may keep processing
-  ## flow-control frames while the read is in flight, so a streamed sendFile
-  ## response never starves its own WINDOW_UPDATEs. The INITIAL read
-  ## (sendFile -> serveResolved) is dispatched separately and reads req
-  ## headers, so it is pkBlocking and correctly pauses input. One acquisition,
-  ## one kind: a saturated-pool refusal (undoPin) releases the same
-  ## pkFileChunk, so the counters stay balanced by construction. A refused or
-  ## dead-connection dispatch returns false; we then reclaim the borrowed buffer
-  ## and abort the stream (issue #272) instead of leaking it and stalling.
+proc dispatchNextRead(res: Response, file: sink FileSource) =
+  ## Loop-side: borrow a pool buffer and enqueue the next chunk read into it. The
+  ## chunk-read worker only reads a file (never the h2 stream table), so it
+  ## acquires a pkFileChunk pin: h2Input may keep processing flow-control frames
+  ## while the read is in flight, so a streamed sendFile response never starves
+  ## its own WINDOW_UPDATEs. The INITIAL read (sendFile -> serveResolved) is
+  ## dispatched separately and reads req headers, so it is pkBlocking and
+  ## correctly pauses input. One acquisition, one kind: a saturated-pool refusal
+  ## (undoPin) releases the same pkFileChunk, so the counters stay balanced.
   ##
   ## Nothing is dispatched for a response that has ended (#408): an HTTP/2
   ## stream the peer reset (RST_STREAM) while the connection stays up, an
@@ -3923,20 +3880,25 @@ proc dispatchNextRead(res: Response, nextRead: string, reader: pointer) =
   ## `bufferedAmount` is 0, so the read-ahead gate always passed: the rest of
   ## the file used to be read, hop by hop, into a stream that drops it. This
   ## also covers the drain callback teardownStream fires for a parked read
-  ## (parkNextRead). The reader is stateless (each hop opens, preads and
-  ## closes), so stopping the chain leaks nothing.
-  if res.ended: return
-  let buf = res.core.chunkPool.chunkTake()
-  if not dispatchBlockingDataPin(
-      res.request, cast[BlockingDataProc](reader), nextRead & '\0' & $cast[uint](buf),
-      pkFileChunk):
-    # No worker took the read (saturated pool, or a dead connection). The buffer
-    # whose pointer we embedded in the task will never come back via an
-    # omFileChunk, so reclaim it here, and truncate the response (abort) so the
-    # client sees a cut-short transfer rather than a silent stall until timeout.
-    # abort() no-ops on a dead connection (nothing to truncate) -- see abort().
-    res.core.chunkPool.chunkReturn(buf)
-    res.abort()
+  ## (parkNextRead). Dropping `file` closes it.
+  if res.ended or res.core.pool == nil: return
+  let req = res.request
+  try:
+    if acquireDispatchPin(req, pkFileChunk):
+      let buf = res.core.chunkPool.chunkTake()
+      if tryEnqueue(cast[ptr WorkerPool](res.core.pool),
+          WorkerTask(fn: fileChunkTrampoline, user: buf,
+                     core: cast[pointer](res.core), fd: res.fd, gen: res.gen,
+                     stream: res.stream, serial: res.serial, file: file)):
+        return
+      # Saturated pool: no worker will hand the buffer back, so reclaim it here.
+      # A 503 is out of the question, the head being out already.
+      res.core.chunkPool.chunkReturn(buf)
+      undoPin(req, pkFileChunk)
+  except Exception: discard
+  # Truncate the response, so that the client sees a cut-short transfer rather
+  # than a silent stall until timeout (#272). abort() no-ops on a dead connection.
+  res.abort()
 
 const fileReadAhead = fileChunkCap
   ## Read-ahead budget for streamed downloads: one chunk of headroom. The next
@@ -3969,18 +3931,17 @@ const fileReadAhead = fileChunkCap
   ## budget at or above the mark that verdict also satisfies the gate, and
   ## pullAfterWrite can dispatch on it without overshooting the budget.
 
-proc parkNextRead(res: Response, nextRead: string, reader: pointer) =
+proc parkNextRead(res: Response, file: FileSource) =
   ## Hang the next disk read off the response's drain callback. Taken only when
   ## the write that just ran reported backpressure (see pullAfterWrite): a
   ## registration now arms itself (onDrain, #403), so parking after a true
   ## verdict would no longer stall, but it would cost a loop pass to learn what
   ## the verdict already said.
-  let held = nextRead
-  let r = reader
+  let held = file
   res.onDrain(proc(res2: Response) {.gcsafe.} =
-    dispatchNextRead(res2, held, r))
+    dispatchNextRead(res2, held))
 
-proc pullNext(res: Response, nextRead: string, reader: pointer): bool =
+proc pullNext(res: Response, file: FileSource): bool =
   ## Prefetch the next chunk to overlap its disk read with the current chunk's
   ## socket write, and report whether it did. Called BEFORE the freshly-arrived
   ## chunk is written (see applyFileChunk), so the worker's read runs while the
@@ -3993,10 +3954,9 @@ proc pullNext(res: Response, nextRead: string, reader: pointer): bool =
   ## is still owed (#399). `bufferedAmount` covers the h1 wbuf and the h2/h3
   ## per-stream backlog.
   result = res.bufferedAmount() < fileReadAhead
-  if result: dispatchNextRead(res, nextRead, reader)
+  if result: dispatchNextRead(res, file)
 
-proc pullAfterWrite(res: Response, nextRead: string, reader: pointer,
-                    writable: bool) =
+proc pullAfterWrite(res: Response, file: FileSource, writable: bool) =
   ## The DEFER half of the read-ahead gate, run once the chunk has been written:
   ## `writable` is what `res.write` returned.
   ##
@@ -4016,15 +3976,12 @@ proc pullAfterWrite(res: Response, nextRead: string, reader: pointer,
   ## owed, which is exactly when parking is safe. A true verdict means both caps
   ## are under respHighWater, hence under fileReadAhead, so the gate would pass
   ## now anyway -- dispatch instead of parking on an event that will never come.
-  if writable:
-    dispatchNextRead(res, nextRead, reader)
-  else:
-    parkNextRead(res, nextRead, reader)
+  if writable: dispatchNextRead(res, file)
+  else: parkNextRead(res, file)
 
-proc applyFileChunk*(res: Response, buf: pointer, n: int, nextRead: string,
-                     reader: pointer, last: bool) =
-  ## Loop-side: copy a filled pool buffer into the response; finish on the last,
-  ## else pull the next read. `buf` is returned to the pool by processOutbox
+proc applyFileChunk*(res: Response, buf: pointer, n: int, file: FileSource) =
+  ## Loop-side: copy a filled pool buffer into the response; finish on the last
+  ## (`file` is nil), else pull the next read. `buf` is returned to the pool by processOutbox
   ## after the batch (whether or not the connection is still alive).
   ##
   ## The next read is dispatched BEFORE this chunk is written (#340). res.write
@@ -4057,25 +4014,16 @@ proc applyFileChunk*(res: Response, buf: pointer, n: int, nextRead: string,
   if res.ended: return
   # `deferred` = the gate held the read back; pullAfterWrite then decides how to
   # wait, from the write's own verdict.
-  var deferred = not last and not pullNext(res, nextRead, reader)
-  if buf != nil and n > 0:
-    let writable =
-      res.write(toOpenArray(cast[ptr UncheckedArray[char]](buf), 0, n - 1))
-    if deferred:
-      pullAfterWrite(res, nextRead, reader, writable)
-      deferred = false
-  if deferred:
-    # An empty non-final chunk: no write ran, so there is no verdict to read and
-    # nothing changed either. The bytes the gate saw are still queued and still
-    # owe their drain, so the pre-#399 behaviour is the right one here.
-    parkNextRead(res, nextRead, reader)
-  if last:
-    res.finish()
+  let last = file.isNil
+  let deferred = not last and not pullNext(res, file)
+  let writable =
+    res.write(toOpenArray(cast[ptr UncheckedArray[char]](buf), 0, n - 1))
+  if deferred: pullAfterWrite(res, file, writable)
+  if last: res.finish()
 
 proc applyFileStart*(res: Response, status: int, contentType: string,
                      headers: openArray[(string, string)], totalLen: int64,
-                     firstChunk: openArray[char], nextRead: string,
-                     reader: pointer, last: bool) =
+                     firstChunk: openArray[char], file: FileSource) =
   ## Loop-side: send the head (Content-Length = totalLen), pull the rest through
   ## the buffer pool, and write the first chunk (a plain string from the worker's
   ## initial read). Head, then read, then write: the second read overlaps the
@@ -4083,10 +4031,11 @@ proc applyFileStart*(res: Response, status: int, contentType: string,
   ## applyFileChunk).
   res.sendHead(HttpCode(status), contentType, headers,
                contentLength = int(totalLen))
-  let deferred = not last and not pullNext(res, nextRead, reader)
+  let last = file.isNil
+  let deferred = not last and not pullNext(res, file)
   let writable = res.write(firstChunk)
   if deferred:
-    pullAfterWrite(res, nextRead, reader, writable)   # #399, as applyFileChunk
+    pullAfterWrite(res, file, writable)   # #399, as applyFileChunk
   if last:
     res.finish()
 
