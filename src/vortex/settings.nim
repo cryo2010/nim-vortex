@@ -1,5 +1,6 @@
 import std/[net, macros]
 import ./lifecycle
+from ./connection import LoopHandle
 
 macro fieldPassthrough(procDef: untyped): untyped =
   ## Fill a constructor proc's body with `ReturnType(p: p, ...)` derived from its
@@ -70,6 +71,11 @@ type
     ## `shutdownHardTimeout`. A worker still inside a body then, which is
     ## detached, never runs it.
 
+  LoopHook* = proc (loop: LoopHandle) {.nimcall, gcsafe.}
+    ## A hook run on an event loop's own thread, each loop's on its own. A plain
+    ## proc, not a closure; keep per-loop state in a `{.threadvar.}`. With an async
+    ## adapter it may start coroutines (`asyncCheck` / `asyncSpawn`).
+
   VortexConfig* = object
     port*: Port
     address*: string          ## bind address; "" = all interfaces, dual-stack
@@ -88,6 +94,20 @@ type
                               ## of them raised (see WorkerHook)
     onWorkerStop*: WorkerHook ## run by each worker after its last body, on the
                               ## same thread, to close it again
+    onLoopStart*: LoopHook    ## run by each event loop before it serves its first
+                              ## connection. `start` returns only once every loop
+                              ## has run it, and raises if one of them raised, as
+                              ## for onWorkerStart
+    onLoopDrain*: LoopHook    ## run by each loop as its graceful shutdown begins,
+                              ## after `drainDelay`, with the listener closed and
+                              ## every connection still open: the place to end
+                              ## long-lived streams (`sse.close()`), which would
+                              ## otherwise be cut off when `shutdownGrace` is up.
+                              ## One that raises is logged
+    onLoopStop*: LoopHook     ## run by each loop that ran onLoopStart, as the last
+                              ## thing on it: its connections are gone, and the
+                              ## tasks posted to it are done. One that raises is
+                              ## logged
     shutdownHardTimeout*: int ## seconds close()/waitFor waits for loops+workers to
                               ## finish before detaching them and returning; bounds
                               ## a `blocking:` handler that never returns from
@@ -284,6 +304,9 @@ proc initVortexConfig*(
     maxBlockingQueue = 0,
     onWorkerStart: WorkerHook = nil,
     onWorkerStop: WorkerHook = nil,
+    onLoopStart: LoopHook = nil,
+    onLoopDrain: LoopHook = nil,
+    onLoopStop: LoopHook = nil,
     shutdownHardTimeout = 0,
     listenBacklog = 1024,
     reusePort = true,

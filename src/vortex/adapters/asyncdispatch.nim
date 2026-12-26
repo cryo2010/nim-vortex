@@ -49,6 +49,7 @@
 import std/[asyncdispatch, httpcore, tables, deques, macros, selectors,
           heapqueue, monotimes, times]
 import ../connection
+import ../loops
 import ../request
 import ../routing
 import ../server

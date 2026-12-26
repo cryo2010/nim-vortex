@@ -1,0 +1,109 @@
+# The async adapters' half of the loop features, shared by both backends like
+# test_adapter.nim: a plain build tests vortex/asyncdispatch (the default suite's
+# glob picks it up), -d:vortexChronos tests vortex/chronos (`nimble testchronos`).
+# The loop hooks and posted tasks may start coroutines (#431), with no request
+# having touched the adapter on that loop thread yet.
+import std/[unittest, net, httpcore, strutils, os, atomics, monotimes]
+from std/times import inMilliseconds
+import vortex/[settings, server, routing]
+import ./helper
+import ./drainhelper
+when defined(vortexChronos):
+  import vortex/chronos as nhsasync
+  const suiteName = "chronos: "
+  template sleepMs(n: int): untyped = sleepAsync(n.milliseconds)
+  template detach(f: untyped) = asyncSpawn f
+else:
+  import vortex/asyncdispatch as nhsasync
+  const suiteName = "asyncdispatch: "
+  template sleepMs(n: int): untyped = sleepAsync(n)
+  template detach(f: untyped) = asyncCheck f
+
+proc ms(since: MonoTime): int = int((getMonoTime() - since).inMilliseconds)
+
+var
+  ticks, ended, stops: Atomic[int]
+  streams {.threadvar.}: seq[SseStream]
+
+proc ticker() {.async.} =
+  ## What a loop would run from its start: a subscriber, a heartbeat.
+  while not currentLoop().isDraining:
+    discard ticks.fetchAdd(1)
+    await sleepMs(20)
+
+proc onStart(loop: LoopHandle) {.gcsafe.} =
+  {.gcsafe.}: detach ticker()
+
+proc onStop(loop: LoopHandle) {.gcsafe.} = discard stops.fetchAdd(1)
+
+proc events(req: Request, res: Response) {.async.} =
+  let s = res.sse()
+  streams.add s
+  s.send("hello")
+  while s.alive and not req.isDraining: await sleepMs(20)
+  s.send("bye")
+  s.close()
+  discard ended.fetchAdd(1)
+
+proc ok(req: Request, res: Response) {.async.} = res.send(Http200, "ok")
+
+let app = newRouter()
+app.get("/events", events)
+app.get("/", ok)
+
+proc server(hooks = true): Vortex =
+  for a in [addr ticks, addr ended, addr stops]: a[].store(0)
+  var cfg = initVortexConfig(numThreads = 1, shutdownGrace = 20)
+  if hooks:
+    cfg.onLoopStart = onStart
+    cfg.onLoopStop = onStop
+  newVortex(app.toHandler, cfg).start(0)
+
+proc later(text: string): Future[void] {.async.} =
+  await sleepMs(50)
+  for s in streams: discard s.send(text)
+
+suite suiteName & "loop hooks and posted tasks (#431)":
+  test "a coroutine started by onLoopStart runs before any request":
+    let srv = server()
+    sleep(600)
+    check ticks.load > 10
+    let t0 = getMonoTime()
+    srv.close()
+    check t0.ms < 3000
+    check stops.load == 1
+
+  test "a posted task may start a coroutine, also as the loop's first use of async":
+    let srv = server(hooks = false)
+    check srv.loops[0].post(5, proc (n: int) {.nimcall, gcsafe.} =
+      proc add(n: int) {.async.} =
+        await sleepMs(20)
+        discard ticks.fetchAdd(n)
+      {.gcsafe.}: detach add(n))
+    let t0 = getMonoTime()
+    check until(proc(): bool = ticks.load == 5)
+    check t0.ms < 800                       # not a selector timeout later
+    srv.close()
+
+  test "a task posted from another thread reaches an SSE stream through one":
+    let srv = server()
+    let s = connectTimeout(srv.port, 5000)
+    s.send("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+    var got = ""
+    while "data: hello" notin got: got.add s.recvAvailable(5000)
+    check srv.loops[0].post("news", proc (t: string) {.nimcall, gcsafe.} =
+      {.gcsafe.}: detach later(t))
+    while "data: news" notin got:
+      let more = s.recvAvailable(5000)
+      check more.len > 0
+      if more.len == 0: break
+      got.add more
+    # and the handler, watching isDraining, ends the stream at the shutdown
+    var k: Closer
+    k.beginClose(srv)
+    got.add s.recvUntilClose(5000)
+    check "data: bye" in got
+    check got.endsWith("0\r\n\r\n")
+    s.close()
+    check k.finishClose() < 5000
+    check ended.load == 1

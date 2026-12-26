@@ -25,7 +25,9 @@ rest of the streaming surface these are loop-thread only: read from another
 thread, `s.alive` is false and `s.bufferedAmount` is 0, and `s.send` /
 `s.comment` assert rather than return the `false` a producer would read as
 backpressure (with assertions off, `-d:danger` or `--assertions:off`, they do
-nothing and return `false`). Hand the payload to the loop thread and send it there.
+nothing and return `false`). To send from another thread, a broadcaster's say, hand
+the payload to the stream's loop: `s.loop.post(data, task)`, see
+[Work on an event loop](/guide/lifecycle#work-on-an-event-loop).
 `req.lastEventId` gives the `Last-Event-ID` a client echoes on reconnect.
 
 `s.onDisconnect` tells you when the client goes away, without a write to find it

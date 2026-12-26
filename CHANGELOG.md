@@ -53,6 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its extension, for whole files, ranges and `HEAD`. The extension table gained
   the HLS types `.m3u8` (`application/vnd.apple.mpegurl`), `.ts` (`video/mp2t`)
   and `.m4s` (`video/iso.segment`). (#428)
+- `loop.post(data, task)` is new public API: run a task on an event loop from any
+  thread, the only thread that may write to that loop's `SseStream`s and streamed
+  responses. It returns true when the task will run, exactly once, and false once
+  the loop has ended; a draining loop runs all it accepted. Only values cross, checked
+  at compile time. A `LoopHandle` comes from `server.loops`, `req.loop`, `ws.loop`,
+  `s.loop` or `currentLoop()`, has a stable `id`, and stays safe to use after the
+  server has closed. (#431)
+- `onLoopStart`, `onLoopDrain` and `onLoopStop` are new settings: hooks run on each
+  event loop's own thread before it serves, as its graceful shutdown begins, and
+  after its last connection and task. `start` waits for the start hooks and
+  raises if one of them did. With an async adapter hooks and tasks may start
+  coroutines. (#431)
+- A `WebSocket`, `Response` or `LoopHandle` may be passed to `req.blocking(...)`,
+  whose compile-time check used to reject it for the pointer it holds. (#431)
 - `onWorkerStart` and `onWorkerStop` are new settings: hooks run once on each
   worker thread, before its first `blocking:` body and after its last, to open and
   close a per-worker resource such as a database connection. `start` waits for

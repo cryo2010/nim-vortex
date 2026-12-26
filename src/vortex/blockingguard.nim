@@ -44,7 +44,11 @@ proc reachesManaged(t: NimNode, seen: var seq[string]): bool =
     seen.add n.repr
     n = n.getTypeImpl
   case n.kind
-  of nnkRefTy, nnkPtrTy: return true
+  of nnkPtrTy:
+    # What a handle (WebSocket, Response, LoopHandle) points to: shared memory
+    # that is never freed, made for use from other threads.
+    return not n[0].eqIdent("LoopCore")
+  of nnkRefTy: return true
   of nnkProcTy:
     return n.len > 1 and n[1].kind == nnkPragma and
            n[1].findChild(it.eqIdent"closure") != nil
@@ -71,6 +75,17 @@ macro assertBlockingType*(T: typedesc): untyped =
           "worker thread -- it (or a field) is a ref/ptr/closure, which would be " &
           "shared, not copied, and racing the loop thread. Pass value data, " &
           "return the result from the block, or move it in with isolate(...).")
+  newEmptyNode()
+
+macro assertPostedType*(T: typedesc): untyped =
+  ## The same rule for the data of `loop.post`. Internal.
+  let ty = getTypeInst(T)[1]
+  var seen: seq[string]
+  if reachesManaged(ty, seen):
+    error("loop.post: a value of type '" & ty.repr & "' cannot cross to the " &
+          "event loop's thread -- it (or a field) is a ref/ptr/closure, which " &
+          "would be shared, not copied. Post value data, or move it in with " &
+          "isolate(...).")
   newEmptyNode()
 
 template prepArg*(x: untyped): untyped =

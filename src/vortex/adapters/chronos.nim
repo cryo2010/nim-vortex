@@ -70,6 +70,7 @@ import pkg/chronos/selectors2 as chronosSelectors   # close(Selector) for teardo
 import pkg/chronos/config as chronosConfig          # chronosStrictReentrancy
 import std/[httpcore, tables, deques, macros, heapqueue]
 import ../connection
+import ../loops
 import ../request
 import ../routing
 import ../server
