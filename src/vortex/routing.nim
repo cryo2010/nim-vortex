@@ -146,6 +146,13 @@ proc addRouteNode(router: Router, path: string, names: var seq[string]): RouteNo
     node = next
   node
 
+proc canonical(path: string): string =
+  ## `path` as the request hooks report it: matching ignores empty segments, and
+  ## a mount leaves one between its prefix and the route.
+  for seg in path.split('/'):
+    if seg.len > 0: result.add '/' & seg
+  if result.len == 0: result = "/"
+
 proc addRoute*(router: Router, meth: HttpMethod, path: string,
                handler: RequestHandler, streaming = false, maxBodySize = -1) =
   ## Register `handler` for `meth path`. With `streaming = true` the handler is
@@ -179,8 +186,8 @@ proc addRoute*(router: Router, meth: HttpMethod, path: string,
       "duplicate route: " & $meth & " " & path & " is already registered")
   node.routes[meth] = Route(handler: handler, streaming: streaming,
                             maxBodySize: maxBodySize, params: names,
-                            pattern: path)
-  if not node.hasRoute: node.pattern = path
+                            pattern: canonical(path))
+  if not node.hasRoute: node.pattern = canonical(path)
   node.hasRoute = true
   router.entries.add RouteEntry(meth: meth, path: path, handler: handler,
                                 streaming: streaming, maxBodySize: maxBodySize)
