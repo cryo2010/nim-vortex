@@ -3102,9 +3102,11 @@ proc onDisconnect*(req: Request, cb: proc(req: Request) {.gcsafe.}) {.raises: []
     except Exception as e: req.reportError(e)
   try:
     let rs = reqState(req)
-    var left = rs == nil and
+    # An h3 stream the server has reset is still there until the client is done
+    # with it; its life is over.
+    var left = (rs == nil or rs.life == nil) and
                reqKey(req.fd, req.gen, req.stream, req.serial) in req.core.clientLefts
-    if rs != nil:
+    if rs != nil and not left:
       if req.answered(rs): return
       if req.fd < 0: left = req.core.h3slots[h3SlotOf(req.fd)].closeReq
       else:
