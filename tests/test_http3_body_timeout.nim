@@ -3,7 +3,7 @@
 
 import std/[unittest, httpcore, os, osproc, strutils, atomics, streams, net]
 import vortex
-import vortex/server
+import vortex/[server, connection]
 import ./helper, ./drainhelper
 
 let curlBin = requireH3Curl()
@@ -15,7 +15,7 @@ const
   window = 64 * 1024
 
 var
-  begun, ended, cut, received, completed, aborted: Atomic[int]
+  arrived, begun, ended, cut, received, completed, aborted: Atomic[int]
   readNow, gate: Atomic[bool]
   uploadFd, slowFd: Atomic[int]
 
@@ -68,7 +68,7 @@ proc config(connWindow = 1024 * 1024): VortexConfig =
 proc upload(port: Port, path: string, more: openArray[string],
             first = ""): Process =
   ## `more` are curl's arguments for the body. `first` is requested ahead of it, on the same connection.
-  for v in [addr begun, addr ended, addr cut, addr received, addr completed,
+  for v in [addr arrived, addr begun, addr ended, addr cut, addr received, addr completed,
             addr aborted, addr uploadFd, addr slowFd]: v[].store 0
   gate.store false
   let base = "https://localhost:" & $port
@@ -93,8 +93,15 @@ proc finish(p: Process): string =
   p.close
 
 suite "bodyTimeout over HTTP/3 (#439)":
+  let isStream = app.streamPredicate
+  let predicate: StreamRouteCb = proc (core: ptr LoopCore, fd: int32,
+                                       gen, stream: uint32): bool {.closure, gcsafe.} =
+    ## Asked when a request's head has arrived.
+    arrived.atomicInc
+    {.cast(gcsafe).}: result = isStream(core, fd, gen, stream)
+
   template serve(cfg, srv, body: untyped) =
-    withServer(app.toHandler, cfg, app.streamPredicate, srv, body)
+    withServer(app.toHandler, cfg, predicate, srv, body)
 
   template checkCut() =
     ## Told once that the body is cut short, reported once as aborted.
@@ -109,8 +116,12 @@ suite "bodyTimeout over HTTP/3 (#439)":
   test "a client that stays connected and sends nothing more is cut":
     serve(config(), srv):
       let p = srv.port.upload("/up", stdinPipe)
-      p.put 20_000                             # curl may keep the end of it
-      check until(proc (): bool = begun.load == 1)
+      # curl may wait for more before it sends what it has.
+      check until(proc (): bool =
+        if begun.load == 0:
+          p.put 1000
+          sleep 100
+        begun.load == 1)
       sleep((timeout - 2) * 1000)
       check ended.load == 0                    # not before its time
       checkCut()
@@ -126,10 +137,12 @@ suite "bodyTimeout over HTTP/3 (#439)":
 
   test "a buffered upload that stands still is cut, without a handler":
     serve(config(), srv):
-      let p = srv.port.upload("/buffered", stdinPipe)
-      p.put 20_000
+      let p = srv.port.upload("/buffered", trickle)
+      check until(proc (): bool = arrived.load == 1)
+      p.suspend
       check until(proc (): bool = aborted.load == 1, (timeout + 5) * 1000)
       check begun.load == 0
+      p.resume
       discard p.finish
 
   test "a slow but steady client is not":
