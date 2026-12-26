@@ -1841,7 +1841,7 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## answered already, and take no more of it. A response that is still being
   ## streamed is reset, as HTTP/1.1 cuts it.
   template st: H2Stream = h2.streams[sid]
-  if st.rs.respStreaming:
+  if st.respPhase == rpStreaming:
     h2.streamError(c, sid, errCancel)
     return
   st.bodyRefused = true
