@@ -156,6 +156,8 @@ type
                                 ## harmless: its gen 0 never matches a record
     shutdownGen: uint           ## `shutdown.gen`; 0 = never started (no live
                                 ## record has gen 0)
+    gate: ptr StartGate         ## start()'s wait for the loops; freed once they
+                                ## are joined, so none is still leaving it
     loopsAlive: ptr Atomic[int] ## live loop threads (shared memory); each
                                 ## decrements on exit. waitFor stops the pool
                                 ## only at 0, and detaches a loop held by a
@@ -323,6 +325,9 @@ proc teardownResources(server: var Server) =
   if server.loopsAlive != nil:
     deallocShared server.loopsAlive
     server.loopsAlive = nil
+  if server.gate != nil:
+    freeStartGate server.gate
+    server.gate = nil
   for i, ob in server.outboxes:
     if ob == nil: continue
     if i < server.startedLoops: closeOutboxFds ob   # handles may still refer to it
@@ -383,7 +388,6 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   # fd exhaustion, createThread). Unwind everything acquired so far, the
   # registration included, so a caught-and-retried start() does not leak
   # threads, fds, memory, or one of the registry's 256 slots for good (#418).
-  var gate: ptr StartGate      # freed once nothing can report to it any more
   try:
     result.pool = createShared(WorkerPool)
     result.pool.start(numWorkers, settings.maxBlockingQueue, result.shared,
@@ -439,7 +443,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
     result.cores = newSeq[ptr LoopCore](numLoops)
     # Also without a hook: a loop that could not be created refuses tasks by the
     # time anybody has a handle to it, instead of losing those it took.
-    gate = newStartGate(numLoops)
+    result.gate = newStartGate(numLoops)
     for i in 0 ..< numLoops:
       result.outboxes[i] = newOutbox()
       result.cores[i] = createShared(LoopCore)
@@ -455,17 +459,15 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
                     udpFd: udpFds[i],
                     streamRoute: result.streamRoute, quicReload: result.quicReload,
                     onComplete: result.onComplete, onError: result.onError,
-                    alive: result.loopsAlive, gate: gate))
+                    alive: result.loopsAlive, gate: result.gate))
       inc result.startedLoops
-    let err = gate.await()
+    let err = result.gate.await()
     if err.len > 0: raise newException(CatchableError, err)
-    freeStartGate gate
   except CatchableError:
     # Stop and join any loops already started (they own their listen/udp fds and
     # close them on exit), then free everything else and re-raise.
     fire(result.shutdown, slStopNow)   # wakes the started loops
     for i in 0 ..< result.startedLoops: joinThread result.threads[i]
-    if gate != nil: freeStartGate gate
     for i in result.startedLoops ..< result.cores.len:   # nobody has a handle
       if result.cores[i] != nil: deallocShared result.cores[i]
     for i in result.startedLoops ..< numLoops:   # fds of loops that never started
@@ -542,7 +544,7 @@ proc waitFor*(server: var Server) =
   if liveLoops() > 0 or liveWorkers() > 0:
     # Stuck thread(s) inside a never-returning body: detach and leak. Do NOT join
     # (it would hang) and do NOT free anything they still reference (pool,
-    # outboxes, tls, quicReload, loopsAlive). Drop our handles so a
+    # outboxes, tls, quicReload, loopsAlive, gate). Drop our handles so a
     # second close/waitFor is a no-op.
     #
     # Past the deadline the idle workers were only just told to stop, so count
@@ -571,6 +573,7 @@ proc waitFor*(server: var Server) =
     server.pool = nil
     server.stopped = true
     server.loopsAlive = nil
+    server.gate = nil
     server.tls = nil
     server.quicReload = nil
     return
