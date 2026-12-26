@@ -64,6 +64,7 @@ proc hHoldStream(req: Request, res: Response) {.gcsafe.} =
 rt.post("/hold/stream", hHoldStream, streaming = true, maxBodySize = raised)
 rt.post("/hold", hHold, streaming = true, maxBodySize = raised)
 rt.post("/hold/any", hHold, streaming = true)
+rt.post("/lost", hHold, streaming = true, maxBodySize = lowered)
 rt.get("/go", hGo)
 let child = newRouter()
 child.post("/:id", hBuffered, maxBodySize = raised)
@@ -305,6 +306,30 @@ suite "maxBodySize on the wire":
         let frames = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
           fs.hasResponse(1) or fs.goawayError >= 0)
         check decodeHeaders(frames.headerPayload(1))[0] == (":status", "200")
+
+  test "h2: trailers do not make a refused body complete":
+    withServer(rt.toHandler, plain, rt.streamPredicate, srv):
+      var c = newH2TestConn(srv.port)
+      defer: c.close()
+      # No window for the 413, so the stream is still there for the trailers.
+      var f = ""
+      f.addSettingFrame(setInitialWindowSize, 0)
+      f.addRequest(1, @{":method": "POST", ":scheme": "http", ":path": "/lost",
+                        ":authority": "h"}, endStream = false)
+      c.sendRaw(f)
+      sleep 200
+      f = ""
+      f.addData(1, "x".repeat(lowered + 1))
+      f.addRequest(1, @{"x-checksum": "1"}, endStream = true)
+      c.sendRaw(f)
+      sleep 200
+      let (ends, cut) = (streamEnds.load, truncatedEnds.load)
+      let go = connectTimeout(srv.port, 5000)
+      defer: go.close()
+      go.send("GET /go HTTP/1.1\r\nHost: h\r\n\r\n")
+      check go.readHttpResponse(5000).body == "went"
+      waitFor streamEnds.load == ends + 1
+      check truncatedEnds.load == cut + 1
 
 for f in walkFiles(base & ".*"): removeFile(f)
 echo "route body limit ok"
