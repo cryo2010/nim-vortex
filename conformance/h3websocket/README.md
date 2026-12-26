@@ -37,7 +37,9 @@ docker network (QUIC is UDP):
   must end the connection after `bodyTimeout` however many PINGs it sends, or
   reset only the response if a WebSocket or an unfinished answer shares the
   connection, while a client that opens its window slowly gets it all, and a
-  worker task longer than `bodyTimeout` is not held against it. A WebSocket opened during a
+  worker task longer than `bodyTimeout` is not held against it, nor is a client
+  that slowly reads the answer to an upload it never finished. An upload that stands still
+  is reset in time, and an idle WebSocket beside it is not. A WebSocket opened during a
   download is answered in the middle of it, and a `req.blocking:` begun after a
   WebSocket closed says which side closed it. A `ws.messages` handler that takes no
   messages holds the client up at the stream's window, with the rest of the connection

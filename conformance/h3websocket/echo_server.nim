@@ -120,6 +120,10 @@ proc work(req: Request, res: Response) {.async.} =
 proc big(req: Request, res: Response) {.async.} =
   res.send(Http200, repeat('b', if req.path == "/huge": 8_000_000 else: 200_000))
 
+proc upload(req: Request, res: Response) {.async.} =
+  while (await req.read()).len > 0: discard
+  res.send(Http200, "whole " & $req.bodyComplete)
+
 when isMainModule:
   var rt = newRouter()
   rt.ws("/", handler)                         # h1 GET upgrade + Extended CONNECT
@@ -131,10 +135,12 @@ when isMainModule:
   rt.get("/idle", idle)
   rt.get("/work", work)
   rt.get("/big", big)
+  rt.post("/big", big, streaming = true)
+  rt.post("/upload", upload, streaming = true)
   rt.get("/huge", big)
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
-  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, maxWsSendBacklog = 5_000_000, maxWsReceiveQueue = 64 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1)).start(4433)
+  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, maxWsSendBacklog = 5_000_000, maxWsReceiveQueue = 64 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1), rt.streamPredicate).start(4433)
   echo "listening on ", int(app.port)
   app.waitFor()
