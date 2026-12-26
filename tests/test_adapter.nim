@@ -3951,9 +3951,9 @@ withServer(appRouter.toHandler,
       s.connect("127.0.0.1", srv.port)
       s.send("GET /pre-big HTTP/1.1\r\nHost: x\r\n\r\n" &
              "GET /pre-parked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-      # Read nothing until the wait has resumed (or clearly will not): the
-      # answer lands 50 ms in, so 1.5 s is ample slack.
-      for _ in 0 ..< 150:
+      # Read nothing until the wait has resumed (or clearly will not). The answer
+      # lands 50 ms in, but a sanitizer build takes 2 s to make the body before it.
+      for _ in 0 ..< 1000:
         if preResolved.load() == 1: break
         sleep(10)
       check preResolved.load() == 1      # used to stay parked for good
