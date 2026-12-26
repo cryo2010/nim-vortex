@@ -87,6 +87,27 @@ suite "request-body decompression":
         check getFileSize(tmp / ("ok." & enc)) < 1000     # only decoded over it
         check post(h2, enc, tmp / ("ok." & enc), "/echo/lowered")[0] == 413
 
+  test "a route's own maxBodySize bounds the decoded size over HTTP/3 (#429)":
+    let h3 = findH3Curl()
+    if h3.len > 0:
+      let (certFile, keyFile) = makeCertPair("vortex_reqdecomp_h3_")
+      withServer(routes.toHandler, initVortexConfig(numThreads = 1,
+          decompressRequest = true, maxBodySize = maxBody, certFile = certFile,
+          keyFile = keyFile), routes.streamPredicate, tls):
+        proc send(enc, file, path: string): string =
+          execCmdEx(h3 & " -sk -m 20 --http3-only -o " & tmp / "h3.bin" &
+            " -w '%{http_code}' --data-binary @" & tmp / (file & "." & enc) &
+            " -H 'Content-Encoding: " & enc & "' https://localhost:" &
+            $tls.port & path).output.strip
+        for enc in encs:
+          check send(enc, "ok", "/echo") == "200"
+          check readFile(tmp / "h3.bin") == expected
+          check send(enc, "bomb", "/echo") == "413"
+          check send(enc, "ok", "/echo/lowered") == "413"
+          check send(enc, "bomb", "/echo/raised") == "200"
+          check getFileSize(tmp / "h3.bin") == bomb.len
+      removeDir(certFile.parentDir)
+
   test "a streaming route gets the encoded bytes, on every protocol":
     # Dispatched before its body, so there is nothing to decode at that point:
     # a head that arrived ahead of the body used to be refused with a 400.
