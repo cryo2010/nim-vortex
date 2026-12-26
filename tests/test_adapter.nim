@@ -4226,7 +4226,8 @@ else:
         for how in ["huge", "big", "missing", "sse", "sse-open"]:
           test "h3: why it is over survives the client leaving (" & how & ")":
             goneReset()
-            discard execCmdEx(h3curlBin & " -sk --http3-only -m 1 " &
+            # 3 s: a slow machine needs one for the handshake alone
+            discard execCmdEx(h3curlBin & " -sk --http3-only -m 3 " &
               "--limit-rate 64K -o /dev/null " & base3 & "/left/" & how)
             check goneEnded.load == 1
             checkGone(if how == "sse-open": goGone else: goAnswered)
