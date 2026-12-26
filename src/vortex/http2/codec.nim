@@ -1885,6 +1885,9 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
   h2.headerBlock.setLen(0)
   if sid notin h2.streams: return    # e.g. trailers for a reset stream
   template st: H2Stream = h2.streams[sid]
+  if st.headersDone and st.bodyRefused and endStream:
+    h2.noteEndStream(st)           # trailers of a body already answered 413
+    return
   if st.headersDone:
     # Trailers: allowed only with END_STREAM. Capture the fields for
     # req.trailers; a pseudo-header in the trailer section is malformed
