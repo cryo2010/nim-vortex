@@ -28,6 +28,7 @@ var
   named: Atomic[bool]            ## the last onClose reason named the setting
   aborted: Atomic[bool]          ## ... or said that the server aborted it
   held: Atomic[bool]             ## see hold
+  paced: Atomic[int]             ## ms `pace` waited, -1 until it is through
 
 proc flood(ws: WebSocket) {.gcsafe.} =
   ## A producer that pays no attention to its backlog, a message per loop pass.
@@ -59,6 +60,8 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     aborted.store("aborted" in reason)
     discard closes.fetchAdd(1)
 
+const behind = 32 * 1024 * 1024           ## more than any socket buffer takes
+
 proc resume(ws: WebSocket) {.gcsafe.} = ws.resumeReading()
 proc dropNow(ws: WebSocket) {.gcsafe.} =
   ws.abort()
@@ -66,6 +69,15 @@ proc dropNow(ws: WebSocket) {.gcsafe.} =
   ws.send("after the end")
   peak.store(closes.load)                # onClose must not run inside `abort`
 proc bye(ws: WebSocket) {.gcsafe.} = ws.close(4001, "bye")
+proc pace(ws: WebSocket) {.gcsafe.} =
+  ## A worker that waits for the client to catch up.
+  let none = ""
+  ws.blocking(none):
+    for i in 0 ..< behind div chunk: ws.send(repeat('x', chunk))
+    peak.store(ws.bufferedAmount)
+    let t0 = getMonoTime()
+    while ws.bufferedAmount > 0 and (getMonoTime() - t0).inSeconds < 15: sleep(5)
+    paced.store(int((getMonoTime() - t0).inMilliseconds))
 proc hold(ms: int) {.gcsafe.} =
   ## Keep the loop busy until the test lets go, `ms` at most.
   held.store(true)
@@ -361,8 +373,6 @@ proc rest(s: Socket): int =
     result += n
   -1
 
-const behind = 32 * 1024 * 1024           ## more than any socket buffer takes
-
 suite "ws.abort (#431)":
   for offLoop in [false, true]:
     for closing in [false, true]:
@@ -391,6 +401,24 @@ suite "ws.abort (#431)":
         ws.abort()                        # of one that is gone
         s.close()
         srv.close()
+
+  for how in ["abort", "client gone"]:
+    test "h1: a worker that waits for the backlog to go down hears of the end: " & how:
+      let srv = start(limit = 0)
+      let s = openWs(srv.port, timeoutMs = 10_000).sock
+      let ws = s.identify()
+      paced.store(-1)
+      check ws.loop.post(ws, pace)
+      check until(proc(): bool = peak.load > 0)
+      sleep(300)
+      check paced.load == -1
+      if how == "abort": ws.abort() else: s.close()
+      check until(proc(): bool = paced.load >= 0, 5000)
+      check until(proc(): bool = closes.load == 1, 5000)
+      check closeCode.load == 1006
+      check ws.bufferedAmount == 0
+      if how == "abort": s.close()
+      srv.close()
 
   test "h1: a client that is not behind sees the end without a close frame":
     let srv = start()

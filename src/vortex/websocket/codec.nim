@@ -259,7 +259,10 @@ proc wsOverLimit*(core: ptr LoopCore, c: ptr Connection, w: WsConn): bool =
 proc wsNoteBacklog*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## The transport took what it would: publish the rest for other threads, and
   ## hold it against the limit.
-  let backlog = if w.ended: 0 else: wsOwnBacklog(c, w)
+  ## Nothing is left of it once the connection goes, though a worker's pin may defer
+  ## that: the worker may be the one waiting for the backlog to go down.
+  let backlog = if w.ended or (c != nil and c.closeRequested): 0
+                else: wsOwnBacklog(c, w)
   let key: WsKey = (w.fd, w.gen, w.stream)
   if backlog != w.published or core.outbox.wsUnsettled(key):
     w.published = backlog

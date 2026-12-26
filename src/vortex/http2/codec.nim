@@ -1492,6 +1492,13 @@ proc h2WsTeardownAll*(c: ptr Connection) =
     let w = detachWs(h2, st)
     if w != nil: wsStreamClosed(h2.core, c, w)
 
+proc h2WsNoteBacklogs*(c: ptr Connection) =
+  ## The connection is going away once a worker lets go of it: publish that nothing
+  ## is left of what its WebSockets had to send.
+  let h2 = H2Conn(c.h2)
+  for st in h2.streams.mvalues:
+    if st.ws != nil: wsNoteBacklog(h2.core, c, WsConn(st.ws))
+
 proc h2EndAll*(c: ptr Connection, outcome: RequestOutcome) =
   ## The connection is going away under its open streams (#430). One closed
   ## after a connection error is the server's doing, whoever caused it.
