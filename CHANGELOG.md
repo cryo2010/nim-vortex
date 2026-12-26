@@ -345,6 +345,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `res.sendFile` ignores a `Range` header on methods other than GET and HEAD (RFC
+  9110 14.2), as `req.serveContent` does. (#429)
 - A static file or directory in the served root whose name starts with `..`, such
   as `..data`, is served instead of answered 404. (#429)
 - `staticHandler("")` keeps to the current directory, as `staticHandler(".")` does:
