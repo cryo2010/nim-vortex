@@ -1757,6 +1757,10 @@ proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
       return                     # nothing deferred is pending. A response that
                                  # ended before its request body is; one made
                                  # inside the dispatch is wound up on its return
+    if stream == 0 and c.rs.fileAnswer and c.rs.respStreaming:
+      return                     # a handler that called sendFile has completed.
+                                 # The file streams on by itself, and its last
+                                 # chunk resumes the pipeline (#424)
     loop.resumeAfterRespond(c, stream)
 
 proc flushImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
@@ -2457,6 +2461,14 @@ proc applyFileMessage(loop: Loop, m: OutMsg) =
   else:
     applyFileChunk(res, m.buf, int(m.code), m.file)
 
+proc applySendFile(loop: Loop, m: OutMsg) =
+  ## A `sendFile` from another thread (#424): dispatch it, now that this is the
+  ## loop. Nothing if the request has been answered since.
+  let req = Request(core: addr loop.core, fd: m.fd, gen: m.gen,
+                    stream: m.stream, serial: m.serial)
+  if not response(req).responded:
+    dispatchBlockingData(req, cast[BlockingDataProc](m.user), m.data)
+
 proc resumeWsStream(loop: Loop, c: ptr Connection, w: WsConn) =
   ## A `ws.blocking:` worker is done with an h2/h3 WebSocket stream (`c` is nil
   ## for h3). During a graceful shutdown the messages buffered behind it are not
@@ -2527,6 +2539,10 @@ when not defined(plainHttp):
         h3Touched = true
       return
     if staleH3(slot, m.gen): return
+    if m.kind == omSendFile:
+      loop.applySendFile(m)
+      h3Touched = true
+      return
     if m.kind in {omFileStart, omFileChunk}:
       # The initial read (omFileStart <- serveResolved) holds pkBlocking (it reads
       # request headers -- risk R3: a file-classified release would let input
@@ -2601,6 +2617,9 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
   # apply and the pipeline resume are skipped. Taken BEFORE the release, whose
   # input resume may itself advance the connection to a further request.
   let staleReq = m.stream == 0 and c.reqSerial != m.serial
+  if m.kind == omSendFile:
+    if not staleReq: loop.applySendFile(m)
+    return
   if m.kind in {omFileStart, omFileChunk}:
     # Only chunk reads (dispatchNextRead -> omFileChunk) release prFileChunk. The
     # initial read (omFileStart -> serveResolved) reads req headers, so it releases

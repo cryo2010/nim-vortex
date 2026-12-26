@@ -307,6 +307,7 @@ template offLoopNoSnap(req: Request): bool =
 
 var workerTaskKey {.threadvar.}: ReqKey
 var workerTaskSet {.threadvar.}: bool
+var workerTaskRelease {.threadvar.}: PinRelease   ## its Response's relKind
 var workerTaskAnswered {.threadvar.}: bool
   ## The off-loop first-send latch, scoped to the worker task's OWN handle
   ## (#409): the ReqKey of the request the task running on this thread
@@ -337,6 +338,7 @@ var workerTaskAnswered {.threadvar.}: bool
 proc beginWorkerTask(res: Response) {.inline.} =
   ## Worker task start: latch `res` (the task's own handle) as unanswered.
   workerTaskKey = reqKey(res.fd, res.gen, res.stream, res.serial)
+  workerTaskRelease = res.relKind
   workerTaskSet = true
   workerTaskAnswered = false
 
@@ -3574,8 +3576,27 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
   ## `req.blocking` (RequestState.fileAnswer). One refused by a saturated pool
   ## was answered 503 instead, which ends it too; one refused because the
   ## connection is closing answered nothing: the client left first.
+  ##
+  ## Off the loop thread (#424) a worker task answering its own request runs `fn`
+  ## where it is: it has the request's snapshot, and `fn` emits the one message
+  ## that releases the task's pin. For any other handle neither exists, so the
+  ## loop is asked to dispatch.
   try:
-    if currentThreadId() != req.core.threadId: return   # as acquireDispatchPin
+    if currentThreadId() != req.core.threadId:
+      let res = response(req)
+      if res.isWorkerTaskHandle:
+        if workerTaskAnswered: return              # as sendRaw
+        let own = workerResponse(req, workerTaskRelease)
+        try:
+          fn(workerReq(req.core, req.fd, req.gen, req.stream, req.serial),
+             own, data)
+        except Exception:
+          own.send(Http500, "500 Internal Server Error")
+      else:
+        push(req.core.outbox, OutMsg(
+          kind: omSendFile, fd: req.fd, gen: req.gen, stream: req.stream,
+          serial: req.serial, user: cast[pointer](fn), data: data))
+      return
     if req.core.pool == nil:
       blockingDataTrampoline(cast[pointer](fn), cast[pointer](req.core),
                              req.fd, req.gen, req.stream, req.serial,
@@ -3827,7 +3848,9 @@ proc emitFileStart*(res: Response, status: int, contentType: string,
   ## Worker-side: send the head (with Content-Length) plus the first chunk back
   ## to the loop. `file` supplies the rest; nil if there is none. Marks the task
   ## as having responded (no fallback 500). Releases res.relKind -- prBlocking
-  ## for the initial-read task (serveResolved), whose pin this message ends.
+  ## for the initial-read task (serveResolved), whose pin this message ends. The
+  ## task's own handle is answered at most once, as in sendRaw.
+  if res.isWorkerTaskHandle and workerTaskAnswered: return
   push(res.core.outbox, OutMsg(
     kind: omFileStart, fd: res.fd, gen: res.gen, stream: res.stream,
     serial: res.serial,
@@ -4029,6 +4052,9 @@ proc applyFileStart*(res: Response, status: int, contentType: string,
   ## initial read). Head, then read, then write: the second read overlaps the
   ## first chunk's socket write instead of starting after it (#340, as in
   ## applyFileChunk).
+  let rs = reqState(res)
+  if rs == nil or rs.responded: return      # answered since: the file is dropped
+  rs.fileAnswer = true                      # not set yet if a worker sent this
   res.sendHead(HttpCode(status), contentType, headers,
                contentLength = int(totalLen))
   let last = file.isNil

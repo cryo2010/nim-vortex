@@ -291,6 +291,9 @@ proc sendFile*(res: Response, path: string, opts = staticOptions()) =
   ## (router-free): `res.sendFile("public/index.html")`. Request and Response
   ## are the same handle; the worker rebuilds both from it.
   ##
+  ## In a `blocking:` body (or on any other thread) it may be called too: the
+  ## body's own request is answered by its worker, once, like a `send` there.
+  ##
   ## `opts.entityTag` names the content, for a file whose digest is known. A tag
   ## with whitespace, a control character or a quote inside is answered 500.
   dispatchBlockingData(

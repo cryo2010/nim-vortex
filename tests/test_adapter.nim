@@ -821,6 +821,44 @@ block:
             check ask("PUT", path, 300_001, chunked).startsWith("413")
             check limitRuns.load == before
 
+# --- sendFile and an async handler that outlives the call (#424) --------------
+
+var awaitedFile: string
+proc hFileAwaited(req: Request, res: Response) {.async.} =
+  var path: string
+  {.cast(gcsafe).}: path = awaitedFile
+  let found = req.blocking(path):
+    res.sendFile(path)
+    true
+  doAssert found
+
+proc hFileThenSleep(req: Request, res: Response) {.async.} =
+  {.cast(gcsafe).}: res.sendFile(awaitedFile)
+  await sleepMs(20)                    # completes with the file still going out
+
+block:
+  awaitedFile = getTempDir() / ("vortex_adapter_file_" & $getCurrentProcessId())
+  const size = 24 * 1024 * 1024
+  writeFile(awaitedFile, "f".repeat(size))
+  let fileRouter = newRouter()
+  fileRouter.get("/awaited", hFileAwaited)
+  fileRouter.get("/sleep", hFileThenSleep)
+  fileRouter.get("/ping", hPing)
+  suite "sendFile outlived by its async handler (#424)":
+    withServer(fileRouter.toHandler, initVortexConfig(numThreads = 1), fsrv):
+      for path in ["/awaited", "/sleep"]:
+        test "the whole file arrives and the connection goes on, " & path:
+          let s = connectTimeout(fsrv.port, 8000)
+          defer: s.close()
+          s.send("GET " & path & " HTTP/1.1\r\nHost: h\r\n\r\n")
+          sleep 200                    # unread: the handler is long done
+          let r = s.readHttpResponse(8000)
+          check r.head.startsWith("HTTP/1.1 200")
+          check r.body.len == size
+          s.send("GET /ping HTTP/1.1\r\nHost: h\r\n\r\n")
+          check s.readHttpResponse(8000).head.startsWith("HTTP/1.1 200")
+  removeFile(awaitedFile)
+
 block:
   let freshRouter = newRouter()
   freshRouter.get("/noawait", hNoAwait)

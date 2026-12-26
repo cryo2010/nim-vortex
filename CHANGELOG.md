@@ -349,6 +349,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An exception that left an awaitable `req.blocking` body could corrupt the
   cycle collector's state and crash the server later: it was registered with the
   worker thread's collector and freed by the loop thread. (#430)
+- `res.sendFile` works from a `blocking:` body, from another request's worker and
+  from a thread of the application's own. In a `blocking:` body it answered 500,
+  and in a `-d:danger` build or over HTTP/3 it changed state belonging to the
+  event loop from the wrong thread. (#424)
+- An async handler that completes while its `res.sendFile` is still going out over
+  HTTP/1.1 no longer cuts the file short and closes the connection. (#424)
 - `If-None-Match`, `If-Match` and `If-Range` match an entity tag that contains a
   comma. (#429)
 - `res.sendFile` and `staticHandler` read the whole response from one open file.

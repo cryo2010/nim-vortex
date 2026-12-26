@@ -1161,6 +1161,17 @@ It is sent as the `ETag` (quoted for you) and is what `If-None-Match`, `If-Match
 and `If-Range` are compared with. Without it the tag is made from the file's size
 and its modification time, to the nanosecond where the file system records that.
 
+It can be called from a `blocking:` body, so a handler can look the file up and
+send it in one go. It answers the request like a `send` there: once, with the
+body running on until it returns.
+
+```nim
+app.get("/blobs/:digest", proc(req: Request, res: Response) =
+  let digest = req.param("digest")
+  req.blocking(digest):
+    res.sendFile(db.blobPath(digest), staticOptions(entityTag = digest)))
+```
+
 Large `GET` responses, whole files and ranges over 512 KiB alike, are
 **streamed** from the worker pool in bounded chunks (memory stays flat no matter how big the file is) with `Content-Length`
 preserved (length-delimited, keep-alive intact). Smaller ones

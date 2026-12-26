@@ -152,10 +152,13 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #    and plain threads at once (#432).
   #  - test_hooks_race: onComplete/onError closures called from every loop and
   #    worker thread, and onDisconnect (#430, #431).
+  #  - test_offloop_send: sends and sendFile (its descriptor moves between the
+  #    loop and the workers) from blocking bodies and an app thread (#424).
   for t in ["test_thread_race", "test_blocking_race",
             "test_http2_blocking_input", "test_blocking_args",
             "test_router_race", "test_drain_blocking", "test_shutdown_threads",
-            "test_ratelimit_shared", "test_hooks_race"]:
+            "test_ratelimit_shared", "test_hooks_race",
+            "test_offloop_send"]:
     exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"

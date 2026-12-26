@@ -1,9 +1,10 @@
 ## `res.sendFile` over HTTP/1.1, HTTP/2 and HTTP/3 (one TLS server, a curl that
 ## speaks all three): the content type of small and streamed files (#428), one
 ## descriptor per response, closed however it ends, and one consistent file when
-## it is replaced mid-download (#429).
+## it is replaced mid-download (#429), and calls from off the loop thread (#424).
 
-import std/[unittest, os, osproc, net, strutils, sequtils, monotimes, times]
+import std/[unittest, os, osproc, net, httpcore, strutils, sequtils, monotimes,
+            times, atomics]
 from std/posix import nil
 import vortex/[settings, request, server, routing, staticfiles]
 import ./helper
@@ -260,6 +261,95 @@ suite "sendFile validators (#429)":
 
   test "a directory has no entity tag":
     expect ValueError: discard staticHandler(dir, staticOptions(entityTag = "x"))
+
+# --- off the loop thread (#424) -----------------------------------------------
+
+let smallFile = dir / "blob"
+let bigFile = dir / "bigblob"
+proc fileFor(req: Request): string {.gcsafe.} =
+  {.cast(gcsafe).}:
+    if req.path.endsWith("big"): bigFile
+    elif req.path.endsWith("none"): dir / "none"
+    else: smallFile
+
+rt.get("/off/body/:f", proc (req: Request, res: Response) {.gcsafe.} =
+  let path = fileFor(req)
+  req.blocking(path):
+    res.sendFile(path))
+rt.get("/off/twice/:f", proc (req: Request, res: Response) {.gcsafe.} =
+  let path = fileFor(req)
+  req.blocking(path):
+    res.sendFile(path)
+    res.sendFile(path)                 # dropped, like a second send
+    res.send(Http200, "again")
+    raise newException(ValueError, "after the answer"))
+rt.get("/off/late/:f", proc (req: Request, res: Response) {.gcsafe.} =
+  let path = fileFor(req)
+  req.blocking(path):
+    res.send(Http200, "first")
+    res.sendFile(path))
+var keptRes: Response
+var kept: Atomic[bool]
+rt.get("/off/keep", proc (req: Request, res: Response) {.gcsafe.} =
+  {.cast(gcsafe).}: keptRes = res
+  kept.store(true))
+rt.get("/off/answer-kept/:f", proc (req: Request, res: Response) {.gcsafe.} =
+  let path = fileFor(req)
+  req.blocking(path):
+    {.cast(gcsafe).}: keptRes.sendFile(path)
+    res.send(Http200, "own"))
+
+var appThread: Thread[string]
+proc answerKept(path: string) {.thread.} =
+  {.cast(gcsafe).}:
+    keptRes.sendFile(path)
+    keptRes.sendFile(path)             # the loop drops the second
+
+suite "sendFile off the loop thread (#424)":
+  withServer(rt.toHandler, cfg, srv):
+    for proto in protos:
+      proc ask(path: string, args = ""): Got = fetch(srv.port, proto, path, args)
+      test "from a blocking: body " & proto:
+        check ask("/off/body/small").body == small
+        check ask("/off/body/big").body == big
+        check ask("/off/body/none").status == 404
+        check ask("/off/body/big", "-I").header("content-length") == $bigLen
+        check ask("/off/body/big", "-r 5-9").body == big[5 .. 9]   # its headers
+        let tag = ask("/off/body/small").header("etag")
+        check ask("/off/body/small", "-H 'If-None-Match: " & tag & "'").status == 304
+
+      test "a blocking: body answers once " & proto:
+        for f in ["small", "big"]:
+          check ask("/off/twice/" & f).body == (if f == "big": big else: small)
+          check ask("/off/late/" & f).body == "first"
+        # The task's pin was released exactly once: the same connection goes on.
+        let bf = dir / "both"
+        let url = "https://localhost:" & $srv.port & "/off/twice/"
+        let (outp, rc) = execCmdEx(curlBin & " -sk -m 20 " & proto &
+          " -w '%{num_connects},' -o " & bf & " " & url & "big -o " & bf & " " &
+          url & "small -o " & bf & " " & url & "small")
+        check rc == 0
+        check outp.strip == "1,0,0,"
+
+      test "a kept handle, from a worker and from a thread of the app's " & proto:
+        for fromWorker in [true, false]:
+          for f in ["small", "big"]:
+            kept.store(false)
+            let bf = dir / "kept"
+            let p = startProcess(curlBin, args = ["-sk", "-m", "20", proto, "-o",
+              bf, "https://localhost:" & $srv.port & "/off/keep"])
+            for _ in 0 ..< 500:
+              if kept.load: break
+              sleep 10
+            check kept.load
+            if fromWorker: check ask("/off/answer-kept/" & f).body == "own"
+            else:
+              createThread(appThread, answerKept,
+                           if f == "big": bigFile else: smallFile)
+              joinThread(appThread)
+            check p.waitForExit() == 0
+            p.close()
+            check readFile(bf) == (if f == "big": big else: small)
 
 removeDir(dir)
 removeDir(certs.cert.parentDir)

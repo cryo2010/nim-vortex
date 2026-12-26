@@ -74,6 +74,8 @@ type
     omWsDone,                 ## a ws.blocking worker finished: unpin and resume
     omFileStart,              ## begin a streamed file: head + first chunk
     omFileChunk,              ## one more chunk of a streamed file
+    omSendFile,               ## dispatch a sendFile called off the loop: `user`
+                              ## is the worker proc, `data` its argument
     omBlockingDone            ## an awaitable req.blocking worker finished: `user`
                               ## is a BlockingResultBase; run its completion
 
@@ -99,7 +101,8 @@ type
     # the open file, so the loop stays stateless between chunks.
     file*: FileSource         ## positioned at the next read; nil once this
                               ## message completes the file (or gives it up)
-    user*: pointer            ## omBlockingDone: the boxed result
+    user*: pointer            ## omBlockingDone: the boxed result.
+                              ## omSendFile: a BlockingDataProc
     buf*: pointer             ## omFileChunk: the pooled read buffer (code = bytes read)
     n64*: int64               ## total Content-Length (omFileStart)
     release*: PinRelease      ## the pin this message releases when applied
