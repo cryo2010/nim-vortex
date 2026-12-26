@@ -606,6 +606,7 @@ type
                               ## integer: a signal handler stores it
     # The worker pool's gauges. The pool writes them under its lock.
     workers*, busy*, queued*, shed*: Atomic[int]
+    quicLoops*: Atomic[int]   ## loops not done with HTTP/3, see leaveQuic
 
   WorkerStats* = object
     ## The worker pool at one moment. Each figure is current; taken one after the

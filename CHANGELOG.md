@@ -360,6 +360,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `res.sendFile`, `staticHandler` and `req.serveContent` no longer send the
   configured `Cache-Control` with a 412 or 416, which allowed a cache to keep the
   error and answer later requests for the file with it. (#428)
+- On Linux, a graceful shutdown of a server with several loops no longer holds up
+  HTTP/3 responses in flight. The first loop to finish closed its UDP socket, which
+  moved the clients of the others to a loop that did not know them; they waited for
+  the end of `shutdownGrace` and were cut. (#437)
 - Over HTTP/3, a handler that raises a `Defect`, or a WebSocket callback, body sink
   or `onDrain` callback that raises, closes its own connection, as over HTTP/1.1
   and HTTP/2. It used to stay open with the request unanswered, and other requests

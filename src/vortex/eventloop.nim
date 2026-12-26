@@ -218,6 +218,7 @@ type
     asyncDrainDeadline: int64    # monotonic sec; bound the wait for pending async
                                  # continuations once all connections are gone
     drainOnWorkers: bool         # drainComplete found only worker tasks left
+    servesQuic: bool             # counted in ServerShared.quicLoops
     warnedDrainStuck: bool       # one-time warning emitted when graceful
                                  # shutdown is blocked by a still-running worker
     acceptDropped: array[AcceptDropCause, int]
@@ -493,6 +494,8 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
                  # it stays wider than the h3 drain grace.
                  maxIdleTimeout = settings.keepAliveTimeout):
         result.udpFd = int(udpFd)
+        result.servesQuic = true
+        discard shared.quicLoops.fetchAdd(1)
         result.selector.registerHandle(int(udpFd), {Event.Read}, fkQuic)
         result.core.altSvc = "h3=\":" & $int(settings.port) & "\"; ma=86400"
       else:
@@ -3566,6 +3569,18 @@ proc drainComplete(loop: Loop): bool =
   loop.drainOnWorkers = loop.workerTasks() > 0
   not loop.drainOnWorkers
 
+proc leaveQuic(loop: Loop): bool =
+  ## This loop is drained: may it close its UDP socket? Only once the server's
+  ## other loops are drained too, or the grace period is over. The kernel picks the
+  ## socket for a datagram among those bound to the port, so with one fewer it
+  ## picks again for every connection, and the other loops would no longer hear
+  ## from clients they are still answering.
+  if loop.servesQuic:
+    loop.servesQuic = false
+    discard loop.shared.quicLoops.fetchSub(1)
+  loop.udpFd < 0 or loop.shared.quicLoops.load <= 0 or
+    loop.core.nowSec >= loop.drainDeadline
+
 proc registerAdapterFd(loop: Loop) =
   ## Register the async adapter's dispatcher selector fd (a kqueue or epoll fd)
   ## with the loop's selector for Read, once the dispatcher exists (#419). The
@@ -3665,6 +3680,7 @@ proc releaseOnAbort(loop: Loop) =
     discard posix.close(cint(loop.listenFd))
     loop.listenFd = -1
   if loop.udpFd >= 0:
+    discard loop.leaveQuic()
     discard posix.close(cint(loop.udpFd))
     loop.udpFd = -1
 
@@ -3696,13 +3712,15 @@ proc run*(loop: Loop) =
     if not loop.draining and loop.shared.isDraining and loop.drainDue():
       contained: loop.tick()          # refresh nowSec before arming the deadline
       contained: loop.beginDrain()
-    if loop.draining and loop.drainComplete():
+    if loop.draining and loop.drainComplete() and loop.leaveQuic():
       break
     var timeoutMs = 1000
     if loop.draining:
       # Check the grace deadline promptly. A worker's task ends without a wakeup
       # when its last message was already applied, so poll for that.
-      timeoutMs = if loop.drainOnWorkers: 5 else: 100
+      timeoutMs = if loop.drainOnWorkers: 5
+                  elif loop.udpFd >= 0 and not loop.servesQuic: 10  # leaveQuic
+                  else: 100
     elif loop.drainAt != 0:             # serving out drainDelay
       timeoutMs = int(clamp(loop.drainAt - monoMs(), 1'i64, 1000'i64))
     if loop.pumpCap >= 0:
@@ -3898,7 +3916,7 @@ proc run*(loop: Loop) =
       loop.pumpOwed = true             # see firesAfterPump (#421)
     if loop.draining:
       contained: loop.drainSweep()    # close connections that just finished
-      if loop.drainComplete():
+      if loop.drainComplete() and loop.leaveQuic():
         break
       if loop.core.nowSec >= loop.drainDeadline:
         contained: loop.forceCloseAll() # grace expired: drop the rest
