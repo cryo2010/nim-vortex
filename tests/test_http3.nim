@@ -365,6 +365,12 @@ withServer(RequestHandler(handler),
       let (output, rc) = h3curl(base & "/whoami")
       check rc == 0
       check output in ["", "127.0.0.1", "::1"]
+      # A client of either family reads the same as over TCP: an IPv4 one is not
+      # `::ffff:127.0.0.1` for coming in on a dual-stack socket (#432).
+      for version in ["--http3-only", "--http1.1"]:
+        let (v4, rc4) = execCmdEx(h3curlBin & " -sk4 -m 5 " & version & " " & base & "/whoami")
+        check rc4 == 0
+        check v4.strip == "127.0.0.1"
 
     test "large file streams over h3 (full body)":
       let (output, rc) = h3curl("-o /dev/null -w '%{size_download}' " & base & "/bigfile")
