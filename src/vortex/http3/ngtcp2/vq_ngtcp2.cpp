@@ -17,6 +17,7 @@
 #include <openssl/rand.h>
 #include <openssl/pemerr.h>
 #include <openssl/pkcs12.h>
+#include <openssl/sha.h>
 #include <openssl/x509.h>
 
 // SSL_OP_SERVER_PREFERENCE is the name OpenSSL 3.6.0 introduced for the option
@@ -1258,7 +1259,8 @@ static bool loadCaMem(SSL_CTX *ctx, const char *pem) {
   if (!b) return false;
   int added = 0;
   for (;;) {
-    X509Ptr x(PEM_read_bio_X509(b.get(), nullptr, nullptr, nullptr));
+    // _AUX also takes the "TRUSTED CERTIFICATE" blocks a CA file may hold.
+    X509Ptr x(PEM_read_bio_X509_AUX(b.get(), nullptr, nullptr, nullptr));
     if (!x) {
       const bool eof =
           ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE;
@@ -1285,6 +1287,44 @@ static bool applyClientVerify(SSL_CTX *ctx, const VqConfig *cfg) {
   }
   SSL_CTX_set_verify(ctx, cfg->verify_client, nullptr);  // null cb: default check
   return true;
+}
+
+// Make a session usable only under the client-verification policy it was
+// established with. A resumed handshake carries the client's identity over from
+// the ticket without checking its certificate again, and the ticket keys are
+// shared by every engine of the process (#382), so without this a ticket would
+// outlive the CA that vouched for it, and one from a server that verifies
+// nobody would be good at one that does (#432). OpenSSL refuses to resume a
+// session whose id context differs and does a full handshake instead, so the
+// context is a digest of the verify mode and the trusted certificates, sorted:
+// the loops of one server agree on it, and a reload with the same CA keeps
+// resuming.
+static bool bindTicketsToTrust(SSL_CTX *ctx, int verify_client) {
+  std::vector<std::string> trusted;
+  if (verify_client != 0) {
+    STACK_OF(X509) *certs =
+        X509_STORE_get1_all_certs(SSL_CTX_get_cert_store(ctx));
+    if (!certs) return false;
+    bool ok = true;
+    for (int i = 0; ok && i < sk_X509_num(certs); i++) {
+      unsigned char *der = nullptr;
+      const int n = i2d_X509_AUX(sk_X509_value(certs, i), &der);
+      ok = n > 0;
+      if (ok) trusted.emplace_back(reinterpret_cast<char *>(der), n);
+      OPENSSL_free(der);
+    }
+    sk_X509_pop_free(certs, X509_free);
+    if (!ok) return false;
+    std::sort(trusted.begin(), trusted.end());
+  }
+  std::string all = "vortex-h3/2 " + std::to_string(verify_client);
+  for (const auto &der : trusted)
+    all += " " + std::to_string(der.size()) + ":" + der;
+  unsigned char id[SHA256_DIGEST_LENGTH];
+  static_assert(sizeof id <= SSL_MAX_SID_CTX_LENGTH, "session id context size");
+  return EVP_Digest(all.data(), all.size(), id, nullptr, EVP_sha256(),
+                    nullptr) == 1 &&
+         SSL_CTX_set_session_id_context(ctx, id, sizeof id) == 1;
 }
 
 // Drain the OpenSSL error queue into a readable reason (its oldest entry, which
@@ -1597,12 +1637,9 @@ static SslCtxPtr makeCtx(const VqConfig *cfg, std::string *err = nullptr) {
   // builds and encrypts tickets as usual and they travel in CRYPTO frames).
   // The key is process-wide so a returning client resumes on whichever loop the
   // kernel's SO_REUSEPORT hash hands it, instead of only on the loop that
-  // issued the ticket (#382). An explicit session-id context goes with it, like
-  // the TCP path's: under client-cert auth OpenSSL refuses to resume a session
-  // that has none.
+  // issued the ticket (#382). The session-id context that has to go with it is
+  // set at the end, by bindTicketsToTrust.
   SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx.get(), ticketKeyCb);
-  static const unsigned char kSidCtx[] = "vortex-h3/1";
-  SSL_CTX_set_session_id_context(ctx.get(), kSidCtx, sizeof kSidCtx - 1);
   bool ok;
   if ((cfg->pkcs12 && cfg->pkcs12_len) ||
       (cfg->pkcs12_file && cfg->pkcs12_file[0])) {
@@ -1654,6 +1691,8 @@ static SslCtxPtr makeCtx(const VqConfig *cfg, std::string *err = nullptr) {
   // yield an engine that accepts unauthenticated connections (#351).
   if (!applyClientVerify(ctx.get(), cfg))
     return fail("cannot configure client verification / load client CA");
+  if (!bindTicketsToTrust(ctx.get(), cfg->verify_client))
+    return fail("cannot bind session tickets to the client CA");
   return ctx;   // unique_ptr frees the ctx on every failure path above
 }
 
@@ -1689,16 +1728,18 @@ static Material materialOfConfig(const VqConfig *c) {
   return m;
 }
 
-// A VqConfig view over the engine's retained TLS policy plus `m`'s certificate
+// A VqConfig view over the engine's retained TLS policy, `client_ca_pem` (a
+// reload stages a new one before the engine adopts it) and `m`'s certificate
 // material: what makeCtx needs to build a per-host context, or rebuild one after
 // the caller's pointers are gone. Going through makeCtx is the point -- a host
 // context inherits the client verification, cipher suites and TLS 1.3 pinning of
 // the default one instead of drifting from it.
-static VqConfig ctxConfig(const Engine *e, const Material &m) {
+static VqConfig ctxConfig(const Engine *e, const Material &m,
+                          const std::string &client_ca_pem) {
   VqConfig c = e->cfg;    // policy fields (its string pointers were cleared)
   c.tls_cipher_suites = e->cipher_suites.c_str();
   c.client_ca_file = e->client_ca_file.c_str();
-  c.client_ca_pem = e->client_ca_pem.c_str();
+  c.client_ca_pem = client_ca_pem.c_str();
   c.cert_file = m.cert_file.c_str();
   c.key_file = m.key_file.c_str();
   c.cert_pem = m.cert_pem.c_str();
@@ -1722,12 +1763,13 @@ static VqConfig ctxConfig(const Engine *e, const Material &m) {
 // (#352), and taking the material as a parameter is what lets it stage a
 // REPLACEMENT host set the same way (#356).
 static bool buildSniCtxs(Engine *e, const std::vector<Material> &mats,
+                         const std::string &client_ca_pem,
                          std::vector<SslCtxPtr> &out,
                          std::string *err = nullptr) {
   std::vector<SslCtxPtr> built;
   built.reserve(mats.size());
   for (const auto &m : mats) {
-    VqConfig c = ctxConfig(e, m);
+    VqConfig c = ctxConfig(e, m, client_ca_pem);
     std::string why;
     SslCtxPtr hc = makeCtx(&c, &why);
     if (!hc) {
@@ -1858,7 +1900,8 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   // served the default certificate and aborted, while the same request over TCP
   // got the right one (#374).
   if (!e->sni.empty()) {
-    if (!buildSniCtxs(e.get(), e->sni, e->sni_ctx, &gEngineError))
+    if (!buildSniCtxs(e.get(), e->sni, e->client_ca_pem, e->sni_ctx,
+                      &gEngineError))
       return nullptr;
     SSL_CTX_set_tlsext_servername_callback(e->ssl_ctx.get(), servernameCb);
     SSL_CTX_set_tlsext_servername_arg(e->ssl_ctx.get(), e.get());
@@ -1881,7 +1924,7 @@ const char *vq_engine_last_error(VqEngine *eng) {
 
 int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
                           const char *key_file, const VqSniCert *sni,
-                          size_t sni_len) {
+                          size_t sni_len, const char *client_ca_pem) {
   auto *e = reinterpret_cast<Engine *>(eng);
   e->last_error.clear();
   // Build a complete replacement context and publish it only once every piece
@@ -1947,7 +1990,9 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   // ctxConfig carries over the verify policy, cipher suites, version pinning
   // and client CA, so the replacement is the same context with new material.
   m.key_password = e->key_pw;
-  VqConfig c = ctxConfig(e, m);
+  const std::string caPem =
+      client_ca_pem && client_ca_pem[0] ? client_ca_pem : e->client_ca_pem;
+  VqConfig c = ctxConfig(e, m, caPem);
   SslCtxPtr fresh = makeCtx(&c, &e->last_error);
   if (!fresh) return -1;
   // The per-host rebuild joins the same transaction: a per-host certificate
@@ -1974,7 +2019,7 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   }();
   std::vector<SslCtxPtr> freshSni;
   if (!sniM.empty()) {
-    if (!buildSniCtxs(e, sniM, freshSni, &e->last_error)) return -1;
+    if (!buildSniCtxs(e, sniM, caPem, freshSni, &e->last_error)) return -1;
     SSL_CTX_set_tlsext_servername_callback(fresh.get(), servernameCb);
     SSL_CTX_set_tlsext_servername_arg(fresh.get(), e);
   }
@@ -1994,6 +2039,7 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   // paths rather than the ones configured at startup. Nothing is persisted on a
   // rejection, matching reloadTlsConfig.
   e->def_material = m;
+  e->client_ca_pem = caPem;
   return 0;
 }
 

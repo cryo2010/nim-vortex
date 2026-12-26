@@ -533,7 +533,8 @@ proc logNoTls() =
 
 proc reloadTls*(server: var Server, certFile = "", keyFile = "",
                 ocspFile = "", ocspResponse = "", clearOcsp = false,
-                sni: openArray[SniCertEntry] = []): bool =
+                sni: openArray[SniCertEntry] = [],
+                clientCaFile = "", clientCaPem = ""): bool =
   ## Hot-reload the TLS certificate/key for new HTTPS (HTTP/1.1 and HTTP/2)
   ## connections, without a restart and without dropping in-flight ones. Pass
   ## new paths, or leave empty to re-read the originally configured files (e.g.
@@ -566,6 +567,15 @@ proc reloadTls*(server: var Server, certFile = "", keyFile = "",
   ## staple, so the h3 reload signal below carries the cert/key paths and the
   ## per-host set, never a staple.
   ##
+  ## The client CA (`verifyClient`) rotates on the same call, for every protocol
+  ## and every SNI host: `clientCaPem` supplies a PEM bundle, `clientCaFile` a
+  ## path read now; with both empty a configured `clientCaFile` is re-read and an
+  ## in-memory CA is kept. The new bundle replaces the old one, so to move clients
+  ## over gradually pass one that holds both CAs first and the new one alone
+  ## later. A session a client saved under another CA is not resumed: it has to
+  ## present its certificate again. Connections that are already open stay open,
+  ## and keep the identity they were accepted with.
+  ##
   ## Call from an ordinary thread (e.g. your own SIGHUP handling loop), not from
   ## inside a raw signal handler. Two threads may call it at once (a SIGHUP
   ## loop plus an admin endpoint, say): the reloads serialise internally.
@@ -586,18 +596,17 @@ proc reloadTls*(server: var Server, certFile = "", keyFile = "",
     # configured per-host material and re-read its files".
     let ok = reloadTlsConfig(cast[ptr TlsConfig](server.tls), certFile, keyFile,
                              ocspFile, ocspResponse, clearOcsp,
-                             toSniCerts(VortexConfig(sni: @sni)))
+                             toSniCerts(VortexConfig(sni: @sni)),
+                             clientCaFile, clientCaPem)
     # Only signal the h3 loops when the TCP reload succeeded, so TCP and h3
     # never end up on different certificates and the returned bool applies to
     # both. A per-loop h3 apply failure (e.g. a transient bad read) is logged by
     # the loop; re-issue reloadTls to retry it.
     if ok and server.quicReload != nil:
-      # The per-host override travels with the paths, so h3 ends up on the same
-      # host set and the same certificates as the TCP listener (#356). Converted
-      # by the same mapping the TCP reload above used.
+      # The per-host set and the client CA travel with the paths, so h3 ends up
+      # on the same material as the TCP listener (#356, #432).
       requestCertReload(cast[ptr CertReload](server.quicReload),
-                        certFile, keyFile,
-                        toSniCerts(VortexConfig(sni: @sni)))
+                        cast[ptr TlsConfig](server.tls))
     ok
 
 proc lastTlsReloadError*(server: Server): string =
@@ -709,12 +718,14 @@ proc stop*(v: Vortex) =
 
 proc reloadTls*(v: Vortex, certFile = "", keyFile = "",
                 ocspFile = "", ocspResponse = "", clearOcsp = false,
-                sni: openArray[SniCertEntry] = []): bool =
+                sni: openArray[SniCertEntry] = [],
+                clientCaFile = "", clientCaPem = ""): bool =
   ## Hot-reload the TLS cert/key (and optionally rotate/clear the OCSP staple,
-  ## or replace the per-host SNI material) for new connections without a
+  ## replace the per-host SNI material or the client CA) for new connections without a
   ## restart (see the Server-level docs). Returns false if TLS is off or the new
   ## material is bad.
-  v.server.reloadTls(certFile, keyFile, ocspFile, ocspResponse, clearOcsp, sni)
+  v.server.reloadTls(certFile, keyFile, ocspFile, ocspResponse, clearOcsp, sni,
+                     clientCaFile, clientCaPem)
 
 proc lastTlsReloadError*(v: Vortex): string =
   ## Why the most recent `reloadTls` returned false; "" when the last one

@@ -107,7 +107,7 @@ type
 proc vqEngineNew(cfg: ptr VqConfig): ptr VqEngine {.importc: "vq_engine_new".}
 proc vqEngineFree(e: ptr VqEngine) {.importc: "vq_engine_free".}
 proc vqEngineReloadCert(e: ptr VqEngine, certFile, keyFile: cstring,
-  sni: ptr VqSniCert, sniLen: csize_t): cint {.importc: "vq_engine_reload_cert".}
+  sni: ptr VqSniCert, sniLen: csize_t, clientCaPem: cstring): cint {.importc: "vq_engine_reload_cert".}
 proc vqEngineLastError(e: ptr VqEngine): cstring {.importc: "vq_engine_last_error".}
 proc vqEngineRecv(e: ptr VqEngine, pkt: ptr uint8, len: csize_t, peer: pointer,
   peerLen: csize_t, local: pointer, localLen: csize_t, nowNs: uint64) {.importc: "vq_engine_recv".}
@@ -983,19 +983,20 @@ proc ngTimeoutMs*(): int =
   elif e <= now: 0
   else: int((e - now) div 1_000_000) + 1
 proc ngReloadCert*(certFile, keyFile: string,
-                   sni: openArray[H3SniCert] = []): bool =
+                   sni: openArray[H3SniCert] = [], clientCaPem = ""): bool =
   ## Rotate this loop's QUIC certificate from PEM file paths. Empty paths mean
   ## "rebuild from the configured material, re-reading any files" -- the bare
   ## reloadTls() form (#353). A non-empty `sni` replaces the per-host set
   ## wholesale, host names included, which is the reloadTls(sni = ...) override
-  ## (#356); empty means "rebuild the configured per-host material". The shim
+  ## (#356); empty means "rebuild the configured per-host material". A non-empty
+  ## `clientCaPem` replaces the client CA in every context (#432). The shim
   ## builds the replacement contexts and installs them only if everything
   ## loaded, so false means nothing changed; ngLastError says why.
   if gEngine == nil: return false
   var sniC = toVqSni(sni)
   vqEngineReloadCert(gEngine, certFile.cstring, keyFile.cstring,
                      (if sniC.len > 0: addr sniC[0] else: nil),
-                     csize_t(sniC.len)) == 0
+                     csize_t(sniC.len), clientCaPem.cstring) == 0
 proc ngLastError*(): string =
   ## Why this loop's last ngReloadCert was refused, or -- with no engine, i.e.
   ## after a failed ngSetup -- why the engine could not be built (#352). The

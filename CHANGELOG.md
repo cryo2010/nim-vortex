@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `reloadTls` takes `clientCaFile` / `clientCaPem`: the CA that client
+  certificates are verified against (`verifyClient`) rotates without a restart, on
+  HTTP/1.1, HTTP/2 and HTTP/3 and for every SNI host. The bundle replaces the
+  trusted one; with neither argument a configured `clientCaFile` is re-read and an
+  in-memory CA is kept, as before. A bundle that does not load, or one for a
+  server that does not verify clients, rejects the reload. (#432)
 - `newRateLimiter(ratePerSec, burst, maxKeys = 100_000)` is new public API: a
   rate limiter with its own policy that holds for the whole process, where
   `rateLimit` allows its rate once per event loop. `limiter.allow(key)` consumes a
@@ -264,6 +270,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/3 session is resumed only under the client verification policy it was
+  made with (`verifyClient` and the set of trusted CA certificates); otherwise the
+  client does a full handshake and presents its certificate again. The ticket keys
+  are shared by the whole process (#382), so before this a session stayed valid
+  after the client CA changed, and on another server in the same process with a
+  different policy. (#432)
+- Two `reloadTls` calls within a second both reach HTTP/3. An event loop picks up a
+  reload on its next tick and saw only the latest call, so a bare `reloadTls()`
+  right after one that named new material left HTTP/3 on the old one. (#432)
 - `rateLimit` policies no longer interfere with each other. A bucket now belongs
   to its key and its policy (`ratePerSec`, `burst`) together. Before, calls with
   different policies shared one bucket per key, and pruning judged every bucket by

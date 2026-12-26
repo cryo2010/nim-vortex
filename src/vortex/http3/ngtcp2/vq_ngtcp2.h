@@ -199,6 +199,12 @@ void      vq_engine_free(VqEngine *e);
  * empty set rebuilds the configured per-host material instead; there is no
  * spelling for "drop every host", matching the TCP path.
  *
+ * `client_ca_pem`, when non-empty, replaces the client CA bundle of the default
+ * and every per-host context (#432); NULL/empty rebuilds from the configured one,
+ * re-reading a client_ca_file. A ticket issued under another CA is not accepted
+ * afterwards (see bindTicketsToTrust), so a client it no longer trusts cannot get
+ * in by resuming. Ignored when verify_client is 0.
+ *
  * In-flight connections keep the certificate they handshook with: SSL_new
  * up-refs the SSL_CTX, so releasing the engine's reference here is a decrement
  * and the old context lives as long as the sessions created on it. The same
@@ -206,7 +212,7 @@ void      vq_engine_free(VqEngine *e);
  * SSL_set_SSL_CTX up-ref'd for it. */
 int vq_engine_reload_cert(VqEngine *e, const char *cert_file,
                           const char *key_file, const VqSniCert *sni,
-                          size_t sni_len);
+                          size_t sni_len, const char *client_ca_pem);
 
 /* Why the last vq_engine_reload_cert on `e` failed (empty if it succeeded), or,
  * with e == NULL, why the last vq_engine_new on THIS thread failed. The string

@@ -158,7 +158,7 @@ blasting (`tests/test_h3_udp_flood.nim` asserts it, with a 5 s bound).
 | `tlsCipherList` | "" | OpenSSL cipher list for TLS 1.2 ("" keeps OpenSSL's default); the order is enforced as the **server's** preference order, not an unordered allow-set (still an allow-set: a client that cannot do the preferred entry connects on another); **lead with an ECDHE/DHE AEAD suite** -- the first mutually supported entry is now forced, and HTTP/2 clients refuse the non-AEAD suites RFC 7540 Appendix A blacklists, so a blacklisted lead is rejected at startup; TCP only, no TLS 1.2 on QUIC |
 | `tlsCipherSuites` | "" | OpenSSL cipher suites for TLS 1.3 ("" keeps OpenSSL's default); server preference order likewise, and likewise still an allow-set (a client that cannot do the preferred entry connects on another); every TLS 1.3 suite is AEAD, so there is no HTTP/2 blacklist to avoid here; applies to HTTP/1.1, HTTP/2 and HTTP/3 |
 | `verifyClient` | `None` | mTLS: `None` / `Optional` / `Require` client-cert policy; enforced on HTTP/1.1, HTTP/2 and HTTP/3 |
-| `clientCaFile` / `clientCaPem` | "" | CA to verify client certs against (**required** when `verifyClient != None`: a config with neither is rejected at startup, since it would verify against an empty trust store) |
+| `clientCaFile` / `clientCaPem` | "" | CA to verify client certs against, rotated at runtime via `reloadTls(clientCaPem = ...)` (**required** when `verifyClient != None`: a config with neither is rejected at startup, since it would verify against an empty trust store) |
 | `sni` | `@[]` | Per-hostname certificates (`SniCertEntry`, wildcard `*.example.com` supported); served on HTTP/1.1, HTTP/2 and HTTP/3 |
 | `ocspFile` / `ocspResponse` | "" | DER OCSP response to staple (rotate at runtime via `reloadTls(ocspFile = ...)`) |
 | `http3` | `true` | Serve HTTP/3 over QUIC (requires a cert; ignored without TLS) |
@@ -252,6 +252,13 @@ h3 client's ticket survives a certificate reload, while a TCP client's is
 invalidated by it and costs that client one full handshake on its next visit.
 Having the TCP listener share the rotating key is not implemented.
 
+A resumed handshake takes the client's identity over from the session without
+checking its certificate again, so with `verifyClient` a session is only good
+under the policy it was made with: an HTTP/3 ticket is bound to the verify mode
+and the set of trusted CA certificates, and one that comes from a different set
+(before a CA rotation, or from another server in the process) falls back to a
+full handshake. On TCP every reload drops all sessions.
+
 0-RTT early data is not offered on any protocol, so none of this changes what a
 client may send on its first flight.
 
@@ -280,6 +287,20 @@ ordinary thread, and from two at once if that is how your renewal plumbing is
 built (concurrent reloads serialise internally); not from inside a raw signal
 handler, since the call takes a lock and reads files.
 
+The client CA of a `verifyClient` server rotates on the same call:
+`reloadTls(clientCaPem = bundle)` or `clientCaFile = path`, and a bare
+`reloadTls()` re-reads a configured `clientCaFile`. The bundle replaces the
+trusted set, for the default certificate and every SNI host, so pass both CAs
+while clients move from one to the other. It is read once per reload, and every
+context on both transports verifies against those same bytes. What a rotation
+does not do is end connections that are already open: a client of a dropped CA
+keeps the connection it has. Restart gracefully, or check
+`req.clientCert.fingerprint` in the handler, when access must end at once. HTTP/3
+applies a reload on each loop's next tick (within about a second); a loop that
+cannot apply it logs `HTTP/3 certificate reload failed` and goes on with its
+previous certificate *and* client CA, so treat that line as a rotation that did not
+happen and call `reloadTls` again.
+
 A rejected reload says why. `server.lastTlsReloadError` (and
 `vortex.lastTlsReloadError`) returns the reason the most recent `reloadTls`
 returned false, "" after one that succeeded, and the same reason goes to stderr
@@ -287,7 +308,8 @@ as a single `vortex: TLS reload failed: <reason>` line, so a deploy hook that
 ignores the bool still leaves a trace in the log. Every rejection is covered:
 unreadable or mismatched material, a certificate-only or key-only rotation
 against a PKCS#12 bundle (rotate both halves, or reconfigure with a new
-bundle), contradictory OCSP arguments, an unreadable explicit `ocspFile`, and a
+bundle), a client CA that does not load or that a server without `verifyClient`
+was given, contradictory OCSP arguments, an unreadable explicit `ocspFile`, and a
 per-host certificate that fails to build (which names the host). Reading the
 reason is cheap and takes no lock a reload holds for any length of time, so a
 health endpoint or a request handler on a loop thread can report it without

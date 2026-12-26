@@ -67,6 +67,19 @@ initVortexConfig(certFile = "cert.pem", keyFile = "key.pem",
 # ... req.clientCertSubject -> e.g. "/CN=service-a"     (clientCaPem takes in-memory CA)
 ```
 
+The client CA rotates through `reloadTls` too, on every protocol and for every
+SNI host, without a restart:
+
+```nim
+discard srv.reloadTls(clientCaPem = oldCa & newCa)   # trust both while clients move
+discard srv.reloadTls(clientCaPem = newCa)           # then only the new one
+# clientCaFile = "path" works as well, and a bare reloadTls() re-reads a CA file
+```
+
+The bundle given replaces the trusted one. Sessions saved under a different CA are
+not resumed, so a client whose CA was dropped cannot get back in with one.
+Connections that are already open stay open until they close.
+
 ## Per-hostname certificates (SNI)
 
 Serve different certs by requested host. The

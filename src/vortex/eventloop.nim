@@ -2953,10 +2953,9 @@ proc applyQuicReload(loop: Loop) =
   ## does not spin -- the operator fixes the files and re-issues the reload.
   when not defined(plainHttp):
     if loop.quicReload == nil or loop.udpFd < 0: return
-    var cf, kf: string
-    var sni: seq[SniCert]
+    var req: CertReloadRequest
     let gen = pendingCertReload(cast[ptr CertReload](loop.quicReload),
-                                loop.quicReloadSeen, cf, kf, sni)
+                                loop.quicReloadSeen, req)
     if gen != loop.quicReloadSeen:
       # The paths go to the shim as paths: it owns the engine's configured
       # material and re-reads the files itself, so empty paths (a bare
@@ -2973,7 +2972,8 @@ proc applyQuicReload(loop: Loop) =
       var ok = false
       var why = ""
       try:
-        ok = ngReloadCert(cf, kf, toH3SniCerts(sni))
+        ok = ngReloadCert(req.certFile, req.keyFile, toH3SniCerts(req.sni),
+                          req.clientCa)
         if not ok: why = ngLastError()
       except CatchableError as err:
         ok = false
@@ -2984,7 +2984,7 @@ proc applyQuicReload(loop: Loop) =
         # was wrong instead of only that something was (#352).
         opLog("HTTP/3 certificate reload failed (" &
               (if why.len > 0: why else: "unknown reason") &
-              "); keeping the current certificate on this loop")
+              "); keeping the current certificate and client CA on this loop")
       loop.quicReloadSeen = gen
 
 proc tick(loop: Loop) =
