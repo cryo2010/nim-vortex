@@ -13,6 +13,9 @@ const timeout = 3
 let app = newVortex()
 app.get("/ok", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok"))
+app.get("/hog", proc (req: Request, res: Response) {.gcsafe.} =
+  sleep((timeout + 2) * 1000)               # on the loop's own thread
+  res.send(Http200, "hog"))
 app.post("/busy", proc (req: Request, res: Response) {.gcsafe.} =
   req.blocking:
     sleep((timeout + 3) * 1000)
@@ -75,14 +78,14 @@ suite "headerTimeout over HTTP/2 (#439)":
     withServer(app.toHandler, config(), srv):
       var c = newH2TestConn(srv.port)
       defer: c.close()
+      let next = request(5, "GET", "/ok")
       for sid in [1'u32, 3]:         # their bodies are as much as may be held
         var f = request(sid, "POST", "/busy", endStream = false)
         for i in 1 .. 4: f.addData(sid, "x".repeat(10_000), endStream = i == 4)
+        # In one piece with the body that is the last one to be taken.
+        if sid == 3: f.add next[0 ..< 12]
         c.sendRaw f
         sleep 300
-      let next = request(5, "GET", "/ok")
-      c.sendRaw next[0 ..< 12]
-      sleep 1000
       c.sendRaw next[12 .. ^1]
       let fs = c.readFrames((timeout + 5) * 2000, until = proc (fs: seq[Frame]): bool =
         fs.gone or (fs.hasResponse(3) and fs.hasResponse(5)))
@@ -90,5 +93,23 @@ suite "headerTimeout over HTTP/2 (#439)":
       check fs.hasResponse(1)
       check fs.hasResponse(3)
       check fs.hasResponse(5)
+
+  test "nor does time count in which the loop did not run":
+    withServer(app.toHandler, config(), srv):
+      var c = newH2TestConn(srv.port)
+      defer: c.close()
+      let whole = request(1, "GET", "/ok")
+      c.sendRaw whole[0 ..< 12]
+      sleep 1200
+      var other = newH2TestConn(srv.port)
+      defer: other.close()
+      other.sendRaw request(1, "GET", "/hog")
+      let fs = other.readFrames((timeout + 8) * 1000, until = proc (fs: seq[Frame]): bool =
+        fs.hasResponse(1))
+      check fs.hasResponse(1)
+      sleep 300                                 # it had its chance to sweep
+      c.sendRaw whole[12 .. ^1]
+      check c.readFrames(5000, until = proc (fs: seq[Frame]): bool =
+        fs.gone or fs.hasResponse(1)).hasResponse(1)
 
 echo "http2 header timeout ok"
