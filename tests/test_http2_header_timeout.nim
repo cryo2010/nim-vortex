@@ -2,7 +2,7 @@
 ## whatever comes in meanwhile, as a request head has over HTTP/1.1. The HTTP/3
 ## half is in conformance/h3websocket.
 
-import std/[unittest, httpcore, net, os, strutils, monotimes]
+import std/[unittest, httpcore, net, os, posix, strutils, monotimes]
 from std/times import inMilliseconds
 import vortex
 import vortex/http2/frames
@@ -20,6 +20,14 @@ app.post("/busy", proc (req: Request, res: Response) {.gcsafe.} =
   req.blocking:
     sleep((timeout + 3) * 1000)
     res.send(Http200, "busy " & $req.body.len))
+
+app.post("/late", proc (req: Request, res: Response) {.gcsafe.} =
+  req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+    if chunk.len == 0: return
+    sleep 500                                 # the client resets meanwhile
+    res.sendHead(Http200)
+    for i in 1 .. 4: res.write(repeat('l', 40_000))),    # not held back
+  streaming = true)
 
 proc config(): VortexConfig =
   initVortexConfig(numThreads = 1, workerThreads = 1, headerTimeout = timeout,
@@ -111,5 +119,28 @@ suite "headerTimeout over HTTP/2 (#439)":
       c.sendRaw whole[12 .. ^1]
       check c.readFrames(5000, until = proc (fs: seq[Frame]): bool =
         fs.gone or fs.hasResponse(1)).hasResponse(1)
+
+  test "a client that is gone when a body sink writes to it takes nothing down":
+    withServer(app.toHandler, config(), app.streamPredicate, srv):
+      for i in 1 .. 3:
+        var c = newH2TestConn(srv.port)
+        var hello = ""
+        hello.addSettingFrame(4, 1_000_000)   # INITIAL_WINDOW_SIZE
+        c.sendRaw hello & request(1, "POST", "/late", endStream = false)
+        sleep 100                             # the sink is there
+        var data = ""
+        data.addData(1, "x", false)
+        c.sendRaw data
+        sleep 100
+        var linger = TLinger(l_onoff: 1, l_linger: 0)
+        discard setsockopt(c.sock.getFd, SOL_SOCKET, SO_LINGER, addr linger,
+                           SockLen(sizeof linger))
+        c.close()
+      sleep 1800
+      var c = newH2TestConn(srv.port)
+      defer: c.close()
+      c.sendRaw request(1, "GET", "/ok")
+      check c.readFrames(5000, until = proc (fs: seq[Frame]): bool =
+        fs.hasResponse(1)).hasResponse(1)
 
 echo "http2 header timeout ok"

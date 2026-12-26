@@ -2725,7 +2725,11 @@ proc h2NoteHead*(c: ptr Connection, now: int64) =
   ## block, or the preface? headerTimeout counts from there to the end of it,
   ## whatever arrives in between, as on HTTP/1.1. Nothing else can come before
   ## that end, so it is the whole connection that waits.
+  ##
+  ## A body sink or WebSocket callback that h2Feed ran may have found the client
+  ## gone by writing to it, and with that closed the connection.
   let h2 = h2Conn(c)
+  if h2 == nil: return
   if h2.prefaceDone and h2.contStream == 0 and
       (c.rlen < 4 or c.rbuf[3] != char(ftHeaders)): h2.headAt = 0
   elif h2.headAt == 0: h2.headAt = now
