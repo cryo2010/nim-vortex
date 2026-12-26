@@ -1189,6 +1189,12 @@ proc endedEarly*(c: ptr Connection): bool {.inline.} =
   ## another request: what follows is the peer's body data, not a request head.
   c.rs.responded and not c.rs.respStreaming and not c.rs.bodyEnded
 
+proc owesPrompt*(c: ptr Connection): bool {.inline.} =
+  ## HTTP/1: the client asked for a `100 Continue` before it sends the body, and
+  ## neither that nor a response has been sent: it may rightly be waiting.
+  c.parser.expectContinue and not c.sent100 and not c.rs.responded and
+    not c.rs.bodyEnded
+
 proc closeInProgress*(c: ptr Connection): bool {.inline.} =
   ## closeConn is delivering this connection's teardown callbacks right now
   ## (closeRequested with no pin left; a close deferred while pinned has pins

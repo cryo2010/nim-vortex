@@ -77,7 +77,7 @@ proc handler(req: Request, res: Response) =
 
 | Member | Type | Description |
 |--------|------|-------------|
-| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](/guide/streaming#upload)); on HTTP/1.1 it also answers `Expect: 100-continue` |
+| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](/guide/streaming#upload)); on HTTP/1.1 it also answers `Expect: 100-continue`, which `req.read()` does when it first has to wait |
 | `req.ackBody(n)` | `void` | grant flow-control credit for consumed body bytes (see [Upload](/guide/streaming#upload)) |
 | `req.stream(chunk, last): body` | `template` | consume the request body chunk by chunk (see [Upload](/guide/streaming#upload)) |
 | `req.read()` | `Future[string]` | pull the next request-body chunk (async adapter; see [Upload](/guide/streaming#upload)) |

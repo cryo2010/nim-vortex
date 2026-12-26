@@ -740,7 +740,7 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.isWebSocketUpgrade` | `bool` | is this request a WebSocket handshake (see [WebSockets](#websockets)) |
 | `req.isWebSocketIntent` | `bool` | did it ask for a WebSocket at all, handshake complete or not (426 vs 400) |
 | `req.acceptWebSocket(protocols = [])` | `WebSocket` | complete the WebSocket handshake (see [WebSockets](#websockets)) |
-| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](#upload)); on HTTP/1.1 it also answers `Expect: 100-continue` |
+| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](#upload)); on HTTP/1.1 it also answers `Expect: 100-continue`, which `req.read()` does when it first has to wait |
 | `req.ackBody(n)` | `void` | grant flow-control credit for consumed body bytes (see [Upload](#upload)) |
 | `req.stream(chunk, last): body` | `template` | consume the request body chunk by chunk (see [Upload](#upload)) |
 | `req.doAsync: body` | `template` | run an `{.async.}` body on the loop thread (async adapter) |
@@ -1182,6 +1182,14 @@ A handler does not need the router: `vortex/streaming` builds the same
 `newVortex(handler, streamRoute = streamPaths("/upload"))`, for a sync or an async
 handler. The predicate decides per request: one it does not pick is buffered as
 usual, with the body in `req.body`.
+
+A streaming handler runs as soon as the headers are in, so it can refuse an upload
+before asking for it: check the token or the declared length, and answer without
+reading. Over HTTP/1.1 a client that sent `Expect: 100-continue` gets the
+`100 Continue` only from `req.onBody` (or the sync `req.stream`) or from the first
+`req.read()` that has to wait, and `bodyTimeout` does not run until then. After a
+refusal an HTTP/1.1 connection closes, as the unread body is still in the way;
+over HTTP/2 and HTTP/3 only the stream ends.
 
 `req.read()` and `req.stream(chunk)` need a request whose body streams. On a
 buffered one, or in a `req.doAsync:` block of a sync handler, `req.read()` fails

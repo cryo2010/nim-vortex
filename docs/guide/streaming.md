@@ -104,6 +104,14 @@ A handler does not need the router: `vortex/streaming` builds the same
 handler. The predicate decides per request: one it does not pick is buffered as
 usual, with the body in `req.body`.
 
+A streaming handler runs as soon as the headers are in, so it can refuse an upload
+before asking for it: check the token or the declared length, and answer without
+reading. Over HTTP/1.1 a client that sent `Expect: 100-continue` gets the
+`100 Continue` only from `req.onBody` (or the sync `req.stream`) or from the first
+`req.read()` that has to wait, and `bodyTimeout` does not run until then. After a
+refusal an HTTP/1.1 connection closes, as the unread body is still in the way;
+over HTTP/2 and HTTP/3 only the stream ends.
+
 `req.read()` and `req.stream(chunk)` need a request whose body streams. On a
 buffered one, or in a `req.doAsync:` block of a sync handler, `req.read()` fails
 with a `ValueError` (a `500` if uncaught) rather than pass for an empty body.

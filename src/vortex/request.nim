@@ -1957,6 +1957,8 @@ proc signed*(c: Cookies, name, secret: string,
 
 proc ackBody*(req: Request, n: int) {.gcsafe.}
 
+type BodySink = proc(chunk: openArray[char], last: bool) {.gcsafe.}
+
 proc isStreamed*(req: Request): bool =
   ## Whether the server's `streamRoute` predicate picked this request, so its
   ## body streams to the handler instead of being buffered. Loop thread only.
@@ -1976,6 +1978,22 @@ proc noteBodyDropped*(req: Request) =
   ## nobody gets the whole of it, and `req.bodyComplete` stays false.
   let rs = reqState(req)
   if rs != nil: rs.bodySplit = true
+
+proc promptBody*(req: Request) {.raises: [].} =
+  ## Internal: the handler wants body bytes now, so tell a client that sent
+  ## `Expect: 100-continue` over HTTP/1.1 and is holding them back. Once per
+  ## request, and never once a response has started or the body is in. (HTTP/2 and
+  ## HTTP/3 requests are not prompted.) Loop thread only.
+  if req.fd < 0 or req.stream != 0: return
+  let c = try: liveConn(req) except Exception: nil
+  if c == nil or not c.owesPrompt or c.closeRequested or c.state != csActive:
+    return
+  c.sent100 = true
+  c.wbuf.add continue100
+  try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
+  except Exception: discard
+
+proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
 
 proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
              {.gcsafe.}, manualAck = false) =
@@ -2008,6 +2026,16 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## consumer is already throttled by holding the loop thread). The async
   ## adapters use `manualAck` and ack on `read()`. Loop-thread only: a no-op
   ## from any other thread (#420).
+  ##
+  ## Over HTTP/1.1 registering also answers `Expect: 100-continue`, so decide
+  ## whether to refuse the upload first. (`req.read()` answers it when it first
+  ## has to wait for a chunk.)
+  req.attachSink(cb, manualAck, prompt = true)
+
+proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.} =
+  ## Internal: `onBody`, but `prompt = false` leaves `Expect: 100-continue`
+  ## unanswered until `promptBody`. The adapters attach their reader ahead of the
+  ## handler, which may refuse the upload without reading it (#428).
   if currentThreadId() != req.core.threadId: return
   var rs = reqState(req)
   let hook = req.core.hooks.takeUnreadHook
@@ -2057,15 +2085,9 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   c.rs.onBodyCb = cb
   c.rs.bodyManualAck = manualAck
   # HTTP/1 Expect: 100-continue -> send it now that the handler is reading the
-  # body (Go's send-on-read model; h2/h3 have no Expect flow). Loop-thread only;
-  # a handler that responds before reading never reaches here, so it never
-  # prompts the client for the body.
-  if c.parser.expectContinue and not c.sent100 and not c.rs.responded and
-      currentThreadId() == req.core.threadId:
-    c.sent100 = true
-    c.wbuf.add continue100
-    try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
-    except Exception: discard
+  # body (Go's send-on-read model). A handler that responds before reading never
+  # gets here, so it never prompts the client for the body.
+  if prompt: req.promptBody()
   if req.core.hooks.feedBodyHook != nil:
     req.core.hooks.feedBodyHook(req.core.loopPtr, req.fd, req.gen)
 

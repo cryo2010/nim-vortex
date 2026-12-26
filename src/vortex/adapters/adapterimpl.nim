@@ -383,6 +383,10 @@ proc read*(req: Request): Future[string] =
   ## "" also comes when the client went away partway through, so check
   ## `req.bodyComplete` after it before storing or acknowledging the upload; the
   ## answer stays right until the handler returns.
+  ##
+  ## Over HTTP/1.1 a client that sent `Expect: 100-continue` gets its
+  ## `100 Continue` from the first read that has to wait for it, so a handler that
+  ## answers without reading refuses the upload before any of it is sent (#428).
   let r = bodyReaders.getOrDefault(reqKey(req.fd, req.gen, req.stream,
                                           req.serial))
   if r == nil:
@@ -400,6 +404,7 @@ proc read*(req: Request): Future[string] =
     else: result.complete("")
   else:
     result = r.take()
+    if not result.finished: req.promptBody()   # it has to come from the client
 
 proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
   let h = inner
@@ -407,11 +412,12 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
     {.gcsafe.}:
       let r = newBodyReader(req)
       let k = reqKey(req.fd, req.gen, req.stream, req.serial)
-      req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      # No 100 Continue yet: the handler may refuse the upload first (#428).
+      req.attachSink(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
         # Before the feed: it can resume the handler, which may ask at once.
         if last: r.whole = req.bodyComplete
         if chunk.len > 0: r.feed(toStr(chunk))
-        if last: r.markEof(""), manualAck = true)
+        if last: r.markEof(""), manualAck = true, prompt = false)
       bodyReaders[k] = r       # after onBody, which takes over from a reader here
       let fut = h(req, res)
       onCompleted(fut):

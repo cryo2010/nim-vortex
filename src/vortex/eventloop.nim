@@ -1454,8 +1454,8 @@ proc processInput(loop: Loop, c: ptr Connection) =
         # Streaming route: dispatch at headers-complete, then feed the body
         # incrementally to onBody instead of waiting for the whole request.
         # 100 Continue is sent implicitly when the handler first reads
-        # (req.onBody / req.read), Go-style; a handler that responds before
-        # reading (a reject) never prompts the body.
+        # (req.onBody, or a req.read that has to wait), Go-style; a handler that
+        # responds before reading (a reject) never prompts the body.
         if hasStreamRoute(addr loop.core) and not c.rs.reqStreaming and
             not c.rs.responded:
           loop.startStreamingDispatch(c)
@@ -2877,6 +2877,11 @@ proc sweepTimeouts(loop: Loop) =
       # cannot race one.
       let dk = h2Deadline(c)
       if c.deadline == 0 or dk != c.dlKind: c.setDeadline(loop, dk)
+    if c.dlKind == dkBody and c.deadline != 0 and c.rs.reqStreaming and
+        c.owesPrompt:
+      # The handler has not asked for the body yet (it may be checking a token
+      # first), so the client is not late with it: bodyTimeout starts at the 100.
+      c.setDeadline(loop, dkBody)
     if c.deadline == 0 or c.deadline > loop.core.nowSec:
       continue
     if c.dlKind == dkWsPing:

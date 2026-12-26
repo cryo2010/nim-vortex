@@ -1,5 +1,6 @@
 # Included by test_adapter.nim, so it runs on both async backends: which async
-# handlers get a request body to `req.read()`, and what the others are told.
+# handlers get a request body to `req.read()`, what the others are told, and when
+# the client is asked for the body.
 
 import vortex/streaming
 
@@ -58,6 +59,23 @@ proc hLeavesEarly(req: Request, res: Response) {.async.} =
   upOpened.atomicInc
   if req.path == "/whole": discard await req.readAll()
   detach lateReader(req)
+
+var guardOpen: Atomic[bool]        # lets hGuard go on
+var guardSmuggled: Atomic[int]     # requests parsed out of a refused body
+
+proc hGuard(req: Request, res: Response) {.async.} =
+  ## Checks the credentials, over an await, before it asks for the upload.
+  if req.path == "/smuggled": guardSmuggled.atomicInc
+  upOpened.atomicInc
+  while not guardOpen.load: await sleepMs(5)
+  if req.headers["authorization"].len == 0:
+    res.send(Http401, "who are you")
+  elif req.path == "/sink":
+    countSink(req, proc(n: int) {.gcsafe.} = res.send(Http200, "sink " & $n))
+  else:
+    let n = await req.readAll()
+    if req.bodyComplete: res.send(Http200, "read " & $n)
+    else: upCut.atomicInc
 
 const directPaths = ["/upload", "/upload-block", "/upload-sink",
                      "/upload-sink-now"]
@@ -136,7 +154,120 @@ suite suiteName & ": newVortex(handler, streamRoute) (#439)":
         check lateWhole.load == whole
         s.close()
 
+suite suiteName & ": 100 Continue waits for the first read (#428)":
+  const prompt = "HTTP/1.1 100 Continue\r\n\r\n"
+
+  proc open(port: Port, headers: string, path = "/up"): Socket =
+    ## An `Expect` upload whose handler has started and is held at its check.
+    guardOpen.store(false); upOpened.store(0); upCut.store(0)
+    result = connectTimeout(port, 10_000)
+    result.send("POST " & path & " HTTP/1.1\r\nHost: x\r\n" &
+                "Expect: 100-continue\r\n" & headers & "\r\n\r\n")
+    check waitCount(upOpened, 1, 5000)
+
+  const framings = [("Content-Length: 5", "hello"),
+                    ("Transfer-Encoding: chunked", "5\r\nhello\r\n0\r\n\r\n")]
+
+  withServer(hGuard, initVortexConfig(numThreads = 1), streamAll(), srvG):
+    test "a handler that refuses first sends its status and no 100":
+      const inner = "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n"
+      for (framing, chunkHead) in [("Content-Length: 999", ""),
+                                   ("Transfer-Encoding: chunked", "3e7\r\n")]:
+        for sendAnyway in [false, true]:
+          guardSmuggled.store(0)
+          let s = srvG.port.open(framing)
+          # Some clients do not wait. What they send is a body, not a request.
+          if sendAnyway: s.send(chunkHead & inner)
+          guardOpen.store(true)
+          let raw = s.recvUntilClose(5000)
+          check raw.startsWith("HTTP/1.1 401")
+          check raw.count("HTTP/1.1 ") == 1
+          check raw.endsWith("who are you")
+          s.close()
+          check guardSmuggled.load == 0
+
+    test "a handler that reads gets one 100, at the read":
+      for path in ["/up", "/sink"]:
+        for (framing, body) in framings:
+          let s = srvG.port.open("Authorization: me\r\n" & framing, path)
+          check s.recvAvailable(300) == ""       # not before the check is done
+          guardOpen.store(true)
+          check s.recvAvailable(5000) == prompt
+          s.send(body)
+          let r = s.readHttpResponse(5000)
+          check r.head.startsWith("HTTP/1.1 200")
+          check r.body == (if path == "/up": "read 5" else: "sink 5")
+          # The connection goes on to serve the next request.
+          s.send("POST /up HTTP/1.1\r\nHost: x\r\nAuthorization: me\r\n" &
+                 "Content-Length: 2\r\n\r\nhi")
+          check s.readHttpResponse(5000).body == "read 2"
+          s.close()
+
+    test "a client that did not wait gets no 100 for a body already here":
+      let s = srvG.port.open("Authorization: me\r\nContent-Length: 5")
+      s.send("hello")
+      sleep(300)
+      guardOpen.store(true)
+      let r = s.readHttpResponse(5000)
+      check r.head.startsWith("HTTP/1.1 200") and r.body == "read 5"
+      s.close()
+
+    test "HTTP/2: a refused upload costs only its stream":
+      var c = newH2TestConn(srvG.port)
+      defer: c.close()
+      guardOpen.store(true)
+      var f = ""
+      f.addRequest(1, @[(":method", "POST"), (":scheme", "http"),
+        (":path", "/up"), (":authority", "x"), ("expect", "100-continue")],
+        endStream = false)
+      c.sendAll(f)
+      let fr = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftData) > 0)
+      check decodeHeaders(fr.headerPayload(1))[0] == (":status", "401")
+      f = ""
+      f.addData(1, "hello", endStream = true)     # late, and ignored
+      f.addRequest(3, @[(":method", "POST"), (":scheme", "http"),
+        (":path", "/up"), (":authority", "x"), ("authorization", "me")],
+        endStream = false)
+      f.addData(3, "abc", endStream = true)
+      c.sendAll(f)
+      let next = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftData) > 0)
+      var got = ""
+      for x in next:
+        if x.typ == uint8(ftData) and x.streamId == 3: got.add x.payload
+      check got == "read 3"
+
+  test "bodyTimeout starts at the 100, not while the handler decides":
+    withServer(hGuard, initVortexConfig(numThreads = 1, bodyTimeout = 3),
+               streamAll(), srvT):
+      let s = srvT.port.open("Authorization: me\r\nContent-Length: 5")
+      check s.recvAvailable(6000) == ""          # twice the timeout: still open
+      guardOpen.store(true)
+      check s.recvAvailable(5000) == prompt
+      check upCut.load == 0
+      # Prompted, and silent: now it is late.
+      discard s.recvUntilClose(9000)
+      check waitCount(upCut, 1, 5000)
+      s.close()
+
 when not defined(plainHttp):
+  suite suiteName & ": refusing an upload over HTTP/3 (#428)":
+    test "h3: refused without reading, and the connection serves the next":
+      let bin = findH3Curl()
+      if bin.len == 0: skip()
+      else:
+        let (certFile, keyFile) = makeCertPair("vortex_refuse_h3_")
+        guardOpen.store(true)
+        withServer(hGuard, initVortexConfig(numThreads = 1,
+                     certFile = certFile, keyFile = keyFile),
+                   streamAll(), srvG3):
+          let url = "https://localhost:" & $srvG3.port & "/up"
+          check h3curl(bin, "-H 'Expect: 100-continue' -d hello " & url &
+            " --next -s -k --http3-only -H 'Authorization: me' -d abc " &
+            url) == ("who are youread 3", 0)
+        removeDir(certFile.parentDir)
+
   suite suiteName & ": newVortex(handler, streamRoute) over HTTP/3 (#439)":
     test "h3: streamed and buffered":
       let bin = findH3Curl()

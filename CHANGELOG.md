@@ -2101,6 +2101,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On an async streaming route `Expect: 100-continue` is answered by the first
+  `req.read()` that has to wait for the client, no longer as the handler starts.
+  A handler can check a token over an `await` and refuse the upload before any of
+  it is sent, as a sync handler already could. `bodyTimeout` does not run until the
+  client has been asked for the body. (#428)
 - An awaitable `req.blocking(...)` called once the response is complete (after
   `res.send`, `res.finish`, `res.abort` or `res.sendFile`) now always raises
   `RequestGoneError`, with `answered` true even if the client leaves before the
