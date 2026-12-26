@@ -494,9 +494,11 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
                  # it stays wider than the h3 drain grace.
                  maxIdleTimeout = settings.keepAliveTimeout):
         result.udpFd = int(udpFd)
+        result.selector.registerHandle(int(udpFd), {Event.Read}, fkQuic)
+        # Counted last: a loop that fails to start never reaches leaveQuic, and the
+        # others would wait for it at a shutdown.
         result.servesQuic = true
         discard shared.quicLoops.fetchAdd(1)
-        result.selector.registerHandle(int(udpFd), {Event.Read}, fkQuic)
         result.core.altSvc = "h3=\":" & $int(settings.port) & "\"; ma=86400"
       else:
         # http3 was requested (a udpFd was bound) but the QUIC engine could not
