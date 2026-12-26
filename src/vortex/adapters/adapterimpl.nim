@@ -846,13 +846,15 @@ macro blocking*(request: Request, args: varargs[untyped]): untyped =
   for i in 0 ..< args.len - 1: names.add args[i]
   let payload = genSym(nskParam, "payload")
   # prepArg statically rejects ref/ptr/closure args and extracts an isolate(...);
-  # prepare into locals first, then build the tuple from them.
+  # prepare into locals first, then build the tuple from them. The locals are
+  # fields of the coroutine's environment, which the compiler copies from unless
+  # told to move: the environment then shared an isolated ref with the worker.
   var prelude = newStmtList()
   var tup = nnkTupleConstr.newTree()
   for n in names:
-    let a = genSym(nskLet, "barg")
-    prelude.add newLetStmt(a, newCall(bindSym"prepArg", n))
-    tup.add a
+    let a = genSym(nskVar, "barg")
+    prelude.add newVarStmt(a, newCall(bindSym"prepArg", n))
+    tup.add newCall(bindSym"move", a)
   var inner = newStmtList()
   for i, n in names:
     inner.add newLetStmt(n, nnkBracketExpr.newTree(payload, newLit(i)))
@@ -862,11 +864,11 @@ macro blocking*(request: Request, args: varargs[untyped]): untyped =
   result = newCall(ident"await", quote do:
     (block:
       `prelude`
-      let moved = `tup`
+      var moved = `tup`
       blockingRun(`request`, proc (req {.inject.}: Request,
           res {.inject.}: Response, `payload`: typeof(moved)): auto
           {.nimcall, gcsafe.} =
-        `inner`, moved)))
+        `inner`, move moved)))
 
 template blocking*(socket: WebSocket, message: string, body: untyped) =
   ## Re-provided for async programs (the facade hides the core `blocking`); same
