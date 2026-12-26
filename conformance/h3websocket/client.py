@@ -22,6 +22,7 @@ from aioquic.quic.events import (ConnectionTerminated, StopSendingReceived,
 
 OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x2, 0x8, 0x9, 0xA
 H3_NO_ERROR = 0x100
+H3_REQUEST_REJECTED = 0x10B
 H3_REQUEST_CANCELLED = 0x10C
 MASK = b"\x21\x43\x65\x87"
 
@@ -162,6 +163,37 @@ class WsClient(QuicConnectionProtocol):
         if body:
             self._http.send_data(sid, body, end_stream=False)
         self.transmit()
+        return sid
+
+    def raw_stream(self, data):
+        """Open a request stream with just these bytes on it."""
+        sid = self._quic.get_next_available_stream_id()
+        self._quic.send_stream_data(sid, data)
+        self.transmit()
+        return sid
+
+    def empty_stream(self):
+        """Open a request stream with a STREAM frame that has no bytes.
+
+        aioquic sends none for that, so it is added by hand to the packet that is
+        written next, ahead of a stream's own frames.
+        """
+        sid = self._quic.get_next_available_stream_id()
+        self._quic.send_stream_data(sid, b"")          # only makes it known here
+        limits = self._quic._write_stream_limits
+        todo = [sid]
+
+        def also(builder, space, stream):
+            if todo:
+                buf = builder.start_frame(0x0A, capacity=16)      # STREAM + LEN
+                buf.push_uint_var(todo.pop())
+                buf.push_uint_var(0)
+            limits(builder=builder, space=space, stream=stream)
+
+        self._quic._write_stream_limits = also
+        self.transmit()
+        self._quic._write_stream_limits = limits
+        assert not todo, "the empty frame was not sent"
         return sid
 
     async def reset_of(self, sid, timeout):
@@ -473,6 +505,50 @@ async def run_stalled_upload(host, port):
         print("stalled upload reset, idle WebSocket beside it kept OK")
 
 
+async def run_stalled_headers(host, port):
+    """headerTimeout (3 s here) ends request streams without a whole header section.
+
+    Nothing on the stream, part of a HEADERS frame, and one that grows a byte at a
+    time: each is reset, and more of them than the reset budget allows costs the
+    connection nothing. The WebSocket, control and QPACK streams stay. A connection
+    with nothing but such streams is closed, an idle one is not.
+    """
+    # HEADERS of 1000 bytes: the QPACK prefix, and "abc" with a value of 927 bytes,
+    # of which none is here.
+    part = b"\x01\x43\xe8" + b"\x00\x00" + b"\x23abc" + b"\x7f\xa0\x06"
+    async with client_ctx(host, port) as client:
+        assert await client.open_ws("server", "/") == "200"
+        ws = client._sid
+        started = asyncio.get_running_loop().time()
+        stuck = [client.empty_stream() if i % 2 else client.raw_stream(part)
+                 for i in range(40)]
+        slow = client.raw_stream(part)
+        while slow not in client._resets:
+            assert not client.terminated.is_set(), "closed beside a WebSocket"
+            took = asyncio.get_running_loop().time() - started
+            assert took < 8, "a header section that drips in is never cut"
+            client._quic.send_stream_data(slow, b"v")
+            client.transmit()
+            await asyncio.sleep(0.2)
+        assert took > 2, f"cut after only {took:.1f}s"
+        await asyncio.sleep(1.5)
+        codes = {client._resets.get(sid) for sid in stuck + [slow]}
+        assert codes == {H3_REQUEST_REJECTED}, f"stalled headers: {codes}"
+        assert ws not in client._resets and not client.terminated.is_set()
+        client.send_ws(OP_TEXT, b"still here")
+        assert (await client.recv_ws())[0] == (OP_TEXT, b"still here")
+        sid = client.get("server", "/slow")
+        await asyncio.sleep(2.5)
+        assert bytes(client._by_stream[sid]) == b"slow done"
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        await asyncio.sleep(6)               # control and QPACK streams only
+        assert not client.terminated.is_set(), "an idle connection was closed"
+        client.raw_stream(part)
+        await asyncio.wait_for(client.terminated.wait(), timeout=8)
+        print("stalled header sections cut off OK")
+
+
 async def run_pinned_reader(host, port):
     """A worker task longer than `bodyTimeout` does not cost a response its time.
 
@@ -738,6 +814,7 @@ async def run(host, port):
     await run_shut_window(host, port)
     await run_stalled_reader(host, port)
     await run_stalled_upload(host, port)
+    await run_stalled_headers(host, port)
     await run_pinned_reader(host, port)
     await run_beside_download(host, port)
     await run_gone(host, port)

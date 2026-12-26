@@ -27,7 +27,8 @@
 ## reports the last onClose reason (#431).
 ##
 ## `maxResetStreams` is 1: the stalled responses the server cuts, two on one
-## connection, must not count toward it.
+## connection, must not count toward it, nor must the requests it ends because
+## they stand still.
 
 import std/[os, strutils]
 import vortex/[settings, server, routing]
@@ -141,6 +142,6 @@ when isMainModule:
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
-  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, maxWsSendBacklog = 5_000_000, maxWsReceiveQueue = 64 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1), rt.streamPredicate).start(4433)
+  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, maxWsSendBacklog = 5_000_000, maxWsReceiveQueue = 64 * 1024, headerTimeout = 3, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1), rt.streamPredicate).start(4433)
   echo "listening on ", int(app.port)
   app.waitFor()
