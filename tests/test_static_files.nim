@@ -23,9 +23,9 @@ writeFile(secret, "TOPSECRET")
 createDir(dir / "trap")
 createSymlink(secret, dir / "trap" / "index.html")
 
-proc oneFile(path: string): RequestHandler =
+proc oneFile(path: string, opts = staticOptions()): RequestHandler =
   proc (req: Request, res: Response) {.gcsafe.} =
-    res.sendFile(path)      # res.sendFile: a specific trusted file
+    res.sendFile(path, opts)      # res.sendFile: a specific trusted file
 
 let r = newRouter()
 let sh = staticHandler(dir)
@@ -39,6 +39,7 @@ let startDir = getCurrentDir()
 setCurrentDir(dir)
 r.get("/cwd/*", staticHandler(""))
 setCurrentDir(startDir)
+r.get("/cached", oneFile(dir / "data.bin", staticOptions(cacheControl = "max-age=60")))
 var srv = newVortex(r.toHandler(), initVortexConfig(numThreads = 1, workerThreads = 2)).start(0)
 
 proc raw(path: string, extra = ""): string =
@@ -168,6 +169,17 @@ suite "static file serving":
     let resp = raw("/assets/data.bin", "Range: bytes=50-60\r\n")
     check "416" in resp.status
     check resp.headerVal("Content-Range") == "bytes */10"
+
+  test "Cache-Control goes with the file, not with a 412 or 416":
+    let etag = raw("/cached").headerVal("ETag")
+    for (extra, code, cached) in [("", "200", true), ("Range: bytes=2-5\r\n", "206", true),
+        ("If-None-Match: " & etag & "\r\n", "304", true),
+        ("If-Match: \"nope\"\r\n", "412", false),
+        ("Range: bytes=100-200\r\n", "416", false)]:
+      checkpoint code
+      let resp = raw("/cached", extra)
+      check code in resp.status
+      check resp.headerVal("Cache-Control") == (if cached: "max-age=60" else: "")
 
   test "HEAD has the length but no body":
     let resp = rawHead("/assets/hello.txt")

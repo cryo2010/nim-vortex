@@ -1908,7 +1908,7 @@ proc serveContent*(req: Request, res: Response, body: openArray[char],
   ## If-Modified-Since (-> 304 Not Modified), If-Range, and Range (-> 206 for a
   ## single range, `multipart/byteranges` for several, 416 if none are
   ## satisfiable). Emits `Accept-Ranges: bytes` plus the validators and
-  ## Cache-Control you pass. For a large or generated body prefer `res.sendFile`
+  ## Cache-Control you pass, the latter not on a 412 or 416. For a large or generated body prefer `res.sendFile`
   ## / `res.stream` (this holds the whole body, and any multipart parts, in
   ## memory).
   let size = body.len.int64
@@ -1916,12 +1916,15 @@ proc serveContent*(req: Request, res: Response, body: openArray[char],
   var hdrs: seq[(string, string)] = @[("Accept-Ranges", "bytes")]
   if etag.len > 0: hdrs.add ("ETag", etag)
   if lastModified.isSome: hdrs.add ("Last-Modified", httpDate(lastModified.get))
-  if cacheControl.len > 0: hdrs.add ("Cache-Control", cacheControl)
+  # Cache-Control is about the content: not on a 412 or 416, which a cache would
+  # then keep and answer later requests with.
+  let caching = if cacheControl.len > 0: @[("Cache-Control", cacheControl)]
+                else: @[]
 
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       etag, lastModified, isGetHead)
-  of pcNotModified: send(res, Http304, "", hdrs); return
+  of pcNotModified: send(res, Http304, "", hdrs & caching); return
   of pcFailed:      send(res, HttpCode(412), "", hdrs); return
   of pcProceed:     discard
 
@@ -1933,6 +1936,7 @@ proc serveContent*(req: Request, res: Response, body: openArray[char],
       hdrs.add ("Content-Range", "bytes */" & $size)
       send(res, HttpCode(416), "", hdrs); return
     ranges = rs
+  hdrs.add caching
 
   if ranges.len == 0:                        # whole body -> 200
     hdrs.add ("Content-Type", contentType)
