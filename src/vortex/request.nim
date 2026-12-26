@@ -3483,6 +3483,9 @@ proc undoPin(req: Request, k: PinKind) =
     if idx >= 0 and idx < req.core.h3slots.len and
         req.core.h3slots[idx].gen == req.gen:
       releasePin(addr req.core.h3slots[idx], k)
+      if k != pkFileChunk:
+        req.core.h3slots[idx].held.drop req.stream
+        when not defined(plainHttp): h3SyncHold(req.core, idx)
   else:
     # Raw fd + gen, not liveConn: pins are per connection, and the one taken
     # moments ago must be released whatever the request serial says.
@@ -3572,6 +3575,12 @@ proc acquireDispatchPin(req: Request, kind: PinKind): bool =
       return false
     if req.core.h3slots[idx].closeReq: return false   # as closeRequested below
     acquirePin(req.core, addr req.core.h3slots[idx], kind)
+    when not defined(plainHttp):
+      if kind != pkFileChunk:
+        let h3c = h3ConnOf(req.core, req.fd, req.gen)
+        let st = if h3c != nil: h3StreamPtr(h3c, uint64(req.stream)) else: nil
+        if st != nil: req.core.h3slots[idx].held.hold(req.stream, st.body.len)
+        h3SyncHold(req.core, idx)
   else:
     let c = liveConn(req)
     if c == nil: return false

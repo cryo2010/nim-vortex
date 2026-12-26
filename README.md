@@ -611,9 +611,11 @@ stop request can finish, blocking calls included, within `shutdownGrace`.
 
 Over HTTP/1.1 a connection waits for its blocking body, since its responses go out
 in order. Over HTTP/2 and HTTP/3 the other requests on the connection do not wait.
-One HTTP/2 connection can have `maxConcurrentStreams` such bodies queued or
-running, holding request bodies of `max(h2ConnWindow, maxBodySize)` in all; at
-either limit the server stops reading from it until one is done.
+One HTTP/2 or HTTP/3 connection can have `maxConcurrentStreams` such bodies queued
+or running, holding request bodies of `max(h2ConnWindow, maxBodySize)` in all
+(`h3ConnWindow` on HTTP/3). At either limit the server takes no more from an
+HTTP/2 connection until one is done, and gives an HTTP/3 client no credit for more
+data or streams.
 
 Only **value data** may cross to the worker. A `ref`, `ptr`, or `closure` (or a
 value that has one nested in a field, e.g. an object with a `ref` field) is

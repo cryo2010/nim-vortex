@@ -142,6 +142,7 @@ template vqConnConsume(conn: ptr VqConn, n: csize_t) =
 proc vqConnGoaway(conn: ptr VqConn) {.importc: "vq_conn_goaway".}
 proc vqConnShutdown(conn: ptr VqConn) {.importc: "vq_conn_shutdown".}
 proc vqConnClose(conn: ptr VqConn, appErr: uint64) {.importc: "vq_conn_close".}
+proc vqConnHold(conn: ptr VqConn, on: cint) {.importc: "vq_conn_hold".}
 proc vqConnFailed(conn: ptr VqConn): cint {.importc: "vq_conn_failed".}
 proc vqConnCloseGraceful(conn: ptr VqConn, appErr: uint64) {.importc: "vq_conn_close_graceful".}
 proc vqConnSsl(conn: ptr VqConn): pointer {.importc: "vq_conn_ssl".}
@@ -223,6 +224,7 @@ var
   gCore {.threadvar.}: ptr LoopCore
   gUdpFd {.threadvar.}: cint
   gMaxBody {.threadvar.}: int                # the server's maxBodySize
+  gMaxStreams {.threadvar.}: int             # maxConcurrentStreams
   gConnWindow {.threadvar.}: uint64          # h3 connection recv window (#254 cap)
   gLocalSa {.threadvar.}: array[128, byte]   # bound local sockaddr (for the QUIC path)
   gLocalLen {.threadvar.}: cuint
@@ -270,6 +272,16 @@ proc h3ConnOf*(core: ptr LoopCore, fd: int32, gen: uint32): H3Conn =
   if idx < 0 or idx >= core.h3slots.len: return nil
   if core.h3slots[idx].gen != gen or core.h3slots[idx].conn == nil: return nil
   H3Conn(core.h3slots[idx].conn)
+
+proc h3SyncHold*(core: ptr LoopCore, idx: int) =
+  ## The `blocking:` work held for the slot's client has changed: stop the client
+  ## from sending more requests at the limit (HeldWork), and let it go on below.
+  let slot = addr core.h3slots[idx]
+  let full = slot.held.full(slot.taskPins)
+  if full == slot.holding or slot.conn == nil: return
+  slot.holding = full
+  let vq = H3Conn(slot.conn).vq
+  if vq != nil: vqConnHold(vq, cint(full))
 
 proc h3StreamPtr*(conn: H3Conn, sid: uint64): ptr H3Stream =
   if sid in conn.streams: addr conn.streams[sid] else: nil
@@ -334,6 +346,9 @@ proc cbAccept(user: pointer, conn: ptr VqConn, peerIp: cstring): pointer {.cdecl
                    ssl: vqConnSsl(conn),
                    remoteAddr: (if peerIp != nil: $peerIp else: ""))
   core.h3slots[idx].conn = h3c
+  core.h3slots[idx].holding = false
+  core.h3slots[idx].held = HeldWork(maxTasks: gMaxStreams,
+                                    maxBytes: max(int(gConnWindow), gMaxBody))
   cast[pointer](h3c)
 
 proc toStr(p: cstring, n: csize_t): string =
@@ -940,6 +955,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   gUdpFd = udpFd
   gMaxBody = maxBody
   gConnWindow = uint64(connRecvWindow)
+  gMaxStreams = maxStreams
   var cfg: VqConfig
   cfg.user = core
   cfg.cb = VqCallbacks(on_accept: cbAccept, on_headers: cbHeaders, on_body: cbBody,

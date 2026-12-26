@@ -1192,7 +1192,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
   ## Feed buffered bytes to the HTTP/2 codec and dispatch ready streams.
   if c.inputPausePins > 0:
     # As much `blocking:` work waits for this client as one connection may have
-    # (H2Held): take no more until some of it is done. releasePin resumes this.
+    # (HeldWork): take no more until some of it is done. releasePin resumes this.
     return
   loop.readyStreams.setLen(0)
   h2Feed(c, loop.readyStreams)
@@ -1248,9 +1248,9 @@ proc initH2(loop: Loop, c: ptr Connection) =
                    loop.settings.h2ConnWindow)
   # The aggregate the codec has for bodies still arriving, once more for those a
   # worker has: never below maxBodySize, so any one upload fits.
-  c.h2Held = H2Held(maxTasks: loop.settings.maxConcurrentStreams,
-                    maxBytes: max(max(loop.settings.h2ConnWindow,
-                                      loop.settings.maxBodySize), 65535))
+  c.h2Held = HeldWork(maxTasks: loop.settings.maxConcurrentStreams,
+                      maxBytes: max(max(loop.settings.h2ConnWindow,
+                                        loop.settings.maxBodySize), 65535))
 
 proc dropRawChunks(c: ptr Connection) =
   ## Compact the raw receive buffer under a chunked body. The parser copied the
@@ -1749,12 +1749,15 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
                            # a pipelined request may be decrypted inside OpenSSL
   true
 
-proc releasePin(loop: Loop, slot: ptr H3SlotEntry, k: PinKind) =
-  ## h3 twin: slots have no input to pause and their deferred free must
-  ## `continue` the outbox message loop, so it stays at the call sites
-  ## (unpinH3AndSkipIfClosing / omBlockingDone). Counter only.
-  if loop.core.pool != nil:
-    releasePin(slot, k)
+when not defined(plainHttp):
+  proc releasePin(loop: Loop, idx: int, k: PinKind, stream: uint32) =
+    ## h3 twin. A deferred free must `continue` the outbox message loop, so it
+    ## stays at the call sites (unpinH3ThenSkip / omBlockingDone).
+    if loop.core.pool != nil:
+      let slot = addr loop.core.h3slots[idx]
+      releasePin(slot, k)
+      if k != pkFileChunk: slot.held.drop stream
+      h3SyncHold(addr loop.core, idx)
 
 proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
               stream: uint32, serial: uint32) {.nimcall, gcsafe.} =
@@ -2473,13 +2476,13 @@ when not defined(plainHttp):
     slot.gen != msgGen or slot.conn == nil
 
   proc unpinH3ThenSkip(loop: Loop, slot: ptr H3SlotEntry, idx: int,
-                       rel: PinRelease): bool =
+                       rel: PinRelease, stream: uint32): bool =
     ## Release the pin the message names (prNone releases nothing -- e.g. an
     ## awaitable body's own response, whose pkAwait rides its later
     ## omBlockingDone) and honor a close deferred while pinned. Returns true when
     ## the caller should skip the payload: the slot is condemned (freed once the
     ## last pin drops), so there is nothing left to respond to.
-    if rel != prNone: loop.releasePin(slot, pinKindOf(rel))
+    if rel != prNone: loop.releasePin(idx, pinKindOf(rel), stream)
     if slot.closeReq:
       if slot.totalPins == 0: loop.h3FreeSlot(idx)
       return true
@@ -2555,7 +2558,7 @@ proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
       let idx = h3SlotOf(m.fd)
       if idx < loop.core.h3slots.len and loop.core.h3slots[idx].gen == m.gen:
         let slot = addr loop.core.h3slots[idx]
-        loop.releasePin(slot, pkAwait)
+        loop.releasePin(idx, pkAwait, m.stream)
         if slot.closeReq and slot.totalPins == 0: loop.h3FreeSlot(idx)
         h3Touched = true
   elif int(m.fd) < loop.core.conns.len:
@@ -2608,7 +2611,7 @@ when not defined(plainHttp):
       # mutate state under it); chunk reads are pkFileChunk.
       doAssert (if m.kind == omFileStart: m.release != prFileChunk
                 else: m.release in {prFileChunk, prNone})
-      if loop.unpinH3ThenSkip(slot, idx, m.release): return
+      if loop.unpinH3ThenSkip(slot, idx, m.release, m.stream): return
       loop.applyFileMessage(m)
       h3Touched = true
       return
@@ -2616,7 +2619,7 @@ when not defined(plainHttp):
     # awaitable body's response; its pkAwait rides omBlockingDone). Never
     # prAwait/prWsBlocking, which have their own dedicated carrier messages.
     doAssert m.release notin {prAwait, prWsBlocking}
-    if loop.unpinH3ThenSkip(slot, idx, m.release): return
+    if loop.unpinH3ThenSkip(slot, idx, m.release, m.stream): return
     let bodyStart = unpackResponseInto(m.data, loop.unpackCt, loop.unpackHeaders)
     h3Apply(addr loop.core, m.fd, m.gen, m.stream, int(m.code),
             loop.unpackCt, loop.unpackHeaders,

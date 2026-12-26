@@ -362,6 +362,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `req.blocking` rejects a generic object with a `ref` or a closure in one of its
   fields (`DoublyLinkedList[int]`) at compile time, like any other object. Such a
   value was shared with the worker unnoticed; wrap it in `isolate(...)`. (#431)
+- HTTP/3: what one connection's `blocking:` work can hold is bounded, as on HTTP/2:
+  `maxConcurrentStreams` tasks and `max(h3ConnWindow, maxBodySize)` bytes of
+  request bodies. At either the client gets no credit for more data or streams
+  until a task is done. (#430)
 - HTTP/2: `bodyTimeout` no longer closes a connection whose uploads have used up
   their flow-control window while their handlers do something else: the client may
   not send until they read, and then has the full timeout to go on. (#439)
