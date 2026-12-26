@@ -311,6 +311,22 @@ async def run_async_send(host, port):
         print(f"deferred (async) send OK in {elapsed:.2f}s")
 
 
+async def run_late_accept(host, port):
+    """A handshake accepted after an `await` is answered at once (#432).
+
+    "/soon" accepts 200 ms after the request: the 200 has to reach the wire
+    without waiting for an unrelated event.
+    """
+    async with client_ctx(host, port) as client:
+        loop = asyncio.get_event_loop()
+        started = loop.time()
+        status = await client.open_ws("server", "/soon")
+        elapsed = loop.time() - started
+        assert status == "200", f"handshake status {status!r}"
+        assert elapsed < 0.7, f"late accept stalled {elapsed:.2f}s on the wire"
+        print(f"late accept OK in {elapsed:.2f}s")
+
+
 async def run_bad_version(host, port):
     """A version-less Extended CONNECT is refused, and the connection survives.
 
@@ -979,6 +995,7 @@ async def run(host, port):
     await run_coalesced(host, port)
     await run_early_fin(host, port)
     await run_async_send(host, port)
+    await run_late_accept(host, port)
     await run_bad_version(host, port)
     await run_idle(host, port)
     await run_shut_window(host, port)

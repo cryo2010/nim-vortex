@@ -4288,6 +4288,14 @@ proc isWebSocketIntent*(req: Request): bool =
   req.httpVersion == 1 and
   "websocket" in req.header("upgrade").toLowerAscii
 
+proc flushHandshake(req: Request) {.raises: [].} =
+  ## An accept that comes after an `await` runs outside the dispatch, whose return
+  ## would write the handshake out. The client waits for it before it sends
+  ## anything, so without this it left with the first keepalive ping (#432).
+  if req.core.hooks.flushHook == nil: return
+  try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
+  except Exception: discard
+
 proc acceptWebSocket*(req: Request,
                       protocols: openArray[string] = []): WebSocket =
   ## Complete the handshake and switch to WebSocket mode. Loop thread only;
@@ -4317,20 +4325,22 @@ proc acceptWebSocket*(req: Request,
     # HTTP/3 (RFC 9220): reply 200 on the QUIC stream and attach a WsConn.
     when not defined(plainHttp):
       let h3c = h3ConnOf(req.core, req.fd, req.gen)
-      if h3c != nil:
-        discard h3WsAccept(req.core, h3c, uint64(req.stream), req.fd, req.gen,
-                           req.core.config.maxWsMessage,
-                           req.header("sec-websocket-extensions"),
-                           req.header("sec-websocket-protocol"), protocols)
+      if h3c != nil and
+          h3WsAccept(req.core, h3c, uint64(req.stream), req.fd, req.gen,
+                     req.core.config.maxWsMessage,
+                     req.header("sec-websocket-extensions"),
+                     req.header("sec-websocket-protocol"), protocols):
+        flushHandshake(req)
     return
   let c = liveConn(req)
   if c == nil: return
   if req.stream != 0:
     # HTTP/2 (RFC 8441): reply 200 on the stream and attach a WsConn.
-    discard h2WsAccept(c, req.stream, req.core.config.maxWsMessage,
-                       req.header("sec-websocket-extensions"),
-                       req.header("sec-websocket-protocol"), protocols,
-                       req.core.dateStr, req.core.serverHeader)
+    if h2WsAccept(c, req.stream, req.core.config.maxWsMessage,
+                  req.header("sec-websocket-extensions"),
+                  req.header("sec-websocket-protocol"), protocols,
+                  req.core.dateStr, req.core.serverHeader):
+      flushHandshake(req)
     return
   if c.rs.responded or c.ws != nil: return
   discard wsAccept(req.core, c, req.header("sec-websocket-key"),
@@ -4340,6 +4350,10 @@ proc acceptWebSocket*(req: Request,
   if c.peerHalfClosed:
     c.closeAfterFlush = true   # the client is done sending: no close handshake
                                # can follow, and nothing else would end this
+  if c.awaitingResponse:
+    # The dispatch returned without an answer, and here it is.
+    c.awaitingResponse = false
+    flushHandshake(req)
 
 type
   WsBlockingProc* = proc (ws: WebSocket, msg: string) {.nimcall, gcsafe.}

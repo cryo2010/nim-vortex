@@ -363,6 +363,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: a malformed request is reset with `H3_MESSAGE_ERROR` (it was
   `H3_FRAME_UNEXPECTED`), and one refused for the connection's limit on buffered bodies
   with `H3_REQUEST_REJECTED`, which a client may retry.
+- `acceptWebSocket` after an `await` answers the handshake at once. On HTTP/1.1 the
+  101 stayed in the write buffer until the first keepalive ping, 30 s by default.
+  (#432)
 - `req.remoteAddress` of an IPv4 client on HTTP/3 is its IPv4 address, as on
   HTTP/1.1 and HTTP/2, and not `::ffff:192.0.2.1`: a rate limiter keyed by it gave
   the same client a second allowance. (#432)
