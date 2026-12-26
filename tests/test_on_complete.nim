@@ -1,7 +1,7 @@
 ## config.onComplete (#430): one report for every request, whoever answered it
 ## and however it ended, over HTTP/1.1, HTTP/2 and (with an h3 curl) HTTP/3.
 
-import std/[unittest, net, os, strutils, times, atomics, httpcore, osproc]
+import std/[unittest, net, os, posix, tables, strutils, times, atomics, httpcore, osproc]
 import vortex
 import vortex/http2/frames
 import ./helper, ./h2client, ./wsclient, ./hooklog
@@ -17,6 +17,13 @@ proc servedFile(): string =
   getTempDir() / ("vortex_hooks_" & $getCurrentProcessId()) / "big.bin"
 
 var release: Atomic[bool]            # lets the worker bodies go on
+var cutClient: Atomic[int]           # a process to stop once /cut is reported
+var cutReq {.threadvar.}: Request
+
+proc recordCut(info: RequestInfo) {.gcsafe.} =
+  let pid = cutClient.exchange(0)
+  if pid > 0: discard posix.kill(Pid(pid), SIGSTOP)
+  record(info)
 
 proc app(): Router =
   result = newVortex()
@@ -63,6 +70,15 @@ proc app(): Router =
     req.stream(chunk, last):
       if last and req.bodyComplete: res.send(Http200, "stored"),
     streaming = true)
+  proc cut(req: Request, res: Response) {.gcsafe.} =
+    cutReq = req
+    if req.query.hasKey("head"): res.sendHead(Http200, "text/plain")
+    req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} = discard)
+  r.post("/cut", cut, streaming = true)
+  r.post("/cut-limited", cut, streaming = true, maxBodySize = 100_000)
+  r.get("/cut-hook", proc (req: Request, res: Response) {.gcsafe.} =
+    cutReq.onDisconnect(proc (req: Request) {.gcsafe.} = discard)
+    res.send(Http200, "ok"))
   r.get("/ws", proc (req: Request, res: Response) {.gcsafe.} =
     let ws = req.acceptWebSocket()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
@@ -375,6 +391,7 @@ else:
       var cfg = config()
       cfg.certFile = cert
       cfg.keyFile = key
+      cfg.onComplete = recordCut
       let srv = app().start(0, config = cfg)
       let u = "https://127.0.0.1:" & $srv.port
       try: body
@@ -416,6 +433,23 @@ else:
           let i = take1()
           check i.line.endsWith("HTTP/3 client gone")
           check i.bytesSent in 1'i64 ..< int64(bigLen)
+
+    test "a stream that outlives its request is not reported again":
+      withH3 srv, u:
+        # The client is stopped before it can acknowledge the reset, so the
+        # stream is still there when the handler asks to hear of its end.
+        let p = startProcess("/bin/sh", args = ["-c", "exec " & h3 &
+          " -sk --http3-only -m 20 -X POST -T - -o /dev/null '" & u &
+          "/cut-limited?head' < " & filePath])
+        cutClient.store(p.processID)
+        check take1().line ==
+          "POST /cut-limited /cut-limited 200 0 HTTP/3 aborted"
+        check execCmdEx(h3 & " -sk --http1.1 " & u & "/cut-hook").output.strip ==
+          "ok"
+        check take1().path == "/cut-hook"
+        discard posix.kill(Pid(p.processID), SIGKILL)
+        p.close()
+
     removeDir(cert.parentDir)
 
 removeDir dir

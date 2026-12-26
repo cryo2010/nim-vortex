@@ -273,7 +273,8 @@ proc h3ConnOf*(core: ptr LoopCore, fd: int32, gen: uint32): H3Conn =
 proc h3StreamPtr*(conn: H3Conn, sid: uint64): ptr H3Stream =
   if sid in conn.streams: addr conn.streams[sid] else: nil
 
-proc h3StreamAlive*(conn: H3Conn, sid: uint64): bool = sid in conn.streams
+proc h3StreamAlive*(conn: H3Conn, sid: uint64): bool =
+  sid in conn.streams and not conn.streams[sid].rejected
 proc h3StreamRejected*(conn: H3Conn, sid: uint64): bool =
   ## True when this request was answered 413 for the size of its body, or its
   ## stream has been reset for a malformed request-body length but is still in
@@ -343,15 +344,71 @@ proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
                 body: openArray[char],
                 secHeaders: openArray[(string, string)] = [])
 
+proc noteIfClientLeft(h3c: H3Conn, sid: uint64, st: H3Stream) =
+  ## h3 twin of the h2 codec's (#433): the stream ends before its response (or
+  ## its WebSocket) was complete.
+  if st.dispatched and
+      (if st.ws != nil: not WsConn(st.ws).appClosed
+       else: not st.rs.fileAnswer and
+         (not st.rs.responded or st.rs.respStreaming)):
+    noteClientLeft(h3c.core, reqKey(h3SlotFd(h3c.slot),
+      h3c.core.h3slots[h3c.slot].gen, uint32(sid), 0))
+
+proc endCut(h3c: H3Conn, sid: uint64, st: var H3Stream,
+            outcome: RequestOutcome) =
+  ## End a request whose response did not leave in full: the body bytes in no
+  ## packet yet were not sent (#430).
+  if st.rs.life == nil: return
+  if h3c.vq != nil: st.rs.noteSent(-int(vqStreamUnsent(h3c.vq, int64(sid))))
+  endLife(h3c.core, st.rs, outcome)
+
+proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
+  ## Deliver a drain callback h3StreamAbort / h3StreamFinish detached before
+  ## ending the response (#408), once, after the reset or FIN was submitted: a
+  ## coroutine parked in `await res.drained()` while another task ended the
+  ## response resumes now, not on stream or connection close (cbStreamClose /
+  ## h3Free find it already detached). The callback observes a dead response:
+  ## `res.write` returns false, `res.drained()` completes (next loop turn) and a
+  ## re-registration is rejected. Contain Exception: an unannotated user
+  ## producer must not unwind into the engine (matches cbStreamClose).
+  if cb == nil: return
+  noteDrainFire(conn.core)                  # #421
+  try: cb(conn.core, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
+          uint32(sid))
+  except Exception: discard
+
+proc releaseSink(h3c: H3Conn, usid: uint64) =
+  ## A handler waiting for the body gets its end, as truncated, now: the stream
+  ## stays in the table until the client is done with it, which may be never.
+  let cb = h3c.streams[usid].rs.onBodyCb
+  if cb == nil: return
+  h3c.streams[usid].rs.onBodyCb = nil
+  noteDrainFire(h3c.core)
+  try: cb(toOpenArray("", 0, -1), true)
+  except Exception: discard
+
+proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64) =
+  ## Reset a request the server will not go on with. It is over now, for its
+  ## handler too, though the stream stays in the table, so that cbStreamClose can
+  ## return its flow-control credit and the dispatcher skips it (`rejected`).
+  template st: H3Stream = h3c.streams[usid]
+  noteIfClientLeft(h3c, usid, st)
+  st.rejected = true
+  st.rs.responded = true
+  st.rs.respStreaming = false
+  st.body.setLen(0)
+  endCut(h3c, usid, st, RequestOutcome.Aborted)
+  if h3c.vq != nil: vqStreamReset(h3c.vq, int64(usid), appErr)
+  let drainCb = st.rs.onRespDrain
+  st.rs.onRespDrain = nil
+  releaseSink(h3c, usid)
+  h3c.fireEndedDrain(usid, drainCb)
+
 proc refuseBody(h3c: H3Conn, usid: uint64) =
   ## The request body is over its limit: h3 twin of the h2 codec's refuseBody.
   template st: H3Stream = h3c.streams[usid]
   if st.rs.respStreaming:
-    st.rejected = true
-    st.body.setLen(0)
-    endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-    if h3c.vq != nil and usid in h3c.streams:
-      vqStreamReset(h3c.vq, int64(usid), 0x010c)  # CANCELLED
+    rejectStream(h3c, usid, 0x010c)              # H3_REQUEST_CANCELLED
     return
   st.refused = true
   h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)
@@ -362,14 +419,7 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
       h3c.core.h3slots[h3c.slot].gen, uint32(usid), 0)
   h3Respond(h3c.core, h3c, usid, 413, "text/plain", [], $Http413,
             h3c.core.secHeaders)
-  # The stream stays in the table until the client is done with it. A handler
-  # waiting for the body is not: it gets its end, as truncated, now.
-  if usid in h3c.streams and st.rs.onBodyCb != nil:
-    let cb = st.rs.onBodyCb
-    st.rs.onBodyCb = nil
-    noteDrainFire(h3c.core)
-    try: cb(toOpenArray("", 0, -1), true)
-    except Exception: discard
+  if usid in h3c.streams: releaseSink(h3c, usid)
 
 proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
@@ -398,10 +448,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
           # ready list. Dropping the stream here would strand it: cbStreamClose
           # would find nothing and its sink would never see an end (#434).
           # Reject it instead, as a content-length mismatch is (#237).
-          st.rejected = true
-          endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-          st.body.setLen(0)
-          if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)
+          rejectStream(h3c, usid, 0x0105)
           return
         endLife(h3c.core, st.rs, RequestOutcome.Aborted)
         vqStreamReset(h3c.vq, sid, 0x0105); h3c.streams.del(usid); return
@@ -451,16 +498,6 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
     if st.isWsConnect: st.rs.bodyEnded = true   # no request body to wait for
     st.dispatched = true
     gReady.add (h3c.slot, h3c.core.h3slots[h3c.slot].gen, usid)
-
-proc noteIfClientLeft(h3c: H3Conn, sid: uint64, st: H3Stream) =
-  ## h3 twin of the h2 codec's (#433): the stream ends before its response (or
-  ## its WebSocket) was complete.
-  if st.dispatched and
-      (if st.ws != nil: not WsConn(st.ws).appClosed
-       else: not st.rs.fileAnswer and
-         (not st.rs.responded or st.rs.respStreaming)):
-    noteClientLeft(h3c.core, reqKey(h3SlotFd(h3c.slot),
-      h3c.core.h3slots[h3c.slot].gen, uint32(sid), 0))
 
 proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) {.gcsafe.}
 
@@ -600,10 +637,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       # only the flag stops it running afterwards. Drop what was buffered too --
       # the sink does not exist yet on that path, so the bytes would otherwise
       # sit in st.body until cbStreamClose.
-      st.rejected = true
-      endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-      st.body.setLen(0)
-      if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)  # H3_MESSAGE_ERROR
+      rejectStream(h3c, usid, 0x0105)          # H3_MESSAGE_ERROR
       return
     deliverBody(h3c, usid, false)
   elif len > 0 and h3c.vq != nil:
@@ -646,10 +680,7 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
     # the handler has not necessarily run yet (everything up to the FIN can
     # arrive in one read batch), so flag the stream and let the dispatcher drop
     # the queued entry (#237).
-    st.rejected = true
-    endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-    st.body.setLen(0)
-    if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
+    rejectStream(h3c, usid, 0x0105)            # H3_MESSAGE_ERROR
   elif st.rs.reqStreaming:
     st.rs.bodyEnded = true
     deliverBody(h3c, usid, true)
@@ -676,14 +707,6 @@ proc creditRemainder(h3c: H3Conn, st: var H3Stream) =
   if st.uncredited > 0 and h3c.vq != nil:
     vqConnConsume(h3c.vq, csize_t(st.uncredited))
     st.uncredited = 0
-
-proc endCut(h3c: H3Conn, sid: uint64, st: var H3Stream,
-            outcome: RequestOutcome) =
-  ## End a request whose response did not leave in full: the body bytes in no
-  ## packet yet were not sent (#430).
-  if st.rs.life == nil: return
-  if h3c.vq != nil: st.rs.noteSent(-int(vqStreamUnsent(h3c.vq, int64(sid))))
-  endLife(h3c.core, st.rs, outcome)
 
 proc h3EndAll*(h3c: H3Conn, outcome: RequestOutcome) =
   ## The connection is going away under its open streams.
@@ -1206,21 +1229,6 @@ proc h3StreamWrite*(conn: H3Conn, sid: uint64, data: openArray[char]): int =
     return int(vqStreamWrite(conn.vq, int64(sid),
                              cast[ptr uint8](unsafeAddr data[0]), csize_t(data.len)))
   int(vqStreamBacklog(conn.vq, int64(sid)))
-
-proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
-  ## Deliver a drain callback h3StreamAbort / h3StreamFinish detached before
-  ## ending the response (#408), once, after the reset or FIN was submitted: a
-  ## coroutine parked in `await res.drained()` while another task ended the
-  ## response resumes now, not on stream or connection close (cbStreamClose /
-  ## h3Free find it already detached). The callback observes a dead response:
-  ## `res.write` returns false, `res.drained()` completes (next loop turn) and a
-  ## re-registration is rejected. Contain Exception: an unannotated user
-  ## producer must not unwind into the engine (matches cbStreamClose).
-  if cb == nil: return
-  noteDrainFire(conn.core)                  # #421
-  try: cb(conn.core, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
-          uint32(sid))
-  except Exception: discard
 
 proc h3StreamAbort*(conn: H3Conn, sid: uint64) =
   ## Reset a streamed response mid-body (H3_INTERNAL_ERROR). A parked drain
