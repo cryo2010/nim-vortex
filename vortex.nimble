@@ -421,3 +421,13 @@ task exampleHls, "Live HLS origin with a demo publisher, until Ctrl-C (Docker)":
 task exampleHlsTest, "End-to-end suite of the HLS origin: ffmpeg, navi, chaos (Docker)":
   # Knobs: HLS_PROFILE=full (200 viewers for 60 s), HLS_VIEWERS, HLS_LOAD_SECONDS.
   exec "sh examples/hls/run.sh test"
+
+task exampleRegistry, "Example: OCI container registry, until Ctrl-C (Docker)":
+  # examples/registry: HTTPS (h1/h2/h3) and a plaintext port, on 127.0.0.1. Prints
+  # its users and how to push. Settings: see the top of its run.sh.
+  exec "sh examples/registry/run.sh up"
+
+task exampleRegistryTest, "Example: OCI container registry, all its checks (Docker)":
+  # Official OCI conformance suite, skopeo, crane, navi over h1/h2/h3, vanishing
+  # clients, full disk, kill -9. REGISTRY_BIG_MIB=2100 moves an image over 2 GiB.
+  exec "sh examples/registry/run.sh test"
