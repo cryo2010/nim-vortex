@@ -238,7 +238,8 @@ proc serveResolved(req: Request, res: Response, data: string)
   var s = 0'i64
   var e = size - 1
   var partial = false
-  let rangeHdr = req.header("range")
+  let rangeHdr = if req.method in {HttpGet, HttpHead}: req.header("range")
+                 else: ""             # RFC 9110 14.2: no other method has ranges
   if rangeHdr.len > 0 and size > 0:
     if ifRangeApplies(req.header("if-range"), condEtag, condLastMod):
       let (satisfiable, ranges) = parseRanges(rangeHdr, size)
