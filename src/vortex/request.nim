@@ -3703,6 +3703,7 @@ proc dispatchBlockingArgs[T](req: Request,
     if not acquireDispatchPin(req, pkBlocking): return
     let raw = cast[pointer](box)
     wasMoved(box)                                 # transfer ownership; no loop dec
+    settleRefs(T)
     if not tryEnqueue(cast[ptr WorkerPool](req.core.pool),
             WorkerTask(fn: blockingArgsTrampoline[T], user: raw,
                        core: cast[pointer](req.core), fd: req.fd,
@@ -3716,15 +3717,18 @@ proc dispatchBlockingArgs[T](req: Request,
     discard
 
 type
-  BlockingResultBase* = ref object of RootObj
+  BlockingResultBase* {.acyclic.} = ref object of RootObj
     ## Type-erased handle for an awaitable `req.blocking` result. The worker
     ## fills the typed subtype and posts it back; the loop calls `onDone` to
     ## complete it. `onDone` takes the box as a parameter (not a capture) so the
-    ## box does not form a reference cycle with its own completion closure --
-    ## a cycle would drag ORC's cycle collector into this cross-thread object.
+    ## box does not form a reference cycle with its own completion closure.
     ## Internal.
+    ##
+    ## `acyclic` keeps the loop thread's cycle collector out of the box: it would
+    ## otherwise follow `args`, `value` and `err` and count their references while
+    ## the worker does the same.
     onDone*: proc (self: BlockingResultBase) {.gcsafe.}
-  BlockingResultBox*[A, R] = ref object of BlockingResultBase
+  BlockingResultBox*[A, R] {.acyclic.} = ref object of BlockingResultBase
     ## `body` runs on the worker with the moved-in `args`; its result lands in
     ## `value` (or `err`), read back on the loop. Internal. A `void` body (the
     ## block responds itself) has no `value`.
@@ -3789,12 +3793,11 @@ proc blockingResultTrampoline[A, R](user, core: pointer, fd: int32, gen: uint32,
   finally:
     if onWorker:
       endWorkerTask()
-      # ORC noted the exception as a possible cycle root of this thread when the
-      # handlers above let go of it, with its place in this thread's list. The
-      # loop frees it by that place in its own list, corrupting that one and
-      # leaving a dangling entry here. A collection settles the entry first.
-      when defined(gcOrc):
-        if box.err != nil: GC_runOrc()
+      # The loop frees all of it: the arguments, the result and the exception,
+      # which the handlers above just let go of.
+      when mayHoldRef((A, R)): settleRefs()
+      else:
+        if box.err != nil: settleRefs()
     push(lc.outbox, OutMsg(kind: omBlockingDone, fd: fd, gen: gen,
                            stream: stream, user: user, release: prAwait))
 
@@ -3857,6 +3860,7 @@ proc dispatchBlockingResult*[A, R](req: Request,
         blockingResultTrampoline[A, R](task.user, task.core, req.fd, req.gen,
                                        req.stream, req.serial, "")   # inline
         return
+      settleRefs(A)
       if tryEnqueue(cast[ptr WorkerPool](req.core.pool), move task): return
       # Pool saturated: fail the awaited future with PoolSaturatedError (the
       # caller can catch it and answer 503, or let it surface as a 500).

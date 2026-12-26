@@ -2,7 +2,8 @@
 # test_adapter.nim: a plain build tests vortex/asyncdispatch (the default suite's
 # glob picks it up), -d:vortexChronos tests vortex/chronos (`nimble testchronos`).
 # The loop hooks and posted tasks may start coroutines (#431), with no request
-# having touched the adapter on that loop thread yet.
+# having touched the adapter on that loop thread yet. Also refs that cross threads
+# through an awaited req.blocking (test_ref_crossing.nim has the sync forms).
 import std/[unittest, net, httpcore, strutils, os, atomics, monotimes]
 from std/times import inMilliseconds
 import vortex/[settings, server, routing]
@@ -10,6 +11,7 @@ import vortex/http2/frames
 import ./helper
 import ./drainhelper
 import ./h2client
+import ./reftree
 when defined(vortexChronos):
   import vortex/chronos as nhsasync
   const suiteName = "chronos: "
@@ -68,7 +70,28 @@ proc onDrain(loop: LoopHandle) {.gcsafe.} =
 
 proc ok(req: Request, res: Response) {.async.} = res.send(Http200, "ok")
 
+type Odd = ref object of ValueError
+  tree: Tree
+
+proc crossing(req: Request, res: Response) {.async.} =
+  ## Refs that ORC may list as a possible cycle, there and back.
+  var given = isolate(build(5))
+  let back = req.blocking(given):
+    given.kids.add given.kids[0]
+    let held = given.kids[0].parent
+    doAssert held.name == "leaf"
+    let made = build(given.count)
+    made
+  var told = ""
+  try:
+    req.blocking():
+      GC_fullCollect()          # goes over what earlier bodies left listed
+      raise Odd(msg: "odd", tree: build(3))
+  except ValueError as e: told = e.msg.split('\n')[0]
+  res.send(Http200, $back.count & told)
+
 let app = newRouter()
+app.get("/crossing", crossing)
 app.get("/events", events)
 app.get("/parked", parked)
 app.get("/", ok)
@@ -84,6 +107,25 @@ proc server(hooks = true): Vortex =
 proc later(text: string): Future[void] {.async.} =
   await sleepMs(50)
   for s in streams: discard s.send(text)
+
+proc crossings(port: Port) {.thread.} =
+  {.gcsafe.}:
+    let s = connectTimeout(port, 10_000)
+    for i in 0 ..< 400:
+      s.send("GET /crossing HTTP/1.1\r\nHost: x\r\n\r\n")
+      if s.readHttpResponse(10_000).body == "7odd": discard ticks.fetchAdd(1)
+    s.close()
+
+suite suiteName & "an awaited req.blocking":
+  test "takes, returns and raises refs that may be in a cycle":
+    ticks.store(0)
+    let srv = newVortex(app.toHandler,
+      initVortexConfig(numThreads = 2, workerThreads = 4)).start(0)
+    var threads: array[4, Thread[Port]]
+    for t in threads.mitems: createThread(t, crossings, srv.port)
+    joinThreads threads
+    check ticks.load == 4 * 400
+    srv.close()
 
 suite suiteName & "loop hooks and posted tasks (#431)":
   test "a coroutine started by onLoopStart runs before any request":

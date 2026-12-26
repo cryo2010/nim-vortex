@@ -20,6 +20,7 @@ proc isIsolatedType(t: NimNode): bool =
 
 type Walk = object
   seen: seq[string]
+  isolated: bool          ## look inside Isolated[T] too, which else is allowed
   generic: bool           ## inside a generic object, see reaches
 
 proc reaches(w: var Walk, t: NimNode): bool
@@ -60,7 +61,7 @@ proc reaches(w: var Walk, t: NimNode): bool =
     return n.len > 1 and n[1].kind == nnkPragma and
            n[1].findChild(it.eqIdent"closure") != nil
   of nnkBracketExpr:
-    if isIsolatedType(n): return false
+    if isIsolatedType(n) and not w.isolated: return false
     for i in 1 ..< n.len:                     # seq[T] / array[I,T] / Table[K,V] ...
       if n[i].kind != nnkIntLit and w.reaches(n[i]): return true
     if n.repr in w.seen: return false
@@ -83,6 +84,27 @@ proc reaches(w: var Walk, t: NimNode): bool =
   of nnkDistinctTy: return w.reaches(n[0])
   of nnkSym: return not w.generic and n.strVal in ["cstring", "pointer"]
   else: return false
+
+macro mayHoldRef*(T: typedesc): bool =
+  ## Can `T` hold a ref, one moved in with `isolate(...)` included? Internal.
+  var w = Walk(isolated: true)
+  newLit(w.reaches(getTypeInst(T)[1]))
+
+template settleRefs*() =
+  ## Call on the thread that gives refs away, last thing before another thread can
+  ## get at them. Internal.
+  ##
+  ## ORC keeps the refs that may be part of a cycle in a list per thread, and each
+  ## one's place in it with the object. An object that crosses while still listed
+  ## is freed by that place out of the other thread's list, which corrupts the one
+  ## and leaves the other pointing at freed memory. Being uniquely owned does not
+  ## help: building a value drops references as well. A collection empties the
+  ## list.
+  when defined(gcOrc): GC_runOrc()
+
+template settleRefs*(T: typedesc) =
+  ## The same for giving away a `T`.
+  when mayHoldRef(T): settleRefs()
 
 macro assertBlockingType*(T: typedesc): untyped =
   ## Compile error if `T` reaches a ref/ptr/closure. Internal (used by prepArg).

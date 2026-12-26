@@ -159,6 +159,9 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #  - test_worker_hooks: worker hooks and gauges read from other threads (#430).
   #  - test_loop_post: tasks posted from many threads to loops that end (#431).
   #  - test_ws_limits: WebSocket sends and their byte counts across threads (#431).
+  #  - test_ref_crossing: refs moved to a loop or a worker (#431).
+  #  - test_adapter_loops, test_adapter_ws: the same with an async adapter, an
+  #    awaited req.blocking included (#431).
   for t in ["test_thread_race", "test_blocking_race",
             "test_http2_blocking_input", "test_blocking_args",
             "test_router_race", "test_drain_blocking", "test_shutdown_threads",
@@ -167,7 +170,10 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
             "test_drain_delay",
             "test_worker_hooks",
             "test_loop_post",
-            "test_ws_limits"]:
+            "test_ws_limits",
+            "test_ref_crossing",
+            "test_adapter_loops",
+            "test_adapter_ws"]:
     exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"

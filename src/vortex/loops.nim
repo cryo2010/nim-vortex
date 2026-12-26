@@ -62,6 +62,7 @@ proc postBox[T](loop: LoopHandle, data: sink T,
   let b = createShared(TaskBox[T])
   b.run = task
   b.data = data
+  settleRefs(T)
   result = loop.core.outbox.tryPush OutMsg(kind: omTask, user: b,
                                            buf: cast[pointer](runBox[T]))
   if not result: runBox[T](b, run = false)
