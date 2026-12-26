@@ -70,7 +70,8 @@ proc handler(req: Request, res: Response) =
 | `req.isSecure` | `bool` | arrived over TLS/HTTPS or QUIC; behind a trusted proxy, reflects the forwarded proto (so Secure cookies / HSTS gate correctly after termination) |
 | `req.origin` | `string` | `Origin` header |
 | `req.originAllowed(allowed, allowMissing = false)` | `bool` | Origin allowlist check (CSWSH defense) |
-| `req.clientCertSubject` | `string` | mTLS client-cert subject DN; "" if none |
+| `req.clientCertSubject` | `string` | mTLS client-cert subject DN in one-line form, for logs; "" if none |
+| `req.clientCert` | `ClientCert` | verified mTLS client certificate: `present`, `subject`, `issuer`, `serial`, `fingerprint` (SHA-256), `san`; parsed at each call |
 
 ### Streaming the body
 
@@ -111,6 +112,7 @@ return their defaults rather than race the loop:
 | Member | Off-loop value |
 |--------|----------------|
 | `req.header`, `req.path`, `req.body`, `req.param`, `req.clientCertSubject` | `""` |
+| `req.clientCert` | empty (`present` is false) |
 | `req.contentLength` | `0` |
 | `req.method` | `HttpGet` (so the method reads as GET there) |
 | `req.isSecure`, `req.isWebSocketUpgrade`, `req.bodyComplete` | `false` |

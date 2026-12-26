@@ -46,7 +46,7 @@ names the test/fuzz/conformance coverage (see the Verification section).
 | Spoofed `X-Forwarded-*` / RFC 7239 `Forwarded` headers | Believed only from a peer in `trustedProxies`; ignored entirely when none is configured (fail-safe). `req.clientIp` walks the chain and returns the first non-trusted hop, peeling only trusted proxies, so a forged prefix can't move the result | `test_forwarded` |
 | Cross-site WebSocket hijacking (CSWSH) | `req.originAllowed(allowed)` gates the upgrade on an Origin allowlist; a cross-site page sends its own Origin, which is not in the list | `test_ws_origin` |
 | Host-header confusion (HTTP/1.1) | A request with no `Host`, or more than one, is rejected with 400 (RFC 9112 3.2) | `test_http1_parser` |
-| Unauthenticated client (when auth is required) | Optional mutual TLS: `verifyClient = Optional/Require` makes OpenSSL validate the client cert during the handshake; `req.clientCertSubject()` exposes the verified subject | `test_tls_advanced`, `test_tls_key_options` |
+| Unauthenticated client (when auth is required) | Optional mutual TLS: `verifyClient = Optional/Require` makes OpenSSL validate the client cert during the handshake; `req.clientCert` identifies the client by subject, SAN entries, issuer, serial and SHA-256 fingerprint, with names made to mislead (an embedded NUL, a line break) escaped or set apart, and the CA rotates through `reloadTls` without old sessions outliving it | `test_tls_advanced`, `test_tls_key_options`, `test_tls_client_identity`, `test_tls_client_ca_reload`, `test_h3_tls_ctx` |
 
 ### Tampering (integrity)
 

@@ -393,9 +393,10 @@ var cfg = initVortexConfig(
   clientCaFile = "client-ca.pem")
 
 proc handler(req: Request, res: Response) =
-  let subject = req.clientCertSubject()    # non-empty means a verified cert
-  if subject.len == 0:
-    res.send(Http403, "client certificate required"); return
+  # Any certificate the CA issued gets this far: decide which ones may.
+  let cert = req.clientCert
+  if SanEntry(kind: SanKind.Uri, value: "spiffe://example/billing") notin cert.san:
+    res.send(Http403, "forbidden"); return
   ...
 ```
 

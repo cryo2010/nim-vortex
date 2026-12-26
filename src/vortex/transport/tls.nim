@@ -5,7 +5,9 @@
 ## Build with -d:plainHttp to exclude TLS (and the libssl runtime
 ## requirement) entirely.
 
-import std/locks
+import std/[locks, strutils]
+from std/net import IpAddress, IpAddressFamily, `$`
+import ../clientcert
 import ./ossl_link   # pkg-config compile/link flags and rpaths for OpenSSL
 
 type
@@ -166,6 +168,20 @@ proc ASN1_TIME_print(bio, t: pointer): cint
 proc BIO_new(meth: pointer): pointer
 proc BIO_s_mem(): pointer
 proc BIO_read(bio: pointer, data: pointer, dlen: cint): cint
+proc X509_get_issuer_name(x: pointer): pointer           # X509_NAME* (borrowed)
+proc X509_NAME_print_ex(bio, name: pointer, indent: cint, flags: culong): cint
+proc X509_get0_serialNumber(x: pointer): pointer         # ASN1_INTEGER* (borrowed)
+proc X509_digest(x, md: pointer, buf: pointer, len: ptr cuint): cint
+proc EVP_sha256(): pointer
+proc X509_get_ext_d2i(x: pointer, nid: cint, crit, idx: ptr cint): pointer
+proc GENERAL_NAME_get0_value(gn: pointer, kind: ptr cint): pointer   # borrowed
+proc GENERAL_NAME_free(gn: pointer)
+proc i2d_GENERAL_NAME(gn: pointer, dst: ptr pointer): cint
+proc ASN1_STRING_get0_data(s: pointer): pointer
+proc ASN1_STRING_length(s: pointer): cint
+proc ASN1_STRING_type(s: pointer): cint
+proc i2d_X509(x: pointer, dst: ptr pointer): cint
+proc d2i_X509(x: ptr pointer, src: ptr pointer, len: clong): pointer
 {.pop.}
 
 proc passwdCb(buf: cstring, size: cint, rwflag: cint,
@@ -648,22 +664,135 @@ proc loadCertKey(ctx: SslCtxPtr, m: TlsMaterial): bool =
   else:
     loadKeyMem(ctx, readMaterialFile(m.keyFile, "private key"), m.keyPassword)
 
+template printed(bio, print: untyped): string =
+  ## What `print` (true on success) writes to the memory BIO `bio`, "" on failure.
+  let bio = BIO_new(BIO_s_mem())
+  var text = ""
+  if bio != nil:
+    if print:
+      var chunk: array[512, char]
+      while true:
+        let n = BIO_read(bio, addr chunk[0], cint(chunk.len))
+        if n <= 0: break
+        for i in 0 ..< n: text.add chunk[i]
+    discard BIO_free(bio)
+  ERR_clear_error()          # an empty BIO reads as an error too
+  text
+
 proc asn1TimeStr(t: pointer): string =
   ## An ASN1_TIME rendered the way OpenSSL prints it ("Jan  2 00:00:00 2020
   ## GMT"), or "" if it will not print.
-  let bio = BIO_new(BIO_s_mem())
-  if bio == nil: return ""
-  defer: discard BIO_free(bio)
-  if ASN1_TIME_print(bio, t) != 1:
+  printed(bio): ASN1_TIME_print(bio, t) == 1
+
+# --- certificate identity ----------------------------------------------------
+
+const
+  # <openssl/x509v3.h> GENERAL_NAME types; V_ASN1_NEG_INTEGER; NID_subject_alt_name
+  GEN_EMAIL = cint(1)
+  GEN_DNS = cint(2)
+  GEN_DIRNAME = cint(4)
+  GEN_URI = cint(6)
+  GEN_IPADD = cint(7)
+  V_ASN1_NEG_INTEGER = cint(0x102)
+  NID_subject_alt_name = cint(85)
+  XN_FLAG_RFC2253 = culong(0x1110317)
+
+proc nameOneline(name: pointer): string =
+  ## OpenSSL's one-line form, "/O=Example/CN=service-a". Into a buffer OpenSSL
+  ## allocates: given one of ours it cuts the text off at its size, silently.
+  let s = X509_NAME_oneline(name, nil, 0)
+  if s == nil:
     ERR_clear_error()
     return ""
-  var buf = newString(64)
-  let n = BIO_read(bio, addr buf[0], cint(buf.len))
-  if n <= 0:
-    ERR_clear_error()
-    return ""
-  buf.setLen(n)
-  buf
+  result = $s                # it escapes a NUL inside a value as \x00
+  CRYPTO_free(s, nil, 0)
+
+proc nameRfc4514(name: pointer): string =
+  printed(bio): X509_NAME_print_ex(bio, name, 0, XN_FLAG_RFC2253) >= 0
+
+proc asn1Bytes(s: pointer): string =
+  let n = int(ASN1_STRING_length(s))
+  result = newString(n)
+  if n > 0: copyMem(addr result[0], ASN1_STRING_get0_data(s), n)
+
+proc serialHex(x: pointer): string =
+  let serial = X509_get0_serialNumber(x)
+  if ASN1_STRING_type(serial) == V_ASN1_NEG_INTEGER: result.add '-'
+  let bytes = asn1Bytes(serial)
+  result.add(if bytes.len == 0: "00" else: toHex(bytes))
+
+proc sanEntry(gn: pointer): SanEntry =
+  ## The certificate's CA vouches for the names, but not every CA checks them
+  ## well. One with a NUL inside reads as a different name to C code than to
+  ## Nim, and one with a line break forges a log line, so a name is only given its
+  ## kind when it is made of visible ASCII, which a valid one is (RFC 5280 4.2.1.6).
+  var kind: cint
+  let value = GENERAL_NAME_get0_value(gn, addr kind)
+  case kind
+  of GEN_DNS, GEN_EMAIL, GEN_URI:
+    let text = asn1Bytes(value)
+    if text.len > 0 and text.allCharsInSet({'!' .. '~'}):
+      return SanEntry(kind: (case kind
+                             of GEN_DNS: SanKind.Dns
+                             of GEN_EMAIL: SanKind.Email
+                             else: SanKind.Uri), value: text)
+  of GEN_IPADD:
+    let raw = asn1Bytes(value)
+    if raw.len == 4:
+      var ip = IpAddress(family: IpAddressFamily.IPv4)
+      for i in 0 .. 3: ip.address_v4[i] = uint8(raw[i])
+      return SanEntry(kind: SanKind.Ip, value: $ip)
+    if raw.len == 16:
+      var ip = IpAddress(family: IpAddressFamily.IPv6)
+      for i in 0 .. 15: ip.address_v6[i] = uint8(raw[i])
+      return SanEntry(kind: SanKind.Ip, value: $ip)
+  of GEN_DIRNAME:
+    return SanEntry(kind: SanKind.DirName, value: nameRfc4514(value))
+  else: discard
+  result = SanEntry(kind: SanKind.Other)
+  let n = i2d_GENERAL_NAME(gn, nil)
+  if n > 0:
+    var der = newString(n)
+    var dst = pointer(addr der[0])         # i2d advances it
+    discard i2d_GENERAL_NAME(gn, addr dst)
+    result.value = toHex(der)
+
+proc identityOf(x: pointer): ClientCert =
+  result.subject = nameRfc4514(X509_get_subject_name(x))
+  result.issuer = nameRfc4514(X509_get_issuer_name(x))
+  result.serial = serialHex(x)
+  var digest = newString(32)
+  var n: cuint
+  if X509_digest(x, EVP_sha256(), addr digest[0], addr n) == 1:
+    result.fingerprint = toHex(digest).toLowerAscii
+  # nil when there are none; an extension that does not decode has already failed
+  # the chain verification.
+  let names = X509_get_ext_d2i(x, NID_subject_alt_name, nil, nil)
+  if names != nil:
+    for i in 0 ..< OPENSSL_sk_num(names):
+      result.san.add sanEntry(OPENSSL_sk_value(names, cint(i)))
+    OPENSSL_sk_pop_free(names, GENERAL_NAME_free)
+  ERR_clear_error()
+
+proc parseCert(der: string): pointer =
+  if der.len == 0: return nil
+  var src = pointer(unsafeAddr der[0])     # d2i advances it
+  result = d2i_X509(nil, addr src, clong(der.len))
+  if result == nil: ERR_clear_error()
+
+proc certSubject*(der: string): string =
+  ## peerCertSubject for a certificate peerCertDer returned earlier.
+  let x = parseCert(der)
+  if x == nil: return ""
+  result = nameOneline(X509_get_subject_name(x))
+  X509_free(x)
+
+proc certIdentity*(der: string): ClientCert =
+  ## peerCertIdentity for a certificate peerCertDer returned earlier.
+  let x = parseCert(der)
+  if x == nil: return
+  result = identityOf(x)
+  X509_free(x)
 
 proc checkCertValidity(ctx: SslCtxPtr): string =
   ## Why the ctx's leaf certificate must not be installed, or "" when it is
@@ -1369,10 +1498,7 @@ proc ctxCertSubject*(cfg: ptr TlsConfig): string =
   defer: SSL_CTX_free(ctx)           # under the borrowed X509 below
   let x = SSL_CTX_get0_certificate(ctx)
   if x == nil: return ""
-  var buf = newString(512)
-  let s = X509_NAME_oneline(X509_get_subject_name(x), buf.cstring, 512)
-  if s == nil: return ""
-  $s
+  nameOneline(X509_get_subject_name(x))
 
 proc ctxRefusesRenegotiation*(cfg: ptr TlsConfig): bool =
   ## Is renegotiation refused on the active ctx (SSL_OP_NO_RENEGOTIATION)? For
@@ -1430,10 +1556,30 @@ proc peerCertSubject*(ssl: SslPtr): string =
   if ssl == nil: return ""
   let x = SSL_get1_peer_certificate(ssl)
   if x == nil: return ""
-  defer: X509_free(x)
-  var buf = newString(512)
-  let s = X509_NAME_oneline(X509_get_subject_name(x), buf.cstring, 512)
-  if s == nil: "" else: $s
+  result = nameOneline(X509_get_subject_name(x))
+  X509_free(x)
+
+proc peerCertIdentity*(ssl: SslPtr): ClientCert =
+  ## Everything `req.clientCert` reports, from the certificate peerCertSubject
+  ## describes; empty if there is none.
+  if ssl == nil: return
+  let x = SSL_get1_peer_certificate(ssl)
+  if x == nil: return
+  result = identityOf(x)
+  X509_free(x)
+
+proc peerCertDer*(ssl: SslPtr): string =
+  ## That certificate in DER form, "" if there is none: a copy another thread can
+  ## read (certSubject, certIdentity), and cheaper to take than to parse.
+  if ssl == nil: return ""
+  let x = SSL_get1_peer_certificate(ssl)
+  if x == nil: return ""
+  let n = i2d_X509(x, nil)
+  if n > 0:
+    result = newString(n)
+    var dst = pointer(addr result[0])      # i2d advances it
+    discard i2d_X509(x, addr dst)
+  X509_free(x)
 
 proc freeTlsConfig*(cfg: ptr TlsConfig) =
   # Releases the config's references; a ctx with sessions still open on it is

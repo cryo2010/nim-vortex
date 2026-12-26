@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `req.clientCert` is new public API: the verified client certificate of an mTLS
+  connection on HTTP/1.1, HTTP/2 and HTTP/3, with its `subject` and `issuer` (RFC
+  4514), `serial`, SHA-256 `fingerprint` and `san` entries (`SanEntry`,
+  `SanKind`); `present` is false when there is none. A name that is malformed for
+  its kind, such as one with a NUL byte, is reported as `SanKind.Other`. (#432)
 - `reloadTls` takes `clientCaFile` / `clientCaPem`: the CA that client
   certificates are verified against (`verifyClient`) rotates without a restart, on
   HTTP/1.1, HTTP/2 and HTTP/3 and for every SNI host. The bundle replaces the
@@ -270,6 +275,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `req.clientCertSubject` returns the whole subject. It was cut off at 511 bytes
+  without a sign. (#432)
 - An HTTP/3 session is resumed only under the client verification policy it was
   made with (`verifyClient` and the set of trusted CA certificates); otherwise the
   client does a full handshake and presents its certificate again. The ticket keys

@@ -378,14 +378,34 @@ valid one. Either mode needs a CA: a `verifyClient` other than `None` with no
 `clientCaFile`/`clientCaPem` is rejected at startup, because it would verify
 against an empty trust store and reject every client certificate. The policy
 covers HTTP/1.1, HTTP/2 and HTTP/3 alike, so a client cannot skip it by taking
-the Alt-Svc upgrade to QUIC. Inside a handler, `req.clientCertSubject` gives the
-verified client's subject DN ("" if none), on h3 too:
+the Alt-Svc upgrade to QUIC:
 
 ```nim
 initVortexConfig(certFile = "cert.pem", keyFile = "key.pem",
                  verifyClient = ClientVerify.Require, clientCaFile = "client-ca.pem")
-# ... req.clientCertSubject -> e.g. "/CN=service-a"     (clientCaPem takes in-memory CA)
+                 # (clientCaPem takes in-memory CA)
 ```
+
+Inside a handler, `req.clientCert` identifies the verified client:
+
+```nim
+let cert = req.clientCert                 # cert.present is false if there is none
+cert.subject        # "CN=service-a,O=Example" (RFC 4514, never truncated)
+cert.issuer         # the CA's name, same form
+cert.serial         # "5C2A..."  upper-case hex, unique per issuer
+cert.fingerprint    # SHA-256 of the certificate, lower-case hex
+cert.san            # @[SanEntry(kind: SanKind.Uri, value: "spiffe://example/billing"), ...]
+
+if SanEntry(kind: SanKind.Uri, value: "spiffe://example/billing") notin cert.san:
+  res.send(Http403, "forbidden"); return
+```
+
+Compare a whole name, as above, rather than searching for a substring. A
+certificate can carry a name built to mislead (a NUL byte, a line break): such a
+subject value is escaped, and such a SAN gets the kind `SanKind.Other` with its
+DER encoding in hex, so it never matches a real name. `req.clientCertSubject`
+gives just the subject in OpenSSL's one-line form (`/O=Example/CN=service-a`), for
+logs.
 
 The client CA rotates through `reloadTls` too, on every protocol and for every
 SNI host, without a restart:
@@ -707,12 +727,13 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.clientIp` | `string` | origin client IP behind a trusted proxy chain — peels only trusted hops (spoof-resistant); falls back to `req.remoteAddress`. Requires `trustedProxies` |
 | `req.forwardedProto` / `req.forwardedHost` | `string` | client-facing proto / host from `Forwarded` or `X-Forwarded-*`, only from a trusted proxy; "" otherwise (folded into `req.scheme` / `req.host`) |
 | `req.fromTrustedProxy` | `bool` | is the direct peer in `trustedProxies`? (forwarded headers are believed only then) |
-| `req.clientCertSubject` | `string` | mTLS client-cert subject DN; "" if none |
+| `req.clientCertSubject` | `string` | mTLS client-cert subject DN in one-line form, for logs; "" if none |
+| `req.clientCert` | `ClientCert` | verified mTLS client certificate: `present`, `subject`, `issuer`, `serial`, `fingerprint` (SHA-256), `san`; parsed at each call |
 | `req.isSecure` | `bool` | arrived over TLS/HTTPS or QUIC — behind a trusted proxy, reflects the forwarded proto (so Secure cookies / HSTS gate correctly after termination) |
 | `req.httpVersion` | `int` | `1`, `2`, or `3` |
 | `req.params` | `PathParams` | all router path parameters |
 | `req.param(name)` | `string` | one router path parameter; "" if absent |
-| `req.isAlive` | `bool` | connection/stream still open; loop-thread only (false from another thread, except inside `blocking:`, where the connection is pinned). The other accessors follow the same rule: off the loop thread and outside the `blocking:` body that owns the request (a kept handle answered later, or a thread your application owns) there is no request snapshot to read, so they return their defaults rather than race the loop: "" for `req.header`/`req.path`/`req.body`/`req.param`/`req.clientCertSubject`, 0 for `req.contentLength`, `HttpGet` for `req.method` (so the method reads as GET there), false for `req.isSecure`/`req.isWebSocketUpgrade`/`req.bodyComplete`, an empty `req.url`/`req.query`/`req.params`, `{}` for `req.json`, and true for `res.responded` (inside the `blocking:` body, its own `res.responded` reads whether the body has answered yet). The calls that write loop-owned state do nothing on any thread but the loop's, the `blocking:` body included: `req.setParams`/`req.onBody`/`req.acceptWebSocket`/`req.decodeRequestBody` are no-ops, and `res.headers`/`res.trailers` hand back a scratch table whose writes are discarded (from the `blocking:` body's own `res` it asserts with assertions on, the default and `-d:release` included, which fails the body: a 500 in the `blocking:` form, a `BlockingDefectError` at the await in the awaitable one; with assertions off, `-d:danger` or `--assertions:off`, the write is dropped; pass headers to `send` there) |
+| `req.isAlive` | `bool` | connection/stream still open; loop-thread only (false from another thread, except inside `blocking:`, where the connection is pinned). The other accessors follow the same rule: off the loop thread and outside the `blocking:` body that owns the request (a kept handle answered later, or a thread your application owns) there is no request snapshot to read, so they return their defaults rather than race the loop: "" for `req.header`/`req.path`/`req.body`/`req.param`/`req.clientCertSubject`, 0 for `req.contentLength`, `HttpGet` for `req.method` (so the method reads as GET there), false for `req.isSecure`/`req.isWebSocketUpgrade`/`req.bodyComplete`, an empty `req.url`/`req.query`/`req.params`/`req.clientCert`, `{}` for `req.json`, and true for `res.responded` (inside the `blocking:` body, its own `res.responded` reads whether the body has answered yet). The calls that write loop-owned state do nothing on any thread but the loop's, the `blocking:` body included: `req.setParams`/`req.onBody`/`req.acceptWebSocket`/`req.decodeRequestBody` are no-ops, and `res.headers`/`res.trailers` hand back a scratch table whose writes are discarded (from the `blocking:` body's own `res` it asserts with assertions on, the default and `-d:release` included, which fails the body: a 500 in the `blocking:` form, a `BlockingDefectError` at the await in the awaitable one; with assertions off, `-d:danger` or `--assertions:off`, the write is dropped; pass headers to `send` there) |
 | `req.response` | `Response` | the paired write half |
 | `req.lastEventId` | `string` | `Last-Event-ID` (SSE reconnect) |
 | `req.blocking(vals…): body` | `macro` | run `body` on the worker pool; named `vals` are moved in and usable by name (see above) |

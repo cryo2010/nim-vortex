@@ -58,14 +58,34 @@ valid one. Either mode needs a CA: a `verifyClient` other than `None` with no
 `clientCaFile`/`clientCaPem` is rejected at startup, because it would verify
 against an empty trust store and reject every client certificate. The policy
 covers HTTP/1.1, HTTP/2 and HTTP/3 alike, so a client cannot skip it by taking
-the Alt-Svc upgrade to QUIC. Inside a handler, `req.clientCertSubject` gives the
-verified client's subject DN ("" if none), on h3 too:
+the Alt-Svc upgrade to QUIC:
 
 ```nim
 initVortexConfig(certFile = "cert.pem", keyFile = "key.pem",
                  verifyClient = ClientVerify.Require, clientCaFile = "client-ca.pem")
-# ... req.clientCertSubject -> e.g. "/CN=service-a"     (clientCaPem takes in-memory CA)
+                 # (clientCaPem takes in-memory CA)
 ```
+
+Inside a handler, `req.clientCert` identifies the verified client:
+
+```nim
+let cert = req.clientCert                 # cert.present is false if there is none
+cert.subject        # "CN=service-a,O=Example" (RFC 4514, never truncated)
+cert.issuer         # the CA's name, same form
+cert.serial         # "5C2A..."  upper-case hex, unique per issuer
+cert.fingerprint    # SHA-256 of the certificate, lower-case hex
+cert.san            # @[SanEntry(kind: SanKind.Uri, value: "spiffe://example/billing"), ...]
+
+if SanEntry(kind: SanKind.Uri, value: "spiffe://example/billing") notin cert.san:
+  res.send(Http403, "forbidden"); return
+```
+
+Compare a whole name, as above, rather than searching for a substring. A
+certificate can carry a name built to mislead (a NUL byte, a line break): such a
+subject value is escaped, and such a SAN gets the kind `SanKind.Other` with its
+DER encoding in hex, so it never matches a real name. `req.clientCertSubject`
+gives just the subject in OpenSSL's one-line form (`/O=Example/CN=service-a`), for
+logs.
 
 The client CA rotates through `reloadTls` too, on every protocol and for every
 SNI host, without a restart:

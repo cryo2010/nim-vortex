@@ -13,6 +13,8 @@ import std/[httpcore, strutils, uri, tables, json, options, typetraits, macros, 
 import ./connection
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
 import ./multipart
+import ./clientcert
+export clientcert
 export multipart          # MultipartForm/MultipartFile + field/file accessors
 import ./blockingguard
 import ./conditional
@@ -687,22 +689,48 @@ proc remoteAddress*(req: Request): string =
   do:
     result = c.remoteAddr
 
+when not defined(plainHttp):
+  proc clientSsl(req: Request): tlscodec.SslPtr =
+    ## The SSL of the request's connection, nil when it is plaintext or gone, and
+    ## off the loop thread. Loop-owned: do not keep it.
+    if req.offLoopNoSnap: return nil     # fail closed off the loop (#420)
+    if req.fd < 0:
+      let h3c = h3ConnOf(req.core, req.fd, req.gen)
+      if h3c != nil: return h3c.ssl
+    else:
+      let c = liveConn(req)
+      if c != nil: return c.ssl
+
 proc clientCertSubject*(req: Request): string =
-  ## The client certificate's subject DN for an mTLS connection, or "" if none
-  ## was presented. Needs `settings.verifyClient = ClientVerify.Optional`/`ClientVerify.Require`; in
+  ## The client certificate's subject DN for an mTLS connection
+  ## ("/O=Example/CN=service-a"), or "" if none was presented. Needs
+  ## `settings.verifyClient = ClientVerify.Optional`/`ClientVerify.Require`; in
   ## those modes OpenSSL has already validated a presented cert during the
   ## handshake, so a non-empty result is a trusted client cert. Works over
   ## HTTP/1.1, HTTP/2 and HTTP/3 (#351). Always "" over plaintext (or a
   ## -d:plainHttp build).
-  if req.snap != nil: return req.snap.clientSubject
-  if req.offLoopNoSnap: return ""     # fail closed off the loop (#420)
+  ##
+  ## For display and logs. This form does not escape a backslash inside a value, so
+  ## two different subjects can read the same, and a valid certificate may have no
+  ## subject at all. To decide who the client is, use `clientCert`.
   when not defined(plainHttp):
-    if req.fd < 0:
-      let h3c = h3ConnOf(req.core, req.fd, req.gen)
-      if h3c != nil: return tlscodec.peerCertSubject(h3c.ssl)
-    else:
-      let c = liveConn(req)
-      if c != nil and c.ssl != nil: return tlscodec.peerCertSubject(c.ssl)
+    if req.snap != nil: tlscodec.certSubject(req.snap.clientCertDer)
+    else: tlscodec.peerCertSubject(req.clientSsl)
+
+proc clientCert*(req: Request): ClientCert =
+  ## The verified client certificate of an mTLS connection: subject, issuer,
+  ## serial, SHA-256 fingerprint and subject alternative names (see `ClientCert`).
+  ## Available where `clientCertSubject` is, on every protocol and inside a
+  ## `req.blocking:` body; `present` is false when there is none.
+  ##
+  ##   let cert = req.clientCert
+  ##   if SanEntry(kind: SanKind.Uri, value: "spiffe://example/billing") notin cert.san:
+  ##     res.send(Http403, "forbidden"); return
+  ##
+  ## Parsed at each call: keep the result rather than calling it per field.
+  when not defined(plainHttp):
+    if req.snap != nil: tlscodec.certIdentity(req.snap.clientCertDer)
+    else: tlscodec.peerCertIdentity(req.clientSsl)
 
 proc forwardedFor*(req: Request): seq[string] =
   ## The X-Forwarded-For chain parsed left (origin client) to right (nearest
@@ -3054,7 +3082,8 @@ proc snapshotRequest(req: Request): ReqSnapshot =
   result.params = req.params
   result.remoteAddr = req.remoteAddress
   result.secure = req.isSecure
-  result.clientSubject = req.clientCertSubject
+  when not defined(plainHttp):
+    result.clientCertDer = tlscodec.peerCertDer(req.clientSsl)
   result.bodyComplete = req.bodyComplete
   # All headers, pseudo-headers kept (so header(":authority") etc. still work).
   if req.fd < 0:

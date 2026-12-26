@@ -155,6 +155,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_tls_reload.nim` | Certificate hot-reload for new h1/h2 connections (`reloadTls`) |
 | `test_tls_reload_h3.nim` | Certificate hot-reload for HTTP/3 (QUIC), cross-thread reload signal |
 | `test_tls_client_ca_reload.nim` | Client CA (mTLS) rotation through `reloadTls` (#432) over h1, h2 and h3: from memory and from a file, default and SNI contexts, rejected bundles, and saved TCP sessions of a dropped CA. The h3 session half is in `test_h3_tls_ctx.nim` |
+| `test_tls_client_identity.nim` | `req.clientCert` / `req.clientCertSubject` (#432) over h1, h2 and h3, in the handler and in a `blocking:` body: every SAN kind, long subjects, embedded NULs and malformed names, resumed sessions |
 | `test_tls_h3_material.nim` | TLS key/cert material matrix (files, in-memory PEM, encrypted keys) actually reaching the HTTP/3 (QUIC) engine, not just h1 |
 | `test_tls_helpers.nim` | TLS deployment helpers: `res.redirect`, `req.isSecure` (SEC5) |
 | `test_h3_tls_ossl35.nim` | The ngtcp2 shim compiles against OpenSSL 3.5, the documented minimum: the harness rewrites `SSL_OP_SERVER_PREFERENCE` away and checks the context still carries `SSL_OP_BIT(22)` |

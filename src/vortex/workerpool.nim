@@ -28,7 +28,8 @@ type
     params*: seq[(string, string)]     ## route params captured by the router
     remoteAddr*: string
     secure*: bool
-    clientSubject*: string             ## mTLS client-cert subject ("" if none)
+    clientCertDer*: string             ## mTLS client certificate ("" if none),
+                                       ## parsed only if the body asks for it
     bodyComplete*: bool                ## req.bodyComplete at dispatch (#434)
 
   WorkerTask* = object
