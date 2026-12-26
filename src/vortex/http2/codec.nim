@@ -949,7 +949,7 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   c.wbuf.setLen(oldLen + chunk)
   copyMem(addr c.wbuf[oldLen], addr st.pendingBody[st.pendingPos], chunk)
   h2.noteDataSent(c, st.ws != nil)
-  st.rs.noteSent(chunk)
+  st.rs.noteSentH2(c, chunk)
   st.pendingPos += chunk
   st.sendWindow -= int32(chunk)
   h2.connSendWindow -= int32(chunk)
@@ -1152,6 +1152,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     let oldLen = c.wbuf.len
     c.wbuf.setLen(oldLen + chunk)
     copyMem(addr c.wbuf[oldLen], unsafeAddr data[off], chunk)
+    st.rs.noteSentH2(c, chunk)
     st.sendWindow -= int32(chunk)
     h2.connSendWindow -= int32(chunk)
     off += chunk
@@ -1161,7 +1162,6 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     # count is (#234, #335). A small-chunk producer flushing through this path
     # provokes one client WINDOW_UPDATE pair per frame, like any other.
     h2.noteDataSent(c, isWs = false)
-    st.rs.noteSent(off)
     h2.noteDataProgress(off, frames)
     h2.syncSendState(st)       # the send window moved (#339)
   off
@@ -1489,7 +1489,9 @@ proc h2EndAll*(c: ptr Connection, outcome: RequestOutcome) =
   let how = if c.state == csClosing or c.closeAfterFlush: RequestOutcome.Aborted
             else: outcome
   let h2 = H2Conn(c.h2)
-  for st in h2.streams.mvalues: endLife(h2.core, st.rs, how)
+  for st in h2.streams.mvalues:
+    if st.rs.life != nil: st.rs.life.dropUnsent(c.stall.taken)
+    endLife(h2.core, st.rs, how)
 
 proc h2NotifyClosed*(c: ptr Connection) =
   ## Deliver a final onBody(last=true) AND fire any parked onRespDrain for every

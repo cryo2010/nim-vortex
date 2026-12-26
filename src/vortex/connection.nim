@@ -1436,6 +1436,12 @@ template noteSent*(rs: RequestState, n: int) =
   ## `n` more response body bytes are on their way.
   if rs.life != nil: rs.life.info.bytesSent += n
 
+template noteSentH2*(rs: RequestState, c: ptr Connection, n: int) =
+  ## `noteSent` for a DATA frame that was just added to `c.wbuf`, whole.
+  if rs.life != nil:
+    rs.life.info.bytesSent += n
+    rs.life.noteQueued(c.stall.taken + c.pendingOut, c.stall.taken, n)
+
 proc fireGone*(core: ptr LoopCore, rs: var RequestState) {.raises: [].} =
   ## The client is gone, or the request was ended over the application's head:
   ## its onDisconnect callbacks are due, once (#431).
@@ -1502,8 +1508,10 @@ proc endAllH1*(core: ptr LoopCore, c: ptr Connection, outcome: RequestOutcome) =
   ## The connection is going away under whatever is still open on it. (HTTP/2
   ## streams are the codec's, see h2EndAll.)
   for life in c.ending:
-    life.info.bytesSent = max(0, life.info.bytesSent -
-                                 (life.endPos - c.stall.taken))
+    if c.h2 != nil: life.dropUnsent(c.stall.taken)
+    else:
+      life.info.bytesSent = max(0, life.info.bytesSent -
+                                   (life.endPos - c.stall.taken))
     life.conclude(outcome)
     core.events.add life
   c.ending.setLen(0)

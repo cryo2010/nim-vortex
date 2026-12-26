@@ -66,6 +66,10 @@ type
                               ## `onDisconnect` callbacks (#431), run before that
     endPos*: int64            ## HTTP/1 and HTTP/2, once the response is complete:
                               ## where it ends in the bytes given to the socket
+    queued: seq[(int64, int32)]
+                              ## HTTP/2: the DATA the write buffer may still have,
+                              ## as where each frame ends in those bytes and its
+                              ## body bytes. Other streams' frames lie between
 
 func header*(info: RequestInfo, name: string): string =
   ## Case-insensitive lookup of a request header; "" when absent.
@@ -90,6 +94,24 @@ proc setHead*(life: RequestLife, headers: openArray[(string, string)]) =
   for (name, val) in headers:
     if name == ":method": life.info.httpMethod = val
     elif name == ":path": life.info.setTarget(val)
+
+proc noteQueued*(life: RequestLife, endPos, taken: int64, n: int) =
+  ## `n` body bytes went into the write buffer, up to `endPos`; the socket has
+  ## had `taken`.
+  if life.queued.len >= 64 and life.queued[31][0] <= taken:
+    var gone = 32                      # amortized: half of them or more
+    while gone < life.queued.len and life.queued[gone][0] <= taken: inc gone
+    life.queued = life.queued[gone .. ^1]
+  life.queued.add (endPos, int32(n))
+
+proc dropUnsent*(life: RequestLife, taken: int64) =
+  ## The connection is gone: what the socket did not take was not sent. A frame's
+  ## body is its tail, so of one that is cut the header went first.
+  for i in countdown(life.queued.high, 0):
+    let (endPos, n) = life.queued[i]
+    if endPos <= taken: break
+    life.info.bytesSent -= min(int64(n), endPos - taken)
+  life.queued.setLen(0)
 
 proc conclude*(life: RequestLife, outcome: RequestOutcome) =
   life.over = true
