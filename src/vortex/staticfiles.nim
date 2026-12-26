@@ -33,11 +33,15 @@ type
     cacheControl*: string   ## Cache-Control value ("" omits the header)
     etag*: bool             ## emit ETag and honor If-None-Match
     lastModified*: bool     ## emit Last-Modified and honor If-Modified-Since
+    contentType*: string    ## Content-Type for every file served with these
+                            ## options ("" picks it from the file extension)
 
 proc staticOptions*(index = "index.html", cacheControl = "",
-                    etag = true, lastModified = true): StaticOptions =
+                    etag = true, lastModified = true,
+                    contentType = ""): StaticOptions =
   StaticOptions(index: index, cacheControl: cacheControl,
-                etag: etag, lastModified: lastModified)
+                etag: etag, lastModified: lastModified,
+                contentType: contentType)
 
 # --- MIME ------------------------------------------------------------------
 
@@ -72,6 +76,9 @@ proc mimeType(path: string): string =
   of "pdf": "application/pdf"
   of "mp4": "video/mp4"
   of "webm": "video/webm"
+  of "m3u8": "application/vnd.apple.mpegurl"      # HLS playlist (RFC 8216 4)
+  of "ts": "video/mp2t"                           # HLS MPEG-TS segment
+  of "m4s": "video/iso.segment"                   # HLS/DASH fMP4 segment
   of "ogg", "ogv": "video/ogg"
   of "mp3": "audio/mpeg"
   of "wav": "audio/wav"
@@ -204,17 +211,19 @@ proc readChunkTramp(req: Request, res: Response, data: string)
 
 proc serveResolved(req: Request, res: Response, data: string)
                   {.nimcall, gcsafe.} =
-  ## Worker body: `data` packs candidate\0rootReal\0index\0cacheControl\0flags
+  ## Worker body: `data` packs
+  ## candidate\0rootReal\0index\0cacheControl\0contentType\0flags
   ## (flags = <etag><lastModified> as '0'/'1'). rootReal "" = trusted path
   ## (sendFile), skip the containment check.
   let f = data.split('\0')
-  if f.len != 5: notFound(res); return
+  if f.len != 6: notFound(res); return
   let candidate = f[0]
   let rootReal = f[1]
   let index = f[2]
   let cacheControl = f[3]
-  let useEtag = f[4].len >= 1 and f[4][0] == '1'
-  let useLastMod = f[4].len >= 2 and f[4][1] == '1'
+  let contentType = f[4]
+  let useEtag = f[5].len >= 1 and f[5][0] == '1'
+  let useLastMod = f[5].len >= 2 and f[5][1] == '1'
 
   # Resolve symlinks + normalize; missing path -> 404. Containment closes any
   # symlink that points outside the root.
@@ -283,7 +292,7 @@ proc serveResolved(req: Request, res: Response, data: string)
       if ranges.len == 1:
         s = ranges[0].start; e = ranges[0].finish; partial = true
 
-  let mime = mimeType(real)
+  let mime = if contentType.len > 0: contentType else: mimeType(real)
   # The byte window to serve: the requested range, or the whole file.
   let startOff = if partial: s else: 0'i64
   let respLen  = if partial: e - s + 1 else: size
@@ -332,6 +341,7 @@ proc serveResolved(req: Request, res: Response, data: string)
 
 proc pack(candidate, rootReal: string, opts: StaticOptions): string =
   candidate & '\0' & rootReal & '\0' & opts.index & '\0' & opts.cacheControl &
+    '\0' & opts.contentType &
     '\0' & (if opts.etag: "1" else: "0") & (if opts.lastModified: "1" else: "0")
 
 # --- public API ------------------------------------------------------------

@@ -1070,7 +1070,9 @@ blocks, so it never stalls the event loop), and the same code path serves over
 HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
 
 - **Content-Type** from a built-in extension → MIME table (text types carry
-  `charset=utf-8`); unknown extensions get `application/octet-stream`.
+  `charset=utf-8`; HLS `.m3u8`, `.ts` and `.m4s` are included); unknown
+  extensions get `application/octet-stream`. Set `contentType` in the options to
+  name the type yourself.
 - **Conditional requests**: `ETag` + `Last-Modified`, answering `304 Not
   Modified` to `If-None-Match` / `If-Modified-Since` without resending the body,
   and `412 Precondition Failed` to a non-matching `If-Match` / `If-Unmodified-
@@ -1085,7 +1087,7 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
   stay within `rootDir`.
 
 Tune it with `staticOptions` (index file, `Cache-Control`, ETag/Last-Modified
-toggles):
+toggles, a fixed `contentType`):
 
 ```nim
 let assets = staticHandler("public",
@@ -1101,6 +1103,9 @@ trusted path, no traversal resolution):
 app.get("/favicon.ico", proc(req: Request, res: Response) =
   res.sendFile("public/favicon.ico"))
 ```
+
+It takes the same options. `contentType` serves a file whose name does not say
+what it is: `res.sendFile(blobPath, staticOptions(contentType = "video/mp4"))`.
 
 Large `GET` responses, whole files and ranges over 512 KiB alike, are
 **streamed** from the worker pool in bounded chunks (memory stays flat no matter how big the file is) with `Content-Length`

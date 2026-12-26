@@ -37,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `req.onDisconnect` and `SseStream.onDisconnect` run a callback once, on the loop
   thread, when a request is over before the application answered it: the client
   left, or the server gave up on it. Until now `isAlive` had to be polled. (#431)
+- `StaticOptions.contentType` (also a `staticOptions` argument) sets the
+  `Content-Type` of a file served by `res.sendFile` or `staticHandler`, whatever
+  its extension, for whole files, ranges and `HEAD`. The extension table gained
+  the HLS types `.m3u8` (`application/vnd.apple.mpegurl`), `.ts` (`video/mp2t`)
+  and `.m4s` (`video/iso.segment`). (#428)
 - `RequestGoneError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` raises when its body was not run because the
   request is over. Its `answered` field tells a complete response (true) from a
