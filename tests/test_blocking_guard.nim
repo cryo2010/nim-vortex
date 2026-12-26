@@ -2,7 +2,7 @@
 ## allowed, a ref/ptr/closure (top-level or nested) is rejected, and a uniquely-
 ## owned reference may cross when wrapped in isolate(...).
 
-import std/[unittest, net]
+import std/[unittest, net, lists, options, tables]
 import std/httpclient except Response
 import vortex
 
@@ -14,6 +14,11 @@ type
     name: string
   Wrap = object                # value object holding a ref
     s: Session
+  Holder[T] = object           # generic ones: the ref is in a field of theirs
+    item: ref T
+  Caller[T] = object
+    value: T
+    call: proc () {.closure.}
 
 proc valueH(req: Request, res: Response) {.gcsafe.} =
   let cfg = Cfg(limit: 5, name: "cfg")
@@ -60,6 +65,22 @@ suite "req.blocking value guard":
         let cfg = Cfg(limit: 1, name: "x")
         req.blocking(cfg):
           res.send(Http200, cfg.name)))
+
+  test "a generic object with a ref or a closure in it is rejected, by loop.post too":
+    template crosses(x: untyped): bool =
+      let blocked = compiles(
+        (proc (req: Request, res: Response) {.gcsafe.} =
+          var v: typeof(x)
+          req.blocking(v): res.send(Http200)))
+      let posted = compiles(srv.loops[0].post(x,
+        proc (d: typeof(x)) {.nimcall, gcsafe.} = discard))
+      check blocked == posted
+      blocked
+    check not crosses(Holder[int]())
+    check not crosses(Caller[int]())
+    check not crosses(initDoublyLinkedList[int]())
+    check crosses(some("text"))
+    check crosses({"a": @[1, 2]}.toTable)
 
 srv.close()
 echo "blocking guard ok"

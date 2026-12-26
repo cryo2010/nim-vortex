@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `res.sendFile`, `staticHandler` and `req.serveContent` no longer send the
   configured `Cache-Control` with a 412 or 416, which allowed a cache to keep the
   error and answer later requests for the file with it. (#428)
+- `req.blocking` rejects a generic object with a `ref` or a closure in one of its
+  fields (`DoublyLinkedList[int]`) at compile time, like any other object. Such a
+  value was shared with the worker unnoticed; wrap it in `isolate(...)`. (#431)
 - `req.clientCertSubject` returns the whole subject. It was cut off at 511 bytes
   without a sign. (#432)
 - An HTTP/3 session is resumed only under the client verification policy it was
