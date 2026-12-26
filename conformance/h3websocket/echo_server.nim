@@ -125,6 +125,15 @@ proc upload(req: Request, res: Response) {.async.} =
   while (await req.read()).len > 0: discard
   res.send(Http200, "whole " & $req.bodyComplete)
 
+proc hog(req: Request, res: Response) =
+  sleep(5_000)                     # on the loop thread: nobody is served meanwhile
+  res.send(Http200, "hog")
+
+proc hold(req: Request, res: Response) {.async.} =
+  req.blocking:
+    sleep(7_000)
+    res.send(Http200, "held")
+
 proc never(req: Request, res: Response) {.async.} =
   await sleepAsync(60_000)
 
@@ -143,9 +152,14 @@ when isMainModule:
   rt.post("/big", big, streaming = true)
   rt.post("/upload", upload, streaming = true)
   rt.get("/huge", big)
+  rt.get("/hog", hog)
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
   app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, maxWsSendBacklog = 5_000_000, maxWsReceiveQueue = 64 * 1024, headerTimeout = 3, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1), rt.streamPredicate).start(4433)
+  # With little room, to reach the bound on what its workers hold of a client.
+  var small = newRouter()
+  small.post("/hold", hold)
+  discard newVortex(small.toHandler, initVortexConfig(numThreads = 1, workerThreads = 2, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, headerTimeout = 3, maxBodySize = 60_000, h3ConnWindow = 65_536)).start(4434)
   echo "listening on ", int(app.port)
   app.waitFor()

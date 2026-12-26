@@ -562,6 +562,43 @@ async def run_stalled_headers(host, port):
         assert not client.terminated.is_set(), "an idle connection was closed"
         client.raw_stream(part)
         await asyncio.wait_for(client.terminated.wait(), timeout=8)
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        stuck = client.raw_stream(part)
+        await asyncio.sleep(1.2)
+        sid = client.get("server", "/hog")   # the server's only loop sleeps 5 s
+        async with asyncio.timeout(10):
+            while sid not in client._ended:
+                await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        assert stuck not in client._resets, "charged for the server's own stall"
+        # aioquic reports the end only after three probe timeouts, which the stall
+        # has made long; this is set when the server's CONNECTION_CLOSE arrives.
+        async with asyncio.timeout(8):
+            while client._quic._close_event is None:
+                await asyncio.sleep(0.05)
+    # The second listener takes two such bodies for its workers and then gives this
+    # client no more credit, so the rest of a header section could not come.
+    async with client_ctx(host, port + 1) as client:
+        client._http = H3Connection(client._quic)
+        started = asyncio.get_running_loop().time()
+        stuck = client.raw_stream(part)
+        held = []
+        for _ in range(2):
+            sid = client.post("server", "/hold", b"x" * 40_000)
+            client._http.send_data(sid, b"", end_stream=True)
+            client.transmit()
+            held.append(sid)
+            await asyncio.sleep(0.5)       # one at a time, to be handed over
+        async with asyncio.timeout(20):
+            while not all(sid in client._ended for sid in held):
+                assert stuck not in client._resets, "cut while credit was withheld"
+                await asyncio.sleep(0.1)
+        took = asyncio.get_running_loop().time() - started
+        assert took > 6, f"not held long enough to tell: {took:.1f}s"
+        async with asyncio.timeout(8):
+            while stuck not in client._resets and client._quic._close_event is None:
+                await asyncio.sleep(0.05)
         print("stalled header sections cut off OK")
 
 
