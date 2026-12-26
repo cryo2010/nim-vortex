@@ -2,7 +2,8 @@
 ## where the per-loop `rateLimit` allows its burst once per loop. Also run under
 ## ThreadSanitizer by `nimble testrace`.
 
-import std/[unittest, net, httpcore, strutils, atomics, monotimes, times, os]
+import std/[unittest, net, httpcore, strutils, atomics, monotimes, times, os,
+            hashes]
 import vortex/[settings, request, server, ratelimit]
 import ./helper
 
@@ -66,6 +67,22 @@ suite "process-wide rate limiter (#432)":
     check l.allow("victim")
     discard run(l, 5000, ["a", "b", "c", "d"], distinctKeys = true)
     check l.trackedKeys in 1000 .. 2000
+    check not l.allow("victim")
+
+  test "keys picked by their public hash do not fill one part of the table":
+    # The limit of a key nobody has asked about yet must hold until the whole
+    # table is full, whatever the other keys are.
+    let l = newRateLimiter(0.0001, 1)
+    let part = (hash("victim") shr 32) and 63
+    var sent, i = 0
+    while sent < 2000:
+      let key = "k" & $i
+      inc i
+      if ((hash(key) shr 32) and 63) != part: continue
+      check l.allow(key)
+      inc sent
+    check l.trackedKeys == sent
+    check l.allow("victim")
     check not l.allow("victim")
 
   test "idle keys make room again":
