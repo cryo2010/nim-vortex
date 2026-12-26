@@ -329,6 +329,17 @@ void *vq_conn_ssl(VqConn *conn);
  * that close. Everything else on the connection goes on. */
 void vq_conn_hold(VqConn *conn, int on);
 
+/* headerTimeout: reset the request streams whose header section is not complete
+ * `limit` seconds after a sweep first saw them (H3_REQUEST_REJECTED: no request
+ * was ever seen). `held`: the client may be out of the credit it needs, so the
+ * time starts over. Returns VQ_HEADS_CUT if any was reset, or'ed with
+ * VQ_HEADS_PENDING if others are still within their time. */
+#define VQ_HEADS_CUT 1
+#define VQ_HEADS_PENDING 2
+int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held);
+/* Credit those streams `gap` seconds in which the server did not run. */
+void vq_conn_credit_heads(VqConn *conn, int64_t gap);
+
 /* The max_udp_payload_size this shim advertises to peers (RFC 9000 18.2), i.e.
  * the largest datagram a client may send us. The caller owns the receive socket
  * and must size its buffer to at least this, or oversize datagrams are silently

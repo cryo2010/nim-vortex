@@ -104,6 +104,9 @@ type
                               ## (RFC 9113 3.4: it MUST be a SETTINGS frame)
     contStream*: uint32              ## awaiting CONTINUATION for this stream
     contEndStream*: bool
+    headAt*: int64                   ## nowSec since which a header block (or the
+                                     ## preface) has been arriving; 0 = none is.
+                                     ## See h2NoteHead
     contRefuse*: uint32              ## if non-zero, the stream now buffering its
                                      ## header block is being REFUSED with this
                                      ## error code: decode the block (keep HPACK
@@ -1883,6 +1886,7 @@ proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
 proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
                    endStream: bool, ready: var seq[uint32]) =
   ## Decode the accumulated header block and validate the request head.
+  h2.headAt = 0                     # a block that follows has its own time
   var fields: seq[(string, string)]
   try:
     h2.decoder.decodeHeaderBlock(h2.headerBlock, 0, h2.headerBlock.len, fields)
@@ -2707,6 +2711,16 @@ proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
       moveMem(addr c.rbuf[0], addr c.rbuf[h2.parsePos], c.rlen - h2.parsePos)
       c.rlen -= h2.parsePos
     h2.parsePos = 0
+
+proc h2NoteHead*(c: ptr Connection, now: int64) =
+  ## Called when the input there is has been taken: does it end inside a header
+  ## block, or the preface? headerTimeout counts from there to the end of it,
+  ## whatever arrives in between, as on HTTP/1.1. Nothing else can come before
+  ## that end, so it is the whole connection that waits.
+  let h2 = h2Conn(c)
+  if h2.prefaceDone and h2.contStream == 0 and
+      (c.rlen < 4 or c.rbuf[3] != char(ftHeaders)): h2.headAt = 0
+  elif h2.headAt == 0: h2.headAt = now
 
 proc h2ActiveStreams*(c: ptr Connection): int =
   if c.h2 == nil: 0 else: h2Conn(c).activeStreams

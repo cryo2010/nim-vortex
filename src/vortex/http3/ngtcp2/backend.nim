@@ -143,6 +143,8 @@ proc vqConnGoaway(conn: ptr VqConn) {.importc: "vq_conn_goaway".}
 proc vqConnShutdown(conn: ptr VqConn) {.importc: "vq_conn_shutdown".}
 proc vqConnClose(conn: ptr VqConn, appErr: uint64) {.importc: "vq_conn_close".}
 proc vqConnHold(conn: ptr VqConn, on: cint) {.importc: "vq_conn_hold".}
+proc vqConnSweepHeads(conn: ptr VqConn, now, limit: int64, held: cint): cint {.importc: "vq_conn_sweep_heads".}
+proc vqConnCreditHeads(conn: ptr VqConn, gap: int64) {.importc: "vq_conn_credit_heads".}
 proc vqConnFailed(conn: ptr VqConn): cint {.importc: "vq_conn_failed".}
 proc vqConnCloseGraceful(conn: ptr VqConn, appErr: uint64) {.importc: "vq_conn_close_graceful".}
 proc vqConnSsl(conn: ptr VqConn): pointer {.importc: "vq_conn_ssl".}
@@ -836,22 +838,37 @@ proc h3SweepStall*(conn: H3Conn, now, limit: int64): StallSweep =
     dropStream(conn, sid, RequestOutcome.Aborted)
   ssReset
 
+# ngtcp2 tells the client of new credit once it is more than a quarter of the
+# window. So when three quarters are not credited the client may be blocked: it is
+# the handler that has to go on, and a client's time starts when it has.
+template spent(uncredited, window: int): bool =
+  uncredited >= window - window div 4
+
+proc creditSpent(conn: H3Conn, holding: bool): bool =
+  ## The client may be out of the connection's credit. `holding`: the server
+  ## withholds it (h3SyncHold).
+  if holding: return true
+  var held = 0
+  for st in conn.streams.values: held += st.uncredited
+  gConnWindow > 0 and held.spent(int(gConnWindow))
+
+proc h3SweepHeads*(conn: H3Conn, now, limit: int64, holding: bool): StallSweep =
+  ## headerTimeout: a request stream on which no complete header section arrives.
+  ## This side knows of a request only from there on, so the shim looks. ssClose if
+  ## the connection had nothing else, as HTTP/1.1 and HTTP/2 close theirs.
+  if conn.vq == nil: return ssNone
+  let r = vqConnSweepHeads(conn.vq, now, limit, cint(conn.creditSpent(holding)))
+  if (r and 1) == 0: ssNone                          # VQ_HEADS_CUT
+  elif (r and 2) == 0 and conn.streams.len == 0: ssClose     # VQ_HEADS_PENDING
+  else: ssReset
+
 proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
   ## bodyTimeout for the request bodies still arriving: end each whose client has
   ## sent none of it for `limit` seconds although it could, and nothing else on the
   ## connection. As with HTTP/2, a client that takes its response meanwhile is not
-  ## idle. `holding`: the server withholds the connection's credit (h3SyncHold).
-  ## True if a stream was reset. An Extended CONNECT has no body to wait for.
+  ## idle. True if a stream was reset. An Extended CONNECT has no body to wait for.
   if conn.vq == nil: return false
-  # ngtcp2 tells the client of new credit once it is more than a quarter of the
-  # window. So when three quarters are not credited the client may be blocked: it
-  # is the handler that has to go on, and the clock starts when it has.
-  template spent(uncredited, window: int): bool =
-    uncredited >= window - window div 4
-  var held = 0
-  for st in conn.streams.values: held += st.uncredited
-  let connSpent = holding or
-    (gConnWindow > 0 and held.spent(int(gConnWindow)))
+  let connSpent = conn.creditSpent(holding)
   var late: seq[uint64]
   for sid, st in conn.streams.mpairs:
     if not st.headersDone or st.finSeen or st.isWsConnect or st.rejected or
@@ -877,6 +894,7 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
 proc h3CreditUploads*(conn: H3Conn, gap: int64) =
   ## The loop did not run for `gap` seconds, see creditStall in the event loop.
   for st in conn.streams.mvalues: st.bodyAt += gap
+  if conn.vq != nil: vqConnCreditHeads(conn.vq, gap)
 
 proc h3CreditStall*(conn: H3Conn, gap: int64) =
   ## h3 twin of h2CreditStall.

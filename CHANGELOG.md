@@ -362,6 +362,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `req.blocking` rejects a generic object with a `ref` or a closure in one of its
   fields (`DoublyLinkedList[int]`) at compile time, like any other object. Such a
   value was shared with the worker unnoticed; wrap it in `isolate(...)`. (#431)
+- `headerTimeout` covers a request head that does not arrive whole over HTTP/3,
+  where nothing did, and is a total over HTTP/2, where every byte received
+  extended the wait. HTTP/3 resets the stream, or closes the connection if it
+  carries nothing else. (#439)
 - HTTP/3: `bodyTimeout` applies to uploads. A request whose client sends none of
   its body for that long, although it could, is ended: its stream is reset, the
   handler sees the end of the body with `req.bodyComplete` false, and the other

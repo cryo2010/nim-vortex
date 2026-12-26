@@ -154,6 +154,8 @@ struct Stream {
   bool behind = false;        // in Conn::tunnelsBehind
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
+  bool headDone = false;      // the request's header section is complete
+  int64_t headAt = 0;         // when a sweep first saw it was not (seconds)
   // request header accumulation (owned copies; borrowed to on_headers)
   std::vector<std::string> hdrStore;
   std::vector<VqHeader> hdrs;
@@ -352,6 +354,7 @@ int h3EndHeaders(nghttp3_conn *, int64_t stream_id, int, void *cud, void *) {
   auto *c = static_cast<Conn *>(cud);
   Stream *s = c->stream(stream_id);
   if (!s) return 0;
+  s->headDone = true;
   // hdrStore holds [name,value,...]; build the borrowed VqHeader view now that
   // the backing strings will not move (no further push during the callback).
   s->hdrs.clear();
@@ -2375,6 +2378,34 @@ void vq_stream_consume(VqConn *conn, int64_t stream_id, size_t n) {
     if (c->held) c->owedData += n;
     else ngtcp2_conn_extend_max_offset(c->conn, n);
   }
+}
+
+int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  std::vector<int64_t> late;
+  int result = 0;
+  for (auto &[id, s] : c->streams) {
+    if (s->headDone) continue;
+    if (held) s->headAt = now + 1;
+    else if (!s->headAt) s->headAt = now;
+    if (now - s->headAt >= limit) late.push_back(id);
+    else result |= VQ_HEADS_PENDING;
+  }
+  for (int64_t id : late) {
+    result |= VQ_HEADS_CUT;
+    vq_stream_cut(conn, id, NGHTTP3_H3_REQUEST_REJECTED);
+    if (Stream *s = c->stream(id)) {
+      s->headDone = true;           // seen to; it stays until the client lets go
+      std::vector<std::string>().swap(s->hdrStore);
+    }
+  }
+  return result;
+}
+
+void vq_conn_credit_heads(VqConn *conn, int64_t gap) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  for (auto &[id, s] : c->streams)
+    if (!s->headDone && s->headAt) s->headAt += gap;
 }
 
 void vq_conn_hold(VqConn *conn, int on) {

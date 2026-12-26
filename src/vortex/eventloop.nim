@@ -1196,6 +1196,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     return
   loop.readyStreams.setLen(0)
   h2Feed(c, loop.readyStreams)
+  h2NoteHead(c, loop.core.nowSec)
   for sid in loop.readyStreams:
     if c.state == csClosing: break
     # Rapid Reset: a stream can be RST in the same read batch after it was
@@ -2974,6 +2975,7 @@ proc creditStall(loop: Loop, gap: int64) =
     if c.writeDeadline != 0: c.writeDeadline += gap
     c.stall.credit(gap)
     h2CreditStall(c, gap)
+    if c.h2 != nil and h2Conn(c).headAt != 0: h2Conn(c).headAt += gap
   when not defined(plainHttp):
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
@@ -3010,16 +3012,27 @@ proc unsentInKernel(fd: int32): int =
 
 when not defined(plainHttp):
   proc sweepH3Stalls(loop: Loop) =
-    ## bodyTimeout over HTTP/3: uploads that stand still, and the HTTP/3 side of
-    ## h2SweepStall. QUIC's idle timeout does not end such a
+    ## headerTimeout and bodyTimeout over HTTP/3: requests that stand still, and the
+    ## HTTP/3 side of h2SweepStall. QUIC's idle timeout does not end such a
     ## connection: our own keep-alive PINGs, which the client's stack answers by
     ## itself, hold it open.
     let limit = loop.settings.bodyTimeout
-    if limit <= 0 or loop.udpFd < 0: return
+    if loop.udpFd < 0: return
     var acted = false
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
       if slot.conn == nil: continue
+      if loop.settings.headerTimeout > 0:
+        case h3SweepHeads(H3Conn(slot.conn), loop.core.nowSec,
+                          loop.settings.headerTimeout, slot.holding)
+        of ssNone: discard
+        of ssReset: acted = true
+        of ssClose:
+          acted = true
+          if slot.totalPins == 0:              # else its tasks' streams are over
+            loop.h3FreeSlot(i)
+            continue
+      if limit <= 0: continue
       # Pinned or not: it ends single streams, as a client's reset does, and what
       # the workers do for other requests must not suspend it.
       if h3SweepUploads(H3Conn(slot.conn), loop.core.nowSec, limit, slot.holding):
@@ -3061,6 +3074,13 @@ proc sweepTimeouts(loop: Loop) =
       # 0 for a mid-stream or active-h2 connection).
       loop.closeConn(c, RequestOutcome.Aborted)
       continue
+    if c.h2 != nil and c.state == csActive and loop.settings.headerTimeout > 0 and
+        h2Conn(c).headAt != 0:
+      if c.inputPausePins > 0:
+        h2Conn(c).headAt = loop.core.nowSec + 1    # the rest of it may be here, unread
+      elif loop.core.nowSec - h2Conn(c).headAt >= loop.settings.headerTimeout:
+        loop.closeWithGoaway(c, errNoError)
+        continue
     if c.h2 != nil and c.state == csActive and loop.settings.bodyTimeout > 0:
       if c.inputPausePins > 0:
         c.stall.since = 0          # a WINDOW_UPDATE may sit unread: start over
