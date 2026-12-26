@@ -30,6 +30,8 @@
 ## as does a "/defect" handler, with an exception that is not a CatchableError; and
 ## "booms?" reports how many "boom" there were.
 ##
+## Another server, on UDP 4435, has eight loops. "stop many" shuts it down.
+##
 ## `maxResetStreams` is 1: the stalled responses the server cuts, two on one
 ## connection, must not count toward it, nor must the requests it ends because
 ## they stand still.
@@ -38,7 +40,7 @@ import std/[os, strutils]
 import vortex/[settings, server, routing]
 import vortex/asyncdispatch
 
-var app: Vortex
+var app, many: Vortex
 var closes {.threadvar.}: int                 # one loop thread
 var gone {.threadvar.}: string
 var booms {.threadvar.}: int
@@ -85,6 +87,7 @@ proc handler(req: Request, res: Response) {.async.} =
   ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
     if data == "proto?": ws.send(ws.subprotocol)
     elif data == "shutdown": {.gcsafe.}: app.requestShutdown()
+    elif data == "stop many": {.gcsafe.}: many.requestShutdown()
     elif data == "closes?": ws.send($closes)
     elif data == "gone?": ws.send(gone)
     elif data == "why?": ws.send(why)
@@ -175,5 +178,7 @@ when isMainModule:
   var small = newRouter()
   small.post("/hold", hold)
   discard newVortex(small.toHandler, initVortexConfig(numThreads = 1, workerThreads = 2, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, headerTimeout = 3, maxBodySize = 60_000, h3ConnWindow = 65_536)).start(4434)
+  many = newVortex(rt.toHandler, initVortexConfig(numThreads = 8, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, shutdownGrace = 60)).start(4435)
   echo "listening on ", int(app.port)
   app.waitFor()
+  many.close()

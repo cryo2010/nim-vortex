@@ -8,6 +8,7 @@ Exits 0 on success, non-zero on any mismatch or timeout.
 
 import argparse
 import asyncio
+import contextlib
 import ssl
 import sys
 import time
@@ -838,6 +839,33 @@ async def run_raise(host, port):
     print("a raise closes its own connection and no other OK")
 
 
+async def run_drain_loops(host, port, clients=12):
+    """Downloads in flight when a server with several loops drains (#437).
+
+    The kernel spreads the clients over the loops' UDP sockets. A loop that is done
+    must not close its own while others are busy: their clients would be moved to a
+    loop that does not know them, and wait for the end of the grace period (60 s).
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        ctl = await stack.enter_async_context(client_ctx(host, port))
+        assert await ctl.open_ws("server", "/") == "200"
+        cs = [await stack.enter_async_context(client_ctx(host, port + 2))
+              for _ in range(clients)]
+        sids = [c.get("server", "/huge") for c in cs]
+        while not all(c._by_stream.get(s) for c, s in zip(cs, sids)):
+            await asyncio.sleep(0.005)
+        ctl.send_ws(OP_TEXT, b"stop many")
+        deadline = asyncio.get_event_loop().time() + 25
+        while not all(s in c._ended for c, s in zip(cs, sids)):
+            left = [len(c._by_stream[s]) for c, s in zip(cs, sids)
+                    if s not in c._ended]
+            assert asyncio.get_event_loop().time() < deadline, \
+                f"downloads held up in the drain, bytes so far: {left}"
+            await asyncio.sleep(0.05)
+        assert all(len(c._by_stream[s]) == 8_000_000 for c, s in zip(cs, sids))
+    print("downloads from several loops completed during a drain OK")
+
+
 async def run_drain(host, port):
     """A graceful shutdown closes every WebSocket with one 1001 (#437).
 
@@ -945,6 +973,7 @@ async def run(host, port):
     await run_receive_queue(host, port)
     await run_send_backlog(host, port)
     await run_raise(host, port)
+    await run_drain_loops(host, port)
     await run_drain(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 
