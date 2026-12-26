@@ -16,7 +16,7 @@ when defined(nimdoc):
     SO_REUSEPORT, close, createNativeSocket, getAddrInfo, freeAddrInfo,
     bindAddr, setBlocking, osInvalidSocket, getAddrString
   import std/posix
-  proc getAddrString(sockAddr: ptr SockAddr): string = ""
+  proc getAddrString(sockAddr: ptr SockAddr, strAddress: var string) = discard
   const osInvalidSocket = SocketHandle(-1)
   proc createNativeSocket(domain, sockType, protocol: cint): SocketHandle =
     SocketHandle(-1)
@@ -869,7 +869,7 @@ proc peerReset(c: ptr Connection): bool =
   ## say: on Linux it goes on returning EOF after a reset.
   var err: cint
   var size = SockLen(sizeof(err))
-  if getsockopt(SocketHandle(c.fd), SOL_SOCKET, SO_ERROR, addr err,
+  if getsockopt(SocketHandle(c.fd), SOL_SOCKET, posix.SO_ERROR, addr err,
                 addr size) != 0 or err != 0: return true
   when defined(linux):
     # The selector may have taken the pending error already; the hang-up stays.
@@ -2210,6 +2210,15 @@ proc noteAcceptDrop(loop: Loop, cause: AcceptDropCause, why: string) =
   loop.acceptDropLoggedAt[cause] = max(now, 1)   # 0 stays "never logged"
   opLog(why & " [" & $loop.acceptDropped[cause] & " on this loop thread so far]")
 
+proc peerIp*(sa: ptr SockAddr): string =
+  ## The IP address in `sa`, or "" if it has none. Formatted into a buffer of its
+  ## own: the overload that returns a string goes through `inet_ntoa` for IPv4,
+  ## whose static buffer all threads share on macOS and musl, so one loop could
+  ## record the address another loop had just accepted.
+  result = newString(46)               # the size getAddrString requires
+  try: getAddrString(sa, result)
+  except CatchableError: result = ""
+
 proc suspendAccept(loop: Loop) =
   ## fd/memory exhaustion during accept(): deregister the listener for a short
   ## spell and re-arm it in tick(). The listen fd is level-triggered, so simply
@@ -2274,8 +2283,7 @@ proc handleAccept(loop: Loop) =
     c[].clear(loop.settings.initialBufferSize)
     # Record the peer IP for req.remoteAddress (access logging, rate limiting,
     # audit). Best-effort: a formatting failure just leaves it empty.
-    try: c.remoteAddr = getAddrString(cast[ptr SockAddr](addr sa))
-    except CatchableError: discard
+    c.remoteAddr = peerIp(cast[ptr SockAddr](addr sa))
     inc loop.connCount
     if loop.settings.proxyProtocol != ProxyProtocol.Disabled:
       # Read (and strip) the PROXY header from the raw socket before starting
