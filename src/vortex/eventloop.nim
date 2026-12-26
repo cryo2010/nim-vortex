@@ -252,6 +252,8 @@ type
 
 template core(loop: Loop): var LoopCore = loop.corePtr[]
 
+export opLog
+
 # --- accept-path drop counters ----------------------------------------------
 
 var gAcceptDrops: array[AcceptDropCause, Atomic[int]]

@@ -11,6 +11,8 @@
 import std/[locks, deques, httpcore, atomics]
 import ./lifecycle
 import ./filesource
+import ./connection, ./settings, ./startgate
+from ./oplog import opLog
 
 type
   ReqSnapshot* = object
@@ -70,14 +72,19 @@ type
                                   ## queue it answers tasksFor (#435)
     live: Atomic[int]             ## worker threads that have not exited yet, so a
                                   ## timed shutdown can tell a stuck one
-    threads: seq[Thread[ptr WorkerPool]]
+    shared: ptr ServerShared      ## the gauges (WorkerStats), written under `lock`
+    onStart, onStop: WorkerHook
+    gate: ptr StartGate           ## start's wait for onStart; nil without one
+    threads: seq[Thread[WorkerArg]]
+
+  WorkerArg = tuple[pool: ptr WorkerPool, worker: int]
 
 var workerSnapshot* {.threadvar.}: ptr ReqSnapshot
   ## The current task's snapshot on a worker thread (see ReqSnapshot).
 var workerFile* {.threadvar.}: ptr FileSource
   ## The current task's file, likewise.
 
-proc workerLoop(pool: ptr WorkerPool) {.thread.} =
+proc serveTasks(pool: ptr WorkerPool) =
   var slot = -1                  # this worker's entry in pool.running
   while true:
     acquire pool.lock
@@ -87,6 +94,7 @@ proc workerLoop(pool: ptr WorkerPool) {.thread.} =
       # that loop may exit (see tasksFor).
       pool.running[slot] = nil
       slot = -1
+      discard pool.shared.busy.fetchSub(1, moRelaxed)
     while pool.tasks.len == 0 and not pool.stopping:
       wait(pool.cond, pool.lock)
     if pool.tasks.len == 0:
@@ -95,6 +103,8 @@ proc workerLoop(pool: ptr WorkerPool) {.thread.} =
     var task = pool.tasks.popFirst()
     slot = pool.running.find(nil)     # never -1: one slot per worker
     pool.running[slot] = task.core
+    discard pool.shared.busy.fetchAdd(1, moRelaxed)
+    pool.shared.queued.store(pool.tasks.len, moRelaxed)
     release pool.lock
     workerSnapshot = addr task.snap   # the trampoline reads this (nil off-pool)
     workerFile = addr task.file
@@ -109,6 +119,19 @@ proc workerLoop(pool: ptr WorkerPool) {.thread.} =
         discard
     workerSnapshot = nil            # don't dangle at a freed task between runs
     workerFile = nil
+
+proc workerThread(arg: WorkerArg) {.thread.} =
+  let pool = arg.pool
+  var err = ""
+  if pool.onStart != nil:
+    try: pool.onStart(arg.worker)
+    except Exception as e: err = hookError("onWorkerStart", e)
+  if pool.gate != nil: pool.gate.arrive(err)
+  if err.len == 0:
+    pool.serveTasks()
+    if pool.onStop != nil:
+      try: pool.onStop(arg.worker)
+      except Exception as e: opLog(hookError("onWorkerStop", e))
   # The same rule as runLoopThread's post-run collection: under ORC a cyclic
   # object decref'd on this thread (a task's closure, the result box the
   # blocking trampoline hands back) is only queued in this thread's cycle-root
@@ -122,28 +145,40 @@ proc workerLoop(pool: ptr WorkerPool) {.thread.} =
   # exactly what lets the timed shutdown detect it and detach instead of hang.
   discard pool.live.fetchSub(1, moAcquireRelease)
 
-proc start*(pool: ptr WorkerPool, n: int, maxQueue = 0) =
+proc start*(pool: ptr WorkerPool, n: int, maxQueue: int,
+            shared: ptr ServerShared, onStart, onStop: WorkerHook) =
+  ## Raises, with some of the workers running, if one of them could not be created
+  ## or its onStart raised; the caller then calls `shutdown`.
   initLock pool.lock
   initCond pool.cond
   pool.tasks = initDeque[WorkerTask]()
   pool.stopping = false
   pool.maxQueue = maxQueue
+  pool.shared = shared
+  pool.onStart = onStart
+  pool.onStop = onStop
+  if onStart != nil: pool.gate = newStartGate(n)
   pool.running = newSeq[pointer](n)
   pool.live.store(n)
-  pool.threads = newSeq[Thread[ptr WorkerPool]](n)
+  pool.threads = newSeq[Thread[WorkerArg]](n)
   for i in 0 ..< n:
     try:
-      createThread(pool.threads[i], workerLoop, pool)
+      createThread(pool.threads[i], workerThread, (pool, i))
     except CatchableError:
       # Keep only the workers that exist, so the caller's unwind (shutdown)
       # joins those and never a Thread that was not created.
       pool.threads.setLen(i)
       discard pool.live.fetchSub(n - i, moAcquireRelease)
       raise
+  shared.workers.store(n, moRelaxed)
+  if pool.gate != nil:
+    let err = pool.gate.await()
+    if err.len > 0: raise newException(CatchableError, err)
 
 proc enqueue*(pool: ptr WorkerPool, task: WorkerTask) =
   acquire pool.lock
   pool.tasks.addLast task
+  pool.shared.queued.store(pool.tasks.len, moRelaxed)
   # Signal while holding the lock: queue overhead is noise here (blocking work
   # is ms-scale) and it keeps the condvar wakeup race-clean for helgrind.
   signal pool.cond
@@ -157,9 +192,11 @@ proc tryEnqueue*(pool: ptr WorkerPool, task: sink WorkerTask): bool =
   ## rejected. maxQueue = 0 never rejects (unbounded, the default).
   acquire pool.lock
   if pool.stopping or (pool.maxQueue > 0 and pool.tasks.len >= pool.maxQueue):
+    if not pool.stopping: discard pool.shared.shed.fetchAdd(1, moRelaxed)
     release pool.lock
     return false
   pool.tasks.addLast task
+  pool.shared.queued.store(pool.tasks.len, moRelaxed)
   signal pool.cond
   release pool.lock
   true
@@ -215,5 +252,9 @@ proc shutdown*(pool: ptr WorkerPool) =
   reset(pool.threads)
   reset(pool.tasks)
   reset(pool.running)
+  pool.shared.workers.store(0, moRelaxed)
+  if pool.gate != nil:
+    freeStartGate pool.gate
+    pool.gate = nil
   deinitLock pool.lock
   deinitCond pool.cond

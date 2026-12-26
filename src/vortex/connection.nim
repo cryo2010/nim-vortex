@@ -574,9 +574,20 @@ type
   ServerShared* = object
     ## What a server's threads and the application's share, one per server start
     ## and, like the LoopCores that point here, never freed: `isDraining` may be
-    ## asked from any thread at any time, after `close()` too.
+    ## asked from any thread at any time, after `close()` too, and `workerStats`.
     stop*: Atomic[int]        ## the stop request, a StopLevel's ord. A plain
                               ## integer: a signal handler stores it
+    # The worker pool's gauges. The pool writes them under its lock.
+    workers*, busy*, queued*, shed*: Atomic[int]
+
+  WorkerStats* = object
+    ## The worker pool at one moment. Each figure is current; taken one after the
+    ## other, they need not add up exactly while the pool is at work.
+    workers*: int             ## threads in the pool (`workerThreads`)
+    busy*: int                ## of those, running a `blocking:` body
+    queued*: int              ## bodies waiting for a free worker
+    shed*: int                ## bodies refused because `maxBlockingQueue` were
+                              ## already waiting, since the server started
 
   StopLevel* = enum
     slRun,                    ## serving
@@ -597,7 +608,7 @@ type
     ##  * `outbox`, to post to (`ws.send`, `res.send`, a file chunk, ...);
     ##  * `config`, by what works from a request snapshot: `req.clientIp`,
     ##    `scheme`, `host`, `isSecure`, and `res.send` when it compresses;
-    ##  * `shared`, by `isDraining`.
+    ##  * `shared`, by `isDraining` and `workerStats`.
     ## They are set before the first handle exists and never change. retireCore
     ## leaves them as they are when the loop exits, with the outbox closed so
     ## that it drops what is posted, and releases everything else. A field that
@@ -778,6 +789,14 @@ proc callStreamRoute*(core: ptr LoopCore, fd: int32, gen: uint32,
 proc isDraining*(shared: ptr ServerShared): bool {.inline.} =
   ## Any thread. False for a server that was never started.
   shared != nil and shared.stop.load(moAcquire) != ord(slRun)
+
+proc workerStats*(shared: ptr ServerShared): WorkerStats =
+  ## Any thread, any time. All 0 for a server that was never started.
+  if shared == nil: return
+  WorkerStats(workers: shared.workers.load(moRelaxed),
+              busy: shared.busy.load(moRelaxed),
+              queued: shared.queued.load(moRelaxed),
+              shed: shared.shed.load(moRelaxed))
 
 template noteDrainFire*(core: ptr LoopCore) =
   ## A user drain or teardown callback is about to run (LoopCore.drainFires,

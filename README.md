@@ -1735,6 +1735,29 @@ app.serve(8080, config = initVortexConfig(
 any thread at any time. They turn true with the stop request and stay true after
 the server has closed. `drainDelay` also comes on top of `shutdownHardTimeout`.
 
+**Worker threads.** `onWorkerStart` and `onWorkerStop` run once on each
+worker thread, before its first `blocking:` body and after its last, to open and
+close what the bodies use:
+
+```nim
+var db {.threadvar.}: DbConn        # one per worker
+
+proc openDb(worker: int) = db = open("localhost", "app", "secret", "shop")
+proc closeDb(worker: int) = db.close()
+
+app.serve(8080, config = initVortexConfig(
+  onWorkerStart = openDb, onWorkerStop = closeDb))
+```
+
+`start` and `serve` wait for every worker's start hook, and raise if one of them
+raised: a server never takes requests with a worker that is missing its
+connection. Catch the error in the hook to start without. The stop hooks run once
+all requests are done, within `shutdownHardTimeout`. An error in one is logged.
+
+`req.workerStats` (also on the object `start` returns, from any thread) has the
+pool's gauges: `workers`, `busy`, `queued` (bodies waiting for a worker) and
+`shed` (bodies refused at `maxBlockingQueue`, a running total).
+
 ## Security
 
 - [SECURITY.md](SECURITY.md): how to report a vulnerability (private disclosure).

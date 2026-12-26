@@ -53,6 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its extension, for whole files, ranges and `HEAD`. The extension table gained
   the HLS types `.m3u8` (`application/vnd.apple.mpegurl`), `.ts` (`video/mp2t`)
   and `.m4s` (`video/iso.segment`). (#428)
+- `onWorkerStart` and `onWorkerStop` are new settings: hooks run once on each
+  worker thread, before its first `blocking:` body and after its last, to open and
+  close a per-worker resource such as a database connection. `start` waits for
+  the start hooks and raises if one of them did, after stopping the workers that
+  had started. `workerStats` is new public API on `Request`, `Vortex` and
+  `Server`: busy workers, bodies waiting for one, and bodies refused at
+  `maxBlockingQueue`, readable from any thread. (#430)
 - `drainDelay` is a new setting: for that many seconds after a stop request the
   server goes on serving, new connections included, before the listeners close
   and `shutdownGrace` starts, so that a load balancer sees the readiness check
