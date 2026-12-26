@@ -41,9 +41,10 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git curl openssl zlib brotli zstd libngtcp2 libnghttp3
-          && nimble install -y "nimcrypto@>= 0.6.0"
 
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
 
       - name: Nim version
         run: nim --version
@@ -102,8 +103,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git curl openssl libngtcp2 libnghttp3
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Build TLS config harness
         run: >-
           nim c --mm:orc --threads:on -p:src --hints:off
@@ -236,8 +238,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git curl openssl zlib brotli zstd libngtcp2 libnghttp3
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Run the test suite under ASan + UBSan
         # Extends the fuzzer's ASan coverage from the parser targets to the whole
         # server (event loop, h2/h3 codecs, worker pool). A memory or UB error
@@ -274,8 +277,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git curl openssl libngtcp2 libnghttp3
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Test the chronos adapter
         # chronos is an opt-in dependency kept out of the default suite; install
         # it, then build/run the shared adapter suite against the chronos
@@ -308,8 +312,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git openssl zlib libngtcp2 libnghttp3
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Test WebSocket permessage-deflate
         # Opt-in -d:wsDeflate feature (links zlib), so its suite is separate
         # from the default suite. Built/run directly (not `nimble testdeflate`)
@@ -331,8 +336,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git openssl zlib brotli curl libngtcp2 libnghttp3
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Test streaming response compression (gzip + brotli)
         # res.sendHead/write/finish (SSE, file streaming) compressed with gzip
         # and brotli over HTTP/1.1 (chunked) and h2c; byte-exact round-trip.
@@ -351,8 +357,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git openssl zlib brotli zstd curl libngtcp2 libnghttp3
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Test request-body decompression (gzip + brotli + zstd)
         # Inbound gzip/br/zstd request bodies decoded into req.body, bounded by
         # maxBodySize: decode round-trips over h1 + h2c, a bomb -> 413, corrupt
@@ -373,8 +380,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git openssl zlib brotli zstd curl libngtcp2 libnghttp3
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Test zstd response compression
         # Buffered + streamed zstd over HTTP/1.1 and h2c, plus br/zstd/gzip
         # Accept-Encoding negotiation; byte-exact round-trip. Built/run directly
@@ -400,8 +408,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: ThreadSanitizer handler-race regression
         # Builds the start()/shutdown, blocking-request, and concurrent-router
         # stress under TSan; TSan aborts on any data race, failing the job.
@@ -641,8 +650,9 @@ jobs:
         run: >-
           apt-get update && apt-get install -y --no-install-recommends
           valgrind libc6-dbg gcc git curl zlib1g-dev ca-certificates
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Install chronos
         if: matrix.target == 'chronos'
         # Retry: nimble fetches chronos's deps from several git remotes, which
@@ -686,8 +696,9 @@ jobs:
         run: >-
           apt-get update && apt-get install -y --no-install-recommends
           valgrind libc6-dbg gcc git curl zlib1g-dev ca-certificates
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Install chronos
         if: matrix.target == 'chronos'
         # Retry: nimble fetches chronos's deps from several git remotes, which
@@ -733,8 +744,9 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed --disable-sandbox
           nim gcc git zlib curl
-          && nimble install -y "nimcrypto@>= 0.6.0"
       - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Install chronos
         if: matrix.target == 'chronos'
         # Retry: nimble fetches chronos's deps from several git remotes, which
