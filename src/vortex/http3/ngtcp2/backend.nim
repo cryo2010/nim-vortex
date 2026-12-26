@@ -418,6 +418,9 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   if h3c.core.respHeaders.len > 0:
     h3c.core.respHeaders.del reqKey(h3SlotFd(h3c.slot),
       h3c.core.h3slots[h3c.slot].gen, uint32(usid), 0)
+  # Its handler, if it runs, did not end the request itself (#431, #433).
+  noteIfClientLeft(h3c, usid, st)
+  fireGone(h3c.core, st.rs)
   h3Respond(h3c.core, h3c, usid, 413, "text/plain", [], $Http413,
             h3c.core.secHeaders)
   if usid in h3c.streams: releaseSink(h3c, usid)

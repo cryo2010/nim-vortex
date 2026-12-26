@@ -1851,6 +1851,9 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   st.body.setLen(0)
   if h2.core.respHeaders.len > 0:
     h2.core.respHeaders.del reqKey(c.fd, c.gen, sid, 0)
+  # Its handler, if it runs, did not end the request itself (#431, #433).
+  noteIfClientLeft(h2, c, sid, st)
+  fireGone(h2.core, st.rs)
   h2Respond(c, 413, sid, h2.core.dateStr, h2.core.serverHeader, "text/plain", [],
             $Http413, h2.core.altSvc, h2.core.secHeaders)
   # Usually the response is out and the stream with it, sink included. Not if

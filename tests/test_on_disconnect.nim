@@ -97,6 +97,12 @@ proc app(): Router =
     req.watch()
     req.stream(chunk, last): (if not last: note "in"),
     streaming = true)
+  r.post("/limited", proc (req: Request, res: Response) {.gcsafe.} =
+    kept = req
+    req.watch()
+    req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      note if last: "last" else: "in"),
+    streaming = true, maxBodySize = 1000)
   r.get("/ws", proc (req: Request, res: Response) {.gcsafe.} =
     req.watch("never")
     let ws = req.acceptWebSocket()
@@ -254,7 +260,36 @@ suite "onDisconnect over HTTP/1.1":
       s.close()
       check took(2) == @["first", "second"]
 
+  test "an upload over the limit, which vortex answers itself":
+    withApp srv, config():
+      let s = connectTimeout(srv.port)
+      defer: s.close()
+      s.send(get("/limited", "POST", "Transfer-Encoding: chunked\r\n") &
+             "3\r\nabc\r\n")
+      check took(1) == @["in"]
+      s.send("fa0\r\n" & repeat('x', 4000) & "\r\n")
+      check took(2) == @["last", "gone"]
+      discard rawExchange(srv.port, get("/late", extra = "Connection: close\r\n"))
+      check took(2) == @["registered", "late"]
+
 suite "onDisconnect over HTTP/2":
+  test "an upload over the limit, which vortex answers itself":
+    withApp srv, config():
+      var c = newH2TestConn(srv.port)
+      defer: c.close()
+      var f = ""
+      f.addRequest(1, @[(":method", "POST"), (":scheme", "http"),
+                        (":path", "/limited"), (":authority", "x")],
+                   endStream = false)
+      f.addData(1, "abc")
+      c.sendRaw f
+      check took(1) == @["in"]
+      f = ""
+      f.addData(1, repeat('x', 4000))
+      f.addRequest(3, fields("/late"))
+      c.sendRaw f
+      check took(4) == @["last", "registered", "gone", "late"]
+
   test "a reset stream, then a closed connection":
     withApp srv, config():
       var c = newH2TestConn(srv.port)
@@ -303,5 +338,10 @@ else:
         check took(0) == newSeq[string]()
         discard h3curl(h3, "-m 1 " & u & "/pending")
         check took(3) == @["in", "first", "second"]
+        let big = cert.parentDir / "big"
+        writeFile(big, repeat('x', 200_000))
+        discard h3curl(h3, "-X POST -T - " & u & "/limited < " & big)
+        let limited = took(2)
+        check limited[^2 .. ^1] == @["last", "gone"]
         discard h3curl(h3, "-m 1 " & u & "/sse")
         check took(3) == @["in", "before the head", "sse false"]

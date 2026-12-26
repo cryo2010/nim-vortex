@@ -662,8 +662,9 @@ the block does not run and the line raises `RequestGoneError`. There are two
 ways to get there, and the error's `answered` field tells them apart:
 
 - **The client left** (`answered` is false): it disconnected, or its HTTP/2 or
-  HTTP/3 stream was reset. Uncaught, the error unwinds the handler, so each
-  `finally` runs, and sends and logs nothing.
+  HTTP/3 stream was reset. It is false as well when vortex ended the request over
+  the handler's head, with a `413` for its body or a timeout. Uncaught, the error
+  unwinds the handler, so each `finally` runs, and sends and logs nothing.
 - **The response is already complete** (`answered` is true): `res.send`,
   `res.finish`, `res.abort` or `res.sendFile` came first, or a `sendHead` for a
   HEAD request. This holds whatever the response's size, however much of it is
@@ -799,7 +800,8 @@ proc report(req: Request, res: Response) {.gcsafe.} =
 ```
 
 - It runs when the client disconnects or resets the stream, and when the server
-  gives up on the request (a timeout, the end of the shutdown grace).
+  gives up on the request (a timeout, a body over the limit, the end of the
+  shutdown grace).
 - It does not run once you ended the request yourself with `send`, `finish`,
   `abort` or an exception, or accepted a WebSocket (use `ws.onClose`).
 - It runs on the loop thread, from the event loop and never inside another call

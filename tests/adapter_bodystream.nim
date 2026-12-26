@@ -164,6 +164,64 @@ suite suiteName & ": newVortex(handler, streamRoute) (#439)":
         check lateWhole.load == whole
         s.close()
 
+var overWhy: Atomic[int]           # 1: RequestGoneError, not answered; 2: answered
+var overErrors: Atomic[int]
+
+proc hOver(req: Request, res: Response) {.async.} =
+  ## Between two steps when vortex answers its upload 413.
+  upOpened.atomicInc
+  while not guardOpen.load: await sleepMs(5)
+  let n = 1
+  try:
+    discard req.blocking(n): n
+  except RequestGoneError as e:
+    overWhy.store(if e.answered: 2 else: 1)
+    raise e
+
+block:
+  let r = newRouter()
+  r.post("/over", hOver, true, maxBodySize = 1000)
+  var cfg = initVortexConfig(numThreads = 1)
+  cfg.onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
+    overErrors.atomicInc
+
+  suite suiteName & ": an upload over the route's limit (#429, #433)":
+    withServer(r.toHandler, cfg, r.streamPredicate, srvO):
+      test "the handler's next blocking step is dropped, and nothing is logged":
+        proc begin() =
+          guardOpen.store(false); upOpened.store(0)
+          overWhy.store(0); overErrors.store(0)
+        proc finish() =
+          guardOpen.store(true)
+          check waitCount(overWhy, 1, 5000)
+          sleep(100)
+          check overWhy.load == 1
+          check overErrors.load == 0
+        begin()
+        let s = connectTimeout(srvO.port, 5000)
+        s.send("POST /over HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: " &
+               "chunked\r\n\r\n3\r\nabc\r\n")
+        check waitCount(upOpened, 1, 5000)
+        s.send("fa0\r\n" & 'x'.repeat(4000) & "\r\n")
+        check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 413")
+        finish()
+        s.close()
+        begin()
+        var c = newH2TestConn(srvO.port)
+        defer: c.close()
+        var f = ""
+        f.addRequest(1, @[(":method", "POST"), (":scheme", "http"),
+          (":path", "/over"), (":authority", "x")], endStream = false)
+        c.sendAll(f)
+        check waitCount(upOpened, 1, 5000)
+        f = ""
+        f.addData(1, 'x'.repeat(4000))
+        c.sendAll(f)
+        let fr = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+          fs.count(ftData) > 0)
+        check decodeHeaders(fr.headerPayload(1))[0] == (":status", "413")
+        finish()
+
 suite suiteName & ": HTTP/2 beside an awaited blocking body (#430)":
   withServer(hAwaitWorker, initVortexConfig(numThreads = 1, workerThreads = 1),
              srvW):
