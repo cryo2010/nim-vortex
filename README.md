@@ -1299,7 +1299,11 @@ A streaming handler runs as soon as the headers are in, so it can refuse an uplo
 before asking for it: check the token or the declared length, and answer without
 reading. Over HTTP/1.1 a client that sent `Expect: 100-continue` gets the
 `100 Continue` only from `req.onBody` (or the sync `req.stream`) or from the first
-`req.read()` that has to wait, and `bodyTimeout` does not run until then. After a
+`req.read()` that has to wait, and `bodyTimeout` does not run until then. A
+response that streams while it reads (`res.sendHead`, `res.sse`) asks for the body
+too: a 2xx status is preceded by the `100 Continue`. Any other status tells the
+client not to send it, so a read after that ends at once, with `req.bodyComplete`
+false, unless the client had started sending. After a
 refusal an HTTP/1.1 connection closes, as the unread body is still in the way;
 over HTTP/2 and HTTP/3 only the stream ends.
 

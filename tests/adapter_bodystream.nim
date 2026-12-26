@@ -245,6 +245,64 @@ suite suiteName & ": HTTP/2 beside an awaited blocking body (#430)":
       guardOpen.store(true)
       check answer(1) == "worked 0"
 
+proc hHeadFirst(req: Request, res: Response) {.async.} =
+  ## Its response has begun when it asks for the body: /ok/* or /no/*.
+  res.sendHead(if req.path.startsWith("/ok"): Http200 else: Http403, "text/plain")
+  if req.path.endsWith("/sink"):
+    countSink(req, proc(n: int) {.gcsafe.} =
+      syncreq.write(response(req), "sink " & $n & "," & $req.bodyComplete)
+      response(req).finish())
+  else:
+    let n = await req.readAll()
+    await res.write("read " & $n & "," & $req.bodyComplete)
+    res.finish()
+
+suite suiteName & ": Expect: 100-continue and a response that streams (#428)":
+  const prompt = "HTTP/1.1 100 Continue\r\n\r\n"
+
+  proc ask(port: Port, path, framing: string, body = ""): Socket =
+    result = connectTimeout(port, 10_000)
+    result.send("POST " & path & " HTTP/1.1\r\nHost: x\r\nExpect: " &
+                "100-continue\r\n" & framing & "\r\n\r\n" & body)
+
+  const framings = [("Content-Length: 5", "hello"),
+                    ("Transfer-Encoding: chunked", "5\r\nhello\r\n0\r\n\r\n")]
+
+  proc recvUntilEnd(s: Socket): string =
+    while not result.endsWith("\r\n0\r\n\r\n"):
+      let part = s.recvAvailable(5000)
+      if part.len == 0: break
+      result.add part
+
+  withServer(hHeadFirst, initVortexConfig(numThreads = 1), streamAll(), srvE):
+    test "a 2xx head is preceded by the 100, and the body is read":
+      for (framing, body) in framings:
+        for (path, word) in [("/ok/read", "read"), ("/ok/sink", "sink")]:
+          let s = srvE.port.ask(path, framing)
+          let first = s.recvAvailable(5000)
+          check first.startsWith(prompt & "HTTP/1.1 200")
+          check first.count("100 Continue") == 1
+          s.send(body)                  # now, as a strict client would
+          check word & " 5,true" in s.recvUntilEnd
+          s.close()
+
+    test "after any other head the body ends at once, as cut short":
+      for (framing, _) in framings:
+        for (path, word) in [("/no/read", "read"), ("/no/sink", "sink")]:
+          let s = srvE.port.ask(path, framing)
+          let raw = s.recvUntilClose(5000)      # and nothing is ever sent
+          check raw.startsWith("HTTP/1.1 403")
+          check "100 Continue" notin raw
+          check word & " 0,false" in raw
+          s.close()
+
+    test "a body sent without waiting is read whatever the head":
+      for (framing, body) in framings:
+        for path in ["/ok/read", "/no/read", "/no/sink"]:
+          let s = srvE.port.ask(path, framing, body)
+          check " 5,true" in s.recvUntilEnd
+          s.close()
+
 suite suiteName & ": 100 Continue waits for the first read (#428)":
   const prompt = "HTTP/1.1 100 Continue\r\n\r\n"
 

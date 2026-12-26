@@ -3085,9 +3085,10 @@ proc sweepTimeouts(loop: Loop) =
       let dk = h2Deadline(c)
       if c.deadline == 0 or dk != c.dlKind: c.setDeadline(loop, dk)
     if c.dlKind == dkBody and c.deadline != 0 and c.rs.reqStreaming and
-        c.owesPrompt:
+        (c.owesPrompt or c.declinedBody):
       # The handler has not asked for the body yet (it may be checking a token
-      # first), so the client is not late with it: bodyTimeout starts at the 100.
+      # first), or never will, so the client is not late with it: bodyTimeout
+      # starts at the 100.
       c.setDeadline(loop, dkBody)
     if c.deadline == 0 or c.deadline > loop.core.nowSec:
       continue

@@ -2110,6 +2110,19 @@ proc promptBody*(req: Request) {.raises: [].} =
   try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
   except Exception: discard
 
+proc endDeclinedBody*(req: Request) {.raises: [].} =
+  ## Internal: the handler wants body bytes, but its streamed response has told a
+  ## client that was waiting for a `100 Continue` not to send any. End the body
+  ## now, as cut short, rather than wait for what may never come. Loop thread only.
+  if req.fd < 0 or req.stream != 0: return
+  let c = try: liveConn(req) except Exception: nil
+  if c == nil or not c.declinedBody or c.rs.onBodyCb == nil: return
+  let cb = c.rs.onBodyCb
+  c.rs.onBodyCb = nil
+  c.rs.bodySplit = true            # whatever comes after all, nobody has it whole
+  try: cb(toOpenArray("", 0, -1), true)
+  except Exception: discard        # reported where it was raised
+
 proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
 
 proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
@@ -2146,7 +2159,10 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ##
   ## Over HTTP/1.1 registering also answers `Expect: 100-continue`, so decide
   ## whether to refuse the upload first. (`req.read()` answers it when it first
-  ## has to wait for a chunk.)
+  ## has to wait for a chunk, and `res.sendHead` before a 2xx status.) After a
+  ## `sendHead` with any other status the client has been told not to send the
+  ## body: unless some of it is here, `cb` gets the end at once, with
+  ## `req.bodyComplete` false.
   req.attachSink(cb, manualAck, prompt = true)
 
 proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.} =
@@ -2214,6 +2230,7 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
   if prompt: req.promptBody()
   if req.core.hooks.feedBodyHook != nil:
     req.core.hooks.feedBodyHook(req.core.loopPtr, req.fd, req.gen)
+  if prompt: req.endDeclinedBody()
 
 proc ackBody*(req: Request, n: int) =
   ## Grant flow-control credit for `n` consumed request-body bytes on a
@@ -2449,6 +2466,13 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
       flushConn(res)
       return
     if c.rs.responded: return
+    if int(code) in 200 .. 299 and c.rs.reqStreaming and c.owesPrompt and
+        not c.rs.fileAnswer:
+      # A client that waits for a `100 Continue` takes a final status for "do not
+      # send the body" (RFC 9110 10.1.1). A streamed success may well go on to
+      # read it, so ask first. An error refuses the upload: see endDeclinedBody.
+      c.sent100 = true
+      c.wbuf.add continue100
     c.rs.responded = true
     if c.parser.httpMethod == HttpHead and effLen < 0:
       # HEAD with no declared length (#410): send exactly the head a GET to the
