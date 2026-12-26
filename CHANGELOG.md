@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `req.onDisconnect` and `SseStream.onDisconnect` run a callback once, on the loop
   thread, when a request is over before the application answered it: the client
   left, or the server gave up on it. Until now `isAlive` had to be polled. (#431)
+- `StaticOptions.entityTag` gives `res.sendFile` the `ETag` to send, such as the
+  digest a blob is stored under. (#429)
 - Routes take their own `maxBodySize`, larger or smaller than the server's:
   `app.put("/up", h, streaming = true, maxBodySize = 1 shl 30)`. Over it a request
   is answered 413 over HTTP/1.1, HTTP/2 and HTTP/3, declared or chunked, and on a
@@ -347,6 +349,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An exception that left an awaitable `req.blocking` body could corrupt the
   cycle collector's state and crash the server later: it was registered with the
   worker thread's collector and freed by the loop thread. (#430)
+- `If-None-Match`, `If-Match` and `If-Range` match an entity tag that contains a
+  comma. (#429)
 - `res.sendFile` and `staticHandler` read the whole response from one open file.
   They used to open the path again for every chunk, so a file replaced during a
   download arrived as a mix of the old and the new one, under the old `ETag`. A
@@ -2165,6 +2169,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An exception that escapes application code is now one line on stderr when no
   `onError` hook is set. Most were dropped without a trace: only the 500 showed
   that something had failed. (#430)
+- The `ETag` that `res.sendFile` and `staticHandler` make for a file includes the
+  nanoseconds of its modification time, so a file rewritten within one second is
+  no longer answered with a stale 304. Clients fetch each file once more after the
+  upgrade. (#429)
 - HTTP/2 and HTTP/3 answer 413 for a request body over `maxBodySize`, as
   HTTP/1.1 does, instead of resetting the stream. (#429)
 - An awaitable `req.blocking(...)` called once the response is complete (after

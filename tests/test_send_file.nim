@@ -207,6 +207,60 @@ suite "sendFile holds one descriptor (#429)":
     withServer(rt.toHandler, slowCfg, srv):
       check fetch(srv.port, "--http1.1", "/huge/fifo").status == 404
 
+# --- validators ---------------------------------------------------------------
+
+let tagged = dir / "tagged"
+writeFile(tagged, small)
+const digest = "sha256:0123abcd"
+for (name, tag) in {"digest": digest, "quoted": "\"a,b\"", "weak": "W/\"w1\"",
+                    "bad": "a\"b", "nul": "a\0b", "space": "a b"}:
+  rt.get("/tag/" & name, serveOne(tagged, staticOptions(entityTag = tag)))
+rt.get("/tag/big", serveOne(dir / "bigblob", staticOptions(entityTag = digest)))
+rt.get("/tag/off", serveOne(tagged, staticOptions(etag = false,
+                                                  entityTag = digest)))
+rt.get("/tag/default", serveOne(tagged, staticOptions(lastModified = false)))
+
+suite "sendFile validators (#429)":
+  withServer(rt.toHandler, cfg, srv):
+    for proto in protos:
+      proc ask(path: string, args = ""): Got = fetch(srv.port, proto, path, args)
+      test "the caller's entity tag " & proto:
+        for path in ["/tag/digest", "/tag/big"]:
+          check ask(path).header("etag") == "\"" & digest & "\""
+          check ask(path, "-I").header("etag") == "\"" & digest & "\""
+          let hit = ask(path, "-H 'If-None-Match: \"x\", \"" & digest & "\"'")
+          check hit.status == 304
+          check hit.header("etag") == "\"" & digest & "\""
+          check ask(path, "-H 'If-None-Match: \"other\"'").status == 200
+          check ask(path, "-H 'If-Match: \"other\"'").status == 412
+          check ask(path, "-r 0-1 -H 'If-Range: \"" & digest & "\"'").status == 206
+          check ask(path, "-r 0-1 -H 'If-Range: \"other\"'").status == 200
+        check ask("/tag/quoted").header("etag") == "\"a,b\""
+        check ask("/tag/quoted", "-H 'If-None-Match: \"x\", \"a,b\"'").status == 304
+        check ask("/tag/quoted", "-H 'If-None-Match: \"a\", \"b\"'").status == 200
+        check ask("/tag/weak").header("etag") == "W/\"w1\""
+        check ask("/tag/weak", "-H 'If-None-Match: \"w1\"'").status == 304
+        check ask("/tag/weak", "-H 'If-Match: W/\"w1\"'").status == 412
+        check ask("/tag/off").header("etag") == "<0 values>"
+        for bad in ["bad", "nul", "space"]:
+          check ask("/tag/" & bad).status == 500
+
+      test "a file rewritten within the second gets another tag " & proto:
+        let at = getTime().toUnix
+        setLastModificationTime(tagged, initTime(at, 100_000_000))
+        let old = ask("/tag/default").header("etag")
+        check old.startsWith("\"")
+        writeFile(tagged, small.replace('0', 'X'))   # the same size
+        setLastModificationTime(tagged, initTime(at, 200_000_000))
+        let g = ask("/tag/default", "-H 'If-None-Match: " & old & "'")
+        check g.status == 200
+        check g.header("etag") != old
+        check g.body[0] == 'X'
+        writeFile(tagged, small)
+
+  test "a directory has no entity tag":
+    expect ValueError: discard staticHandler(dir, staticOptions(entityTag = "x"))
+
 removeDir(dir)
 removeDir(certs.cert.parentDir)
 echo "send file ok"

@@ -60,6 +60,16 @@ app.get("/favicon.ico", proc(req: Request, res: Response) =
 It takes the same options. `contentType` serves a file whose name does not say
 what it is: `res.sendFile(blobPath, staticOptions(contentType = "video/mp4"))`.
 
+`entityTag` names the content, for a file stored under its digest:
+
+```nim
+res.sendFile(blobPath, staticOptions(entityTag = "sha256:" & digest))
+```
+
+It is sent as the `ETag` (quoted for you) and is what `If-None-Match`, `If-Match`
+and `If-Range` are compared with. Without it the tag is made from the file's size
+and its modification time, to the nanosecond where the file system records that.
+
 ## Large files
 
 Large `GET` responses, whole files and ranges over 512 KiB alike, are

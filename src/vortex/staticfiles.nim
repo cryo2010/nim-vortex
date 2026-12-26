@@ -33,16 +33,20 @@ type
     index*: string          ## directory index file ("" disables; default index.html)
     cacheControl*: string   ## Cache-Control value ("" omits the header)
     etag*: bool             ## emit ETag and honor If-None-Match
+    entityTag*: string      ## the ETag of the one file `sendFile` serves, such
+                            ## as the digest it is stored under ("" makes one
+                            ## from size and modification time). Bare, or as in
+                            ## the header: `"abc"`, or `W/"abc"` for a weak one
     lastModified*: bool     ## emit Last-Modified and honor If-Modified-Since
     contentType*: string    ## Content-Type for every file served with these
                             ## options ("" picks it from the file extension)
 
 proc staticOptions*(index = "index.html", cacheControl = "",
                     etag = true, lastModified = true,
-                    contentType = ""): StaticOptions =
+                    contentType = "", entityTag = ""): StaticOptions =
   StaticOptions(index: index, cacheControl: cacheControl,
                 etag: etag, lastModified: lastModified,
-                contentType: contentType)
+                contentType: contentType, entityTag: entityTag)
 
 # --- MIME ------------------------------------------------------------------
 
@@ -90,9 +94,23 @@ proc mimeType(path: string): string =
 
 # --- HTTP-date + validators ------------------------------------------------
 
-proc makeEtag(size: int64, mtime: Time): string =
-  ## Strong validator from size + mtime; opaque to the client.
-  "\"" & $size & "-" & $mtime.toUnix & "\""
+proc makeEtag(size, sec, nsec: int64): string =
+  ## Validator from size + mtime, opaque to the client. Down to the nanosecond,
+  ## as far as the file system keeps them, so that a file rewritten within the
+  ## second is not taken for the old one.
+  "\"" & $size & "-" & $sec & "-" & $nsec & "\""
+
+const badTag = "!"            ## what headerTag makes of a tag it cannot send
+
+proc headerTag(tag: string): string =
+  ## `StaticOptions.entityTag` as an ETag field value (RFC 9110 8.8.3).
+  if tag.len == 0: return ""
+  var first = if tag.startsWith("W/\""): 2 else: 0
+  let quoted = tag.len >= first + 2 and tag[first] == '"' and tag[^1] == '"'
+  if quoted: inc first
+  for i in first ..< tag.len - ord(quoted):
+    if tag[i] <= ' ' or tag[i] in {'"', '\x7F'}: return badTag
+  if quoted: tag else: "\"" & tag & "\""
 
 # Conditional-request evaluation (If-Match / If-None-Match / If-(Un)Modified-
 # Since / If-Range) is shared with request.serveContent -- see conditional.nim.
@@ -137,18 +155,20 @@ proc readWindow(file: FileSource, length: int, buf: var string): bool =
 proc serveResolved(req: Request, res: Response, data: string)
                   {.nimcall, gcsafe.} =
   ## Worker body: `data` packs
-  ## candidate\0rootReal\0index\0cacheControl\0contentType\0flags
+  ## candidate\0rootReal\0index\0cacheControl\0contentType\0entityTag\0flags
   ## (flags = <etag><lastModified> as '0'/'1'). rootReal "" = trusted path
   ## (sendFile), skip the containment check.
   let f = data.split('\0')
-  if f.len != 6: notFound(res); return
+  if f.len != 7: notFound(res); return
   let candidate = f[0]
   let rootReal = f[1]
   let index = f[2]
   let cacheControl = f[3]
   let contentType = f[4]
-  let useEtag = f[5].len >= 1 and f[5][0] == '1'
-  let useLastMod = f[5].len >= 2 and f[5][1] == '1'
+  let entityTag = f[5]
+  let useEtag = f[6].len >= 1 and f[6][0] == '1'
+  let useLastMod = f[6].len >= 2 and f[6][1] == '1'
+  if entityTag == badTag: serverError(res); return
 
   # Resolve symlinks + normalize; missing path -> 404. Containment closes any
   # symlink that points outside the root.
@@ -185,7 +205,9 @@ proc serveResolved(req: Request, res: Response, data: string)
 
   let size = int64(st.st_size)
   let mtime = initTime(int64(st.st_mtim.tv_sec), int(st.st_mtim.tv_nsec))
-  let etag = makeEtag(size, mtime)
+  let etag = if entityTag.len > 0: entityTag
+             else: makeEtag(size, int64(st.st_mtim.tv_sec),
+                            int64(st.st_mtim.tv_nsec))
   let lastMod = httpDate(mtime)
 
   var hdrs: seq[(string, string)]
@@ -258,7 +280,7 @@ proc serveResolved(req: Request, res: Response, data: string)
 
 proc pack(candidate, rootReal: string, opts: StaticOptions): string =
   candidate & '\0' & rootReal & '\0' & opts.index & '\0' & opts.cacheControl &
-    '\0' & opts.contentType &
+    '\0' & opts.contentType & '\0' & headerTag(opts.entityTag) &
     '\0' & (if opts.etag: "1" else: "0") & (if opts.lastModified: "1" else: "0")
 
 # --- public API ------------------------------------------------------------
@@ -268,6 +290,9 @@ proc sendFile*(res: Response, path: string, opts = staticOptions()) =
   ## worker pool. Honors conditional requests and ranges. Call from a handler
   ## (router-free): `res.sendFile("public/index.html")`. Request and Response
   ## are the same handle; the worker rebuilds both from it.
+  ##
+  ## `opts.entityTag` names the content, for a file whose digest is known. A tag
+  ## with whitespace, a control character or a quote inside is answered 500.
   dispatchBlockingData(
     Request(core: res.core, fd: res.fd, gen: res.gen, stream: res.stream,
             serial: res.serial),
@@ -285,7 +310,11 @@ proc staticHandler*(rootDir: string, opts = staticOptions()): RequestHandler =
   ## ```
   ##
   ## `rootDir` is resolved once here (at setup), and the resolved path bounds
-  ## every request (symlinks included), so traversal cannot escape it.
+  ## every request (symlinks included), so traversal cannot escape it. Raises
+  ## ValueError for `opts.entityTag`, which one file has and a directory has not.
+  if opts.entityTag.len > 0:
+    raise newException(ValueError,
+      "staticHandler serves many files: they cannot share one entityTag")
   let rootReal =
     try: expandFilename(rootDir)
     except CatchableError: rootDir
