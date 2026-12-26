@@ -1548,9 +1548,7 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
       wsStreamClosed(core, nil, w)
     elif w.backedUp:
       w.backedUp = false
-      if w.onDrain != nil:
-        noteDrainFire(core)                 # #421
-        w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
+      wsFireDrain(core, w)
 
 proc h3WsHeld*(w: WsConn): bool =
   ## h3 twin of h2WsHeld: queued behind other streams, not held back by the peer.
