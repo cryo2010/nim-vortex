@@ -2,16 +2,20 @@
 ## strict UTF-8 validation, close-frame validation, and a WebSocket
 ## receive buffer bounded by maxWsMessageSize (not the HTTP body limit).
 
-import std/[unittest, net, httpcore, strutils]
+import std/[unittest, net, httpcore, strutils, os, atomics]
 import vortex/[settings, request, server]
 import ./helper
 import ./wsclient
+
+var closedWith: Atomic[int]          ## what the last onClose reported
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
   if req.isWebSocketUpgrade:
     let ws = req.acceptWebSocket()
     ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
-      ws.send(data, kind)
+      if data == "bye": ws.close(1005) else: ws.send(data, kind)
+    ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      closedWith.store(int(code))
   else:
     res.send(Http200, "http")
 
@@ -75,6 +79,39 @@ withServer(RequestHandler(handler),
       let f = s.recvFrame()
       check f.op == 0x8
       check f.payload.closeCode == 1000
+
+    proc reported(): int =
+      for _ in 0 ..< 300:
+        result = closedWith.exchange(0)
+        if result != 0: return
+        sleep(10)
+
+    test "a close without a code is reported as 1005 and answered alike (#432)":
+      let s = open()
+      defer: s.close()
+      closedWith.store(0)
+      s.sendClose()
+      let f = s.recvFrame()
+      check f.op == 0x8
+      check f.payload.len == 0
+      check reported() == 1005
+
+    test "ws.close(1005) sends a close without a code":
+      let s = open()
+      defer: s.close()
+      s.sendText("bye")
+      let f = s.recvFrame()
+      check f.op == 0x8
+      check f.payload.len == 0
+
+    test "the registered codes 1012 to 1014 are accepted":
+      for code in 1012 .. 1014:
+        let s = open()
+        defer: s.close()
+        closedWith.store(0)
+        s.sendClose("\x03" & char(code and 0xff))
+        check s.recvFrame().payload.closeCode == code
+        check reported() == code
 
     test "message larger than maxBodySize but within maxWsMessageSize":
       let s = open()
