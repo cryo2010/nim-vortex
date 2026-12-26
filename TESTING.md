@@ -91,6 +91,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 |------|----------|
 | `test_http1_server.nim` | HTTP/1.1 integration: keep-alive, pipelining, chunked bodies, 100-continue |
 | `test_half_close.nim` | Client half-close (`shutdown(SHUT_WR)`): every kind of response arrives whole, waiting on one costs no CPU (measured over an idle second), a later reset is noticed, and `writeTimeout` ends a client that never reads even if it keeps sending (HTTP/1.1 and HTTP/2) |
+| `test_half_close_tls.nim` | The same for a TLS client whose `close_notify` comes right behind a request, or while its answer is owed or on its way, over TLS 1.2 and 1.3 (#432): whole requests, pipelined and streamed ones included, are answered in full, one cut short is a truncated upload and ends the connection at once, and an idle connection is not kept. Over HTTP/2 what the handler answers right away is delivered, and the other streams end. The async handlers' side is in `test_adapter.nim` |
 | `test_ipv6.nim` | Dual-stack bind (`::`) accepts both IPv4 and IPv6 clients |
 
 ### Streaming request bodies

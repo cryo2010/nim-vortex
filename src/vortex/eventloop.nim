@@ -1401,7 +1401,10 @@ proc discardInput(loop: Loop, c: ptr Connection) =
           c.sslReadWantsWrite = true
           loop.armWrite(c)
           break
-        of tlsClosed, tlsError:
+        of tlsClosed:
+          c.peerHalfClosed = true  # it may still read the response
+          stopReading()
+        of tlsError:
           loop.closeConn(c)
           return
     let n = recv(SocketHandle(c.fd), addr scratch[0], scratch.len, cint(0))
@@ -1925,6 +1928,18 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     loop.processInput(c)
     if c.state != csActive: returnAfterStateChange()
     if c.rlen < c.rbuf.len: continue
+  template halfClosed() =
+    ## The peer sends nothing more. For HTTP/1 it may have closed only its write
+    ## side, after a complete request, and now be waiting for the response (a
+    ## legitimate client pattern), so process what is buffered and close after
+    ## replying rather than dropping the request. h2/ws treat it as the
+    ## connection going away.
+    if c.h2 != nil or c.ws != nil:
+      loop.endOfInput(c)
+      return
+    c.peerHalfClosed = true
+    fireGone(addr loop.core, c.rs)   # all that HTTP/1 shows of a client leaving
+  let taken = c.stall.taken
   var pinnedFull = false       # a worker pin stopped the recv loop, see parkReads
   while true:
     if loop.bodyBehind(c):
@@ -2044,9 +2059,9 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           c.sslReadWantsWrite = true
           loop.armWrite(c)
           break
-        of tlsClosed:
-          loop.endOfInput(c)
-          return
+        of tlsClosed:            # close_notify, the FIN of TLS (#432)
+          halfClosed()
+          break
         of tlsError:
           loop.closeConn(c)
           return
@@ -2056,16 +2071,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
       if n < wanted:
         break                  # kernel buffer drained; skip the EAGAIN syscall
     elif n == 0:
-      # Peer sent FIN. For HTTP/1 it may have half-closed its write side after
-      # a complete request and is now waiting for the response (a legitimate
-      # client pattern), so process what is buffered and close after replying
-      # rather than dropping the request. h2/ws treat a bare FIN as the
-      # connection going away.
-      if c.h2 != nil or c.ws != nil:
-        loop.endOfInput(c)
-        return
-      c.peerHalfClosed = true
-      fireGone(addr loop.core, c.rs)   # all that HTTP/1 shows of a client leaving
+      halfClosed()               # peer sent FIN
       break
     else:
       let err = cint(osLastError())
@@ -2115,6 +2121,12 @@ proc handleRead(loop: Loop, c: ptr Connection) =
       # handler answering while it reads (an echo) would wait forever for the
       # rest (#434). flushOut linger-closes once this is written.
       c.closeAfterFlush = true
+    elif c.ssl != nil and c.stall.taken == taken:
+      # Nothing owed and nothing just written: an idle connection, or a request
+      # cut short. The linger-close below would wait for a FIN, which need not
+      # follow a close_notify as it has followed the plaintext half-close.
+      loop.closeConn(c)
+      return
     else:
       # Response already handed to the kernel (pendingOut == 0) but not
       # necessarily transmitted; linger-close so the send buffer flushes with a
