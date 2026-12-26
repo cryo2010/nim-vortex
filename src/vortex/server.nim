@@ -80,8 +80,10 @@ proc fire(rec: ptr ShutdownRecord, level = slStop) {.raises: [], gcsafe.} =
   ## The loop's wakeup branch drains an empty outbox (harmless) and the flag is
   ## read, with acquire, at the top of its next iteration. The caller must hold
   ## a reader count that covers `rec` (or own it, as startServer's unwind does).
-  var running = ord(slRun)              # never lowers an earlier slStopNow
-  discard rec.shared.stop.compareExchange(running, ord(level))
+  if level == slStopNow: rec.shared.stop.store(ord(level))    # over a slStop too
+  else:
+    var running = ord(slRun)            # never lowers an earlier slStopNow
+    discard rec.shared.stop.compareExchange(running, ord(level))
   for i in 0 ..< rec.nWake:
     wakeLoopFd(rec.wake[i].load(moAcquire))
 

@@ -209,6 +209,18 @@ suite "loop hooks and post (#431)":
     srv.close()
     check stops.load == 5
 
+  test "a start that fails after a stop was requested does not wait for drainDelay":
+    # A SIGTERM during the start asks for the stop in the same way.
+    var cfg = initVortexConfig(numThreads = 2, drainDelay = 20)
+    cfg.onLoopStart = proc (loop: LoopHandle) {.nimcall, gcsafe.} =
+      if loop.id == 1:
+        sleep(200)                               # the other loop runs by now
+        requestShutdown()
+        raise newException(IOError, "no broker")
+    let t0 = getMonoTime()
+    expect CatchableError: newVortex(RequestHandler(handler), cfg).start(0)
+    check (getMonoTime() - t0).inMilliseconds < 10_000
+
   test "a ref crosses only when isolated, a handle as it is":
     reset()
     let srv = begin(1)
