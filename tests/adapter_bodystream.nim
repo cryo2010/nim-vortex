@@ -132,6 +132,8 @@ suite suiteName & ": newVortex(handler, streamRoute) (#439)":
       upBytes.store(0)
       check post("/upload-block", "Content-Length: 5", "he", "llo").head
         .startsWith("HTTP/1.1 200")
+      # The block's 200 leaves before the handler goes on to count.
+      check waitCount(upBytes, 5)
       check upBytes.load == 5
 
     test "a request the predicate does not pick keeps req.body":
