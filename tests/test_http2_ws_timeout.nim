@@ -93,6 +93,25 @@ proc cfg(body, keepAlive, ping, pong: int): VortexConfig =
                    bodyTimeout = body, keepAliveTimeout = keepAlive,
                    wsPingInterval = ping, wsPongTimeout = pong)
 
+const heldBody = 65_535
+
+proc small(c: VortexConfig): VortexConfig =
+  ## One request with a `heldBody` body is all a connection's `blocking:` work may
+  ## hold, so a worker busy with it pauses the connection's input.
+  result = c
+  result.maxBodySize = heldBody
+  result.h2ConnWindow = heldBody
+  result.h2StreamWindow = heldBody
+
+proc addBlock(f: var string, sid: uint32) =
+  f.addRequest(sid, [(":method", "POST"), (":path", "/block"),
+                     (":scheme", "http"), (":authority", "x")], endStream = false)
+  var left = heldBody
+  while left > 0:
+    let n = min(left, 16_384)
+    left -= n
+    f.addData(sid, repeat('b', n), endStream = left == 0)
+
 proc wsFrames(c: var H2TestConn, sid: uint32, count: int): seq[WsFrame] =
   ## Read until `count` WebSocket frames have arrived on `sid`, waiting through
   ## the seconds of silence a keepalive leaves between them (streamData gives up
@@ -286,13 +305,13 @@ suite "HTTP/2 WebSocket timeouts (#436)":
   test "a blocking request on the connection does not cost the WebSocket its pong":
     # Input is paused while the worker holds the connection, so the pong cannot
     # be read: the keepalive must not count that against the peer.
-    withServer(handler, cfg(body = 30, keepAlive = 30, ping = 1, pong = 1), srv):
+    withServer(handler, cfg(body = 30, keepAlive = 30, ping = 1, pong = 1).small,
+               srv):
       var c = newH2TestConn(srv.port)
       check c.extendedConnect(1, "/ws") == "200"
       var f = ""
-      f.addRequest(3, [(":method", "GET"), (":path", "/block"),
-                       (":scheme", "http"), (":authority", "x")])
-      c.sendRaw(f)
+      f.addBlock(3)
+      c.sendAll(f)
       var answered = false
       for _ in 0 ..< 40:
         let frames = c.readFrames(500, until = proc(fr: seq[Frame]): bool =
@@ -309,15 +328,15 @@ suite "HTTP/2 WebSocket timeouts (#436)":
   test "a handshake accepted while a blocking request holds the connection":
     # The accept disarms the body deadline itself: nothing re-derives it while
     # the connection's input is paused.
-    withServer(handler, cfg(body = 3, keepAlive = 30, ping = 30, pong = 30), srv):
+    withServer(handler, cfg(body = 3, keepAlive = 30, ping = 30, pong = 30).small,
+               srv):
       var c = newH2TestConn(srv.port)
       var f = ""
       f.addExtendedConnect(1, [(":method", "CONNECT"), (":protocol", "websocket"),
         (":scheme", "http"), (":path", "/late"), (":authority", "x"),
         ("sec-websocket-version", "13")])
-      f.addRequest(3, [(":method", "GET"), (":path", "/block"),
-                       (":scheme", "http"), (":authority", "x")])
-      c.sendRaw(f)
+      f.addBlock(3)
+      c.sendAll(f)
       let frames = c.readFrames(12_000, until = proc(fr: seq[Frame]): bool =
         fr.sawGoaway or fr.hasResponse(3))
       check frames.hasResponse(1)
@@ -524,7 +543,8 @@ suite "HTTP/2 WebSocket timeouts (#436)":
   test "nor is one the server could not hear about for a while":
     # Its window opens only after a blocking request has held the connection's
     # input for longer than wsPongTimeout: the wait starts over from there.
-    withServer(handler, cfg(body = 30, keepAlive = 30, ping = 0, pong = 2), srv):
+    withServer(handler, cfg(body = 30, keepAlive = 30, ping = 0, pong = 2).small,
+               srv):
       var c = newH2TestConn(srv.port)
       check c.extendedConnect(1, "/noted") == "200"
       c.sendRaw(block:
@@ -533,7 +553,7 @@ suite "HTTP/2 WebSocket timeouts (#436)":
         w)
       c.sendData(1, buildFrame(opText, "close"))
       sleep(1200)
-      c.sendRaw(block: (var w = ""; w.addRequest(3, [(":method", "GET"), (":path", "/block"), (":scheme", "http"), (":authority", "x")]); w))
+      c.sendAll(block: (var w = ""; w.addBlock(3); w))
       var all = c.readFrames(8000, until = proc(fr: seq[Frame]): bool =
         fr.hasResponse(3))
       check all.hasResponse(3)

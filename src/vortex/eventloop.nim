@@ -569,7 +569,7 @@ proc checkParked(loop: Loop) =
   when not defined(release):
     for c in loop.core.conns.slots:
       if c.state == csActive and c.readParked:
-        assert c.totalPins > 0 or c.bodyBehind,
+        assert c.readsHeld or c.bodyBehind,
           "reads parked with no pin and no body debt (unacked " &
           $c.bodyUnacked & ")"
 
@@ -592,7 +592,7 @@ proc noteSslPending(loop: Loop, c: ptr Connection) =
     if not tlsPending(c.ssl):
       c.sslPending = false
       return
-    if c.bodyBehind or c.totalPins > 0:
+    if c.bodyBehind or c.readsHeld:
       c.sslPending = true
     else:
       loop.queueSslReady(c)
@@ -605,7 +605,7 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## where a second recv loop would corrupt rbuf mid-move -- the queue defers it
   ## to the loop. The same paths let the selector report what waits in the kernel
   ## again (unparkReads).
-  if c.totalPins > 0 or c.bodyBehind: return
+  if c.readsHeld or c.bodyBehind: return
   loop.unparkReads(c)
   when not defined(plainHttp):
     if c.sslPending and c.state == csActive: loop.queueSslReady(c)
@@ -1103,10 +1103,9 @@ proc closeWithGoaway(loop: Loop, c: ptr Connection, err: uint32) =
   ##
   ## Best effort and non-blocking: the frame rides the pending output if the
   ## socket takes it, and the connection closes either way -- a peer that has
-  ## stopped reading must not hold the close. A pinned connection is left alone,
-  ## as in markDrain: materializing H2Conn(c.h2) here would race the worker
-  ## holding the same ref under ORC's non-atomic refcounts.
-  if c.h2 != nil and c.totalPins == 0:
+  ## stopped reading must not hold the close. One already closing, but for a
+  ## worker's pin, has had its GOAWAY.
+  if c.h2 != nil and not c.closeRequested:
     h2Goaway(c, err)
     loop.flushOut(c)
     if c.state == csFree: return      # the flush found the socket dead and closed
@@ -1144,13 +1143,8 @@ proc h2Deadline(c: ptr Connection): DeadlineKind =
 proc h2Input(loop: Loop, c: ptr Connection) =
   ## Feed buffered bytes to the HTTP/2 codec and dispatch ready streams.
   if c.inputPausePins > 0:
-    # A general blocking:/awaitable worker holds a Request into this connection
-    # (it reads req.body / req.header, which are slices of c.rbuf): pause input
-    # so the streams table and receive buffer are not mutated under it.
-    # sendFile chunk-read pins (pkFileChunk) are excluded -- those workers only
-    # read a file, never the stream table, so processing input (flow-control
-    # frames, other streams) is safe and keeps a streamed response's
-    # WINDOW_UPDATEs flowing while it is mid-stream.
+    # As much `blocking:` work waits for this client as one connection may have
+    # (H2Held): take no more until some of it is done. releasePin resumes this.
     return
   loop.readyStreams.setLen(0)
   h2Feed(c, loop.readyStreams)
@@ -1172,7 +1166,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     # pipelined with the CONNECT handshake (buffered during accept). Pump them
     # now that the handler has installed onMessage; deliver a deferred
     # peer-close if the client half-closed before we accepted.
-    if c.inputPausePins == 0 and h2StreamAlive(c, sid):
+    if h2StreamAlive(c, sid):
       let w = wsConnForStream(addr loop.core, c, sid)
       if w != nil and (w.inBuf.len > 0 or w.preAcceptFin):
         if w.inBuf.len > 0:
@@ -1204,6 +1198,11 @@ proc initH2(loop: Loop, c: ptr Connection) =
                    loop.settings.maxControlFrames,
                    loop.settings.h2StreamWindow,
                    loop.settings.h2ConnWindow)
+  # The aggregate the codec has for bodies still arriving, once more for those a
+  # worker has: never below maxBodySize, so any one upload fits.
+  c.h2Held = H2Held(maxTasks: loop.settings.maxConcurrentStreams,
+                    maxBytes: max(max(loop.settings.h2ConnWindow,
+                                      loop.settings.maxBodySize), 65535))
 
 proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   ## Deliver newly-arrived request-body bytes to a streaming handler's onBody.
@@ -1638,7 +1637,8 @@ proc goingAway(loop: Loop, c: ptr Connection, ws: WebSocket) =
   if c != nil: c.lingerClose = true
   wscodec.close(ws, 1001, "going away")
 
-proc releasePin(loop: Loop, c: ptr Connection, k: PinKind): bool {.discardable.} =
+proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
+                stream = 0'u32): bool {.discardable.} =
   ## Release one typed pin after applying its outbox message, then run the
   ## post-release hooks that used to be scattered per message kind:
   ##  * honor a close deferred while pinned (closeRequested -> closeConn), and
@@ -1658,6 +1658,7 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind): bool {.discardable.}
   ## would underflow a pin that was never taken), keep the hooks.
   if loop.core.pool != nil:
     releasePin(c, k)               # doAssert-guarded dec (connection.nim)
+    if k != pkFileChunk: c.h2Held.drop stream
   if c.closeRequested:
     loop.closeConn(c)              # re-defers if other pins remain
     return false
@@ -1776,8 +1777,8 @@ proc flushNowImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} 
 const h2RecvBufferCap = 1024 * 1024
   ## Hard ceiling on an HTTP/2 connection's receive buffer. With
   ## process-and-compact it is never approached in practice (a single
-  ## frame is <= max frame size); it only bounds backpressure while a
-  ## `blocking:` worker has the connection pinned.
+  ## frame is <= max frame size); it only bounds what is read ahead while
+  ## input is paused behind `blocking:` work (inputPausePins).
 
 const streamRecvBufferCap = 1024 * 1024
   ## Ceiling on an HTTP/1 connection's receive buffer while it streams a request
@@ -1843,14 +1844,17 @@ proc handleRead(loop: Loop, c: ptr Connection) =
         # HTTP/2: process buffered frames to compact consumed bytes, so the
         # receive buffer stays small regardless of total upload size and is
         # not clipped by a tight h1 body limit. Grow only if nothing could
-        # be compacted (e.g. pinned by a worker), up to a hard ceiling.
+        # be compacted (input is paused, see h2Input), up to a hard ceiling.
         loop.processInput(c)
         if c.state != csActive: returnAfterStateChange()
         if c.rlen == c.rbuf.len:
           if c.rbuf.len >= h2RecvBufferCap:
-            # Nothing could be compacted (a worker holds the connection) and the
-            # peer keeps sending: drop it, but say so first. ENHANCE_YOUR_CALM,
-            # not NO_ERROR: this is the peer's volume, not our housekeeping.
+            if c.readsHeld:
+              pinnedFull = true       # it waits in the kernel, as for HTTP/1 below
+              break
+            # Nothing could be compacted and the peer keeps sending: drop it, but
+            # say so first. ENHANCE_YOUR_CALM, not NO_ERROR: this is the peer's
+            # volume, not our housekeeping.
             loop.closeWithGoaway(c, errEnhanceYourCalm)
             return
           c.rbuf.setLen(c.rbuf.len * 2)
@@ -1971,7 +1975,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # A pinned connection has room again if its body was streamed out of rbuf just
   # now: then the selector has to go on reporting what waits.
   if c.state == csActive and (nowPaused or
-      (pinnedFull and c.totalPins > 0 and c.rlen == c.rbuf.len)):
+      (pinnedFull and c.readsHeld and c.rlen == c.rbuf.len)):
     loop.parkReads(c)
     return
   if c.peerHalfClosed and c.state == csActive:
@@ -2075,7 +2079,7 @@ proc driveSslReady(loop: Loop) =
   for (fd, gen) in loop.sslReadyScratch:
     let c = conn(addr loop.core, fd, gen)   # nil once closed or recycled
     if c == nil or c.state != csActive or c.ssl == nil: continue
-    if c.bodyBehind or c.totalPins > 0:
+    if c.bodyBehind or c.readsHeld:
       c.sslPending = true
       continue
     try:
@@ -2450,7 +2454,7 @@ proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
       # produce a synchronous response into wbuf; unlike omWsDone/omFileChunk/
       # omHttp this branch never flushed it, so it sat with write interest
       # disarmed until an unrelated event or the idle deadline. Flush it (#240.2).
-      if loop.releasePin(c, pkAwait) and pendingOut(c) > 0:
+      if loop.releasePin(c, pkAwait, m.stream) and pendingOut(c) > 0:
         loop.flushOut(c)
 
 when not defined(plainHttp):
@@ -2563,7 +2567,7 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
     doAssert (if m.kind == omFileStart: m.release != prFileChunk
               else: m.release in {prFileChunk, prNone})
     if m.release != prNone:
-      if not loop.releasePin(c, pinKindOf(m.release)): return
+      if not loop.releasePin(c, pinKindOf(m.release), m.stream): return
     elif c.closeRequested:
       loop.closeConn(c)          # re-defers while other pins remain
       return
@@ -2595,7 +2599,7 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
   # instead of just after -- one message earlier.
   doAssert m.release notin {prAwait, prWsBlocking}
   if m.release != prNone:
-    if not loop.releasePin(c, pinKindOf(m.release)): return
+    if not loop.releasePin(c, pinKindOf(m.release), m.stream): return
   elif c.closeRequested:
     loop.closeConn(c)          # connection died while the task ran
     return
@@ -2871,10 +2875,7 @@ proc sweepTimeouts(loop: Loop) =
       # connection with it (#436).
       #
       # Same predicate h2Input uses, so this can arm nothing that an inbound
-      # frame would not have armed; it just does not need one. The gate is
-      # inputPausePins rather than totalPins, as h2Input's own is: a file-chunk
-      # worker never touches the h2 stream table, so reading its counters here
-      # cannot race one.
+      # frame would not have armed; it just does not need one.
       let dk = h2Deadline(c)
       if c.deadline == 0 or dk != c.dlKind: c.setDeadline(loop, dk)
     if c.dlKind == dkBody and c.deadline != 0 and c.rs.reqStreaming and
@@ -2892,8 +2893,9 @@ proc sweepTimeouts(loop: Loop) =
       # dropped by the generation check on the (by then torn-down) connection.
       loop.respondError(c, Http503)
       loop.flushOut(c)
-    elif c.dlKind == dkBody and c.state == csActive and c.inputPausePins == 0 and
-        h2BodyStillMoving(c):
+    elif c.dlKind == dkBody and c.state == csActive and c.h2 != nil and
+        (c.inputPausePins > 0 or h2BodyStillMoving(c)):
+      # Paused, it is the server that is not reading.
       c.setDeadline(loop, dkBody)
       h2BodyDeadlineArmed(c)
     else:
@@ -2921,9 +2923,9 @@ proc sweepWsIdle(loop: Loop) =
     let c = if w.fd >= 0: conn(addr loop.core, w.fd, w.gen) else: nil
     if w.fd >= 0 and c == nil: continue
     if c != nil and c.inputPausePins > 0:
-      # A blocking: worker holds this connection for another stream. Its input is
-      # paused, so a pong or a WINDOW_UPDATE would sit unread in rbuf and the peer
-      # be reaped for our own silence. Start over once it is released.
+      # Input is paused behind blocking: work, so a pong or a WINDOW_UPDATE would
+      # sit unread in rbuf and the peer be reaped for our own silence. Start over
+      # once it is read again.
       wsRestartIdle(addr loop.core, w)
       survivors.add r
       continue
@@ -3069,12 +3071,16 @@ proc markDrain(loop: Loop, c: ptr Connection) =
   ## Signal one TCP connection to finish its in-flight work and close.
   if c.state != csActive: return
   if c.totalPins > 0:
-    # A blocking: worker holds this connection. Don't touch its h2 ref here
-    # (h2Goaway materializes H2Conn(c.h2)) concurrently with the worker under
-    # ORC's non-atomic refcounts. It stays counted (connCount > 0) so the loop
-    # will not exit; drainSweep marks it once the worker unpins. An HTTP/1
-    # response announces the close already (workers never read the parser).
-    if c.h2 == nil and c.ws == nil: c.parser.keepAlive = false
+    # A blocking: worker holds this connection. It stays counted (connCount > 0)
+    # so the loop will not exit; drainSweep closes it once the worker unpins. The
+    # client hears of it now: an HTTP/1 response announces the close (workers never
+    # read the parser), and an HTTP/2 client, whose requests are still taken, must
+    # not keep the connection busy until the grace expires.
+    if c.h2 != nil:
+      c.lingerClose = true               # as in drainSweep
+      h2GoawayNotice(c)
+      loop.flushOut(c)
+    elif c.ws == nil: c.parser.keepAlive = false
     return
   if c.h2 != nil:
     # RFC 9113 6.8 two-step drain: send the GOAWAY(2^31-1) notice so streams
@@ -3133,11 +3139,8 @@ proc drainSweep(loop: Loop) =
   for c in loop.core.conns.slots:
     if c.state != csActive: continue
     if c.totalPins > 0: continue
-      # A pinned connection is not "finished" (a blocking: worker is running),
-      # so it never met the close conditions below anyway. Skipping it also
-      # avoids materializing its h2 ref here (H2Conn(c.h2)) concurrently with
-      # the worker, which under ORC's non-atomic refcounts would corrupt the
-      # count. forceCloseAll (deferred) closes it once the worker unpins.
+      # A pinned connection is not "finished" (a blocking: worker is running).
+      # forceCloseAll (deferred) closes it once the worker unpins.
     if c.ws != nil:
       # One accepted since the drain began starts its 1001 close now; a no-op
       # once that was sent.
@@ -3150,13 +3153,12 @@ proc drainSweep(loop: Loop) =
       # Both GOAWAYs are flushed here. Neither has anything else to push it: with
       # the last response already written, write interest is not armed, so the
       # connection used to sit out the grace period with the final one in wbuf
-      # (#437). markDrain skipped a connection pinned at the time, so its notice
-      # may still be owed as well.
+      # (#437).
       let h2 = h2Conn(c)
       if not h2.drainNoticeSent and not h2.goingAway:
-        # Pinned by a blocking: worker when the drain began (markDrain skipped
-        # it): send the notice now, or the connection would outlive its last
-        # stream until the grace expired (#435). Linger, as below.
+        # Not told when the drain began (it was still in its handshake): send the
+        # notice now, or the connection would outlive its last stream until the
+        # grace expired (#435). Linger, as below.
         c.lingerClose = true
         loop.markDrain(c)
       elif h2ActiveStreams(c) == 0 and not c.closeAfterFlush:

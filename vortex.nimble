@@ -136,6 +136,8 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #  - test_thread_race: start()/shutdown handler-closure refcount race.
   #  - test_blocking_race: a req.blocking: worker reading a snapshot, not live
   #    h2 state (C3 / IMP2) -- concurrent h2c blocking requests.
+  #  - test_http2_blocking_input: an h2 connection's input processed while its
+  #    workers run (#430).
   #  - test_blocking_args: req.blocking(a, b, ...) box ORC refcount must be
   #    touched on one thread only (loop wasMoves it to the worker) -- guards the
   #    loop-decref vs worker-incref race that surfaced as an ASan use-after-free.
@@ -148,7 +150,8 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #    detaches one loop on purpose, hence report_thread_leaks=0.
   #  - test_ratelimit_shared: one RateLimiter called from several loops, workers
   #    and plain threads at once (#432).
-  for t in ["test_thread_race", "test_blocking_race", "test_blocking_args",
+  for t in ["test_thread_race", "test_blocking_race",
+            "test_http2_blocking_input", "test_blocking_args",
             "test_router_race", "test_drain_blocking", "test_shutdown_threads",
             "test_ratelimit_shared"]:
     exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &

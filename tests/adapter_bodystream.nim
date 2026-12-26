@@ -77,6 +77,16 @@ proc hGuard(req: Request, res: Response) {.async.} =
     if req.bodyComplete: res.send(Http200, "read " & $n)
     else: upCut.atomicInc
 
+proc hAwaitWorker(req: Request, res: Response) {.async.} =
+  ## Awaits a worker held at the gate, on /work; answers at once elsewhere.
+  if req.path == "/work":
+    upOpened.atomicInc
+    let n = req.blocking:
+      while not guardOpen.load: sleep(2)
+      req.body.len
+    res.send(Http200, "worked " & $n)
+  else: res.send(Http200, "healthy")
+
 const directPaths = ["/upload", "/upload-block", "/upload-sink",
                      "/upload-sink-now"]
 
@@ -153,6 +163,29 @@ suite suiteName & ": newVortex(handler, streamRoute) (#439)":
         check waitCount(lateReads, 1, 5000)
         check lateWhole.load == whole
         s.close()
+
+suite suiteName & ": HTTP/2 beside an awaited blocking body (#430)":
+  withServer(hAwaitWorker, initVortexConfig(numThreads = 1, workerThreads = 1),
+             srvW):
+    test "a health check on the same connection does not wait for the worker":
+      guardOpen.store(false); upOpened.store(0)
+      var c = newH2TestConn(srvW.port)
+      defer: c.close()
+      proc get(sid: uint32, path: string) =
+        var f = ""
+        f.addRequest(sid, @[(":method", "GET"), (":scheme", "http"),
+          (":path", path), (":authority", "x")])
+        c.sendAll(f)
+      proc answer(sid: uint32): string =
+        for x in c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+            fs.count(ftData) > 0):
+          if x.typ == uint8(ftData) and x.streamId == sid: result.add x.payload
+      get(1, "/work")
+      check waitCount(upOpened, 1, 5000)
+      get(3, "/healthz")
+      check answer(3) == "healthy"
+      guardOpen.store(true)
+      check answer(1) == "worked 0"
 
 suite suiteName & ": 100 Continue waits for the first read (#428)":
   const prompt = "HTTP/1.1 100 Continue\r\n\r\n"

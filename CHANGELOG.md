@@ -297,6 +297,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key earned back too few tokens, or none. (#432)
 - `rateLimit` stores a key longer than 64 bytes as a digest, so the cap on the
   number of buckets also bounds the memory when keys come from a header. (#432)
+- A `blocking:` body, sync or awaited, no longer holds up the other requests on its
+  HTTP/2 connection: a health check sharing a connection with a slow upload is
+  answered at once. A connection can have `maxConcurrentStreams` such bodies queued
+  or running, holding `max(h2ConnWindow, maxBodySize)` of request bodies; at either
+  limit it is not read until one is done. A client that sends more than 1 MiB
+  meanwhile is made to wait, where it used to be disconnected. A graceful shutdown
+  sends its GOAWAY notice to such a connection at once. (#430)
 - An exception in a sync `req.stream(chunk, last)` block answers `500` when no
   response was started, instead of leaving the client without an answer. A streamed
   response in progress is still aborted. The block does not run again for that

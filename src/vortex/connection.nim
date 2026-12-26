@@ -34,10 +34,11 @@ type
     ## defect instead of a silently-masked counter imbalance.
     pkBlocking,   ## sync `blocking:` / `blocking(args)` body, or the sendFile
                   ## INITIAL read (serveResolved reads request headers /
-                  ## preconditions, so it is a normal pin); pauses input
+                  ## preconditions, so it is a normal pin); pauses input on
+                  ## HTTP/1, and on HTTP/2 past a limit (inputPausePins)
     pkAwait,      ## awaitable `req.blocking`; held until its omBlockingDone
                   ## (the body's own responses carry release = prNone); pauses
-                  ## input
+                  ## input as pkBlocking does
     pkFileChunk,  ## sendFile chunk read (dispatchNextRead): the worker only
                   ## reads a file, never protocol state, so it does NOT pause
                   ## input -- h2 flow-control frames keep flowing mid-stream
@@ -249,6 +250,15 @@ type
     cachedForwarded*: seq[tuple[forr, proto, host: string]]
                               ## its elements, reused by forwardedProto/Host/clientIp
 
+  H2Held* = object
+    ## The request bodies held for an HTTP/2 connection's `blocking:` tasks. Each
+    ## task has its own copy, for as long as it is queued or running, whatever
+    ## becomes of its stream: a reset frees the stream and its place under
+    ## maxConcurrentStreams, but not this. See inputPausePins.
+    bodies*: seq[(uint32, int)]     ## (stream, bytes), one entry per task with a body
+    bytes*: int                     ## their sum
+    maxBytes*, maxTasks*: int       ## input pauses at either; maxTasks 0 = no limit
+
   Connection* = object
     fd*: int32
     gen*: uint32              ## bumped on close; part of the Request handle
@@ -315,6 +325,7 @@ type
                               ## streamed response's own WINDOW_UPDATEs flowing
                               ## while it is mid-stream, instead of starving
                               ## them until the read unpins. Loop-thread only.
+    h2Held*: H2Held           ## what the workers of an HTTP/2 connection hold
     flushHold*: int32         ## > 0 while a batch of loop-thread output is being
                               ## produced on this connection (a WebSocket read
                               ## batch, an outbox drain). Producers still append
@@ -1031,14 +1042,37 @@ func totalPins*(s: H3SlotEntry): int32 {.inline.} = s.pins.total
 func totalPins*(s: ptr H3SlotEntry): int32 {.inline.} = totalPins(s[])
 
 func inputPausePins*(c: Connection): int32 =
-  ## Pins that must pause input processing (their workers may read live
-  ## request state: rbuf slices, the h2 stream table). Every kind except
-  ## pkFileChunk -- file-chunk workers only read a file, so flow-control
-  ## frames keep flowing while a streamed sendFile is mid-flight (the former
-  ## `pinned > filePinned` gate).
-  c.pins[pkBlocking] + c.pins[pkAwait] + c.pins[pkWsBlocking]
+  ## Pins that pause input processing, 0 while input may run. Never pkFileChunk:
+  ## those workers only read a file.
+  ##
+  ## HTTP/1 pauses for any other: the request is a slice of rbuf, and the next one
+  ## has to wait for its response anyway. An HTTP/2 worker reads the snapshot
+  ## taken for it, never the stream table or rbuf, so the other streams go on
+  ## (#430). There the pause is only the bound on what one client can have the
+  ## server hold for it (H2Held): bodies waiting for a worker, and, since a client
+  ## can reset a stream and open another, tasks.
+  result = c.pins[pkBlocking] + c.pins[pkAwait] + c.pins[pkWsBlocking]
+  if c.h2 != nil and c.h2Held.bytes < c.h2Held.maxBytes and
+      (c.h2Held.maxTasks <= 0 or result < c.h2Held.maxTasks):
+    result = 0
 
 func inputPausePins*(c: ptr Connection): int32 {.inline.} = inputPausePins(c[])
+
+func readsHeld*(c: ptr Connection): bool {.inline.} =
+  ## A full receive buffer cannot be drained now, because of a worker.
+  if c.h2 != nil: c.inputPausePins > 0 else: c.totalPins > 0
+
+proc hold*(h: var H2Held, stream: uint32, bytes: int) =
+  if bytes > 0:
+    h.bodies.add (stream, bytes)
+    h.bytes += bytes
+
+proc drop*(h: var H2Held, stream: uint32) =
+  for i, (sid, bytes) in h.bodies:
+    if sid == stream:
+      h.bytes -= bytes
+      h.bodies.del i
+      return
 
 func pinKindOf*(r: PinRelease): PinKind =
   ## The pin kind a non-prNone release names. Callers gate on prNone first.
@@ -1308,6 +1342,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.awaitingProxy = false
   c.alpn = ""
   c.h2 = nil
+  c.h2Held = default(H2Held)
   c.ws = nil
   c.deadline = 0
   c.dlKind = dkNone

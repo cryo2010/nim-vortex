@@ -3239,7 +3239,9 @@ proc undoPin(req: Request, k: PinKind) =
     # Raw fd + gen, not liveConn: pins are per connection, and the one taken
     # moments ago must be released whatever the request serial says.
     let c = conn(req.core, req.fd, req.gen)
-    if c != nil: releasePin(c, k)
+    if c != nil:
+      releasePin(c, k)
+      if k != pkFileChunk: c.h2Held.drop req.stream
 
 proc undoPinAnd503(req: Request, k: PinKind) =
   ## The pool refused a `blocking:` dispatch after we pinned: release the pin and
@@ -3331,6 +3333,9 @@ proc acquireDispatchPin(req: Request, kind: PinKind): bool =
       # runs its dead-connection cleanup (reclaim buffer / no-op the send).
       return false
     acquirePin(req.core, c, kind)
+    if req.stream != 0 and kind != pkFileChunk:
+      let st = h2Stream(c, req.stream)
+      if st != nil: c.h2Held.hold(req.stream, st.body.len)
   true
 
 proc dispatchBlocking*(req: Request, fn: BlockingProc) {.raises: [].} =

@@ -46,6 +46,12 @@ that never returns holds its worker until shutdown, where `shutdownHardTimeout`
 The pool keeps taking work while the server drains, so a request in flight at a
 stop request can finish, blocking calls included, within `shutdownGrace`.
 
+Over HTTP/1.1 a connection waits for its blocking body, since its responses go out
+in order. Over HTTP/2 and HTTP/3 the other requests on the connection do not wait.
+One HTTP/2 connection can have `maxConcurrentStreams` such bodies queued or
+running, holding request bodies of `max(h2ConnWindow, maxBodySize)` in all; at
+either limit the server stops reading from it until one is done.
+
 ### What may cross to the worker
 
 Only **value data** may cross to the worker. A `ref`, `ptr`, or `closure` (or a
