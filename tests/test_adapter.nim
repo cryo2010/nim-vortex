@@ -349,7 +349,7 @@ proc hPreParked(req: Request, res: Response) {.async.} =
 # aborted the response. It now completes on the next loop turn: each turn of
 # such a loop yields, and other connections are served meanwhile.
 
-const runawayCap = 1000                  ## producer turns before it gives up
+const runawaySecs = 2.0                  ## how long the producer goes on
 
 var runawayIter, runawayEnded, runawayWrite, runawayDone, pingAtIter: Atomic[int]
 
@@ -361,8 +361,11 @@ proc hRunaway(req: Request, res: Response) {.async.} =
     await sleepMs(100)
     r.abort()
   let endFut = ender()
-  for i in 0 ..< runawayCap:
-    runawayIter.store(i + 1)
+  let until = epochTime() + runawaySecs   # in time: turns have no fixed length
+  var i = 0
+  while epochTime() < until:
+    inc i
+    runawayIter.store(i)
     await res.write(chunk)             # verdict ignored on purpose
   runawayEnded.store(if res.ended: 1 else: 0)
   runawayWrite.store(if res.write(chunk.toOpenArray(0, 15)): 1 else: 0)
@@ -4047,12 +4050,12 @@ withServer(appRouter.toHandler,
       check pingMs < 500                 # the loop thread was not frozen
       # Answered while the producer was still looping, not after it gave up.
       check pingAtIter.load() > 0
-      check pingAtIter.load() < runawayCap
-      for _ in 0 ..< 1500:               # the capped loop runs out, then exits
+      check runawayDone.load() != 1
+      for _ in 0 ..< 1500:               # the producer's time runs out
         if runawayDone.load() == 1: break
         sleep(10)
       check runawayDone.load() == 1
-      check runawayIter.load() == runawayCap
+      check runawayIter.load() > pingAtIter.load()
       check runawayEnded.load() == 1     # the check a producer must make
       check runawayWrite.load() == 0     # and the verdict it ignored
 
