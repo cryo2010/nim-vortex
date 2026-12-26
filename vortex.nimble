@@ -6,6 +6,7 @@ description   = "A fast HTTP/1.1-3 server with TLS, streaming, SSE and WebSocket
 license       = "MIT"
 srcDir        = "src"
 
+
 # Dependencies
 
 import std/strutils
@@ -413,6 +414,15 @@ task testssl, "TLS configuration scan via testssl.sh (Docker)":
 
 # The projects under examples/. CI calls their run.sh directly, because nimble can
 # hide a task's exit code (nim-lang/nimble#1802).
+
+task exampleGateway, "Example: a reverse proxy in front of two origins, until Ctrl-C (Docker)":
+  # HTTP/1.1, 2 and 3 in, HTTP/2 and mTLS HTTP/1.1 out, on https://localhost:8443/
+  # (GATEWAY_PORT to change). See examples/gateway/README.md.
+  exec "sh examples/gateway/run.sh up"
+
+task exampleGatewayTest, "Example gateway: backpressure, truncation, failover, rotation (Docker)":
+  # GATEWAY_BYTES=1073741824 stalls transfers of 1 GiB instead of 256 MiB.
+  exec "sh examples/gateway/run.sh test"
 
 task exampleHls, "Live HLS origin with a demo publisher, until Ctrl-C (Docker)":
   # Prints the player, playlist and metrics URLs. See examples/hls/README.md.
