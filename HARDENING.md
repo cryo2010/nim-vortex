@@ -419,9 +419,15 @@ at the top of the handler, on the loop thread, **before any `req.blocking:`**
 real client IP: `req.remoteAddress` when you use PROXY protocol from a trusted
 proxy, otherwise validate `req.forwardedFor()` yourself, or the direct peer if
 there is no proxy. It returns `false` (deny, reply 429) when over budget; passing
-`ratePerSec <= 0` or `burst <= 0` disables it. Buckets are pruned when idle, so
-memory stays bounded. Remember the per-loop-thread caveat above for strict global
-limits.
+`ratePerSec <= 0` or `burst <= 0` disables it. Buckets are pruned when idle and
+their number is capped, so memory stays bounded. Remember the per-loop-thread
+caveat above for strict global limits.
+
+Limits with different policies are independent even on the same key: a generous
+limit on every request and a strict one on the login route can both be keyed on
+`req.remoteAddress`. Two call sites with the same key *and* the same policy share
+one bucket; put a prefix in the key (`"login:" & req.remoteAddress`) to separate
+them. Use fixed policies: a changed rate or burst starts a new, full bucket.
 
 ## Verify your deployment
 

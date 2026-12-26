@@ -259,6 +259,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `rateLimit` policies no longer interfere with each other. A bucket now belongs
+  to its key and its policy (`ratePerSec`, `burst`) together. Before, calls with
+  different policies shared one bucket per key, and pruning judged every bucket by
+  the current caller's policy, so a generous limit could give an exhausted strict
+  one its full allowance back. Calling with a changed rate or burst now starts
+  from a full bucket. (#432)
+- `rateLimit` refills a key that is asked about more often than once a
+  millisecond. Elapsed time was cut to whole milliseconds at every call, so a busy
+  key earned back too few tokens, or none. (#432)
+- `rateLimit` stores a key longer than 64 bytes as a digest, so the cap on the
+  number of buckets also bounds the memory when keys come from a header. (#432)
 - A WebSocket no longer waits for the end of a download on the same connection.
   A response keeps its turn among those of the same urgency until it is complete
   (RFC 9218, unless it is incremental), and over HTTP/2 and HTTP/3 that held for
