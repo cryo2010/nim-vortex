@@ -144,7 +144,8 @@ proc report(req: Request, res: Response) {.gcsafe.} =
 ```
 
 - It runs when the client disconnects or resets the stream, and when the server
-  gives up on the request (a timeout, the end of the shutdown grace).
+  gives up on the request (a timeout, a body over the limit, the end of the
+  shutdown grace).
 - It does not run once you ended the request yourself with `send`, `finish`,
   `abort` or an exception, or accepted a WebSocket (use `ws.onClose`).
 - It runs on the loop thread, from the event loop and never inside another call

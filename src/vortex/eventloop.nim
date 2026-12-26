@@ -642,6 +642,11 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   when not defined(plainHttp):
     if c.sslPending and c.state == csActive: loop.queueSslReady(c)
 
+template leftOpen(c: ptr Connection): bool =
+  ## An HTTP/1 request is with its handler, which has not completed the response.
+  c.h2 == nil and (c.awaitingResponse or c.rs.reqStreaming) and
+    not c.rs.fileAnswer and (not c.rs.responded or c.rs.respStreaming)
+
 proc closeConn(loop: Loop, c: ptr Connection,
                outcome = RequestOutcome.ClientGone) =
   ## `outcome` is what the requests still open on `c` end as (#430): a caller
@@ -675,9 +680,7 @@ proc closeConn(loop: Loop, c: ptr Connection,
   # sends nowhere) instead of re-pinning a dead slot.
   c.closeRequested = true
   if (if c.ws != nil: not WsConn(c.ws).appClosed
-      else: c.h2 == nil and (c.awaitingResponse or c.rs.reqStreaming) and
-            not c.rs.fileAnswer and
-            (not c.rs.responded or c.rs.respStreaming)):
+      else: c.leftOpen):
     # Gone before the response was complete (h2 notes it per stream) (#433).
     noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
   if c.rs.onBodyCb != nil:
@@ -1126,6 +1129,8 @@ proc respondError(loop: Loop, c: ptr Connection, code: HttpCode) =
   let msg = $code
   appendResponse(c.wbuf, code, loop.core.dateStr, loop.core.serverHeader,
                  "text/plain", msg, [], keepAlive = false, skipBody = false)
+  if c.leftOpen:                     # by the handler, as far as it knows (#433)
+    noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
   c.rs.responded = true
   c.rs.noteStatus(int(code))
   c.rs.noteSent(msg.len)
