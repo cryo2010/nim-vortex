@@ -3,7 +3,7 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[atomics, locks, options, uri, tables, json]
+import std/[atomics, locks, options, uri, tables, json, hashes]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
@@ -76,6 +76,8 @@ type
     omFileChunk,              ## one more chunk of a streamed file
     omSendFile,               ## dispatch a sendFile called off the loop: `user`
                               ## is the worker proc, `data` its argument
+    omWsOverflow,             ## a WebSocket had maxWsSendBacklog bytes waiting
+                              ## and an off-loop sender added more: drop it
     omBlockingDone,           ## an awaitable req.blocking worker finished: `user`
                               ## is a BlockingResultBase; run its completion
     omTask                    ## a task posted to the loop (loops.post): `user` is
@@ -123,6 +125,13 @@ type
                               ## and free the slot under the worker, UAF), and
                               ## an h1 ws.blocking omWsDone carries prWsBlocking.
 
+  WsKey* = (int32, uint32, uint32)
+    ## A WebSocket: the fd, gen and stream of its handle.
+
+  WsTally = object
+    bytes: int     ## in frames this queue holds for the WebSocket
+    over: bool     ## it passed the limit: the loop has been told to drop it
+
   Outbox* = object
     ## MPSC channel into an event loop: workers push, the loop drains on
     ## its wakeup descriptor. Lives in shared memory (createShared).
@@ -131,6 +140,10 @@ type
     wakeRead*: cint   ## the loop watches this for Read; drainWake empties it
     wakeWrite*: cint  ## wakeLoopFd writes here (the same fd for an eventfd)
     closed: bool      ## under `lock`: the loop is gone and push drops messages
+    wsQueued: Table[WsKey, WsTally]  ## under `lock`: WebSocket frames in `msgs`
+    wsTaken: Table[WsKey, WsTally]   ## under `lock`: those the loop is applying
+    wsBacklog: Table[WsKey, int]     ## under `lock`: what the loop itself has
+                                     ## unsent, entries for the slow ones only
     waking: Atomic[int]
                       ## pushes between appending and writing the wakeup, so the
                       ## descriptor is not closed (and its number reused) under
@@ -483,6 +496,8 @@ type
     ## knobs a Request consults live together. Read from any thread and at any
     ## time (see LoopCore), so never mutated after start.
     maxWsMessage*: int        ## largest inbound WebSocket message (bytes)
+    maxWsSendBacklog*: int    ## unsent bytes a WebSocket may have (0 = no limit)
+    maxWsReceiveQueue*: int   ## bytes `ws.messages` queues before it pauses reading
     wsPingInterval*: int      ## WebSocket idle before a keepalive ping (0 disables)
     wsPongTimeout*: int       ## after a keepalive ping, seconds to wait for a reply
     wsCompression*: bool      ## negotiate permessage-deflate (only with -d:wsDeflate)
@@ -639,6 +654,8 @@ type
                                         ## when settings.securityHeaders is set
                                         ## (loop-thread only, precomputed once)
     nowSec*: int64            ## coarse monotonic seconds, updated per tick
+    wsDue*: seq[RootRef]      ## WebSockets the loop has to look at once no user
+                              ## code is on the stack: see wsQueueDue
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
                               ## (WsConn upcast; h1 uses the connection deadline wheel)
     pool*: pointer            ## ptr WorkerPool (untyped to avoid a cycle)
@@ -865,6 +882,9 @@ proc sealOutbox*(ob: ptr Outbox): seq[OutMsg] =
   acquire ob.lock
   ob.closed = true
   swap(result, ob.msgs)
+  reset ob.wsQueued
+  reset ob.wsTaken
+  reset ob.wsBacklog
   release ob.lock
 
 proc closeOutbox*(ob: ptr Outbox) =
@@ -916,6 +936,17 @@ proc drainWake*(ob: ptr Outbox) {.raises: [], gcsafe.} =
     while posix.read(ob.wakeRead, addr buf[0], buf.len) == buf.len:
       discard     # a short read, or -1 with EAGAIN, means the pipe is empty
 
+proc append(ob: ptr Outbox, msg: sink OutMsg) {.inline.} =
+  ## The end of a push: queue `msg`, release the lock the caller took, and wake the
+  ## loop if the queue was empty (see tryPush).
+  let wasEmpty = ob.msgs.len == 0
+  if wasEmpty: discard ob.waking.fetchAdd(1, moRelaxed)
+  ob.msgs.add msg
+  release ob.lock
+  if wasEmpty:
+    wakeLoopFd(ob.wakeWrite)
+    discard ob.waking.fetchSub(1, moRelease)
+
 proc tryPush*(ob: ptr Outbox, msg: sink OutMsg): bool =
   ## Queue a message for the owning loop, waking it only on the empty ->
   ## non-empty transition (#338): a worker streaming frames used to pay a wakeup
@@ -939,14 +970,34 @@ proc tryPush*(ob: ptr Outbox, msg: sink OutMsg): bool =
   if ob.closed:
     release ob.lock
     return false
-  let wasEmpty = ob.msgs.len == 0
-  if wasEmpty: discard ob.waking.fetchAdd(1, moRelaxed)
-  ob.msgs.add msg
-  release ob.lock
-  if wasEmpty:
-    wakeLoopFd(ob.wakeWrite)
-    discard ob.waking.fetchSub(1, moRelease)
+  ob.append(msg)
   true
+
+proc pushWsFrame*(ob: ptr Outbox, msg: sink OutMsg, limit: int) =
+  ## tryPush for a WebSocket frame (omWs), counted against `limit` (0 = none): the
+  ## frame that would take the WebSocket past it is dropped, with all later ones,
+  ## and the loop is told to close the WebSocket.
+  let key: WsKey = (msg.fd, msg.gen, msg.stream)
+  let size = msg.data.len
+  acquire ob.lock
+  if ob.closed:
+    release ob.lock
+    return
+  var over = false
+  ob.wsQueued.withValue(key, t):
+    if t.over:
+      release ob.lock
+      return
+    over = limit > 0 and
+      size > limit - t.bytes - ob.wsBacklog.getOrDefault(key)
+    if over: t.over = true
+    else: t.bytes += size
+  do:
+    over = limit > 0 and size > limit - ob.wsBacklog.getOrDefault(key)
+    ob.wsQueued[key] = WsTally(bytes: (if over: 0 else: size), over: over)
+  if over:
+    ob.append(OutMsg(kind: omWsOverflow, fd: key[0], gen: key[1], stream: key[2]))
+  else: ob.append(msg)
 
 proc push*(ob: ptr Outbox, msg: sink OutMsg) =
   ## tryPush for a message whose fate the sender does not follow.
@@ -985,6 +1036,32 @@ proc drain*(ob: ptr Outbox, into: var seq[OutMsg]) =
   ## being empty when this returns.
   acquire ob.lock
   swap(into, ob.msgs)
+  if ob.wsQueued.len > 0: swap(ob.wsTaken, ob.wsQueued)
+  release ob.lock
+
+proc noteApplied*(ob: ptr Outbox) =
+  ## The loop is through with the messages of its last `drain`: their WebSocket
+  ## frames are on the wire or in the backlogs it published. Loop thread only.
+  if ob.wsTaken.len == 0: return      # only this thread writes it
+  acquire ob.lock
+  ob.wsTaken.clear()
+  release ob.lock
+
+proc noteWsBacklog*(ob: ptr Outbox, key: WsKey, bytes: int) =
+  ## Publish what a WebSocket has unsent on its loop. Loop thread only.
+  acquire ob.lock
+  if not ob.closed:
+    if bytes > 0: ob.wsBacklog[key] = bytes
+    else: ob.wsBacklog.del key
+  release ob.lock
+
+proc wsQueuedBytes*(ob: ptr Outbox, key: WsKey, onLoop: bool): int =
+  ## Bytes queued for a WebSocket and not sent; without what the loop itself holds
+  ## when `onLoop`, whose own count is exact. Any thread, any time.
+  acquire ob.lock
+  result = ob.wsQueued.getOrDefault(key).bytes +
+           ob.wsTaken.getOrDefault(key).bytes
+  if not onLoop: result += ob.wsBacklog.getOrDefault(key)
   release ob.lock
 
 func bodilessStatus*(code: int): bool {.inline.} =

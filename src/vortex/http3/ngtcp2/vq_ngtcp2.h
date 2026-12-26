@@ -296,6 +296,9 @@ int vq_stream_stop_sending(VqConn *conn, int64_t stream_id);
  * buffered-body bytes with no stream to replenish (e.g. an over-limit request
  * whose stream is being reset). */
 void vq_stream_consume(VqConn *conn, int64_t stream_id, size_t n);
+/* The other half: extend the stream's window only, for bytes whose connection
+ * credit was returned when they arrived. */
+void vq_stream_extend(VqConn *conn, int64_t stream_id, size_t n);
 
 /* Connection-level graceful shutdown (RFC 9114 5.2, two-step GOAWAY):
  *   vq_conn_goaway   -- initial GOAWAY notice (max stream id: "shutting down").

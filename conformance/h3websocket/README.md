@@ -39,7 +39,10 @@ docker network (QUIC is UDP):
   connection, while a client that opens its window slowly gets it all, and a
   worker task longer than `bodyTimeout` is not held against it. A WebSocket opened during a
   download is answered in the middle of it, and a `req.blocking:` begun after a
-  WebSocket closed says which side closed it. The last case has the server shut
+  WebSocket closed says which side closed it. A `ws.messages` handler that takes no
+  messages holds the client up at the stream's window, with the rest of the connection
+  working, and gets them all in order later, a FIN last; a client that takes nothing
+  of an endless sender is dropped at `maxWsSendBacklog` (#431). The last case has the server shut
   down gracefully and checks that every open WebSocket gets one 1001 close (one
   held by a `ws.blocking:` body with more messages behind it, one whose `onClose`
   raises and one the client asked to stop sending among them), that an ordinary request still completes, and

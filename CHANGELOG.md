@@ -53,6 +53,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its extension, for whole files, ranges and `HEAD`. The extension table gained
   the HLS types `.m3u8` (`application/vnd.apple.mpegurl`), `.ts` (`video/mp2t`)
   and `.m4s` (`video/iso.segment`). (#428)
+- `maxWsSendBacklog` is a new setting, 64 MiB by default: a WebSocket client that is
+  further behind with reading is dropped, `onClose` getting 1006 and a reason that
+  names the setting. The backlog had no limit before, for sends from other threads
+  either, so an application that queues more than that at once must raise it (0 = no
+  limit). (#431)
+- `ws.bufferedAmount` may be read from any thread and counts what other threads have
+  sent as soon as `ws.send` returns. (#431)
+- `ws.messages` and `ws.receive` stop reading a WebSocket whose handler is
+  `maxWsReceiveQueue` bytes behind (new, 1 MiB by default, 0 = no limit), on
+  HTTP/1.1, 2 and 3, instead of queueing without limit. `ws.pauseReading` and
+  `ws.resumeReading` do the same for an application with a queue of its own. (#431)
 - `loop.post(data, task)` is new public API: run a task on an event loop from any
   thread, the only thread that may write to that loop's `SseStream`s and streamed
   responses. It returns true when the task will run, exactly once, and false once
@@ -408,6 +419,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first one registered used to win for both. A path that is only the
   beginning of a longer route now falls through to a more general route that
   matches it (`/a/b` to `/a/*` beside `/a/b/c`) instead of answering 404. (#429)
+- An HTTP/1.1 WebSocket client that sent many small messages at once, together more
+  than `maxWsMessageSize`, could have its connection closed as if one message had
+  been too large. (#431)
+- `ws.bufferedAmount` was 0 on HTTP/2, and `onDrain` never came, when all of it was
+  sent while the client's flow-control window was shut. (#431)
 - An HTTP/1.1 request still being received when a graceful shutdown begins, an
   upload to a buffered route for one, is now read to its end and answered within
   `shutdownGrace`, with `Connection: close`. Its connection used to be closed at

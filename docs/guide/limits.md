@@ -14,6 +14,8 @@ rejection when exceeded, and the handler never runs for a rejected request:
 | `maxHeaderCount` | 100 | number of header fields; `431` when exceeded (HTTP/1; HTTP/2 and HTTP/3 bound the decoded header list by size) |
 | `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, the request is answered `413`, on every protocol. A route can have [its own](#a-body-limit-per-route) |
 | `maxWsMessageSize` | 1 MiB | largest inbound WebSocket message; close `1009` over it |
+| `maxWsSendBacklog` | 64 MiB | unsent bytes one WebSocket may have; a client further behind is dropped (`onClose` 1006); 0 = no limit |
+| `maxWsReceiveQueue` | 1 MiB | bytes of messages `ws.messages` holds for a slow handler before the server stops reading that WebSocket; 0 = no limit |
 | `initialBufferSize` | 8 KiB | per-connection read/write buffer starting size (grows as needed) |
 | `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection |
 | `maxResetStreams` | 512 | HTTP/2 peer resets before `GOAWAY` (rapid-reset defense) |

@@ -133,6 +133,7 @@ proc vqStreamWriteShut(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream
 proc vqStreamReset(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_reset".}
 proc vqStreamCut(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_cut".}
 proc vqStreamConsume(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_consume".}
+proc vqStreamExtend(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_extend".}
 proc vqStreamStopSending(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_stop_sending".}
 template vqConnConsume(conn: ptr VqConn, n: csize_t) =
   ## Connection-level (MAX_DATA) credit only; sid < 0 skips the per-stream window
@@ -513,12 +514,16 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       # receive window never reopens: cumulative inbound ws bytes exhaust it
       # (1 MiB default), the peer goes flow-control-blocked and cannot send, the
       # tunnel stalls both ways, and the idle connection is torn down (QUIC code
-      # 1). Credit before wsFeed (which may tear the stream down) so `sid` is
-      # known-valid; mirrors the request-body paths below. No manualAck throttle:
-      # wsFeed consumes each frame inline, so immediate credit is correct.
-      vqStreamConsume(h3c.vq, sid, len)
+      # 1). The connection's window at once, and the stream's when the bytes are
+      # consumed: inline by wsFeed, unless reading is paused.
+      vqConnConsume(h3c.vq, len)
+    let w = WsConn(st.ws)
     let arr = cast[ptr UncheckedArray[char]](data)
-    wsFeed(h3c.core, nil, WsConn(st.ws), arr.toOpenArray(0, int(len) - 1))
+    wsFeed(h3c.core, nil, w, arr.toOpenArray(0, int(len) - 1))
+    if len > 0 and h3c.vq != nil and usid in h3c.streams and
+        h3c.streams[usid].ws == w:
+      if wsHoldsCredit(w): w.uncredited += int(len)     # wsFlushH3ng returns them
+      else: vqStreamExtend(h3c.vq, sid, len)
     return
   if st.wsFinished:
     # The client had this on its way when our close went out, or it ignores the
@@ -1385,6 +1390,8 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   if conn == nil or conn.vq == nil or sid notin conn.streams:
     w.outBuf.setLen 0
     return
+  let credit = wsTakeCredit(w)
+  if credit > 0: vqStreamExtend(conn.vq, int64(sid), csize_t(credit))
   # The client stopped reading this stream: its frames go nowhere, and a close
   # has nothing to wait for.
   let shut = vqStreamWriteShut(conn.vq, int64(sid)) != 0
@@ -1397,6 +1404,8 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   let backlog = if shut: 0 else: int(vqStreamBacklog(conn.vq, int64(sid)))
   if backlog < queued: wsOutputMoved(w, backlog)
   w.h2Pending = backlog
+  if backlog > 0: w.backedUp = true
+  wsNoteBacklog(core, nil, w)
   if backlog == 0:
     if w.wantClose:
       # The stream is settled before onClose runs: a callback that raised here
@@ -1412,8 +1421,6 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
       if w.onDrain != nil:
         noteDrainFire(core)                 # #421
         w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
-  else:
-    w.backedUp = true
 
 proc h3WsHeld*(w: WsConn): bool =
   ## h3 twin of h2WsHeld: queued behind other streams, not held back by the peer.
