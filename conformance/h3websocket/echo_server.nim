@@ -26,6 +26,10 @@
 ## out of order, as does "sum?" elsewhere once the loop has ended. "drown" sends without end, whatever the client takes, and "why?"
 ## reports the last onClose reason (#431).
 ##
+## "nap" holds the loop, so that what arrives meanwhile is one batch; "boom" raises,
+## as does a "/defect" handler, with an exception that is not a CatchableError; and
+## "booms?" reports how many "boom" there were.
+##
 ## `maxResetStreams` is 1: the stalled responses the server cuts, two on one
 ## connection, must not count toward it, nor must the requests it ends because
 ## they stand still.
@@ -37,6 +41,7 @@ import vortex/asyncdispatch
 var app: Vortex
 var closes {.threadvar.}: int                 # one loop thread
 var gone {.threadvar.}: string
+var booms {.threadvar.}: int
 var why {.threadvar.}: string
 var go {.threadvar.}: bool
 var sum {.threadvar.}: string
@@ -83,6 +88,11 @@ proc handler(req: Request, res: Response) {.async.} =
     elif data == "closes?": ws.send($closes)
     elif data == "gone?": ws.send(gone)
     elif data == "why?": ws.send(why)
+    elif data == "booms?": ws.send($booms)
+    elif data == "boom":
+      inc booms
+      raise newException(ValueError, "onMessage raised")
+    elif data == "nap": sleep(700)
     elif data == "sum?": ws.send(sum)
     elif data == "go": go = true
     elif data == "drown": drown(ws)
@@ -108,6 +118,9 @@ proc handler(req: Request, res: Response) {.async.} =
 proc slow(req: Request, res: Response) {.async.} =
   await sleepAsync(1500)
   res.send(Http200, "slow done")
+
+proc defect(req: Request, res: Response) =
+  raise newException(IndexDefect, "handler raised")
 
 proc idle(req: Request, res: Response) {.async.} =
   res.sendHead(Http200)                       # an event stream with no events yet
@@ -146,6 +159,7 @@ when isMainModule:
   rt.ws("/raise", handler)
   rt.ws("/gone", handler)
   rt.get("/slow", slow)
+  rt.get("/defect", defect)
   rt.get("/idle", idle)
   rt.get("/work", work)
   rt.get("/big", big)

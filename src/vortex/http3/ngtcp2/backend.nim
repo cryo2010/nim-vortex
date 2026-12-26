@@ -210,6 +210,7 @@ type
     vq: ptr VqConn
     streams*: Table[uint64, H3Stream]
     closing: bool
+    failed: bool              ## see h3Fail
     routeCap: int           ## the largest route maxBodySize a buffered request on
                             ## this connection had, as in H2Conn (#429)
     bufferedBytes: int      ## total un-dispatched buffered (non-streaming) request
@@ -338,6 +339,26 @@ proc classifyH3Headers*(headers: openArray[(string, string)]): H3HeaderKind =
   of rhWebSocket: h3hWebSocket
 
 # --- shim callbacks (all loop-thread) ---------------------------------------
+proc h3GracefulClose*(conn: H3Conn) {.gcsafe.}
+
+proc h3Fail*(conn: H3Conn) =
+  ## A handler or callback of this connection raised past its own handling: close
+  ## the connection, as over HTTP/1.1 and HTTP/2. Until that is on the wire,
+  ## nothing more of what the client sends reaches the application.
+  conn.failed = true
+  h3GracefulClose(conn)
+
+proc h3Failed*(conn: H3Conn): bool = conn.failed
+
+template containing(h3c: H3Conn, sid: uint64, body: untyped) =
+  ## Run user code from a shim callback. A raise must not leave one: the C++ code
+  ## would go on, and every callback it makes after that would end at its first
+  ## call, with the frames of other requests lost.
+  try: body
+  except Exception as e:
+    reportWsError(h3c.core, h3SlotFd(h3c.slot), uint32(sid), e)  # once per raise
+    h3Fail(h3c)
+
 proc cbAccept(user: pointer, conn: ptr VqConn, peerIp: cstring): pointer {.cdecl.} =
   let core = cast[ptr LoopCore](user)
   var idx = -1
@@ -555,7 +576,7 @@ proc deliverBody(h3c: H3Conn, usid: uint64, last: bool) =
 proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
   let usid = uint64(sid)
-  if usid notin h3c.streams: return
+  if usid notin h3c.streams or h3c.failed: return
   template st: H3Stream = h3c.streams[usid]
   if st.rejected:
     # Reset for a content-length mismatch already; the stream only lingers in the
@@ -581,7 +602,8 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       vqConnConsume(h3c.vq, len)
     let w = WsConn(st.ws)
     let arr = cast[ptr UncheckedArray[char]](data)
-    wsFeed(h3c.core, nil, w, arr.toOpenArray(0, int(len) - 1))
+    containing(h3c, usid):
+      wsFeed(h3c.core, nil, w, arr.toOpenArray(0, int(len) - 1))
     if len > 0 and h3c.vq != nil and usid in h3c.streams and
         h3c.streams[usid].ws == w:
       if wsHoldsCredit(w): w.uncredited += int(len)     # wsFlushH3ng returns them
@@ -667,7 +689,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       # sit in st.body until cbStreamClose.
       rejectStream(h3c, usid, 0x010e)          # H3_MESSAGE_ERROR
       return
-    deliverBody(h3c, usid, false)
+    containing(h3c, usid): deliverBody(h3c, usid, false)
   elif len > 0 and h3c.vq != nil:
     # Buffered request body (#220): nghttp3_conn_read_stream does not credit
     # DATA-frame payload to QUIC flow control, so replenish it here as the body is
@@ -693,14 +715,15 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
 proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
   let usid = uint64(sid)
-  if usid notin h3c.streams: return
+  if usid notin h3c.streams or h3c.failed: return
   template st: H3Stream = h3c.streams[usid]
   st.finSeen = true
   if st.rejected or st.refused:
     return                   # already reset or answered: this FIN completes
                              # nothing (#434)
   if st.ws != nil:
-    wsPeerClosed(h3c.core, nil, WsConn(st.ws))
+    let w = WsConn(st.ws)
+    containing(h3c, usid): wsPeerClosed(h3c.core, nil, w)
   elif st.contentLength >= 0 and st.bodyReceived != st.contentLength:
     # Declared content-length disagrees with the DATA received: malformed request
     # (RFC 9110 8.6). Reset the stream; cbStreamClose delivers EOF to a suspended
@@ -712,7 +735,7 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
     rejectStream(h3c, usid, 0x010e)            # H3_MESSAGE_ERROR
   elif st.rs.reqStreaming:
     st.rs.bodyEnded = true
-    deliverBody(h3c, usid, true)
+    containing(h3c, usid): deliverBody(h3c, usid, true)
   elif not st.dispatched and st.headersDone:
     st.rs.bodyEnded = true
     # Dispatched: the buffered body leaves the un-dispatched aggregate (#254).
@@ -930,8 +953,9 @@ proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
       let cb = st.rs.onRespDrain
       st.rs.onRespDrain = nil
       noteDrainFire(h3c.core)               # #421
-      cb(h3c.core, h3SlotFd(h3c.slot),
-         h3c.core.h3slots[h3c.slot].gen, uint32(usid))
+      containing(h3c, usid):
+        cb(h3c.core, h3SlotFd(h3c.slot),
+           h3c.core.h3slots[h3c.slot].gen, uint32(usid))
 
 proc cbConnClose(user, connUd: pointer) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
