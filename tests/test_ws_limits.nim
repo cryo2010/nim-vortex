@@ -65,6 +65,12 @@ proc hold(ms: int) {.gcsafe.} =
   for i in 0 ..< ms:
     if not held.load: break
     sleep(1)
+proc trickle(ws: WebSocket) {.gcsafe.} =
+  if ws.bufferedAmount == 0: ws.send(repeat('c', 30_000))
+proc holdOnDrain(ws: WebSocket) {.gcsafe.} =
+  ws.onDrain = proc (ws: WebSocket) {.gcsafe.} = hold(20_000)
+proc fill(ws: WebSocket) {.gcsafe.} =
+  while ws.isAlive and ws.bufferedAmount < cap * 6 div 10: ws.send(repeat('f', chunk))
 proc look(ws: WebSocket) {.gcsafe.} = peak.store(ws.bufferedAmount)
 
 proc start(cert = "", key = "", limit = cap, ping = 0, message = 1024 * 1024): Vortex =
@@ -172,12 +178,114 @@ suite "maxWsSendBacklog (#431)":
     check closes.load == 1
     check named.load
     check most > cap div 2
-    check most <= 2 * cap                 # its frames may count twice for a moment
+    check most <= cap
     ws.send(blob)                         # to a WebSocket that is gone
     check until(proc(): bool = ws.bufferedAmount == 0)
     s.close()
     srv.close()
     check ws.bufferedAmount == 0          # and to a server that is
+
+  test "what the loop is taking over counts for a sender on another thread":
+    let srv = start()
+    let s = openWs(srv.port, timeoutMs = 10_000).sock
+    let ws = s.identify()
+    ws.loop.post(20_000, hold)
+    check until(proc(): bool = held.load)
+    ws.loop.post(20_000, hold)            # the first of the next batch,
+    for i in 0 ..< 10: ws.send(repeat('t', 60_000))    # with these behind it
+    held.store(false)
+    sleep(50)
+    check until(proc(): bool = held.load)
+    check ws.bufferedAmount == 10 * 60_004
+    for i in 0 ..< 10: ws.send(repeat('u', 60_000))
+    check ws.bufferedAmount in cap - 60_004 .. cap
+    held.store(false)
+    check until(proc(): bool = closes.load == 1)
+    check named.load
+    s.close()
+    srv.close()
+
+  test "what the client has not taken counts for a sender on another thread":
+    let srv = start()
+    let s = openWs(srv.port, timeoutMs = 10_000).sock
+    let ws = s.identify()
+    # Until the kernel takes no more of it.
+    var same = 0
+    while same < 20:
+      ws.loop.post(ws, fill)
+      sleep(20)
+      if ws.bufferedAmount > cap div 2: inc same
+      else: same = 0
+    check closes.load == 0
+    ws.loop.post(20_000, hold)
+    check until(proc(): bool = held.load)
+    for i in 0 ..< 200: ws.send(repeat('v', 10_000))
+    check ws.bufferedAmount in cap - 10_004 .. cap
+    held.store(false)
+    check until(proc(): bool = closes.load == 1)
+    check named.load
+    s.close()
+    srv.close()
+
+  test "what has gone out counts no more, though the batch is not over":
+    let srv = start(limit = 70_000)
+    let s = openWs(srv.port, timeoutMs = 10_000).sock
+    let ws = s.identify()
+    known.store(false)
+    let other = openWs(srv.port, timeoutMs = 10_000).sock
+    let behind = other.identify()
+    # `behind` is, by one message, and stops the loop when that has gone out.
+    ws.loop.post(behind, holdOnDrain)
+    var same = 0
+    while same < 20:
+      ws.loop.post(behind, trickle)
+      sleep(5)
+      if behind.bufferedAmount > 0: inc same
+      else: same = 0
+    ws.loop.post(20_000, hold)
+    check until(proc(): bool = held.load)
+    ws.send(repeat('1', 40_000))          # one batch: written in this order at
+    behind.send("x")                      # its end,
+    ws.loop.post(20_000, hold)            # once this lets go
+    held.store(false)
+    sleep(50)
+    check until(proc(): bool = held.load)
+    check ws.bufferedAmount == 40_004
+    while other.recvAvailable(300).len > 0: discard
+    held.store(false)
+    sleep(50)
+    check until(proc(): bool = held.load)            # in onDrain
+    check ws.bufferedAmount == 0
+    ws.send(repeat('2', 40_000))
+    held.store(false)
+    for c in "12": check s.recvFrame().payload == repeat(c, 40_000)
+    check closes.load == 0
+    s.close()
+    other.close()
+    srv.close()
+
+  test "a client that keeps up stays, however much another thread sends it":
+    let srv = start()
+    let s = openWs(srv.port, timeoutMs = 10_000).sock
+    let ws = s.identify()
+    const total = 1500
+    var reader: Thread[SocketHandle]
+    createThread(reader, proc (fd: SocketHandle) {.thread.} =
+      var buf = newString(256 * 1024)
+      var left = total * (chunk + 10)
+      while left > 0:
+        let n = posix.recv(fd, addr buf[0], buf.len, 0)
+        if n <= 0: break
+        left -= n
+      got.store(left), s.getFd)
+    for i in 0 ..< total:
+      while ws.bufferedAmount > cap - 2 * chunk and closes.load == 0: sleep(0)
+      ws.send(repeat('w', chunk))
+    joinThread reader
+    check got.load == 0
+    check closes.load == 0
+    s.close()
+    srv.close()
 
   test "off-loop bytes count from the moment they are sent":
     let srv = start()

@@ -259,9 +259,10 @@ proc wsNoteBacklog*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## The transport took what it would: publish the rest for other threads, and
   ## hold it against the limit.
   let backlog = if w.ended: 0 else: wsOwnBacklog(c, w)
-  if backlog != w.published:
+  let key: WsKey = (w.fd, w.gen, w.stream)
+  if backlog != w.published or core.outbox.wsUnsettled(key):
     w.published = backlog
-    core.outbox.noteWsBacklog((w.fd, w.gen, w.stream), backlog)
+    core.outbox.noteWsBacklog(key, backlog)
   if backlog > 0 and wsOverLimit(core, c, w): wsQueueDue(core, w)
 
 proc wsRefused(core: ptr LoopCore, c: ptr Connection, w: WsConn,
@@ -837,9 +838,9 @@ proc wsDrained*(core: ptr LoopCore, c: ptr Connection) =
   ## clear the flag and fire onDrain so the app can resume sending. Loop
   ## thread only; called from the event loop's flushOut.
   let w = WsConn(c.ws)
+  wsNoteBacklog(core, c, w)
   if w.backedUp:
     w.backedUp = false
-    wsNoteBacklog(core, c, w)
     if w.onDrain != nil:
       noteDrainFire(core)         # #421
       w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
