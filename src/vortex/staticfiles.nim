@@ -31,7 +31,8 @@ from ./conditional import evalPreconditions, ifRangeApplies,
 type
   StaticOptions* = object
     index*: string          ## directory index file ("" disables; default index.html)
-    cacheControl*: string   ## Cache-Control value ("" omits the header)
+    cacheControl*: string   ## Cache-Control value ("" omits the header). Sent
+                            ## with the file and a 304, not with an error
     etag*: bool             ## emit ETag and honor If-None-Match
     entityTag*: string      ## the ETag of the one file `sendFile` serves, such
                             ## as the digest it is stored under ("" makes one
@@ -219,7 +220,10 @@ proc serveResolved(req: Request, res: Response, data: string)
   hdrs.add ("Accept-Ranges", "bytes")
   if useEtag: hdrs.add ("ETag", etag)
   if useLastMod: hdrs.add ("Last-Modified", lastMod)
-  if cacheControl.len > 0: hdrs.add ("Cache-Control", cacheControl)
+  # Cache-Control is about the file: not on a 412 or 416, which a cache would then
+  # keep and answer later requests with.
+  let caching = if cacheControl.len > 0: @[("Cache-Control", cacheControl)]
+                else: @[]
 
   # Preconditions (RFC 9110 13.2.2): If-Match / If-Unmodified-Since -> 412, then
   # If-None-Match / If-Modified-Since -> 304. Shared with request.serveContent.
@@ -228,7 +232,7 @@ proc serveResolved(req: Request, res: Response, data: string)
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       condEtag, condLastMod, req.method in {HttpGet, HttpHead})
-  of pcNotModified: res.send(Http304, "", hdrs); return
+  of pcNotModified: res.send(Http304, "", hdrs & caching); return
   of pcFailed:      res.send(HttpCode(412), "", hdrs); return
   of pcProceed:     discard
 
@@ -251,6 +255,7 @@ proc serveResolved(req: Request, res: Response, data: string)
       # one window -- request.serveContent handles multipart/byteranges).
       if ranges.len == 1:
         s = ranges[0].start; e = ranges[0].finish; partial = true
+  hdrs.add caching
 
   let mime = if contentType.len > 0: contentType else: mimeType(real)
   # The byte window to serve: the requested range, or the whole file.

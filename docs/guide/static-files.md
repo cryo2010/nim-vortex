@@ -47,6 +47,8 @@ let assets = staticHandler("public",
 app.get("/assets/*", assets)
 ```
 
+`Cache-Control` is sent with the file and with a `304`, not with a `412` or `416`.
+
 ## A single file
 
 To serve one specific file from any handler, use `res.sendFile(path)` (a
