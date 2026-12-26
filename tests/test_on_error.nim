@@ -68,6 +68,9 @@ proc app(): Router =
         ws.send("x")
         if ws.bufferedAmount == 0: break
         sleep 1))
+  r.get("/posted", proc (req: Request, res: Response) {.gcsafe.} =
+    req.loop.post(res, proc (res: Response) {.nimcall, gcsafe.} =
+      res.send(Http200, "posted")))
   r.get("/ok", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, "ok"))
 
@@ -145,6 +148,17 @@ suite "onError over HTTP/1.1":
         check not r.endsWith("0\r\n\r\n")        # nor ended as if complete
       s.close()
       discard takeErrors(1, 100)             # a sink hears of its end too
+
+  test "a pipelined Defect that the answer before it leads to":
+    let s = connectTimeout(srv.port)
+    defer: s.close()
+    s.send(get("/posted") & get("/defect"))
+    check one().msg == "secret"
+    try: s.send(get("/ok"))                # used to start the handler once more
+    except OSError: discard
+    let r = s.recvUntilClose(4000)
+    check r.count("HTTP/1.1 ") == 1 and r.endsWith("posted")
+    check takeErrors(1, 300).len == 0
 
   test "WebSocket callbacks":
     block:

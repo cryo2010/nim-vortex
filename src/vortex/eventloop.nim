@@ -1803,7 +1803,14 @@ proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
       return                     # a handler that called sendFile has completed.
                                  # The file streams on by itself, and its last
                                  # chunk resumes the pipeline (#424)
-    loop.resumeAfterRespond(c, stream)
+    try: loop.resumeAfterRespond(c, stream)
+    except Exception as e:
+      # From the handler of the pipelined request that was next. Whoever sent
+      # this response is not to have it, and the request must not stay in the
+      # buffer, where the client's next bytes would start its handler again.
+      loop.reportCaught(c, e)
+      if c.gen == gen and c.state != csFree:
+        loop.closeConn(c, RequestOutcome.Aborted)
 
 proc flushImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
   ## LoopCore.hooks.flushHook: write a connection's pending output now. Used by a
