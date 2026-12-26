@@ -862,6 +862,7 @@ proc h3SweepStall*(conn: H3Conn, now, limit: int64): StallSweep =
   if stalled.len == 0 or not (alive or fresh): return ssClose
   conn.stall.since = 0
   for sid in stalled:
+    if conn.vq == nil or sid notin conn.streams: continue     # a callback's doing
     vqStreamCut(conn.vq, int64(sid), 0x010c)         # H3_REQUEST_CANCELLED
     dropStream(conn, sid, RequestOutcome.Aborted)
   ssReset
