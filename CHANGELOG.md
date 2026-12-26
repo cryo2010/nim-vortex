@@ -324,6 +324,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `req.doAsync:` block of a sync handler, a thread that is not the request's loop)
   instead of returning `""`, which reads as the end of the body. Reads past the end
   of a streamed body still return `""`. (#439)
+- An exception that left an awaitable `req.blocking` body could corrupt the
+  cycle collector's state and crash the server later: it was registered with the
+  worker thread's collector and freed by the loop thread. (#430)
 - A WebSocket no longer waits for the end of a download on the same connection.
   A response keeps its turn among those of the same urgency until it is complete
   (RFC 9218, unless it is incremental), and over HTTP/2 and HTTP/3 that held for

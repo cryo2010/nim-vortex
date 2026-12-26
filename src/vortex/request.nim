@@ -3612,7 +3612,14 @@ proc blockingResultTrampoline[A, R](user, core: pointer, fd: int32, gen: uint32,
                              (if trace.len > 0: "\nStack trace:\n" & trace
                               else: ""))
   finally:
-    if onWorker: endWorkerTask()
+    if onWorker:
+      endWorkerTask()
+      # ORC noted the exception as a possible cycle root of this thread when the
+      # handlers above let go of it, with its place in this thread's list. The
+      # loop frees it by that place in its own list, corrupting that one and
+      # leaving a dangling entry here. A collection settles the entry first.
+      when defined(gcOrc):
+        if box.err != nil: GC_runOrc()
     push(lc.outbox, OutMsg(kind: omBlockingDone, fd: fd, gen: gen,
                            stream: stream, user: user, release: prAwait))
 
