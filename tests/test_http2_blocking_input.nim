@@ -9,6 +9,7 @@
 import std/[unittest, net, httpcore, strutils, atomics, os]
 when not defined(plainHttp): import std/openssl
 import vortex/[settings, request, server]
+import vortex/connection as conns
 import vortex/http2/frames
 import ./helper
 import ./h2client
@@ -284,6 +285,16 @@ proc mixedClient(port: Port) {.thread.} =
         discard good.fetchAdd(1)
       sid += 12
     c.close()
+
+suite "what blocking work holds for a client (#430)":
+  test "a task without a body lets go of its own entry only":
+    var held = conns.HeldWork(maxTasks: 8, maxBytes: 100)
+    held.hold(1, 0)
+    held.hold(1, 100)
+    held.drop 1
+    check held.bytes == 100 and held.full(1)
+    held.drop 1
+    check held.bytes == 0 and held.bodies.len == 0
 
 suite "HTTP/2: workers and input on one connection at once (#430)":
   test "bodies, resets and uploads interleave without a race":
