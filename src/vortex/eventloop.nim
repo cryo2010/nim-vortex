@@ -2602,11 +2602,8 @@ proc dropSlowWs(loop: Loop, c: ptr Connection, w: WsConn) =
     c.wpos = 0
     loop.closeConn(c)
 
-proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
-  ## An awaitable req.blocking worker finished. Release the boxed result and
-  ## complete the future *regardless of connection state* -- on shutdown or after
-  ## a client drop the connection may be gone, and a dead-conn skip would leak the
-  ## box + future.
+proc completeBlocking(loop: Loop, m: OutMsg) =
+  ## Complete the future of an awaitable req.blocking, and release its box.
   let base = cast[BlockingResultBase](m.user)
   if base.onDone != nil:
     try: base.onDone(base)                   # complete/fail the future (loop)
@@ -2614,6 +2611,13 @@ proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
   GC_unref(base)                             # release the box
   if loop.core.pendingBlockingResults > 0:   # this task is no longer outstanding
     dec loop.core.pendingBlockingResults
+
+proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
+  ## An awaitable req.blocking worker finished. Release the boxed result and
+  ## complete the future *regardless of connection state* -- on shutdown or after
+  ## a client drop the connection may be gone, and a dead-conn skip would leak the
+  ## box + future.
+  loop.completeBlocking(m)
   # The mapping is fixed: omBlockingDone is the one and only carrier of an
   # awaitable task's release (blockingResultTrampoline stamps it).
   doAssert m.release == prAwait, "omBlockingDone must release prAwait"
@@ -2955,11 +2959,16 @@ proc endRequests(loop: Loop) =
 
 proc stopLoop(loop: Loop, dying = false) =
   ## The end of the application's work on this loop: from here `post` refuses, what
-  ## it had accepted runs, its last requests are reported, and then onLoopStop runs
-  ## (not after an onLoopStart that failed). Both of run's exits come here, with
-  ## the selector and the async dispatcher still in place.
+  ## it had accepted runs, `req.blocking` results that are in arrive, its last
+  ## requests are reported, and then onLoopStop runs (not after an onLoopStart that
+  ## failed). Both of run's exits come here, with the selector and the async
+  ## dispatcher still in place.
   for m in sealOutbox(loop.core.outbox):
     if m.kind == omTask: loop.runTask(m)
+    # A dying loop's: the handler that waits goes on in the adapter's teardown. A
+    # worker still on such a task keeps the box for good. What is in it was made on
+    # this thread, which will be gone, and only it could free that.
+    elif m.kind == omBlockingDone: loop.completeBlocking(m)
   if dying:
     try: loop.endRequests()
     except Exception: discard            # the hook is still due

@@ -90,7 +90,17 @@ proc crossing(req: Request, res: Response) {.async.} =
   except ValueError as e: told = e.msg.split('\n')[0]
   res.send(Http200, $back.count & told)
 
+var worked, arrived: Atomic[int]
+
+proc slowWork(req: Request, res: Response) {.async.} =
+  let got = req.blocking():
+    sleep 200
+    discard worked.fetchAdd(1)
+    "a result"
+  discard arrived.fetchAdd(got.len)
+
 let app = newRouter()
+app.get("/slow-work", slowWork)
 app.get("/crossing", crossing)
 app.get("/events", events)
 app.get("/parked", parked)
@@ -126,6 +136,23 @@ suite suiteName & "an awaited req.blocking":
     for t in threads.mitems: createThread(t, crossings, srv.port)
     joinThreads threads
     check ticks.load == 4 * 400
+    srv.close()
+
+  test "arrives although its loop dies":
+    worked.store(0); arrived.store(0)
+    let srv = server()
+    let s = connectTimeout(srv.port, 5000)
+    s.send("GET /slow-work HTTP/1.1\r\nHost: x\r\n\r\n")
+    sleep 100
+    check srv.loops[0].post(proc () {.nimcall, gcsafe.} =
+      while worked.load == 0: sleep 5
+      sleep 100                             # its message is in the queue by then
+      # Nothing of the public API ends a loop thread, so break it from inside.
+      currentLoop().core.hooks.pumpHook = proc (): int {.nimcall, gcsafe.} =
+        raise newException(ValueError, "pump failed"))
+    check until(proc(): bool = stops.load == 1)
+    check until(proc(): bool = arrived.load == "a result".len)
+    s.close()
     srv.close()
 
 suite suiteName & "loop hooks and posted tasks (#431)":
