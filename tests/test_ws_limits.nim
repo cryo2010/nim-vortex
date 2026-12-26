@@ -26,6 +26,7 @@ var
   closes: Atomic[int]
   closeCode: Atomic[int]
   named: Atomic[bool]            ## the last onClose reason named the setting
+  aborted: Atomic[bool]          ## ... or said that the server aborted it
   held: Atomic[bool]             ## see hold
 
 proc flood(ws: WebSocket) {.gcsafe.} =
@@ -55,9 +56,15 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
     closeCode.store(int(code))
     named.store("maxWsSendBacklog" in reason)
+    aborted.store("aborted" in reason)
     discard closes.fetchAdd(1)
 
 proc resume(ws: WebSocket) {.gcsafe.} = ws.resumeReading()
+proc dropNow(ws: WebSocket) {.gcsafe.} =
+  ws.abort()
+  ws.abort()                             # a second one changes nothing
+  ws.send("after the end")
+  peak.store(closes.load)                # onClose must not run inside `abort`
 proc bye(ws: WebSocket) {.gcsafe.} = ws.close(4001, "bye")
 proc hold(ms: int) {.gcsafe.} =
   ## Keep the loop busy until the test lets go, `ms` at most.
@@ -339,6 +346,91 @@ suite "maxWsSendBacklog (#431)":
     check closes.load == 0
     s.close()
     srv.close()
+
+# --- abort ------------------------------------------------------------------
+
+proc rest(s: Socket): int =
+  ## Bytes up to the end of the connection, however it ends; -1 if it stays open.
+  let t0 = getMonoTime()
+  var buf = newString(256 * 1024)
+  while (getMonoTime() - t0).inMilliseconds < 20_000:
+    let n = try: s.recv(addr buf[0], buf.len, 1000)
+            except TimeoutError: continue
+            except CatchableError: 0
+    if n <= 0: return
+    result += n
+  -1
+
+const behind = 32 * 1024 * 1024           ## more than any socket buffer takes
+
+suite "ws.abort (#431)":
+  for offLoop in [false, true]:
+    for closing in [false, true]:
+      test "h1: a client that is behind is cut" &
+          (if closing: ", its close frame still queued" else: "") &
+          (if offLoop: " (from another thread)" else: ""):
+        let srv = start(limit = 0)
+        let s = openWs(srv.port, timeoutMs = 10_000).sock
+        let ws = s.identify()
+        for i in 0 ..< behind div chunk: ws.send(repeat('x', chunk))
+        if closing: ws.close(4001, "bye")
+        check until(proc(): bool = ws.bufferedAmount in 1 .. behind)
+        sleep(200)
+        check closes.load == 0
+        if offLoop: ws.abort()
+        else: check ws.loop.post(ws, dropNow)
+        check until(proc(): bool = closes.load == 1, 5000)
+        check closeCode.load == 1006
+        check aborted.load
+        check not named.load
+        check peak.load == 0
+        check ws.bufferedAmount == 0
+        check s.rest in 0 ..< behind
+        sleep(100)
+        check closes.load == 1
+        ws.abort()                        # of one that is gone
+        s.close()
+        srv.close()
+
+  test "h1: a client that is not behind sees the end without a close frame":
+    let srv = start()
+    let s = openWs(srv.port, timeoutMs = 10_000).sock
+    let ws = s.identify()
+    ws.send("last words")
+    check s.recvFrame().payload == "last words"
+    ws.abort()
+    check s.rest == 0
+    check until(proc(): bool = closes.load == 1)
+    check aborted.load
+    s.close()
+    srv.close()
+
+  for closing in [false, true]:
+    test "h2: only its stream is reset" & (if closing: ", its close frame still queued" else: ""):
+      let srv = start()
+      var c = newH2TestConn(srv.port)
+      c.openStream(1)
+      c.openStream(3)
+      check c.echoes(3, "hi")
+      c.sendRaw(text(1, "me"))
+      check until(proc(): bool = known.load)
+      let ws = current
+      for i in 0 ..< 10: ws.send(repeat('x', chunk))   # its window takes 64 KiB
+      if closing: ws.close(4001, "bye")
+      check until(proc(): bool = ws.bufferedAmount in 1 .. 10 * chunk)
+      ws.abort()
+      let fr = c.readFrames(10_000, until = proc(fr: seq[Frame]): bool =
+        fr.rstError(1) >= 0)
+      check fr.rstError(1) == int(errCancel)
+      check until(proc(): bool = closes.load == 1)
+      check closeCode.load == 1006
+      check aborted.load
+      var f = ""
+      f.addWindowUpdate(0, 1_000_000)     # the connection's: stream 1 used it up
+      c.sendRaw(f)
+      check c.echoes(3, "still here")
+      c.close()
+      srv.close()
 
 # --- pauseReading -----------------------------------------------------------
 

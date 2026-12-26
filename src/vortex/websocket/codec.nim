@@ -90,6 +90,7 @@ type
     uncredited*: int         ## h2/h3: bytes received while reading was paused, not
                              ## yet returned to the stream's window (wsTakeCredit)
     overflow*: bool          ## past maxWsSendBacklog: drops what is sent, and goes
+    aborted*: bool           ## `ws.abort`: goes, closing or not
     due: bool                ## in LoopCore.wsDue
     published: int           ## the backlog other threads see (noteWsBacklog)
     abortReason: string      ## why the server dropped it, for onClose
@@ -1017,6 +1018,25 @@ proc close*(ws: WebSocket, code: uint16 = 1000, reason = "") {.gcsafe, raises: [
   except Exception:
     discard
 
+proc wsMarkAborted*(w: WsConn) =
+  ## Nothing more is sent (`overflow`), and dropSlowWs takes it down.
+  w.aborted = true
+  w.overflow = true
+
+proc abort*(ws: WebSocket) {.raises: [].} =
+  ## End the WebSocket without a close frame, and without waiting for a client that
+  ## is behind: what it has not taken is dropped, and the connection is cut (HTTP/2
+  ## and HTTP/3: the stream is reset). `onClose` gets code 1006, soon after and never
+  ## inside this call. Works after `close` too, to bound how long a slow client may
+  ## take to read up to the close frame. No-op if the connection is gone. Safe from
+  ## any thread.
+  withWsConn(ws, _, w,
+    push(ws.core.outbox, OutMsg(kind: omWsAbort, fd: ws.fd, gen: ws.gen,
+                                stream: ws.stream))):
+    if w.ended or w.aborted: return
+    wsMarkAborted(w)
+    wsQueueDue(ws.core, w)
+
 proc `onMessage=`*(ws: WebSocket, cb: WsMessageCb) =
   ## Loop-thread only (set it from the accept handler). Off-loop it is a no-op:
   ## resolving and mutating the WsConn ref from a worker would race the loop's
@@ -1095,9 +1115,10 @@ proc takeDue*(core: ptr LoopCore): seq[RootRef] =
   for r in result: WsConn(r).due = false
 
 proc wsGiveUp*(w: WsConn) =
-  ## The loop is about to drop this WebSocket for its backlog.
+  ## The loop is about to drop this WebSocket.
   w.overflow = true
-  w.abortReason = "send backlog over maxWsSendBacklog"
+  w.abortReason = if w.aborted: "aborted by the server"
+                  else: "send backlog over maxWsSendBacklog"
 
 proc isAlive*(ws: WebSocket): bool {.raises: [].} =
   ## Loop-thread only; off-loop it conservatively reports false rather than

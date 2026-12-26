@@ -865,6 +865,27 @@ async def run_drain_loops(host, port, clients=12):
     print("downloads from several loops completed during a drain OK")
 
 
+async def run_abort(host, port):
+    """`ws.abort` resets the stream of a client that takes nothing (#431), with a
+    close frame queued behind the backlog or not."""
+    for order in (b"cut", b"bye cut"):
+        async with client_ctx(host, port, max_stream_data=20000) as client:
+            client._quic._write_stream_limits = lambda *a, **k: None
+            assert await client.open_ws("server", "/") == "200"
+            stuck = client._sid
+            client.send_ws(OP_TEXT, order)
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if stuck in client._resets:
+                    break
+            assert client._resets.get(stuck) == H3_REQUEST_CANCELLED, client._resets
+            assert await client.open_ws("server", "/") == "200"
+            client.send_ws(OP_TEXT, b"why?")
+            why = (await client.recv_ws())[0][1]
+            assert b"aborted" in why, f"onClose reason {why!r}"
+    print("abort of a WebSocket that is behind resets its stream OK")
+
+
 async def run_drain(host, port):
     """A graceful shutdown closes every WebSocket with one 1001 (#437).
 
@@ -973,6 +994,7 @@ async def run(host, port):
     await run_send_backlog(host, port)
     await run_raise(host, port)
     await run_drain_loops(host, port)
+    await run_abort(host, port)
     await run_drain(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 

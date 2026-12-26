@@ -1031,6 +1031,9 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             progress = true
             continue
           of tlsWantWrite:
+            if c.cutShort:
+              loop.closeConn(c, RequestOutcome.Aborted)
+              return
             if c.ws != nil: wsBackpressure(addr loop.core, c)
             loop.armWrite(c, progress)
             if c.h2 != nil and c.pendingOut < respHighWater:
@@ -1046,6 +1049,9 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             # the peer's bytes arrive; the write-stall deadline stays armed, for
             # this flush *is* stalled. The parked producers are notified exactly as
             # the WANT_WRITE arm does: to them this is the same stall.
+            if c.cutShort:
+              loop.closeConn(c, RequestOutcome.Aborted)
+              return
             if c.ws != nil: wsBackpressure(addr loop.core, c)
             loop.dropWriteInterest(c)
             loop.armWriteDeadline(c, progress)
@@ -1065,6 +1071,9 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         let err = cint(osLastError())
         if err == EINTR: continue
         if err == EAGAIN or err == EWOULDBLOCK:
+          if c.cutShort:
+            loop.closeConn(c, RequestOutcome.Aborted)
+            return
           if c.ws != nil: wsBackpressure(addr loop.core, c)
           loop.armWrite(c, progress)
           if c.h2 != nil and c.pendingOut < respHighWater:
@@ -2539,10 +2548,11 @@ proc resumeWsStream(loop: Loop, c: ptr Connection, w: WsConn) =
   else: wsResume(addr loop.core, c, w)
 
 proc dropSlowWs(loop: Loop, c: ptr Connection, w: WsConn) =
-  ## Close a WebSocket whose client is more than maxWsSendBacklog behind. The
-  ## backlog is given up with it, so there is no close frame: it would have to wait
-  ## behind the bytes the client does not take. `c` is nil for h3.
-  if w.ended or w.isClosing: return
+  ## Close a WebSocket whose client is more than maxWsSendBacklog behind, or that
+  ## the application aborted. The backlog is given up with it, so there is no close
+  ## frame: it would have to wait behind the bytes the client does not take. `c` is
+  ## nil for h3.
+  if w.ended or (w.isClosing and not w.aborted): return
   wsGiveUp(w)
   if c == nil:
     when not defined(plainHttp):
@@ -2601,7 +2611,7 @@ when not defined(plainHttp):
     # bookkeeping: a stale ws message must never fall through to unpinH3ThenSkip
     # and steal a pin the slot's *current* occupant took for an in-flight
     # blocking: task (which would let the loop free the slot under that worker).
-    if m.kind in {omWs, omWsClose, omWsDone, omWsOverflow}:
+    if m.kind in {omWs, omWsClose, omWsAbort, omWsDone, omWsOverflow}:
       if not staleH3(slot, m.gen):
         if m.kind == omWsDone:
           # An h3 ws.blocking worker finished: release the per-stream pin and pump
@@ -2610,9 +2620,11 @@ when not defined(plainHttp):
           doAssert m.release == prNone
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
           if w != nil: loop.resumeWsStream(nil, w)
-        elif m.kind == omWsOverflow:
+        elif m.kind in {omWsOverflow, omWsAbort}:
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
-          if w != nil: loop.dropSlowWs(nil, w)
+          if w != nil:
+            if m.kind == omWsAbort: wsMarkAborted(w)
+            loop.dropSlowWs(nil, w)
         else:
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
           if w != nil: wsFlushRaw(addr loop.core, nil, w, m.data, m.kind == omWsClose)
@@ -2671,9 +2683,11 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
       loop.deferBatchFlush(c)
       wsFlushRaw(addr loop.core, c, w, m.data, m.kind == omWsClose)
     return
-  if m.kind == omWsOverflow:
+  if m.kind in {omWsOverflow, omWsAbort}:
     let w = wsConnForStream(addr loop.core, c, m.stream)
-    if w != nil: loop.dropSlowWs(c, w)
+    if w != nil:
+      if m.kind == omWsAbort: wsMarkAborted(w)
+      loop.dropSlowWs(c, w)
     return
   if m.kind == omWsDone:
     # A ws.blocking worker finished: release its pin and resume dispatching frames

@@ -138,6 +138,10 @@ wait behind bytes the client does not take; on HTTP/2 and HTTP/3 only that strea
 is reset. Set the limit to what one slow client may cost you, but above the largest
 message or burst you send at once.
 
+`ws.close` waits for the client to read what is queued, however slowly it does. To end
+a WebSocket without waiting, call `ws.abort()`, on its own or some time after
+`ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may.
+
 In the other direction, `ws.messages` and `ws.receive` hold at most
 `maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is
 behind. Then the server stops reading that WebSocket, which holds the client up,

@@ -2966,6 +2966,10 @@ proc abort*(res: Response) {.raises: [].} =
   ## closes the connection before the final chunk; HTTP/2 and HTTP/3 reset the
   ## stream with an internal error. Use this instead of `finish` when the body
   ## cannot be completed (an error partway through). No-op if not streaming.
+  ##
+  ## It does not wait for a client that is behind: output it has not made room for
+  ## is dropped, on HTTP/1.1 too, so this also frees what a slow client holds.
+  ##
   ## `{.raises: [].}` (contained) so it composes in strict-effect async bodies.
   ##
   ## As with `finish`, a drain callback still pending fires once after the
@@ -2997,6 +3001,7 @@ proc abort*(res: Response) {.raises: [].} =
     # close-delimited HTTP/1.0 body there is no in-band signal; close is all we
     # have.)
     c.closeAfterFlush = true
+    c.cutShort = true
     endH1(res.core, c, RequestOutcome.Aborted)
     fireEndedDrain(res, drainCb)
     dropEndedFields(res)
@@ -3337,7 +3342,8 @@ proc close*(s: SseStream) {.raises: [].} = s.res.finish()
   ## End the SSE stream cleanly and resume the connection.
 
 proc abort*(s: SseStream) {.raises: [].} = s.res.abort()
-  ## Cut the SSE stream short (truncation signal), for an error mid-stream.
+  ## Cut the SSE stream short (truncation signal), for an error mid-stream or a
+  ## client too far behind: what it has not taken is dropped.
 
 proc lastEventId*(req: Request): string = req.header("last-event-id")
   ## The `Last-Event-ID` the client echoes when reconnecting an SSE stream (the
