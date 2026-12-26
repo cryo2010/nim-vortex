@@ -313,13 +313,14 @@ proc staticHandler*(rootDir: string, opts = staticOptions()): RequestHandler =
   ## ```
   ##
   ## `rootDir` is resolved once here (at setup), and the resolved path bounds
-  ## every request (symlinks included), so traversal cannot escape it. Raises
+  ## every request (symlinks included), so traversal cannot escape it. "" is the
+  ## current directory, like ".". Raises
   ## ValueError for `opts.entityTag`, which one file has and a directory has not.
   if opts.entityTag.len > 0:
     raise newException(ValueError,
       "staticHandler serves many files: they cannot share one entityTag")
   let rootReal =
-    try: expandFilename(rootDir)
+    try: expandFilename(if rootDir.len > 0: rootDir else: ".")
     except CatchableError: rootDir
   proc (req: Request, res: Response) {.gcsafe.} =
     let (ok, rel) = resolveTail(req.param("*"))
