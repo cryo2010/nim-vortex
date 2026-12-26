@@ -386,7 +386,10 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
       if sink:
         check waitFor(cutEnds, 1, 3000)    # at the answer, not the final close
         check cutEnds.load == 1 and wholeEnds.load == 0
-      check fed.load <= 1 + (if bodyFirst: inner.len else: 0)
+      # A large file goes out in several passes: its first byte does not end the
+      # response, and until the last one the handler still gets the body.
+      check fed.load <= 1 + (if bodyFirst or path == "/large-file": inner.len
+                             else: 0)
       check canary.load == 0
 
   suite "HTTP/1.1 response completed before the request body":
