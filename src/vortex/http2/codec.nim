@@ -1403,15 +1403,17 @@ proc fireEndedDrain(h2: H2Conn, c: ptr Connection, sid: uint32,
 proc h2StreamAbort*(c: ptr Connection, sid: uint32) =
   ## Abort a streamed response mid-body: RST_STREAM(INTERNAL_ERROR) so the peer
   ## sees the transfer was cut short, not cleanly completed. No-op unless the
-  ## stream is an open streamed response.
+  ## stream is an open streamed response, or a file that is on its way (fileDue).
   ##
   ## A parked drain callback is detached first and fired once after the stream
   ## is torn down (fireEndedDrain, #408), so a coroutine parked in
   ## `await res.drained()` resumes on a response whose `write` returns false.
   let h2 = h2Conn(c)
   if h2 == nil or sid notin h2.streams or
-      h2.streams[sid].respPhase != rpStreaming:
+      (h2.streams[sid].respPhase != rpStreaming and
+       not h2.streams[sid].rs.fileDue):
     return
+  h2.streams[sid].rs.responded = true
   h2.streams[sid].respPhase = rpAborted
   let drainCb = h2.streams[sid].rs.onRespDrain
   h2.streams[sid].rs.onRespDrain = nil  # teardownStream must not fire it too

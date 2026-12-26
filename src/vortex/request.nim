@@ -2971,7 +2971,9 @@ proc abort*(res: Response) {.raises: [].} =
   ## client can tell the transfer was cut short rather than completed: HTTP/1.1
   ## closes the connection before the final chunk; HTTP/2 and HTTP/3 reset the
   ## stream with an internal error. Use this instead of `finish` when the body
-  ## cannot be completed (an error partway through). No-op if not streaming.
+  ## cannot be completed (an error partway through). A `sendFile` counts from the
+  ## call on: aborted before its head was sent, it leaves the client without an
+  ## answer. No-op before a response was started, and after a complete one.
   ##
   ## It does not wait for a client that is behind: output it has not made room for
   ## is dropped, on HTTP/1.1 too, so this also frees what a slow client holds.
@@ -2984,6 +2986,8 @@ proc abort*(res: Response) {.raises: [].} =
   try:
     if currentThreadId() != res.core.threadId: return
     res.endedByApp()
+    let rs = reqState(res)
+    if rs != nil and rs[].fileDue: dropGone(rs[])
     if res.fd < 0:
       when not defined(plainHttp):
         let h3c = h3ConnOf(res.core, res.fd, res.gen)
@@ -2999,7 +3003,8 @@ proc abort*(res: Response) {.raises: [].} =
       if ended(res): dropEndedFields(res)
       flushConn(res)
       return
-    if not c.rs.respStreaming: return
+    if not (c.rs.respStreaming or c.rs.fileDue): return
+    c.rs.responded = true
     c.rs.respStreaming = false
     c.respBackedUp = false
     let drainCb = takeEndedDrain(c)   # fired once, below (#408)
