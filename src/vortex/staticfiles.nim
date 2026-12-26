@@ -136,6 +136,12 @@ proc resolveTail(raw: string): (bool, string) =
       parts.add seg
   (true, parts.join("/"))
 
+proc within(real, root: string): bool =
+  ## Whether `real` is `root` or below it, both as expandFilename gives them. Not
+  ## isRelativeTo, which takes a file named `..x` in the root for one outside.
+  real == root or root == "/" or
+    (real.len > root.len and real[root.len] == '/' and real.startsWith(root))
+
 # --- worker: stat, validate, range, read, send -----------------------------
 
 proc notFound(res: Response) = res.send(Http404, "404 Not Found")
@@ -175,7 +181,7 @@ proc serveResolved(req: Request, res: Response, data: string)
   var real: string
   try: real = expandFilename(candidate)
   except CatchableError: notFound(res); return
-  if rootReal.len > 0 and real != rootReal and not real.isRelativeTo(rootReal):
+  if rootReal.len > 0 and not real.within(rootReal):
     notFound(res); return
 
   # From here on everything is said of, and read from, this one open file. It is
@@ -191,8 +197,7 @@ proc serveResolved(req: Request, res: Response, data: string)
     if rootReal.len > 0:
       try: real = expandFilename(real)
       except CatchableError: notFound(res); return
-      if real != rootReal and not real.isRelativeTo(rootReal):
-        notFound(res); return
+      if not real.within(rootReal): notFound(res); return
     file = openFileSource(real, st)
     if not file.isNil and posix.S_ISDIR(st.st_mode): notFound(res); return
   if file.isNil:

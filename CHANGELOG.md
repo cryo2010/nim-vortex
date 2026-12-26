@@ -345,6 +345,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A static file or directory in the served root whose name starts with `..`, such
+  as `..data`, is served instead of answered 404. (#429)
 - `staticHandler("")` keeps to the current directory, as `staticHandler(".")` does:
   it used to follow symlinks that lead out of it. (#429)
 - `req.clientCertSubject` returns the whole subject. It was cut off at 511 bytes
