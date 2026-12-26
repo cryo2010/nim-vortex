@@ -369,11 +369,14 @@ else:
         check took(3) == @["in", "first", "second"]
         let big = cert.parentDir / "big"
         writeFile(big, repeat('x', 200_000))
-        # After a pause: a body over the limit that arrives with the head is
-        # refused before the handler runs. curl may hold the first bytes back.
-        discard h3curl("{ printf abc; sleep 0.5; cat " & big & "; } | " & h3,
-                       "-X POST -T - " & u & "/limited")
-        let limited = took(2)
+        # A body over the limit that arrives with the head is refused before the
+        # handler runs, and then there is nobody to tell. curl sends its first
+        # 64 KiB that way, also from a pipe that pauses.
+        var limited: seq[string]
+        for _ in 1 .. 5:
+          discard h3curl(h3, "-X POST -T - " & u & "/limited < " & big)
+          limited = took(2, 2_000)
+          if limited.len > 0: break
         check limited.len >= 2 and limited[^2 .. ^1] == @["last", "gone"]
         discard h3curl(h3, "-m 1 " & u & "/sse")
         check took(3) == @["in", "before the head", "sse false"]
