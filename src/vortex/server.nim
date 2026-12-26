@@ -437,7 +437,9 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
     result.threads = newSeq[Thread[LoopThreadArg]](numLoops)
     result.outboxes = newSeq[ptr Outbox](numLoops)
     result.cores = newSeq[ptr LoopCore](numLoops)
-    if settings.onLoopStart != nil: gate = newStartGate(numLoops)
+    # Also without a hook: a loop that could not be created refuses tasks by the
+    # time anybody has a handle to it, instead of losing those it took.
+    gate = newStartGate(numLoops)
     for i in 0 ..< numLoops:
       result.outboxes[i] = newOutbox()
       result.cores[i] = createShared(LoopCore)
@@ -455,10 +457,9 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
                     onComplete: result.onComplete, onError: result.onError,
                     alive: result.loopsAlive, gate: gate))
       inc result.startedLoops
-    if gate != nil:
-      let err = gate.await()
-      if err.len > 0: raise newException(CatchableError, err)
-      freeStartGate gate
+    let err = gate.await()
+    if err.len > 0: raise newException(CatchableError, err)
+    freeStartGate gate
   except CatchableError:
     # Stop and join any loops already started (they own their listen/udp fds and
     # close them on exit), then free everything else and re-raise.

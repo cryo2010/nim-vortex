@@ -207,7 +207,7 @@ type
     quicReloadSeen: int          # last reload generation this loop applied
     connCount: int               # live TCP connections (maxConnections cap)
     draining: bool               # graceful shutdown in progress
-    gate: ptr StartGate          # start() waits for onLoopStart; nil once told
+    gate: ptr StartGate          # start() waits for this loop; nil once told
     started: bool                # onLoopStart is done: onLoopStop is due
     noWait: bool                 # do not wait on the selector this once: a hook
                                  # ran outside the pass that would have pumped and
@@ -2873,19 +2873,19 @@ proc startLoop(loop: Loop) =
     except Exception as e: err = e
     loop.noWait = true
   loop.started = err == nil
-  if loop.gate != nil:
-    loop.gate.arrive(if err == nil: "" else: hookError("onLoopStart", err))
-    loop.gate = nil
+  loop.gate.arrive(if err == nil: "" else: hookError("onLoopStart", err))
+  loop.gate = nil
   if err != nil: raise newException(CatchableError, hookError("onLoopStart", err))
 
 proc stopLoop(loop: Loop) =
   ## The end of the application's work on this loop: from here `post` refuses, what
-  ## it had accepted runs, and then onLoopStop. Both of run's exits come here, with
+  ## it had accepted runs, and then onLoopStop (not after an onLoopStart that
+  ## failed). Both of run's exits come here, with
   ## the selector and the async dispatcher still in place.
-  if not loop.started: return
-  loop.started = false
   for m in sealOutbox(loop.core.outbox):
     if m.kind == omTask: loop.runTask(m)
+  if not loop.started: return
+  loop.started = false
   loop.runHook(loop.settings.onLoopStop, "onLoopStop")
 
 proc processOutbox(loop: Loop) =
@@ -3948,7 +3948,7 @@ type LoopThreadArg* = tuple
   alive: ptr Atomic[int]     ## shared live-loop counter; decremented when this
                              ## loop thread exits so a timed shutdown can detect a
                              ## loop wedged by a stuck worker (nil = not tracked)
-  gate: ptr StartGate        ## start() waiting for onLoopStart (nil without one)
+  gate: ptr StartGate        ## start() waiting for the loop and its onLoopStart
 
 proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   # An unhandled exception escaping a thread proc aborts the whole process.
@@ -3962,14 +3962,12 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   core.config.onError = arg.onError
   core.config.tracksRequests = arg.onComplete.prc != nil or arg.onError.prc != nil
   loopOfThread = core
-  var owesGate = arg.gate != nil
   try:
     let loop = newLoop(core, arg.settings, arg.handler, arg.shared,
                        arg.listenFd, arg.pool, arg.tls, arg.udpFd,
                        arg.streamRoute, arg.quicReload)
     loopOwnsFds = true
     loop.gate = arg.gate
-    owesGate = false
     loop.run()
   except CatchableError, Defect:
     opLog("event-loop thread exited on error: " & getCurrentExceptionMsg())
@@ -3978,7 +3976,8 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
     # arg's numbers again here could close a descriptor another thread has
     # since been handed under the same number (#423).
     if not loopOwnsFds:
-      if owesGate: arg.gate.arrive()     # this loop is lost, the server serves on
+      closeOutbox core.outbox            # first, see startServer
+      arg.gate.arrive()                  # this loop is lost, the server serves on
       if arg.listenFd != osInvalidSocket:
         discard posix.close(cint(arg.listenFd))
       if arg.udpFd != osInvalidSocket:

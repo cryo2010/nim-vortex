@@ -1,5 +1,5 @@
 ## A start() that waits for its threads: each reports once that it is ready, or
-## why it is not. Shared memory, plain data.
+## why it is not (onLoopStart, a worker's onWorkerStart). Shared memory, plain data.
 
 import std/locks
 
