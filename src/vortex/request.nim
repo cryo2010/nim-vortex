@@ -2845,6 +2845,8 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
       elif c.rs.respStreaming: c.respBackedUp = true
   queueDrainKick(res.core, rs, reqKey(res.fd, res.gen, res.stream, res.serial))
 
+proc abort*(res: Response) {.raises: [], gcsafe.}
+
 proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
   ## The loop pass each `res.onDrain` registration is owed (LoopCore.drainKicks,
   ## #403): fire the callback if the response is ALREADY fully drained, and
@@ -2916,7 +2918,9 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
       noteDrainFire(core)             # #421
       cb(core, fd, gen, 0)
     except Exception:
-      discard                         # a raising producer must not stop the rest
+      # A producer that raised must not stop the rest, and will not go on with its
+      # response: cut that, or the client waits for the end of it.
+      Response(core: core, fd: fd, gen: gen, stream: stream, serial: serial).abort()
 
 proc bufferedAmount*(res: Response): int =
   ## Bytes queued for the streaming response but not yet written to the

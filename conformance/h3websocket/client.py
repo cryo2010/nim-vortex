@@ -795,8 +795,8 @@ async def run_raise(host, port):
     While the loop is held, one client's request and then another's arrive, so both
     are in the batch the server takes next. The first raises: its connection is
     closed, as over HTTP/1.1 and HTTP/2, and the second client gets its answer. A
-    raise in a message that arrives on its own closes the connection too, and that
-    message is not delivered again.
+    raise in a message that arrives on its own, or that a pause in reading held back,
+    closes the connection too, and that message is not delivered again.
     """
     async with client_ctx(host, port) as holder:
         assert await holder.open_ws("server", "/") == "200"
@@ -828,14 +828,13 @@ async def run_raise(host, port):
                     opening.cancel()
         assert await booms() == b"1"
 
-        async with client_ctx(host, port) as bad:
-            assert await bad.open_ws("server", "/") == "200"
-            bad._http.send_data(bad._sid, ws_frame(OP_TEXT, b"boom"),
-                                end_stream=False)
-            bad.transmit()
-            bad.send_ws(OP_TEXT, b"hello")
-            await asyncio.wait_for(bad.terminated.wait(), timeout=5)
-        assert await booms() == b"2"
+        for count, before in ((b"2", b""), (b"3", ws_frame(OP_TEXT, b"pause"))):
+            async with client_ctx(host, port) as bad:
+                assert await bad.open_ws("server", "/") == "200"
+                bad.send_raw(before + ws_frame(OP_TEXT, b"boom"))
+                bad.send_ws(OP_TEXT, b"hello")
+                await asyncio.wait_for(bad.terminated.wait(), timeout=5)
+            assert await booms() == count
     print("a raise closes its own connection and no other OK")
 
 
