@@ -255,7 +255,7 @@ suite backend & ": the ws.messages queue (#431)":
     check got.load == 2 * rounds
     check held.load == 2 * rounds
     srv.close()
-    when defined(ssl):
+    when defined(ssl) and not defined(plainHttp):
       let (cert, key) = makeCertPair("vortex_adapter_ws_")
       srv = start(tls = (cert, key))
       let ctx = newContext(verifyMode = CVerifyNone)
