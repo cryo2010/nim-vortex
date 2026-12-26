@@ -31,15 +31,19 @@ the payload to the stream's loop: `s.loop.post(data, task)`, see
 `req.lastEventId` gives the `Last-Event-ID` a client echoes on reconnect.
 
 `s.onDisconnect` tells you when the client goes away, without a write to find it
-out. Use it to unsubscribe:
+out. Use it to unsubscribe, and close the stream:
 
 ```nim
 let s = res.sse()
 subscribers.add s
-s.onDisconnect(proc (s: SseStream) {.gcsafe.} = subscribers.remove s)
+s.onDisconnect(proc (s: SseStream) {.gcsafe.} =
+  subscribers.remove s
+  s.close())
 ```
 
-It runs once, on the loop thread, and not after your own `s.close` or `s.abort`.
+Without the `s.close()` an HTTP/1.1 connection stays open, as nothing writes to the
+stream any more (see [Heartbeats](#heartbeats)). The callback runs once, on the loop
+thread, and not after your own `s.close` or `s.abort`.
 See `req.onDisconnect` in [Requests](/guide/requests#when-the-client-leaves) for the rules.
 
 ## Heartbeats

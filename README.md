@@ -796,7 +796,9 @@ answered it, so work can stop that nobody waits for any more:
 ```nim
 proc report(req: Request, res: Response) {.gcsafe.} =
   let job = jobs.start(req.param("id"), res)
-  req.onDisconnect(proc (req: Request) {.gcsafe.} = jobs.cancel(job))
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    jobs.cancel(job)
+    res.send(Http503))
 ```
 
 - It runs when the client disconnects or resets the stream, and when the server
@@ -809,7 +811,8 @@ proc report(req: Request, res: Response) {.gcsafe.} =
 - Register it on the loop thread, before a `blocking:` block rather than in it (it
   asserts). Registered after the client has left, it still runs.
 - Over HTTP/1.1 a client that only closed its sending side looks like one that
-  left, so the callback runs for it too. It can still be answered.
+  left, so the callback runs for it too. It can still be answered, and its
+  connection stays open until it is: end the request, in the callback or soon after.
 
 #### Responses
 
@@ -1423,15 +1426,19 @@ the payload to the stream's loop: `s.loop.post(data, task)`, see
 `req.lastEventId` gives the `Last-Event-ID` a client echoes on reconnect.
 
 `s.onDisconnect` tells you when the client goes away, without a write to find it
-out. Use it to unsubscribe:
+out. Use it to unsubscribe, and close the stream:
 
 ```nim
 let s = res.sse()
 subscribers.add s
-s.onDisconnect(proc (s: SseStream) {.gcsafe.} = subscribers.remove s)
+s.onDisconnect(proc (s: SseStream) {.gcsafe.} =
+  subscribers.remove s
+  s.close())
 ```
 
-It runs once, on the loop thread, and not after your own `s.close` or `s.abort`.
+Without the `s.close()` an HTTP/1.1 connection stays open, as nothing writes to the
+stream any more (see the heartbeat note below). The callback runs once, on the loop
+thread, and not after your own `s.close` or `s.abort`.
 See `req.onDisconnect` in [Requests](#requests) for the rules.
 
 Send a heartbeat on a stream that can go quiet, every 15 to 30 seconds say. Over

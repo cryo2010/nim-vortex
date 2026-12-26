@@ -3075,7 +3075,9 @@ proc onDisconnect*(req: Request, cb: proc(req: Request) {.gcsafe.}) {.raises: []
   ## grace). For work that would otherwise go on for nobody: cancel a query,
   ## leave a subscriber list.
   ##
-  ##   req.onDisconnect(proc(req: Request) {.gcsafe.} = jobs.cancel(id))
+  ##   req.onDisconnect(proc(req: Request) {.gcsafe.} =
+  ##     jobs.cancel(id)
+  ##     res.send(Http503))
   ##
   ## It does not run once the application has ended the request itself, by a
   ## `send`, `finish`, `abort` or an exception, even if the client leaves with
@@ -3092,7 +3094,8 @@ proc onDisconnect*(req: Request, cb: proc(req: Request) {.gcsafe.}) {.raises: []
   ##
   ## On HTTP/1.1 a client that closes only its sending side looks the same as one
   ## that left, so `cb` runs for it as well. The response can still be sent, and
-  ## such a client receives it.
+  ## such a client receives it. Until it is, the connection stays open, also for a
+  ## client that did leave: end the request, in `cb` or soon after.
   ##
   ## Loop thread only, asserted: in a `blocking:` body it fails. Register before
   ## the block; `cb` can run while the body does.
@@ -3277,7 +3280,9 @@ proc onDisconnect*(s: SseStream, cb: proc(s: SseStream) {.gcsafe.}) {.raises: []
   ##
   ##   let s = res.sse()
   ##   hub.subscribe(id, s)
-  ##   s.onDisconnect(proc(s: SseStream) {.gcsafe.} = hub.unsubscribe(id))
+  ##   s.onDisconnect(proc(s: SseStream) {.gcsafe.} =
+  ##     hub.unsubscribe(id)
+  ##     s.close())                    # or an HTTP/1.1 connection stays open
   let captured = cb
   Request(core: s.res.core, fd: s.res.fd, gen: s.res.gen, stream: s.res.stream,
           serial: s.res.serial).onDisconnect(proc(req: Request) {.gcsafe.} =

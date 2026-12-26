@@ -140,7 +140,9 @@ answered it, so work can stop that nobody waits for any more:
 ```nim
 proc report(req: Request, res: Response) {.gcsafe.} =
   let job = jobs.start(req.param("id"), res)
-  req.onDisconnect(proc (req: Request) {.gcsafe.} = jobs.cancel(job))
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    jobs.cancel(job)
+    res.send(Http503))
 ```
 
 - It runs when the client disconnects or resets the stream, and when the server
@@ -153,4 +155,5 @@ proc report(req: Request, res: Response) {.gcsafe.} =
 - Register it on the loop thread, before a `blocking:` block rather than in it (it
   asserts). Registered after the client has left, it still runs.
 - Over HTTP/1.1 a client that only closed its sending side looks like one that
-  left, so the callback runs for it too. It can still be answered.
+  left, so the callback runs for it too. It can still be answered, and its
+  connection stays open until it is: end the request, in the callback or soon after.
