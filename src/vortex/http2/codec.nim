@@ -2737,7 +2737,7 @@ proc h2BodyStillMoving*(c: ptr Connection): bool =
   ## holds the uploads up? It is while every upload still open has used up its
   ## window, or the connection's is used up: the client may send nothing until the
   ## handlers read. When they do, the client gets a full bodyTimeout to go on.
-  ## HTTP/1.1 stops reading the socket and HTTP/3 has no such deadline. One client
+  ## HTTP/1.1 stops reading the socket; for HTTP/3 see h3SweepUploads. One client
   ## that could send and does not is a stall, whatever its other streams wait for.
   ##
   ## Beside a WebSocket the passes that carry no request frame do not re-arm the
