@@ -12,10 +12,11 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
-net=vortex-h3ws
-srvc=vortex-h3ws-server
-simg=vortex-h3ws-server-img
-cimg=vortex-h3ws-client-img
+# Names of this run's own, so that two checkouts can run it at the same time.
+net=vortex-h3ws-$$
+srvc=vortex-h3ws-server-$$
+simg=vortex-h3ws-server-img:$$
+cimg=vortex-h3ws-client-img:$$
 
 if [ "$(uname -m)" = "x86_64" ]; then
   basearg="--build-arg BASE=archlinux:latest"
@@ -34,6 +35,7 @@ docker build -f "$here/client.Dockerfile" -t "$cimg" "$root"
 cleanup() {
   docker rm -f "$srvc" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
+  docker rmi "$simg" "$cimg" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
