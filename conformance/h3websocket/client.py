@@ -152,6 +152,28 @@ class WsClient(QuicConnectionProtocol):
         self.transmit()
         return sid
 
+    def post(self, authority, path, body=b""):
+        """Start a POST and leave it unfinished; return its stream id."""
+        sid = self._quic.get_next_available_stream_id()
+        self._http.send_headers(sid, [
+            (b":method", b"POST"), (b":scheme", b"https"),
+            (b":authority", authority.encode()), (b":path", path.encode()),
+        ], end_stream=False)
+        if body:
+            self._http.send_data(sid, body, end_stream=False)
+        self.transmit()
+        return sid
+
+    async def reset_of(self, sid, timeout):
+        """The RESET_STREAM code the server sent for `sid`; None if it did not."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while sid not in self._resets and loop.time() < deadline:
+            if self.terminated.is_set():
+                return None
+            await asyncio.sleep(0.1)
+        return self._resets.get(sid)
+
     async def stop_sending(self, sid, timeout=5):
         """The STOP_SENDING error code the server sent for stream `sid`."""
         loop = asyncio.get_event_loop()
@@ -386,7 +408,9 @@ async def run_stalled_reader(host, port):
                 client._data.clear()
                 client.send_ws(OP_TEXT, b"still here")
                 assert (await client.recv_ws())[0] == (OP_TEXT, b"still here")
-    for busy in (False, True):
+    for kind in ("alone", "websocket", "unfinished upload"):
+        # The last is answered before its body ends, which it never does.
+        busy = kind == "websocket"
         async with client_ctx(host, port, max_stream_data=20000) as client:
             grant = client._quic._write_stream_limits
             start = last = asyncio.get_running_loop().time()
@@ -400,7 +424,9 @@ async def run_stalled_reader(host, port):
 
             client._quic._write_stream_limits = slowly
             client._http = H3Connection(client._quic)
-            sid = client.get("server", "/big")     # stream 0
+            sid = (client.post("server", "/big", b"part")     # stream 0
+                   if kind == "unfinished upload" else
+                   client.get("server", "/big"))
             if busy:
                 assert await client.open_ws("server", "/") == "200"
             while sid not in client._ended:
@@ -425,6 +451,26 @@ async def run_stalled_reader(host, port):
             took = asyncio.get_running_loop().time() - start
             assert took > 6, f"not slow enough to tell: {took:.1f}s"
     print("stalled response cut off, slow one completed OK")
+
+
+async def run_stalled_upload(host, port):
+    """bodyTimeout (3 s here) ends the one upload that stands still.
+
+    An accepted WebSocket beside it is no upload, although its stream never ends
+    either and it is silent for longer than that; it goes on working.
+    """
+    async with client_ctx(host, port) as client:
+        assert await client.open_ws("server", "/") == "200"
+        ws = client._sid
+        stuck = client.post("server", "/upload", b"part")
+        code = await client.reset_of(stuck, 8)
+        assert code == H3_REQUEST_CANCELLED, f"stalled upload: {code}"
+        await asyncio.sleep(3)
+        assert ws not in client._resets and not client.terminated.is_set()
+        client.send_ws(OP_TEXT, b"still here")
+        fr = (await client.recv_ws())[0]
+        assert fr == (OP_TEXT, b"still here"), f"echo after the reset: {fr}"
+        print("stalled upload reset, idle WebSocket beside it kept OK")
 
 
 async def run_pinned_reader(host, port):
@@ -691,6 +737,7 @@ async def run(host, port):
     await run_idle(host, port)
     await run_shut_window(host, port)
     await run_stalled_reader(host, port)
+    await run_stalled_upload(host, port)
     await run_pinned_reader(host, port)
     await run_beside_download(host, port)
     await run_gone(host, port)
