@@ -1,7 +1,7 @@
 ## config.onComplete (#430): one report for every request, whoever answered it
 ## and however it ended, over HTTP/1.1, HTTP/2 and (with an h3 curl) HTTP/3.
 
-import std/[unittest, net, os, posix, tables, strutils, times, atomics, httpcore, osproc]
+import std/[unittest, net, os, posix, tables, sequtils, algorithm, strutils, times, atomics, httpcore, osproc]
 import vortex
 import vortex/http2/frames
 import ./helper, ./h2client, ./wsclient, ./hooklog
@@ -66,6 +66,13 @@ proc app(): Router =
     res.finish())
   r.get("/big", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, repeat('b', bigLen)))
+  r.get("/bigger", proc (req: Request, res: Response) {.gcsafe.} =
+    res.send(Http200, repeat('b', bigLen + 1000)))
+  r.get("/most", proc (req: Request, res: Response) {.gcsafe.} =
+    # Written in steps, so that it can end: more than the socket takes.
+    res.sendHead(Http200, "text/plain")
+    while res.write(repeat('b', 10_000)): discard
+    res.finish())
   r.post("/up", proc (req: Request, res: Response) {.gcsafe.} =
     req.stream(chunk, last):
       if last and req.bodyComplete: res.send(Http200, "stored"),
@@ -379,6 +386,53 @@ suite "onComplete over HTTP/2":
       c.close()
       sleep 200
       check reported() == 0
+
+suite "bytesSent over HTTP/2 when the connection goes away":
+  template settled(streams: openArray[string]) =
+    ## Fills the socket with the responses to `streams`, lets the shutdown grace
+    ## cut them, and reads what the kernel had: that, and no more, was sent.
+    let srv = app().start(0, config = config())
+    var c = newH2TestConn(srv.port)
+    defer: c.close()
+    var f = ""
+    f.addSettingFrame(setInitialWindowSize, 32 * 1024 * 1024)
+    f.addWindowUpdate(0, 64 * 1024 * 1024)
+    for i, path in streams:
+      f.addRequest(uint32(1 + 2 * i), fields("GET", path,
+                                                  {"priority": "u=3, i"}))
+    c.sendRaw f
+    sleep 500
+    check reported() == 0                # nothing is out in full
+    srv.close()
+    let got = take(streams.len)
+    # By hand: the last frame is cut, and its part counts.
+    var raw = ""
+    while true:
+      let part = c.sock.recvAvailable(1000)
+      if part.len == 0: break
+      raw.add part
+    var data: Table[uint32, int64]
+    var pos = 0
+    while pos + frameHeaderLen <= raw.len:
+      let fh = parseFrameHeader(raw, pos)
+      pos += frameHeaderLen
+      if fh.typ == uint8(ftData):
+        data.mgetOrPut(fh.streamId, 0) += int64(min(fh.length, raw.len - pos))
+      pos += fh.length
+    check got.len == streams.len
+    for i in got: check i.outcome == RequestOutcome.Aborted
+    var sent = toSeq(data.values)
+    while sent.len < streams.len: sent.add 0      # one that never had its turn
+    check sorted(got.mapIt(it.bytesSent)) == sorted(sent)
+
+  test "a response still being written":
+    settled(["/big"])
+
+  test "several, whose frames share the write buffer":
+    settled(["/big", "/bigger", "/big"])
+
+  test "one that is all in the write buffer":
+    settled(["/most"])
 
 let h3 = findH3Curl()
 if h3.len == 0 or defined(plainHttp):
