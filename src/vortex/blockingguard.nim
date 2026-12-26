@@ -18,59 +18,121 @@ export isolation
 proc isIsolatedType(t: NimNode): bool =
   t.kind == nnkBracketExpr and t.len >= 1 and t[0].eqIdent("Isolated")
 
-proc reachesManaged(t: NimNode, seen: var seq[string]): bool
+type Walk = object
+  seen: array[bool, seq[NimNode]]   ## by `generic`, whose rules differ, and by
+                                    ## symbol: two types may share a name
+  isolated: bool          ## look inside Isolated[T] too, which else is allowed
+  generic: bool           ## inside a generic object, see reaches
 
-proc recListReaches(rl: NimNode, seen: var seq[string]): bool =
+const plainCallConvs = ["nimcall", "cdecl", "inline", "noinline", "stdcall",
+  "safecall", "syscall", "fastcall", "thiscall", "noconv", "member"]
+
+proc reaches(w: var Walk, t: NimNode): bool
+
+proc recListReaches(w: var Walk, rl: NimNode): bool =
   ## Walk an object/tuple field list, including variant (`case`) branches.
   for def in rl:
     case def.kind
     of nnkIdentDefs:
-      if reachesManaged(def[^2], seen): return true
+      if w.reaches(def[^2]): return true
     of nnkRecCase:
-      if reachesManaged(def[0][^2], seen): return true      # discriminator type
+      if w.reaches(def[0][^2]): return true                 # discriminator type
       for i in 1 ..< def.len:                                # of/else branches
-        if def[i][^1].kind == nnkRecList and recListReaches(def[i][^1], seen):
-          return true
+        let fields = def[i][^1]                              # one field is bare
+        if w.recListReaches(if fields.kind == nnkRecList: fields
+                            else: newTree(nnkRecList, fields)): return true
     else: discard
   false
 
-proc reachesManaged(t: NimNode, seen: var seq[string]): bool =
+proc reaches(w: var Walk, t: NimNode): bool =
   ## Does type `t` transitively contain a ref / ptr / cstring / pointer / closure?
   ## Unknown shapes fail open (return false) so the guard never rejects a type it
   ## cannot analyse; `Isolated[T]` is treated as an allowed handle.
+  ##
+  ## Among the fields of a generic object only refs and closures count: a ptr there
+  ## is as a rule how a container or a thread-safe handle (`SharedPtr[T]`) is made.
   var n = t
   if n.kind == nnkSym:
-    if n.repr in seen: return false          # break recursive types
-    seen.add n.repr
+    if n in w.seen[w.generic]: return false             # break recursive types
+    w.seen[w.generic].add n
     n = n.getTypeImpl
   case n.kind
-  of nnkRefTy, nnkPtrTy: return true
-  of nnkProcTy:
-    return n.len > 1 and n[1].kind == nnkPragma and
-           n[1].findChild(it.eqIdent"closure") != nil
+  of nnkPtrTy:
+    # What a handle (WebSocket, Response, LoopHandle) points to: shared memory
+    # that is never freed, made for use from other threads.
+    return not w.generic and not n[0].eqIdent("LoopCore")
+  of nnkRefTy: return true
+  of nnkProcTy, nnkIteratorTy:                # a closure, unless it says otherwise
+    if n.len > 1 and n[1].kind == nnkPragma:
+      for p in n[1]:
+        if p.kind in {nnkIdent, nnkSym} and p.strVal in plainCallConvs: return false
+    return true
   of nnkBracketExpr:
-    if isIsolatedType(n): return false       # Isolated[T]: allowed
+    if isIsolatedType(n) and not w.isolated: return false
     for i in 1 ..< n.len:                     # seq[T] / array[I,T] / Table[K,V] ...
-      if n[i].kind != nnkIntLit and reachesManaged(n[i], seen): return true
-    return false
+      if n[i].kind != nnkIntLit and w.reaches(n[i]): return true
+    if n in w.seen[w.generic]: return false
+    w.seen[w.generic].add n
+    let impl = n.getTypeImpl
+    if impl.kind in {nnkBracketExpr, nnkSym}: return false      # seq and the like
+    let outer = w.generic
+    w.generic = true
+    result = w.reaches(impl)
+    w.generic = outer
   of nnkObjectTy:
-    if n[1].kind == nnkOfInherit and reachesManaged(n[1][0], seen): return true
-    if n[2].kind == nnkRecList: return recListReaches(n[2], seen)
+    if n[1].kind == nnkOfInherit and w.reaches(n[1][0]): return true
+    if n[2].kind == nnkRecList: return w.recListReaches(n[2])
     return false
-  of nnkTupleTy: return recListReaches(n, seen)
-  of nnkDistinctTy: return reachesManaged(n[0], seen)
-  of nnkSym: return n.strVal in ["cstring", "pointer"]
+  of nnkTupleTy: return w.recListReaches(n)
+  of nnkTupleConstr:
+    for e in n:
+      if w.reaches(e): return true
+    return false
+  of nnkDistinctTy: return w.reaches(n[0])
+  of nnkSym: return not w.generic and n.strVal in ["cstring", "pointer"]
   else: return false
+
+macro mayHoldRef*(T: typedesc): bool =
+  ## Can `T` hold a ref, one moved in with `isolate(...)` included? Internal.
+  var w = Walk(isolated: true)
+  newLit(w.reaches(getTypeInst(T)[1]))
+
+template settleRefs*() =
+  ## Call on the thread that gives refs away, last thing before another thread can
+  ## get at them. Internal.
+  ##
+  ## ORC keeps the refs that may be part of a cycle in a list per thread, and each
+  ## one's place in it with the object. An object that crosses while still listed
+  ## is freed by that place out of the other thread's list, which corrupts the one
+  ## and leaves the other pointing at freed memory. Being uniquely owned does not
+  ## help: building a value drops references as well. A collection empties the
+  ## list.
+  when defined(gcOrc): GC_runOrc()
+
+template settleRefs*(T: typedesc) =
+  ## The same for giving away a `T`.
+  when mayHoldRef(T): settleRefs()
 
 macro assertBlockingType*(T: typedesc): untyped =
   ## Compile error if `T` reaches a ref/ptr/closure. Internal (used by prepArg).
   let ty = getTypeInst(T)[1]
-  var seen: seq[string]
-  if reachesManaged(ty, seen):
+  var w: Walk
+  if w.reaches(ty):
     error("req.blocking: a value of type '" & ty.repr & "' cannot cross to the " &
           "worker thread -- it (or a field) is a ref/ptr/closure, which would be " &
           "shared, not copied, and racing the loop thread. Pass value data, " &
           "return the result from the block, or move it in with isolate(...).")
+  newEmptyNode()
+
+macro assertPostedType*(T: typedesc): untyped =
+  ## The same rule for the data of `loop.post`. Internal.
+  let ty = getTypeInst(T)[1]
+  var w: Walk
+  if w.reaches(ty):
+    error("loop.post: a value of type '" & ty.repr & "' cannot cross to the " &
+          "event loop's thread -- it (or a field) is a ref/ptr/closure, which " &
+          "would be shared, not copied. Post value data, or move it in with " &
+          "isolate(...).")
   newEmptyNode()
 
 template prepArg*(x: untyped): untyped =

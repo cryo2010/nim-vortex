@@ -32,6 +32,9 @@ closes servers over and over, build it with `-d:useMalloc`: Nim's default
 allocator does not return the heap of a thread that has ended, which is some MB
 for each start and close.
 
+How a stop request drains the server, and how to give a load balancer notice of
+it, is in [Server lifecycle](/guide/lifecycle).
+
 ## Client address behind a proxy
 
 `req.remoteAddress` is the direct peer.
@@ -56,4 +59,5 @@ proxy that sets `X-Forwarded-For`, recover the origin client from
 - [Compression](/guide/compression)
 - [TLS](/guide/tls)
 - [Request size limits](/guide/limits)
+- [Observability](/guide/observability): access logs and metrics
 - [Hardening guide](https://github.com/cryo2010/nim-vortex/blob/main/HARDENING.md): every security-relevant setting, with deployment recipes

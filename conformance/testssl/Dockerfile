@@ -17,6 +17,8 @@ RUN for i in 1 2 3 4 5; do \
     pacman -Scc --noconfirm
 
 WORKDIR /vortex
+COPY conformance/nimble_seed.sh /tmp/nimble_seed.sh
+RUN sh /tmp/nimble_seed.sh   # so nimble needs no index from another site
 RUN nimble install -y "nimcrypto@>= 0.6.0"   # core dep (HMAC for signed cookies)
 COPY src ./src
 COPY conformance/testssl/testssl_server.nim ./testssl_server.nim

@@ -468,7 +468,7 @@ when not defined(plainHttp):
                          value: cstring, valueLen: csize_t]
     ## VqHeader's layout (vq_ngtcp2.h), whose fields the backend keeps private.
 
-  proc replayBadTrailer(): tuple[rejected, early: bool, ends: seq[bool],
+  proc replayBadTrailer(): tuple[rejected: bool, atFin: int, ends: seq[bool],
                                  streamsLeft: int] =
     let core = create(LoopCore)
     defer: dealloc(core)
@@ -484,8 +484,9 @@ when not defined(plainHttp):
     var bad: RawHeader = (cstring"Bad", csize_t(3), cstring"1", csize_t(1))
     cbHeaders(nil, ud, 0, cast[ptr VqHeader](addr bad), 1)
     result.rejected = h3StreamRejected(h3c, 0)
+    let told = ends[].len
     cbStreamEnd(nil, ud, 0)               # the FIN behind it completes nothing
-    result.early = ends[].len > 0
+    result.atFin = ends[].len - told
     cbStreamClose(nil, ud, 0, 0x0105)
     result.ends = ends[]
     result.streamsLeft = h3c.streams.len
@@ -494,7 +495,7 @@ when not defined(plainHttp):
     test "the sink gets one truncated end instead of being dropped":
       let r = replayBadTrailer()
       check r.rejected
-      check not r.early
+      check r.atFin == 0
       check r.ends == @[false]
       check r.streamsLeft == 0
 

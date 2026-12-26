@@ -291,8 +291,8 @@ NIM
   linked="$(printf '%s\n' "$out" | sed -n 's/^linked=//p')"
   [ -n "$linked" ] && [ $((16#$linked)) -ge $((16#30500000)) ] || {
     echo "FAIL: $label linked OpenSSL 0x${linked:-?}, want >= 3.5" >&2; return 1; }
-  printf '%s\n' "$out" | grep -qx 'status=200' &&
-    printf '%s\n' "$out" | grep -qx 'body=hello from vortex' || {
+  grep -qx 'status=200' <<<"$out" &&
+    grep -qx 'body=hello from vortex' <<<"$out" || {
     echo "FAIL: $label did not serve its HTTPS request" >&2; return 1; }
   one_openssl "$consumer/$label.bin" "$label"
 }
@@ -317,10 +317,12 @@ one_openssl() {   # one_openssl <binary> <label>
     # Recent dyld lists every library of a prebuilt shared-cache closure, Apple's
     # LibreSSL (/usr/lib/libssl.48.dylib) among them even for an empty C
     # program, then reports the unused ones as "move loaded to delayed: <leaf>".
-    # Those were never initialized or bound, so they do not count.
+    # Those were never initialized or bound, so they do not count. No pipe into
+    # `grep -q`: it stops at the match, and with pipefail a printf that is still
+    # writing then fails the pipeline, as if there had been none.
     libs="$(printf '%s\n' "$trace" | grep -oE '/[^ ]*/libssl\.[0-9.]*dylib$' | sort -u |
             while IFS= read -r lib; do
-              printf '%s\n' "$trace" | grep -Fq "move loaded to delayed: ${lib##*/}" ||
+              grep -Fq "move loaded to delayed: ${lib##*/}" <<<"$trace" ||
                 printf '%s\n' "$lib"
             done)"
     n="$(printf '%s\n' "$libs" | grep -c . || true)"

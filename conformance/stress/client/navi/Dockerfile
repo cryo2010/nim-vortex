@@ -24,6 +24,9 @@ RUN for i in 1 2 3 4 5; do \
       echo "pacman failed (attempt $i/5); retrying in 15s"; sleep 15; \
     done && pacman -Scc --noconfirm
 
+COPY conformance/nimble_seed.sh /tmp/nimble_seed.sh
+RUN sh /tmp/nimble_seed.sh   # so nimble needs no index from another site
+
 # Pinned by SHA, never `navi` latest. A soak is a measurement, and an unpinned
 # client silently changes the thing being measured: the bench image installs
 # latest, and that is exactly what made its numbers move under it (nim-navi #401

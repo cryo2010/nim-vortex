@@ -8,6 +8,7 @@ Exits 0 on success, non-zero on any mismatch or timeout.
 
 import argparse
 import asyncio
+import contextlib
 import ssl
 import sys
 import time
@@ -22,15 +23,20 @@ from aioquic.quic.events import (ConnectionTerminated, StopSendingReceived,
 
 OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x2, 0x8, 0x9, 0xA
 H3_NO_ERROR = 0x100
+H3_REQUEST_REJECTED = 0x10B
 H3_REQUEST_CANCELLED = 0x10C
+H3_MESSAGE_ERROR = 0x10e
 MASK = b"\x21\x43\x65\x87"
 
 
 def ws_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
-    assert len(payload) < 126
     out = bytearray()
     out.append((0x80 if fin else 0) | opcode)
-    out.append(0x80 | len(payload))                 # mask bit + 7-bit length
+    if len(payload) < 126:
+        out.append(0x80 | len(payload))             # mask bit + 7-bit length
+    else:
+        out.append(0x80 | 126)
+        out += len(payload).to_bytes(2, "big")
     out += MASK
     out += bytes(payload[i] ^ MASK[i % 4] for i in range(len(payload)))
     return bytes(out)
@@ -149,6 +155,59 @@ class WsClient(QuicConnectionProtocol):
         self.transmit()
         return sid
 
+    def post(self, authority, path, body=b""):
+        """Start a POST and leave it unfinished; return its stream id."""
+        sid = self._quic.get_next_available_stream_id()
+        self._http.send_headers(sid, [
+            (b":method", b"POST"), (b":scheme", b"https"),
+            (b":authority", authority.encode()), (b":path", path.encode()),
+        ], end_stream=False)
+        if body:
+            self._http.send_data(sid, body, end_stream=False)
+        self.transmit()
+        return sid
+
+    def raw_stream(self, data):
+        """Open a request stream with just these bytes on it."""
+        sid = self._quic.get_next_available_stream_id()
+        self._quic.send_stream_data(sid, data)
+        self.transmit()
+        return sid
+
+    def empty_stream(self):
+        """Open a request stream with a STREAM frame that has no bytes.
+
+        aioquic sends none for that, so it is added by hand to the packet that is
+        written next, ahead of a stream's own frames.
+        """
+        sid = self._quic.get_next_available_stream_id()
+        self._quic.send_stream_data(sid, b"")          # only makes it known here
+        limits = self._quic._write_stream_limits
+        todo = [sid]
+
+        def also(builder, space, stream):
+            if todo:
+                buf = builder.start_frame(0x0A, capacity=16)      # STREAM + LEN
+                buf.push_uint_var(todo.pop())
+                buf.push_uint_var(0)
+            limits(builder=builder, space=space, stream=stream)
+
+        self._quic._write_stream_limits = also
+        self.transmit()
+        self._quic._write_stream_limits = limits
+        assert not todo, "the empty frame was not sent"
+        return sid
+
+    async def reset_of(self, sid, timeout):
+        """The RESET_STREAM code the server sent for `sid`; None if it did not."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while sid not in self._resets and loop.time() < deadline:
+            if self.terminated.is_set():
+                return None
+            await asyncio.sleep(0.1)
+        return self._resets.get(sid)
+
     async def stop_sending(self, sid, timeout=5):
         """The STOP_SENDING error code the server sent for stream `sid`."""
         loop = asyncio.get_event_loop()
@@ -250,6 +309,22 @@ async def run_async_send(host, port):
         assert fr == (OP_TEXT, b"later"), f"deferred reply: {fr}"
         assert elapsed < 0.7, f"deferred reply stalled {elapsed:.2f}s on the wire"
         print(f"deferred (async) send OK in {elapsed:.2f}s")
+
+
+async def run_late_accept(host, port):
+    """A handshake accepted after an `await` is answered at once (#432).
+
+    "/soon" accepts 200 ms after the request: the 200 has to reach the wire
+    without waiting for an unrelated event.
+    """
+    async with client_ctx(host, port) as client:
+        loop = asyncio.get_event_loop()
+        started = loop.time()
+        status = await client.open_ws("server", "/soon")
+        elapsed = loop.time() - started
+        assert status == "200", f"handshake status {status!r}"
+        assert elapsed < 0.7, f"late accept stalled {elapsed:.2f}s on the wire"
+        print(f"late accept OK in {elapsed:.2f}s")
 
 
 async def run_bad_version(host, port):
@@ -383,7 +458,9 @@ async def run_stalled_reader(host, port):
                 client._data.clear()
                 client.send_ws(OP_TEXT, b"still here")
                 assert (await client.recv_ws())[0] == (OP_TEXT, b"still here")
-    for busy in (False, True):
+    for kind in ("alone", "websocket", "unfinished upload"):
+        # The last is answered before its body ends, which it never does.
+        busy = kind == "websocket"
         async with client_ctx(host, port, max_stream_data=20000) as client:
             grant = client._quic._write_stream_limits
             start = last = asyncio.get_running_loop().time()
@@ -397,11 +474,13 @@ async def run_stalled_reader(host, port):
 
             client._quic._write_stream_limits = slowly
             client._http = H3Connection(client._quic)
-            sid = client.get("server", "/big")     # stream 0
+            sid = (client.post("server", "/big", b"part")     # stream 0
+                   if kind == "unfinished upload" else
+                   client.get("server", "/big"))
             if busy:
                 assert await client.open_ws("server", "/") == "200"
             while sid not in client._ended:
-                assert not client.terminated.is_set(), "a slow reader was cut off"
+                assert not client.terminated.is_set(), f"a slow reader was cut off ({kind}, {last - start:.0f}s)"
                 assert not client._resets, "a slow reader was reset"
                 await asyncio.sleep(0.2)
                 if busy:
@@ -422,6 +501,159 @@ async def run_stalled_reader(host, port):
             took = asyncio.get_running_loop().time() - start
             assert took > 6, f"not slow enough to tell: {took:.1f}s"
     print("stalled response cut off, slow one completed OK")
+
+
+async def run_stalled_upload(host, port):
+    """bodyTimeout (3 s here) ends the one upload that stands still.
+
+    An accepted WebSocket beside it is no upload, although its stream never ends
+    either and it is silent for longer than that; it goes on working.
+    """
+    async with client_ctx(host, port) as client:
+        assert await client.open_ws("server", "/") == "200"
+        ws = client._sid
+        stuck = client.post("server", "/upload", b"part")
+        code = await client.reset_of(stuck, 8)
+        assert code == H3_REQUEST_CANCELLED, f"stalled upload: {code}"
+        await asyncio.sleep(3)
+        assert ws not in client._resets and not client.terminated.is_set()
+        client.send_ws(OP_TEXT, b"still here")
+        fr = (await client.recv_ws())[0]
+        assert fr == (OP_TEXT, b"still here"), f"echo after the reset: {fr}"
+        print("stalled upload reset, idle WebSocket beside it kept OK")
+
+
+async def run_unaccepted(host, port):
+    """A CONNECT that nobody accepts is ended by bodyTimeout, as over HTTP/2."""
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        assert await client.open_ws("server", "/") == "200"
+        try:
+            await asyncio.wait_for(client.open_ws("server", "/never"), 1)
+            raise AssertionError("it was answered")
+        except asyncio.TimeoutError:
+            pass
+        code = await client.reset_of(client._sid, 8)
+        assert code == H3_REQUEST_CANCELLED, f"unaccepted CONNECT: {code}"
+        assert await client.open_ws("server", "/late") == "200"
+        print("CONNECT that nobody accepts reset OK")
+
+
+async def run_malformed(host, port):
+    """A request vortex finds malformed is reset with H3_MESSAGE_ERROR.
+
+    An unknown method passes nghttp3, which closes the connection itself for what
+    it finds malformed.
+    """
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        sid = client._quic.get_next_available_stream_id()
+        client._http.send_headers(sid, [
+            (b":method", b"BREW"), (b":scheme", b"https"),
+            (b":authority", b"server"), (b":path", b"/")], end_stream=True)
+        client.transmit()
+        code = await client.reset_of(sid, 5)
+        assert code == H3_MESSAGE_ERROR, f"malformed request: reset with {code}"
+        print("malformed request reset with H3_MESSAGE_ERROR OK")
+
+
+async def run_bad_trailers(host, port):
+    """Uploads reset for a malformed trailer section leave no reservation behind.
+
+    The second listener holds 65,536 bytes of unfinished bodies per connection.
+    """
+    async with client_ctx(host, port + 1) as client:
+        client._http = H3Connection(client._quic)
+        for _ in range(3):
+            sid = client.post("server", "/none", b"x" * 40_000)
+            await asyncio.sleep(0.3)
+            assert sid not in client._resets, "an upload was refused"
+            client._http.send_headers(sid, [(b"te", b"trailers")], end_stream=True)
+            client.transmit()
+            code = await client.reset_of(sid, 5)
+            assert code == H3_MESSAGE_ERROR, f"malformed trailers: reset with {code}"
+        print("malformed trailers release what the upload held OK")
+
+
+async def run_stalled_headers(host, port):
+    """headerTimeout (3 s here) ends request streams without a whole header section.
+
+    Nothing on the stream, part of a HEADERS frame, and one that grows a byte at a
+    time: each is reset, and more of them than the reset budget allows costs the
+    connection nothing. The WebSocket, control and QPACK streams stay. A connection
+    with nothing but such streams is closed, an idle one is not.
+    """
+    # HEADERS of 1000 bytes: the QPACK prefix, and "abc" with a value of 927 bytes,
+    # of which none is here.
+    part = b"\x01\x43\xe8" + b"\x00\x00" + b"\x23abc" + b"\x7f\xa0\x06"
+    async with client_ctx(host, port) as client:
+        assert await client.open_ws("server", "/") == "200"
+        ws = client._sid
+        started = asyncio.get_running_loop().time()
+        stuck = [client.empty_stream() if i % 2 else client.raw_stream(part)
+                 for i in range(40)]
+        slow = client.raw_stream(part)
+        while slow not in client._resets:
+            assert not client.terminated.is_set(), "closed beside a WebSocket"
+            took = asyncio.get_running_loop().time() - started
+            assert took < 8, "a header section that drips in is never cut"
+            client._quic.send_stream_data(slow, b"v")
+            client.transmit()
+            await asyncio.sleep(0.2)
+        assert took > 2, f"cut after only {took:.1f}s"
+        await asyncio.sleep(1.5)
+        codes = {client._resets.get(sid) for sid in stuck + [slow]}
+        assert codes == {H3_REQUEST_REJECTED}, f"stalled headers: {codes}"
+        assert ws not in client._resets and not client.terminated.is_set()
+        client.send_ws(OP_TEXT, b"still here")
+        assert (await client.recv_ws())[0] == (OP_TEXT, b"still here")
+        sid = client.get("server", "/slow")
+        await asyncio.sleep(2.5)
+        assert bytes(client._by_stream[sid]) == b"slow done"
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        await asyncio.sleep(6)               # control and QPACK streams only
+        assert not client.terminated.is_set(), "an idle connection was closed"
+        client.raw_stream(part)
+        await asyncio.wait_for(client.terminated.wait(), timeout=8)
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        stuck = client.raw_stream(part)
+        await asyncio.sleep(1.2)
+        sid = client.get("server", "/hog")   # the server's only loop sleeps 5 s
+        async with asyncio.timeout(10):
+            while sid not in client._ended:
+                await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        assert stuck not in client._resets, "charged for the server's own stall"
+        # aioquic reports the end only after three probe timeouts, which the stall
+        # has made long; this is set when the server's CONNECTION_CLOSE arrives.
+        async with asyncio.timeout(8):
+            while client._quic._close_event is None:
+                await asyncio.sleep(0.05)
+    # The second listener takes two such bodies for its workers and then gives this
+    # client no more credit, so the rest of a header section could not come.
+    async with client_ctx(host, port + 1) as client:
+        client._http = H3Connection(client._quic)
+        started = asyncio.get_running_loop().time()
+        stuck = client.raw_stream(part)
+        held = []
+        for _ in range(2):
+            sid = client.post("server", "/hold", b"x" * 40_000)
+            client._http.send_data(sid, b"", end_stream=True)
+            client.transmit()
+            held.append(sid)
+            await asyncio.sleep(0.5)       # one at a time, to be handed over
+        async with asyncio.timeout(20):
+            while not all(sid in client._ended for sid in held):
+                assert stuck not in client._resets, "cut while credit was withheld"
+                await asyncio.sleep(0.1)
+        took = asyncio.get_running_loop().time() - started
+        assert took > 6, f"not held long enough to tell: {took:.1f}s"
+        async with asyncio.timeout(8):
+            while stuck not in client._resets and client._quic._close_event is None:
+                await asyncio.sleep(0.05)
+        print("stalled header sections cut off OK")
 
 
 async def run_pinned_reader(host, port):
@@ -517,6 +749,189 @@ async def run_gone(host, port):
     print("refused req.blocking tells who closed the WebSocket OK")
 
 
+async def run_receive_queue(host, port):
+    """`ws.messages` that nobody takes from holds the client up (#431).
+
+    The queue takes 64 KB, and then the stream's window (1 MiB) is not renewed, so
+    most of what this client sends stays with it, while another WebSocket on the
+    connection still answers. Once the handler goes on, everything arrives in
+    order, and so does a FIN that was behind it.
+    """
+    def message(i):
+        return ws_frame(OP_TEXT, str(i).encode().ljust(1000))
+
+    async with client_ctx(host, port) as client:
+        for count, fin in ((3000, False), (500, True)):
+            assert await client.open_ws("server", "/queue") == "200"
+            sid = client._sid
+            for i in range(count):
+                client._http.send_data(sid, message(i), end_stream=False)
+            # The server answers a FIN at once, so then nothing the handler sends
+            # comes back on the stream.
+            last = message(count) if fin else ws_frame(OP_TEXT, b"sum")
+            client._http.send_data(sid, last, end_stream=fin)
+            client.transmit()
+            await asyncio.sleep(1.5)
+            sender = client._quic._streams[sid].sender
+            unsent = len(sender._buffer)
+            if fin:
+                assert unsent == 0, f"{unsent} bytes left, all should fit"
+            else:
+                assert unsent > 1_500_000, f"only {unsent} bytes held up"
+            assert await client.open_ws("server", "/") == "200"
+            client.send_ws(OP_TEXT, b"beside")
+            assert (await client.recv_ws())[0] == (OP_TEXT, b"beside")
+            assert sid not in client._ended, "the FIN overtook the messages"
+            client.send_ws(OP_TEXT, b"go")
+            want = (OP_CLOSE, b"\x03\xe8") if fin else (OP_TEXT, f"{count} 0".encode())
+            frames = []
+            for _ in range(200):
+                await asyncio.sleep(0.05)
+                frames, _ = parse_ws(client._by_stream.get(sid, bytearray()))
+                if frames:
+                    break
+            assert frames == [want], f"{count} messages, fin={fin}: {frames}"
+            if fin:
+                await asyncio.sleep(1)
+                client.send_ws(OP_TEXT, b"sum?")
+                got = (await client.recv_ws())[0][1]
+                assert got == f"{count + 1} 0".encode(), f"before the FIN: {got}"
+    print("full receive queue holds the client up, nothing lost OK")
+
+
+async def run_send_backlog(host, port):
+    """A client that takes nothing is dropped at `maxWsSendBacklog` (#431).
+
+    Only its stream: H3_REQUEST_CANCELLED, and onClose with a reason that names the
+    setting. The server's 1 s `wsPongTimeout` and 3 s `bodyTimeout` would act on it
+    as well, but later and without that reason.
+    """
+    async with client_ctx(host, port, max_stream_data=20000) as client:
+        client._quic._write_stream_limits = lambda *a, **k: None
+        assert await client.open_ws("server", "/") == "200"
+        stuck = client._sid
+        client.send_ws(OP_TEXT, b"drown")
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if stuck in client._resets:
+                break
+        assert client._resets.get(stuck) == H3_REQUEST_CANCELLED, client._resets
+        assert await client.open_ws("server", "/") == "200"
+        client.send_ws(OP_TEXT, b"why?")
+        why = (await client.recv_ws())[0][1]
+        assert b"maxWsSendBacklog" in why, f"onClose reason {why!r}"
+    print("send backlog past its limit drops the WebSocket OK")
+
+
+async def run_raise(host, port):
+    """A callback or handler that raises ends its own connection, and only that.
+
+    While the loop is held, one client's request and then another's arrive, so both
+    are in the batch the server takes next. The first raises: its connection is
+    closed, as over HTTP/1.1 and HTTP/2, and the second client gets its answer. A
+    raise in a message that arrives on its own, or that a pause in reading held back,
+    closes the connection too, and that message is not delivered again.
+    """
+    async with client_ctx(host, port) as holder:
+        assert await holder.open_ws("server", "/") == "200"
+
+        async def booms():
+            holder.send_ws(OP_TEXT, b"booms?")
+            return (await holder.recv_ws())[0][1]
+
+        for case in ("message", "handler", "predicate"):
+            async with client_ctx(host, port) as bad, \
+                    client_ctx(host, port) as other:
+                holder.send_ws(OP_TEXT, b"nap")
+                await asyncio.sleep(0.2)
+                if case == "message":
+                    opening = asyncio.ensure_future(bad.open_ws(
+                        "server", "/", pipelined=ws_frame(OP_TEXT, b"boom")))
+                else:
+                    bad.get("server", "/defect" if case == "handler" else "/predicate")
+                await asyncio.sleep(0.1)
+                sid = other.get("server", "/big")
+                await asyncio.wait_for(bad.terminated.wait(), timeout=5)
+                for _ in range(100):
+                    if sid in other._ended:
+                        break
+                    await asyncio.sleep(0.05)
+                assert len(other._by_stream.get(sid, b"")) == 200_000, \
+                    f"{case}: the other client's request was lost"
+                if case == "message":
+                    opening.cancel()
+        assert await booms() == b"1"
+
+        for count, before in ((b"2", b""), (b"3", ws_frame(OP_TEXT, b"pause"))):
+            async with client_ctx(host, port) as bad:
+                assert await bad.open_ws("server", "/") == "200"
+                bad.send_raw(before + ws_frame(OP_TEXT, b"boom"))
+                bad.send_ws(OP_TEXT, b"hello")
+                await asyncio.wait_for(bad.terminated.wait(), timeout=5)
+            assert await booms() == count
+        # An onDrain that raises costs its WebSocket, not the connection (#430).
+        assert await holder.open_ws("server", "/") == "200"
+        sid = holder._sid
+        holder.send_ws(OP_TEXT, b"drip")
+        for _ in range(100):
+            if sid in holder._resets:
+                break
+            await asyncio.sleep(0.05)
+        assert holder._resets.get(sid) == H3_REQUEST_CANCELLED, holder._resets
+        assert await holder.open_ws("server", "/") == "200"
+        holder.send_ws(OP_TEXT, b"why?")
+        assert b"aborted" in (await holder.recv_ws())[-1][1]
+    print("a raise closes its own connection and no other OK")
+
+
+async def run_drain_loops(host, port, clients=12):
+    """Downloads in flight when a server with several loops drains (#437).
+
+    The kernel spreads the clients over the loops' UDP sockets. A loop that is done
+    must not close its own while others are busy: their clients would be moved to a
+    loop that does not know them, and wait for the end of the grace period (60 s).
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        ctl = await stack.enter_async_context(client_ctx(host, port))
+        assert await ctl.open_ws("server", "/") == "200"
+        cs = [await stack.enter_async_context(client_ctx(host, port + 2))
+              for _ in range(clients)]
+        sids = [c.get("server", "/huge") for c in cs]
+        while not all(c._by_stream.get(s) for c, s in zip(cs, sids)):
+            await asyncio.sleep(0.005)
+        ctl.send_ws(OP_TEXT, b"stop many")
+        deadline = asyncio.get_event_loop().time() + 25
+        while not all(s in c._ended for c, s in zip(cs, sids)):
+            left = [len(c._by_stream[s]) for c, s in zip(cs, sids)
+                    if s not in c._ended]
+            assert asyncio.get_event_loop().time() < deadline, \
+                f"downloads held up in the drain, bytes so far: {left}"
+            await asyncio.sleep(0.05)
+        assert all(len(c._by_stream[s]) == 8_000_000 for c, s in zip(cs, sids))
+    print("downloads from several loops completed during a drain OK")
+
+
+async def run_abort(host, port):
+    """`ws.abort` resets the stream of a client that takes nothing (#431), with a
+    close frame queued behind the backlog or not."""
+    for order in (b"cut", b"bye cut"):
+        async with client_ctx(host, port, max_stream_data=20000) as client:
+            client._quic._write_stream_limits = lambda *a, **k: None
+            assert await client.open_ws("server", "/") == "200"
+            stuck = client._sid
+            client.send_ws(OP_TEXT, order)
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if stuck in client._resets:
+                    break
+            assert client._resets.get(stuck) == H3_REQUEST_CANCELLED, client._resets
+            assert await client.open_ws("server", "/") == "200"
+            client.send_ws(OP_TEXT, b"why?")
+            why = (await client.recv_ws())[0][1]
+            assert b"aborted" in why, f"onClose reason {why!r}"
+    print("abort of a WebSocket that is behind resets its stream OK")
+
+
 async def run_drain(host, port):
     """A graceful shutdown closes every WebSocket with one 1001 (#437).
 
@@ -610,13 +1025,24 @@ async def run(host, port):
     await run_coalesced(host, port)
     await run_early_fin(host, port)
     await run_async_send(host, port)
+    await run_late_accept(host, port)
     await run_bad_version(host, port)
     await run_idle(host, port)
     await run_shut_window(host, port)
     await run_stalled_reader(host, port)
+    await run_stalled_upload(host, port)
+    await run_unaccepted(host, port)
+    await run_malformed(host, port)
+    await run_bad_trailers(host, port)
+    await run_stalled_headers(host, port)
     await run_pinned_reader(host, port)
     await run_beside_download(host, port)
     await run_gone(host, port)
+    await run_receive_queue(host, port)
+    await run_send_backlog(host, port)
+    await run_raise(host, port)
+    await run_drain_loops(host, port)
+    await run_abort(host, port)
     await run_drain(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 

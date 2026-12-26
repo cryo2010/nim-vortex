@@ -38,10 +38,14 @@
 ## and a write through its own `res.headers` / `res.trailers` asserts with
 ## assertions on (the default, -d:release included: a 500) and is dropped
 ## silently with assertions off (-d:danger or --assertions:off).
+##
+## `res.sendFile` (#424) from a `blocking:` body, its own handle and a kept one,
+## while the loop is busy with other requests on the same connections. Mostly for
+## `nimble testrace`; tests/test_send_file.nim checks the answers in detail.
 
 import std/[unittest, net, posix, strutils, httpcore, atomics, json, tables]
-from std/os import sleep
-import vortex/[settings, request, server]
+from std/os import sleep, getTempDir, removeFile, `/`
+import vortex/[settings, request, server, staticfiles]
 import vortex/http2/frames
 from vortex/connection import conn, totalPins
 import ./helper
@@ -56,7 +60,7 @@ var stashed: Atomic[int]         # handles written to `stash` so far
 var target: Atomic[int]          # answer up to this many once all are stashed
 var answeredCount: Atomic[int]   # handles the app thread has answered
 var stopApp: Atomic[bool]
-var appThread: Thread[void]
+var appThread: Thread[int]   # not void: joinThread copies one that small
 
 var keptRes: Response            # the kept handle the worker bodies answer
 var keptReady: Atomic[bool]
@@ -122,6 +126,10 @@ proc probeAccessors(q: Request, r: Response): string {.gcsafe.} =
 const probeExpected = "cert=;secure=false;scheme=http;fwdProto=;fwdHost=;" &
   "clientIp=;url=?;query=0;json={};params=0;param=;setParams=ok;onBody=ok;" &
   "responded=true;bodyComplete=false;headers=0;trailers=0;"
+
+let sentFile = getTempDir() / "vortex_offloop_file_" & $getpid()
+const sentLen = 2_000_000                # streamed in several reads
+writeFile(sentFile, "f".repeat(sentLen))
 
 proc noteX(req: Request) =
   xFd.store(req.fd); xGen.store(req.gen)
@@ -236,6 +244,17 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     req.blocking:
       res.trailers["X-Own"] = "set-in-blocking"
       res.send(Http200, "sent")
+  of "/file":
+    var path: string
+    {.cast(gcsafe).}: path = sentFile
+    req.blocking(path):
+      res.sendFile(path)
+  of "/file-kept":
+    var path: string
+    {.cast(gcsafe).}: path = sentFile
+    req.blocking(path):
+      {.cast(gcsafe).}: keptRes.sendFile(path)
+      res.sendFile(path)
   of "/pins":
     res.send(Http200, pinsOf(res, zFd.load, zGen.load) & "," &
                       pinsOf(res, xFd.load, xGen.load))
@@ -248,7 +267,7 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   else:
     res.send(Http200, "pong")
 
-proc appMain() {.thread.} =
+proc appMain(id: int) {.thread.} =
   ## The application's own thread: never a vortex worker, so no worker task
   ## is ever latched on it. It answers every stashed handle in turn, each one
   ## twice (the loop must drop the second response).
@@ -386,7 +405,7 @@ template ownThenKept(port: Port, useH2: bool, path: string) =
   check a.readAll(3000, 100).endsWith("pong")
 
 probeSlot.store(-1)
-createThread(appThread, appMain)
+createThread(appThread, appMain, 0)
 
 withServer(RequestHandler(handler),
            initVortexConfig(numThreads = 1, workerThreads = 4), srv):
@@ -453,6 +472,43 @@ withServer(RequestHandler(handler),
       let pf = c.readFrames(3000, until = proc(fs: seq[Frame]): bool =
         fs.bodyOf(probe) == "pong")
       check pf.bodyOf(probe) == "pong"
+
+  suite "sendFile from a blocking: body (#424)":
+    test "HTTP/1.1: its own handle and a kept one, connections reused":
+      let k = connectTimeout(port, 5000)
+      let s = connectTimeout(port, 5000)
+      defer:
+        k.close(); s.close()
+      for _ in 0 ..< 5:
+        keptReady.store(false)
+        k.get("/keep")
+        for i in 0 ..< 300:
+          if keptReady.load: break
+          sleep(10)
+        s.get("/file-kept")
+        for sock in [s, k]:
+          let r = sock.readHttpResponse(5000)
+          check r.head.startsWith("HTTP/1.1 200")
+          check r.body.len == sentLen
+        s.get("/file")
+        check s.readHttpResponse(5000).body.len == sentLen
+
+    test "HTTP/2: several streams of one connection":
+      var c = newH2TestConn(port)
+      defer: c.close()
+      var buf = ""
+      buf.addSettingFrame(4, 1 shl 30)           # SETTINGS_INITIAL_WINDOW_SIZE
+      buf.addWindowUpdate(0, 1 shl 30)
+      for i in 0 ..< 6:
+        buf.addRequest(uint32(2 * i + 1), [(":method", "GET"),
+          (":scheme", "http"), (":path", "/file"), (":authority", "localhost")])
+      c.sendAll(buf)
+      let fr = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        var total = 0
+        for f in fs:
+          if f.typ == uint8(ftData): total += f.payload.len
+        total >= 6 * sentLen)
+      for i in 0 ..< 6: check fr.bodyOf(uint32(2 * i + 1)).len == sentLen
 
   suite "blocking: body answering its own and a kept handle (#409)":
     for useH2 in [false, true]:
@@ -601,3 +657,5 @@ withServer(RequestHandler(handler),
 
   stopApp.store(true)
   joinThread(appThread)
+
+removeFile(sentFile)

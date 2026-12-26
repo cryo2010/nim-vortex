@@ -58,17 +58,20 @@ suite "QUIC cert reload signaling":
       deinitCertReload(r)
       deallocShared(r)
     var seen = 0
-    var cf, kf: string
-    check pendingCertReload(r, seen, cf, kf) == 0        # nothing pending yet
-    requestCertReload(r, "/x/cert.pem", "/x/key.pem")
-    let g1 = pendingCertReload(r, seen, cf, kf)
+    var req: CertReloadRequest
+    check pendingCertReload(r, seen, req) == 0           # nothing pending yet
+    requestCertReload(r, CertReloadRequest(certFile: "/x/cert.pem",
+                                           keyFile: "/x/key.pem",
+                                           clientCa: "CA-BYTES"))
+    let g1 = pendingCertReload(r, seen, req)
     check g1 == 1
-    check cf == "/x/cert.pem" and kf == "/x/key.pem"
+    check req.certFile == "/x/cert.pem" and req.keyFile == "/x/key.pem"
+    check req.clientCa == "CA-BYTES"
     seen = g1                                            # caller advances on act
-    check pendingCertReload(r, seen, cf, kf) == seen      # consumed, no change
-    requestCertReload(r, "", "")                         # empty => configured
-    check pendingCertReload(r, seen, cf, kf) == 2
-    check cf == "" and kf == ""
+    check pendingCertReload(r, seen, req) == seen        # consumed, no change
+    requestCertReload(r, CertReloadRequest())            # empty => configured
+    check pendingCertReload(r, seen, req) == 2
+    check req == CertReloadRequest()
 
   test "the replacement per-host set rides the same signal":
     # The sni override used to stop at the TCP listener: the loops were told the
@@ -81,14 +84,14 @@ suite "QUIC cert reload signaling":
       deinitCertReload(r)
       deallocShared(r)
     var seen = 0
-    var cf, kf: string
-    var sni: seq[SniCert]
-    requestCertReload(r, "", "", @[
+    var req: CertReloadRequest
+    requestCertReload(r, CertReloadRequest(sni: @[
       SniCert(host: "a.example.com", material: TlsMaterial(
         certFile: "/x/a.pem", keyFile: "/x/a.key")),
       SniCert(host: "b.example.com", material: TlsMaterial(
-        certPem: "PEM-BYTES", keyPem: "KEY-BYTES", keyPassword: "pw"))])
-    let g1 = pendingCertReload(r, seen, cf, kf, sni)
+        certPem: "PEM-BYTES", keyPem: "KEY-BYTES", keyPassword: "pw"))]))
+    let g1 = pendingCertReload(r, seen, req)
+    let sni = req.sni
     check g1 == 1
     check sni.len == 2
     check sni[0].host == "a.example.com"
@@ -101,9 +104,10 @@ suite "QUIC cert reload signaling":
     seen = g1
     # The next request replaces it, and an empty set decodes to @[], which every
     # consumer reads as "keep the configured per-host material".
-    requestCertReload(r, "/x/c.pem", "/x/c.key")
-    check pendingCertReload(r, seen, cf, kf, sni) == 2
-    check cf == "/x/c.pem" and sni.len == 0
+    requestCertReload(r, CertReloadRequest(certFile: "/x/c.pem",
+                                           keyFile: "/x/c.key"))
+    check pendingCertReload(r, seen, req) == 2
+    check req.certFile == "/x/c.pem" and req.sni.len == 0
 
 suite "http3 server survives a certificate reload":
   test "TCP cert swaps and the server keeps serving with h3 enabled":

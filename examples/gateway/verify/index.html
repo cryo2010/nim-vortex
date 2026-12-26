@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>vortex gateway</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 3rem auto; padding: 0 1rem }
+  pre { background: #f3f3f3; color: #222; padding: 1rem; overflow: auto; white-space: pre-wrap }
+</style>
+<h1>vortex gateway</h1>
+<p>This page came from an origin behind the gateway, over <b id="protocol"></b>.</p>
+<h2>A request, as the origin saw it</h2>
+<p><button id="again">Send another</button></p>
+<pre id="request"></pre>
+<h2>Server-sent events</h2>
+<pre id="events"></pre>
+<h2>WebSocket</h2>
+<pre id="socket"></pre>
+<script>
+  const $ = id => document.getElementById(id)
+  $('protocol').textContent = performance.getEntriesByType('navigation')[0].nextHopProtocol
+  const ask = async () => {
+    const seen = await (await fetch('/reflect', { method: 'POST', body: 'hello' })).json()
+    $('request').textContent = JSON.stringify(seen, null, 1)
+  }
+  $('again').onclick = ask
+  ask()
+  const events = new EventSource('/events?n=10&ms=1000')
+  events.addEventListener('tick', e => { $('events').textContent += e.data + '\n' })
+  events.onerror = () => events.close()
+  const ws = new WebSocket('wss://' + location.host + '/socket', 'chat')
+  ws.onopen = () => ws.send('hello through ' + location.host)
+  ws.onmessage = e => { $('socket').textContent += 'echo: ' + e.data + '\n'; ws.close(4000, 'done') }
+  ws.onclose = e => { $('socket').textContent += 'closed: ' + e.code + ' ' + e.reason + '\n' }
+</script>

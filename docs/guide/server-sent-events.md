@@ -25,8 +25,26 @@ rest of the streaming surface these are loop-thread only: read from another
 thread, `s.alive` is false and `s.bufferedAmount` is 0, and `s.send` /
 `s.comment` assert rather than return the `false` a producer would read as
 backpressure (with assertions off, `-d:danger` or `--assertions:off`, they do
-nothing and return `false`). Hand the payload to the loop thread and send it there.
+nothing and return `false`). To send from another thread, a broadcaster's say, hand
+the payload to the stream's loop: `s.loop.post(data, task)`, see
+[Work on an event loop](/guide/lifecycle#work-on-an-event-loop).
 `req.lastEventId` gives the `Last-Event-ID` a client echoes on reconnect.
+
+`s.onDisconnect` tells you when the client goes away, without a write to find it
+out. Use it to unsubscribe, and close the stream:
+
+```nim
+let s = res.sse()
+subscribers.add s
+s.onDisconnect(proc (s: SseStream) {.gcsafe.} =
+  subscribers.remove s
+  s.close())
+```
+
+Without the `s.close()` an HTTP/1.1 connection stays open, as nothing writes to the
+stream any more (see [Heartbeats](#heartbeats)). The callback runs once, on the loop
+thread, and not after your own `s.close` or `s.abort`.
+See `req.onDisconnect` in [Requests](/guide/requests#when-the-client-leaves) for the rules.
 
 ## Heartbeats
 
@@ -35,6 +53,12 @@ HTTP/1.1 a client that closes its connection normally looks the same as one that
 has only finished sending and still reads, so an idle stream stays open, with
 `s.alive` true, until the next write finds the client gone. No timeout ends it
 either: `writeTimeout` runs only while output is waiting.
+
+## Shutdown
+
+A graceful shutdown cuts a stream that is still open when `shutdownGrace` is up. How
+to end the streams cleanly when it begins is in
+[Server lifecycle](/guide/lifecycle#open-event-streams-at-shutdown).
 
 ## Payload encoding
 
@@ -56,7 +80,8 @@ escaped there, and a client that finds a NUL in an `id` ignores that field
 outright instead of resuming from it. That means an `id` does not round-trip
 byte for byte (`"abc\0def"` comes back as `req.lastEventId == "abcdef"`), so
 encode it the same way as `data` when it must. `data` itself is not stripped
-of NUL: a client appends it to the payload. An `id` left empty by that stripping (`"\r\n"`,
+of NUL: a client appends it to the payload. Nor is it checked to be UTF-8, which the
+format requires: a client reads U+FFFD in place of each invalid byte. An `id` left empty by that stripping (`"\r\n"`,
 `"\0"`) emits no `id:` field at all, because an empty `id:` means "reset
 `Last-Event-ID`" to a client and the caller asked for no such thing. Since the
 default `id = ""` already means "no `id` field", an explicit reset is not

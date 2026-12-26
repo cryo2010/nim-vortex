@@ -35,14 +35,18 @@ reference below.
 | `maxResetStreams` | 512 | HTTP/2 and HTTP/3 peer resets before the connection is torn down (rapid reset); 0 disables |
 | `maxControlFrames` | 1000 | HTTP/2 overhead frames (PING and SETTINGS including their ACKs, PRIORITY, received GOAWAY, CONTINUATION, unknown types) between stream progress, each charged before the reply it forces, so an RST_STREAM sent in answer is paid for by the frame that caused it; SETTINGS is charged per entry; decays on accepted requests and on response body bytes sent, and WINDOW_UPDATEs that unblock nothing (connection-level, closed-stream, or an open stream the server owes no bytes on) spend credit earned by response DATA before they count: one credit per 256 bytes plus a floor of two per DATA frame emitted, so a small-frame producer acked on both levels per frame is never charged. A WINDOW_UPDATE that only dribbles (increment under 256 bytes, window still under 256 bytes after it, bytes waiting on that window) is charged straight to this budget instead, because the 1-byte DATA frames it forces would otherwise earn the credit for it; 0 disables |
 | `maxRequestsPerSocket` | 0 (off) | HTTP/1 keep-alive requests before the connection is closed |
-| `maxBlockingQueue` | 0 (unbounded) | `blocking:` tasks that may queue for a free worker; past it new dispatches fail fast (503 / `PoolSaturatedError`) instead of queuing behind slow or stuck work |
+| `maxBlockingQueue` | 0 (unbounded) | `blocking:` tasks that may queue for a free worker; past it new dispatches fail fast (503 / `PoolSaturatedError`) instead of queuing behind slow or stuck work. `workerStats.shed` counts them |
 | `maxHeaderSize` | 16 KiB | Request line + headers (431); also caps HPACK decoded size |
 | `maxHeaderCount` | 100 | Header fields per request (431); HTTP/1 only (HTTP/2 and HTTP/3 bound the decoded header list by size instead, see `maxHeaderSize`) |
-| `maxBodySize` | 8 MiB | Request body (413); per stream on HTTP/2 and HTTP/3; also caps a decompressed body |
+| `maxBodySize` | 8 MiB | Request body (413); per stream on HTTP/2 and HTTP/3; also caps a decompressed body. A route's own `maxBodySize` replaces it for that route. Without one, a streaming route has no total limit for a body of undeclared length (nor, on HTTP/3, a declared one): give public upload routes a limit |
 | `maxWsMessageSize` | 1 MiB | Largest inbound WebSocket message (close 1009) |
+| `maxWsSendBacklog` | 64 MiB | Unsent bytes one WebSocket may have, those other threads queued included; the client is dropped past it (`onClose` 1006). The other bounds on a slow reader, `writeTimeout` and `bodyTimeout`, start over with every byte it takes, so a server that pushes to the public should lower this to what one slow client may cost, and above its largest message. 0 disables |
+| `maxWsReceiveQueue` | 1 MiB | Messages `ws.messages` / `ws.receive` hold for a handler that is behind; past it the WebSocket is not read, so the client is held up by flow control. In addition up to one receive window (HTTP/2, HTTP/3) or about 64 KiB (HTTP/1.1) stays in the server's buffers. An `onMessage` callback has no queue to bound; one that keeps messages must call `ws.pauseReading` itself. 0 disables |
 | `h2StreamWindow` | 1 MiB | HTTP/2 per-stream receive window (upload flow control) |
 | `h2ConnWindow` | 1 MiB | HTTP/2 per-connection cap on total un-consumed upload buffer across streams (bounds memory regardless of stream count, like Go's `MaxUploadBufferPerConnection`). It bounds *streaming* routes directly, through flow control; a buffered route is bounded by the aggregate below |
-| (buffered bodies) | `max(h2ConnWindow, maxBodySize)` | HTTP/2 cap on total *un-dispatched buffered* request-body bytes across a connection's streams, independent of the receive window: a buffered body is retained until END_STREAM and its flow-control bytes are credited on receipt (a body larger than the window must be, or it could never arrive), so the window cannot bound it. Never below `maxBodySize`, so any single upload still fits, and never below the 64 KiB protocol default receive window; the stream that crosses it is reset with REFUSED_STREAM (retryable) |
+| (buffered bodies) | `max(h2ConnWindow, maxBodySize)`, or the largest route `maxBodySize` a buffered request on the connection had | HTTP/2 cap on total *un-dispatched buffered* request-body bytes across a connection's streams, independent of the receive window: a buffered body is retained until END_STREAM and its flow-control bytes are credited on receipt (a body larger than the window must be, or it could never arrive), so the window cannot bound it. Never below `maxBodySize`, so any single upload still fits, and never below the 64 KiB protocol default receive window; the stream that crosses it is reset with REFUSED_STREAM (retryable) |
+| (`blocking:` work) | `maxConcurrentStreams` tasks, `max(h2ConnWindow, maxBodySize)` body bytes | HTTP/2 cap, per connection, on the `blocking:` tasks queued or running for it and on the request bodies they hold (each has its own copy, which a stream reset does not free). At either the server stops reading from the connection until a task is done, and no request is refused. The body that crosses the byte limit is taken whole, so up to one `maxBodySize`, or the requests that came in one read, can come on top |
+| (`blocking:` work, HTTP/3) | `maxConcurrentStreams` tasks, `max(h3ConnWindow, maxBodySize)` body bytes | The same cap for an HTTP/3 connection. At either the server withholds the client's credit for data and for new streams until a task is done, and no request is refused. What the client had been allowed before that can come on top: one `h3ConnWindow` and the bodies then arriving, and up to `maxConcurrentStreams` tasks |
 | `h3StreamWindow` | 1 MiB | HTTP/3 per-stream receive window (upload flow control) |
 | `h3ConnWindow` | 4 MiB | HTTP/3 per-connection receive window (aggregate cap on buffered uploads) |
 
@@ -136,15 +140,16 @@ blasting (`tests/test_h3_udp_flood.nim` asserts it, with a 5 s bound).
 
 | Setting | Default | Purpose |
 |---------|---------|---------|
-| `headerTimeout` | 10 s | First byte to end of headers (slowloris); 0 disables |
-| `bodyTimeout` | 30 s | Idle time during the body (re-armed on every read that carries body bytes), so an actively-transferring upload on a slow link is never cut off; only a genuine stall fires. `maxBodySize` still bounds the total. On an HTTP/2 connection without a WebSocket every read re-arms it, a PING included; HTTP/3 has no such timeout for uploads. On HTTP/2 and HTTP/3 it also bounds the reverse stall, the zero-window slow read: the server owes response or WebSocket bytes and the client keeps its flow-control window shut, which no read-side or write-side timeout would otherwise cover. Once the client has taken none of them for this long, the connection is closed, or, if it also carries a live WebSocket or a request the server has not finished answering, only the stalled responses are reset (`CANCEL`, `H3_REQUEST_CANCELLED`): their buffers are freed and their producers let go as if the client had reset them. A client can start over, on the same connection as on a new one, but holds no more at a time than `maxConcurrentStreams` responses, each for this long; one that keeps another request moving can hold them for longer. Nothing else it sends extends that (PINGs, SETTINGS, window updates that free nothing, a busy WebSocket beside a stalled response), except another request moving on the same connection: response bytes taken or body bytes received. A client that keeps reading, however slowly, is not cut off, as long as it returns some window within the timeout. Nor is the time counted during which a `blocking:` body holds the connection, or a response only waits behind WebSockets that use up the connection's window. An accepted WebSocket has no body to wait for and is not covered: `wsPingInterval` / `wsPongTimeout` reap a dead peer on every protocol, so do not set `wsPingInterval = 0` on a public edge. An HTTP/2 Extended CONNECT that is not accepted is covered, and on a connection that also carries a WebSocket only the other requests' frames re-arm the timeout, or, if the client has been heard from, those requests moving in the meantime: response bytes sent to it, or an upload that has used up its flow-control window and waits for the server to read. Pings, window updates and WebSocket frames, on one that is over too, alone never do, so a stalled upload is cut within twice the timeout. 0 disables |
+| `headerTimeout` | 10 s | First byte to end of headers (slowloris); 0 disables. A total, on every protocol: bytes that arrive meanwhile do not extend it. HTTP/2 counts it for each header block, and the connection is closed, since nothing else can arrive on it before the block ends. HTTP/3 counts it for each request stream, also one with nothing on it yet, and resets that stream (`H3_REQUEST_REJECTED`), or closes the connection if it carries nothing else. Not counted: time in which the server itself does not read the connection or withholds the client's credit |
+| `bodyTimeout` | 30 s | Idle time during the body (re-armed on every read that carries body bytes), so an actively-transferring upload on a slow link is never cut off; only a genuine stall fires. `maxBodySize` still bounds the total. On an HTTP/2 connection without a WebSocket every read re-arms it, a PING included. HTTP/3 keeps the time per request: only that request's body bytes, or bytes of its response that the client acknowledges, re-arm it, and at its end only that stream is reset (`H3_REQUEST_CANCELLED`). On HTTP/2 and HTTP/3 it also bounds the reverse stall, the zero-window slow read: the server owes response or WebSocket bytes and the client keeps its flow-control window shut, which no read-side or write-side timeout would otherwise cover. Once the client has taken none of them for this long, the connection is closed, or, if it also carries a live WebSocket or a request the server has not finished answering, only the stalled responses are reset (`CANCEL`, `H3_REQUEST_CANCELLED`): their buffers are freed and their producers let go as if the client had reset them. A client can start over, on the same connection as on a new one, but holds no more at a time than `maxConcurrentStreams` responses, each for this long; one that keeps another request moving can hold them for longer. Nothing else it sends extends that (PINGs, SETTINGS, window updates that free nothing, a busy WebSocket beside a stalled response), except another request moving on the same connection: response bytes taken or body bytes received. A client that keeps reading, however slowly, is not cut off, as long as it returns some window within the timeout. Nor is the time counted during which the server does not read the connection because of its `blocking:` work (the limits above), or in which every HTTP/2 upload still open has used up its flow-control window because its handler has not read it (over HTTP/3: that upload has three quarters of its window, or the uploads together three quarters of the connection's, unread, or the `blocking:` limits withhold the credit), or a response only waits behind WebSockets that use up the connection's window. An accepted WebSocket has no body to wait for and is not covered: `wsPingInterval` / `wsPongTimeout` reap a dead peer on every protocol, so do not set `wsPingInterval = 0` on a public edge. An Extended CONNECT that is not accepted is covered on HTTP/2 and HTTP/3, and on an HTTP/2 connection that also carries a WebSocket only the other requests' frames re-arm the timeout, or, if the client has been heard from, those requests moving in the meantime: response bytes sent to it, or an upload that has used up its flow-control window and waits for the server to read. Pings, window updates and WebSocket frames, on one that is over too, alone never do, so a stalled upload is cut within twice the timeout. 0 disables |
 | `keepAliveTimeout` | 60 s | Idle time between requests; 0 disables |
 | `responseTimeout` | 0 (off) | End of request to first response byte (stuck handler) |
 | `writeTimeout` | 30 s | Idle time the socket may stay unwritable with output pending (slow-read client that never drains its response); re-armed on every partial write, and (Linux and macOS) whenever the client acknowledges some of what the socket already holds, so a response that keeps moving is never cut off (nothing the client sends meanwhile extends it); 0 disables |
 | `wsPingInterval` | 30 s | Silence on a WebSocket before the server pings it; 0 disables, and a dead peer is then never noticed. HTTP/3 also keeps the QUIC connection itself alive with PING frames, at a third of the shorter of `keepAliveTimeout` and the client's idle timeout but never more than one a second: a client that advertises an idle timeout close to 1 s or below can still lose an idle connection |
 | `wsPongTimeout` | 10 s | Time the peer has to send anything after that ping before it is closed (1011). Over HTTP/2 and HTTP/3 it is checked once a second and never early (up to about two seconds late), and it does not run while the frame waits behind other streams of the connection. There it also bounds a close frame the peer will not take because its flow-control window is shut, with pings disabled too (at least 1 s); the stream is then reset. Over HTTP/1.1 `writeTimeout` does that |
-| `shutdownGrace` | 10 s | Drain window on graceful shutdown. It is an upper bound: the server exits as soon as in-flight requests finish and every WebSocket (HTTP/1.1, 2 and 3) has been sent its 1001 close, and each connection is closed: vortex sends its FIN first and waits up to 5 s (within the grace) for the client's, so a client that never closes its side adds up to that much. A `ws.blocking:` body that is running finishes first, within the window; messages buffered behind it are not started. Requests in flight run to completion in it, including new `blocking:` work they dispatch; what is still open when it ends (an endless SSE stream, say) is closed, and closed connections can dispatch nothing more |
-| `shutdownHardTimeout` | `shutdownGrace` + 5 s | Upper bound on `close`/`waitFor`; covers the drain and the worker pool's stop together. A thread still inside a never-returning `blocking:` body is detached (leaked) so shutdown cannot hang |
+| `shutdownGrace` | 10 s | Drain window on graceful shutdown. It is an upper bound: the server exits as soon as in-flight requests finish and every WebSocket (HTTP/1.1, 2 and 3) has been sent its 1001 close, and each connection is closed: vortex sends its FIN first and waits up to 5 s (within the grace) for the client's, so a client that never closes its side adds up to that much. A `ws.blocking:` body that is running finishes first, within the window; messages buffered behind it are not started. Requests in flight, one still being received included, run to completion in it, including new `blocking:` work they dispatch; what is still open when it ends (an endless SSE stream the application did not end from `onLoopDrain`, say) is closed, and closed connections can dispatch nothing more |
+| `drainDelay` | 0 | Seconds a server goes on serving after a stop request, new connections included, with `isDraining` true, before `shutdownGrace` starts. Set it above the time your load balancer needs to act on a failed readiness check |
+| `shutdownHardTimeout` | `shutdownGrace` + 5 s | Upper bound on `close`/`waitFor`, counted from the end of `drainDelay`; covers the drain and the worker pool's stop together. A thread still inside a never-returning `blocking:` body is detached (leaked) so shutdown cannot hang |
 
 ### TLS
 
@@ -158,7 +163,7 @@ blasting (`tests/test_h3_udp_flood.nim` asserts it, with a 5 s bound).
 | `tlsCipherList` | "" | OpenSSL cipher list for TLS 1.2 ("" keeps OpenSSL's default); the order is enforced as the **server's** preference order, not an unordered allow-set (still an allow-set: a client that cannot do the preferred entry connects on another); **lead with an ECDHE/DHE AEAD suite** -- the first mutually supported entry is now forced, and HTTP/2 clients refuse the non-AEAD suites RFC 7540 Appendix A blacklists, so a blacklisted lead is rejected at startup; TCP only, no TLS 1.2 on QUIC |
 | `tlsCipherSuites` | "" | OpenSSL cipher suites for TLS 1.3 ("" keeps OpenSSL's default); server preference order likewise, and likewise still an allow-set (a client that cannot do the preferred entry connects on another); every TLS 1.3 suite is AEAD, so there is no HTTP/2 blacklist to avoid here; applies to HTTP/1.1, HTTP/2 and HTTP/3 |
 | `verifyClient` | `None` | mTLS: `None` / `Optional` / `Require` client-cert policy; enforced on HTTP/1.1, HTTP/2 and HTTP/3 |
-| `clientCaFile` / `clientCaPem` | "" | CA to verify client certs against (**required** when `verifyClient != None`: a config with neither is rejected at startup, since it would verify against an empty trust store) |
+| `clientCaFile` / `clientCaPem` | "" | CA to verify client certs against, rotated at runtime via `reloadTls(clientCaPem = ...)` (**required** when `verifyClient != None`: a config with neither is rejected at startup, since it would verify against an empty trust store) |
 | `sni` | `@[]` | Per-hostname certificates (`SniCertEntry`, wildcard `*.example.com` supported); served on HTTP/1.1, HTTP/2 and HTTP/3 |
 | `ocspFile` / `ocspResponse` | "" | DER OCSP response to staple (rotate at runtime via `reloadTls(ocspFile = ...)`) |
 | `http3` | `true` | Serve HTTP/3 over QUIC (requires a cert; ignored without TLS) |
@@ -252,6 +257,13 @@ h3 client's ticket survives a certificate reload, while a TCP client's is
 invalidated by it and costs that client one full handshake on its next visit.
 Having the TCP listener share the rotating key is not implemented.
 
+A resumed handshake takes the client's identity over from the session without
+checking its certificate again, so with `verifyClient` a session is only good
+under the policy it was made with: an HTTP/3 ticket is bound to the verify mode
+and the set of trusted CA certificates, and one that comes from a different set
+(before a CA rotation, or from another server in the process) falls back to a
+full handshake. On TCP every reload drops all sessions.
+
 0-RTT early data is not offered on any protocol, so none of this changes what a
 client may send on its first flight.
 
@@ -280,6 +292,20 @@ ordinary thread, and from two at once if that is how your renewal plumbing is
 built (concurrent reloads serialise internally); not from inside a raw signal
 handler, since the call takes a lock and reads files.
 
+The client CA of a `verifyClient` server rotates on the same call:
+`reloadTls(clientCaPem = bundle)` or `clientCaFile = path`, and a bare
+`reloadTls()` re-reads a configured `clientCaFile`. The bundle replaces the
+trusted set, for the default certificate and every SNI host, so pass both CAs
+while clients move from one to the other. It is read once per reload, and every
+context on both transports verifies against those same bytes. What a rotation
+does not do is end connections that are already open: a client of a dropped CA
+keeps the connection it has. Restart gracefully, or check
+`req.clientCert.fingerprint` in the handler, when access must end at once. HTTP/3
+applies a reload on each loop's next tick (within about a second); a loop that
+cannot apply it logs `HTTP/3 certificate reload failed` and goes on with its
+previous certificate *and* client CA, so treat that line as a rotation that did not
+happen and call `reloadTls` again.
+
 A rejected reload says why. `server.lastTlsReloadError` (and
 `vortex.lastTlsReloadError`) returns the reason the most recent `reloadTls`
 returned false, "" after one that succeeded, and the same reason goes to stderr
@@ -287,7 +313,8 @@ as a single `vortex: TLS reload failed: <reason>` line, so a deploy hook that
 ignores the bool still leaves a trace in the log. Every rejection is covered:
 unreadable or mismatched material, a certificate-only or key-only rotation
 against a PKCS#12 bundle (rotate both halves, or reconfigure with a new
-bundle), contradictory OCSP arguments, an unreadable explicit `ocspFile`, and a
+bundle), a client CA that does not load or that a server without `verifyClient`
+was given, contradictory OCSP arguments, an unreadable explicit `ocspFile`, and a
 per-host certificate that fails to build (which names the host). Reading the
 reason is cheap and takes no lock a reload holds for any length of time, so a
 health endpoint or a request handler on a loop thread can report it without
@@ -334,9 +361,9 @@ proc handler(req: Request, res: Response) =
 
 ### Public edge (no proxy in front)
 
-Rate-limit on the direct peer and enable the baseline headers. Note the
-per-thread limiter caveat: for a strict global cap run one loop thread or front
-the server (see [THREAT_MODEL.md](THREAT_MODEL.md) "Out of scope").
+Rate-limit on the direct peer and enable the baseline headers. `rateLimit` counts
+per loop thread; use `newRateLimiter` where the limit must hold for the whole
+process (see [Rate limiting](#rate-limiting)).
 
 ```nim
 var cfg = initVortexConfig(
@@ -371,9 +398,10 @@ var cfg = initVortexConfig(
   clientCaFile = "client-ca.pem")
 
 proc handler(req: Request, res: Response) =
-  let subject = req.clientCertSubject()    # non-empty means a verified cert
-  if subject.len == 0:
-    res.send(Http403, "client certificate required"); return
+  # Any certificate the CA issued gets this far: decide which ones may.
+  let cert = req.clientCert
+  if SanEntry(kind: SanKind.Uri, value: "spiffe://example/billing") notin cert.san:
+    res.send(Http403, "forbidden"); return
   ...
 ```
 
@@ -419,9 +447,35 @@ at the top of the handler, on the loop thread, **before any `req.blocking:`**
 real client IP: `req.remoteAddress` when you use PROXY protocol from a trusted
 proxy, otherwise validate `req.forwardedFor()` yourself, or the direct peer if
 there is no proxy. It returns `false` (deny, reply 429) when over budget; passing
-`ratePerSec <= 0` or `burst <= 0` disables it. Buckets are pruned when idle, so
-memory stays bounded. Remember the per-loop-thread caveat above for strict global
-limits.
+`ratePerSec <= 0` or `burst <= 0` disables it. Buckets are pruned when idle and
+their number is capped, so memory stays bounded. Because the state is per loop
+thread, a client whose connections spread over the loops can get up to
+`rate x numThreads`.
+
+Limits with different policies are independent even on the same key: a generous
+limit on every request and a strict one on the login route can both be keyed on
+`req.remoteAddress`. Two call sites with the same key *and* the same policy share
+one bucket; put a prefix in the key (`"login:" & req.remoteAddress`) to separate
+them. Use fixed policies: a changed rate or burst starts a new, full bucket.
+
+`newRateLimiter(ratePerSec, burst, maxKeys = 100_000)` makes a limiter with its
+own policy that holds for the whole process, whatever `numThreads` is, and that
+may be called from any thread, a `req.blocking:` body included:
+
+```nim
+let loginLimit = newRateLimiter(ratePerSec = 0.1, burst = 5)   # once, at startup
+
+proc login(req: Request, res: Response) {.gcsafe.} =
+  if not loginLimit.allow(req.remoteAddress):
+    res.send(Http429, "slow down"); return
+  ...
+```
+
+It takes a lock per call (split over the keys, so loops rarely wait for each
+other). It tracks at most `maxKeys` keys. As with `rateLimit`, a new key that
+arrives while the table is full of busy ones is allowed without being tracked:
+a flood of distinct keys costs neither memory nor the limits already in force. It
+does not span processes or hosts; enforce those limits at your proxy.
 
 ## Verify your deployment
 

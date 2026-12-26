@@ -32,6 +32,11 @@ To negotiate a subprotocol, pass your supported list (preference order) to
 `req.acceptWebSocket(["chat", "json"])`; the first the client also offered is
 echoed and readable via `ws.subprotocol` ("" if none).
 
+`ws.send` sends text by default, which must be valid UTF-8. That is not checked: a
+browser ends the connection with 1007 on text that is not, and gets the same message
+again if it reconnects and resumes. JSON does not help, as `std/json` passes invalid
+bytes on. Check data from elsewhere where it comes in, or send it as `WsKind.Binary`.
+
 ## Blocking and async work
 
 For blocking work in response to a message (a sync DB query, file IO), use
@@ -126,14 +131,41 @@ router.addRoute(HttpConnect, "/chat", wsToHandler(chatLeg))
 
 When you push faster than a peer can read, `ws.send` parks the overflow in the
 write buffer: `ws.bufferedAmount` reports that backlog (bytes) and `ws.onDrain`
-fires when it empties, so you can throttle a producer and resume from the drain
-(read `bufferedAmount` from a loop-thread callback, not another thread).
+fires when it empties, so you can throttle a producer and resume from the drain.
+Any thread may read `ws.bufferedAmount`, and it counts what other threads have
+sent from the moment `ws.send` returns, so a publisher on its own thread can skip
+or disconnect the slow ones itself.
+
+A client that falls more than `maxWsSendBacklog` bytes behind (64 MiB by default,
+0 for no limit) is dropped: `onClose` gets code 1006 with a reason that names the
+setting, and what was queued is freed. There is no close frame, as it would have to
+wait behind bytes the client does not take; on HTTP/2 and HTTP/3 only that stream
+is reset. Set the limit to what one slow client may cost you, but above the largest
+message or burst you send at once.
+
+`ws.close` waits for the client to read what is queued, however slowly it does. To end
+a WebSocket without waiting, call `ws.abort()`, on its own or some time after
+`ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may. If the
+client's close frame came first, `onClose` has run with the client's code and does
+not run again. An `onDrain` that raises ends its WebSocket the same way.
+
+In the other direction, `ws.messages` and `ws.receive` hold at most
+`maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is
+behind. Then the server stops reading that WebSocket, which holds the client up,
+and goes on once half of them are taken. With callbacks, or a queue of your own, do
+the same with `ws.pauseReading()` and `ws.resumeReading()` on the loop thread. While
+reading is paused:
+
+- `ws.send` and `ws.close` work, and other WebSockets on the connection go on;
+- the client's pings and its close wait their turn behind its messages, and there is
+  no keepalive, so a client that leaves may go unnoticed until reading resumes: do
+  not leave a WebSocket paused for good.
 
 ## Protocol details
 
 Works over `ws://` and, with a cert, `wss://`. Fragmented messages are
 reassembled (bounded by `maxWsMessageSize`), ping/pong and the close handshake
-are handled for you, and text is validated as UTF-8. After `wsPingInterval`
+are handled for you, and received text is validated as UTF-8. After `wsPingInterval`
 seconds without a frame the server pings, and closes the connection if no reply
 arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). Over
 HTTP/2 and HTTP/3 a close frame the peer will not take is also given up on after
@@ -143,7 +175,8 @@ timeout applies to an accepted WebSocket, on any protocol. A graceful
 shutdown closes every WebSocket with 1001 (going away), after a running
 `ws.blocking:` body has replied (messages buffered behind it are not started);
 like any close the server starts, it does not
-wait for the peer's close frame, so `onClose` reports 1006. Building
+wait for the peer's close frame, so `onClose` reports 1006. A close without a
+code is reported as 1005, and `ws.close(1005)` sends one. Building
 with `-d:wsDeflate` (links zlib) adds permessage-deflate (RFC 7692) message
 compression, negotiated automatically.
 

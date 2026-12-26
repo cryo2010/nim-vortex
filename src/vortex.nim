@@ -15,6 +15,7 @@ import std/httpcore
 import std/net
 import std/json
 
+import vortex/lifecycle
 import vortex/settings
 import vortex/request
 import vortex/server
@@ -27,10 +28,17 @@ import vortex/ratelimit
 export httpcore
 export net.Port
 export json                 ## so req.json / res.send(json) are usable without a separate import
+export lifecycle except RequestLife, newRequestLife, setTarget, setHead,
+                        conclude    # internal
 export settings
 export request except dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
-                      clientLeftMsg, answeredMsg  # internal; use req.blocking
+                      clientLeftMsg, answeredMsg,  # internal; use req.blocking
+                      isStreamed, bodyUnclaimed, noteBodyDropped,  # internal
+                      emitFileStart, applyFileStart, applyFileChunk,
+                      fileChunkFailed,
+                      failSink, attachSink, promptBody, BodySink, noteRoute, reportError,
+                      handlerRaised, setBodyLimit
 export server
 export routing
 export cors

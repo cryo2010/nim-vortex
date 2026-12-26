@@ -17,6 +17,7 @@
 #include <openssl/rand.h>
 #include <openssl/pemerr.h>
 #include <openssl/pkcs12.h>
+#include <openssl/sha.h>
 #include <openssl/x509.h>
 
 // SSL_OP_SERVER_PREFERENCE is the name OpenSSL 3.6.0 introduced for the option
@@ -91,11 +92,23 @@ struct Body {
   uint64_t base = 0;    // absolute offset of q.front()[0]
   uint64_t handed = 0;  // absolute offset already handed to nghttp3
   uint64_t end = 0;     // absolute offset just past the last enqueued byte
+  uint64_t sent = 0;    // absolute offset already put in a packet...
+  size_t sentIdx = 0, sentIn = 0;  // ...as a chunk of q and a position in it
   bool fin = false;     // no more chunks will be added
 
   void push(const uint8_t *d, size_t n) {
     if (n) q.emplace_back(reinterpret_cast<const char *>(d), n);
     end += n;
+  }
+  // `n` bytes at `p` went into a packet. Body bytes leave in order, so anything
+  // but the next unsent one is framing, out of nghttp3's own buffers.
+  void wrote(const uint8_t *p, size_t n) {
+    if (sentIdx >= q.size() ||
+        p != reinterpret_cast<const uint8_t *>(q[sentIdx].data()) + sentIn)
+      return;
+    sent += n;
+    sentIn += n;
+    if (sentIn == q[sentIdx].size()) { ++sentIdx; sentIn = 0; }
   }
   // Point v at the next un-handed run; false if nothing new is buffered.
   bool next(nghttp3_vec *v) {
@@ -117,6 +130,7 @@ struct Body {
     while (!q.empty() && base + q.front().size() <= nAbs) {
       base += q.front().size();
       q.pop_front();
+      if (sentIdx) --sentIdx;
     }
   }
   size_t backlog() const { return static_cast<size_t>(end - handed); }
@@ -140,6 +154,8 @@ struct Stream {
   bool behind = false;        // in Conn::tunnelsBehind
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
+  bool headDone = false;      // the request's header section is complete
+  int64_t headAt = 0;         // when a sweep first saw it was not (seconds)
   // request header accumulation (owned copies; borrowed to on_headers)
   std::vector<std::string> hdrStore;
   std::vector<VqHeader> hdrs;
@@ -162,6 +178,8 @@ struct Conn {
   std::unordered_map<int64_t, std::unique_ptr<Stream>> streams;
   bool closed = false;                // scheduled for reaping
   bool draining = false;
+  bool held = false;                  // vq_conn_hold: credit is owed, not given
+  uint64_t owedData = 0, owedStreams = 0;
   bool wantClose = false;             // emit CONNECTION_CLOSE(ccerr) then close
   bool wantGracefulClose = false;     // flush pending h3 frames (final GOAWAY)
                                       // first, THEN emit CONNECTION_CLOSE(ccerr)
@@ -336,6 +354,7 @@ int h3EndHeaders(nghttp3_conn *, int64_t stream_id, int, void *cud, void *) {
   auto *c = static_cast<Conn *>(cud);
   Stream *s = c->stream(stream_id);
   if (!s) return 0;
+  s->headDone = true;
   // hdrStore holds [name,value,...]; build the borrowed VqHeader view now that
   // the backing strings will not move (no further push during the callback).
   s->hdrs.clear();
@@ -571,7 +590,8 @@ int cbStreamClose(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   // via a MAX_STREAMS frame. Without this the peer is capped forever at the
   // initial budget (each request is a fresh bidi stream) and stalls after it.
   if ((stream_id & 0x03) == 0)
-    ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+    c->held ? void(++c->owedStreams)
+            : ngtcp2_conn_extend_max_streams_bidi(conn, 1);
   // Rapid-reset budget (CVE-2023-44487, #251). Because the concurrency credit is
   // replenished above on every close, a client can open a request stream (making
   // us QPACK-decode HEADERS + dispatch), then RESET_STREAM it, churning work at
@@ -826,10 +846,19 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
     // best-effort numeric peer IP from the sockaddr
     const auto *sa = reinterpret_cast<const sockaddr *>(c->peer_sa.data());
     if (!c->peer_sa.empty()) {
-      void *ap = nullptr;
-      if (sa->sa_family == AF_INET) ap = &((sockaddr_in *)sa)->sin_addr;
-      else if (sa->sa_family == AF_INET6) ap = &((sockaddr_in6 *)sa)->sin6_addr;
-      if (ap && inet_ntop(sa->sa_family, ap, host, sizeof host)) c->peer_ip = host;
+      int family = sa->sa_family;
+      const void *ap = nullptr;
+      if (family == AF_INET) ap = &((const sockaddr_in *)sa)->sin_addr;
+      else if (family == AF_INET6) {
+        const in6_addr *a6 = &((const sockaddr_in6 *)sa)->sin6_addr;
+        ap = a6;
+        // An IPv4 client of a dual-stack socket: its IPv4 address, as over TCP.
+        if (IN6_IS_ADDR_V4MAPPED(a6)) {
+          family = AF_INET;
+          ap = reinterpret_cast<const uint8_t *>(a6) + 12;
+        }
+      }
+      if (ap && inet_ntop(family, ap, host, sizeof host)) c->peer_ip = host;
     }
   }
 
@@ -1026,6 +1055,25 @@ void takeTurn(Conn *c, int64_t sid) {
   }
 }
 
+// The packet being built took `taken` bytes of what nghttp3 offered on `sid`.
+void noteWritten(Conn *c, int64_t sid, const nghttp3_vec *vec, nghttp3_ssize n,
+                 int fin, ngtcp2_ssize taken) {
+  if (taken > 0) takeTurn(c, sid);
+  if (sid & 3) return;                  // not a request stream
+  Stream *s = c->stream(sid);
+  size_t offered = 0;
+  for (nghttp3_ssize i = 0; i < n; i++) {
+    if (s && taken > static_cast<ngtcp2_ssize>(offered))
+      s->body.wrote(vec[i].base, std::min(vec[i].len,
+                                          static_cast<size_t>(taken) - offered));
+    offered += vec[i].len;
+  }
+  if (!fin) return;
+  auto &cb = c->engine->cfg.cb;
+  if (static_cast<size_t>(taken) == offered && cb.on_stream_sent && c->conn_ud)
+    cb.on_stream_sent(c->engine->cfg.user, c->conn_ud, sid);
+}
+
 void writeConn(Conn *c, uint64_t now_ns) {
   if (!c->conn || c->closed) return;
   uint8_t buf[kMaxUdpPayload];
@@ -1072,7 +1120,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
       case NGTCP2_ERR_WRITE_MORE:
         if (c->h3 && sid >= 0) {
           nghttp3_conn_add_write_offset(c->h3, sid, static_cast<size_t>(ndatalen));
-          if (ndatalen > 0) takeTurn(c, sid);
+          noteWritten(c, sid, vec, vcnt, fin, ndatalen);
         }
         continue;
       case NGTCP2_ERR_STREAM_DATA_BLOCKED:
@@ -1088,7 +1136,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
     }
     if (ndatalen >= 0 && c->h3 && sid >= 0) {
       nghttp3_conn_add_write_offset(c->h3, sid, static_cast<size_t>(ndatalen));
-      if (ndatalen > 0) takeTurn(c, sid);
+      noteWritten(c, sid, vec, vcnt, fin, ndatalen);
     }
     if (nw == 0) {
       // Nothing left to send. For a graceful close (vq_conn_close): the queued
@@ -1258,7 +1306,8 @@ static bool loadCaMem(SSL_CTX *ctx, const char *pem) {
   if (!b) return false;
   int added = 0;
   for (;;) {
-    X509Ptr x(PEM_read_bio_X509(b.get(), nullptr, nullptr, nullptr));
+    // _AUX also takes the "TRUSTED CERTIFICATE" blocks a CA file may hold.
+    X509Ptr x(PEM_read_bio_X509_AUX(b.get(), nullptr, nullptr, nullptr));
     if (!x) {
       const bool eof =
           ERR_GET_REASON(ERR_peek_last_error()) == PEM_R_NO_START_LINE;
@@ -1285,6 +1334,44 @@ static bool applyClientVerify(SSL_CTX *ctx, const VqConfig *cfg) {
   }
   SSL_CTX_set_verify(ctx, cfg->verify_client, nullptr);  // null cb: default check
   return true;
+}
+
+// Make a session usable only under the client-verification policy it was
+// established with. A resumed handshake carries the client's identity over from
+// the ticket without checking its certificate again, and the ticket keys are
+// shared by every engine of the process (#382), so without this a ticket would
+// outlive the CA that vouched for it, and one from a server that verifies
+// nobody would be good at one that does (#432). OpenSSL refuses to resume a
+// session whose id context differs and does a full handshake instead, so the
+// context is a digest of the verify mode and the trusted certificates, sorted:
+// the loops of one server agree on it, and a reload with the same CA keeps
+// resuming.
+static bool bindTicketsToTrust(SSL_CTX *ctx, int verify_client) {
+  std::vector<std::string> trusted;
+  if (verify_client != 0) {
+    STACK_OF(X509) *certs =
+        X509_STORE_get1_all_certs(SSL_CTX_get_cert_store(ctx));
+    if (!certs) return false;
+    bool ok = true;
+    for (int i = 0; ok && i < sk_X509_num(certs); i++) {
+      unsigned char *der = nullptr;
+      const int n = i2d_X509_AUX(sk_X509_value(certs, i), &der);
+      ok = n > 0;
+      if (ok) trusted.emplace_back(reinterpret_cast<char *>(der), n);
+      OPENSSL_free(der);
+    }
+    sk_X509_pop_free(certs, X509_free);
+    if (!ok) return false;
+    std::sort(trusted.begin(), trusted.end());
+  }
+  std::string all = "vortex-h3/2 " + std::to_string(verify_client);
+  for (const auto &der : trusted)
+    all += " " + std::to_string(der.size()) + ":" + der;
+  unsigned char id[SHA256_DIGEST_LENGTH];
+  static_assert(sizeof id <= SSL_MAX_SID_CTX_LENGTH, "session id context size");
+  return EVP_Digest(all.data(), all.size(), id, nullptr, EVP_sha256(),
+                    nullptr) == 1 &&
+         SSL_CTX_set_session_id_context(ctx, id, sizeof id) == 1;
 }
 
 // Drain the OpenSSL error queue into a readable reason (its oldest entry, which
@@ -1597,12 +1684,9 @@ static SslCtxPtr makeCtx(const VqConfig *cfg, std::string *err = nullptr) {
   // builds and encrypts tickets as usual and they travel in CRYPTO frames).
   // The key is process-wide so a returning client resumes on whichever loop the
   // kernel's SO_REUSEPORT hash hands it, instead of only on the loop that
-  // issued the ticket (#382). An explicit session-id context goes with it, like
-  // the TCP path's: under client-cert auth OpenSSL refuses to resume a session
-  // that has none.
+  // issued the ticket (#382). The session-id context that has to go with it is
+  // set at the end, by bindTicketsToTrust.
   SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx.get(), ticketKeyCb);
-  static const unsigned char kSidCtx[] = "vortex-h3/1";
-  SSL_CTX_set_session_id_context(ctx.get(), kSidCtx, sizeof kSidCtx - 1);
   bool ok;
   if ((cfg->pkcs12 && cfg->pkcs12_len) ||
       (cfg->pkcs12_file && cfg->pkcs12_file[0])) {
@@ -1654,6 +1738,8 @@ static SslCtxPtr makeCtx(const VqConfig *cfg, std::string *err = nullptr) {
   // yield an engine that accepts unauthenticated connections (#351).
   if (!applyClientVerify(ctx.get(), cfg))
     return fail("cannot configure client verification / load client CA");
+  if (!bindTicketsToTrust(ctx.get(), cfg->verify_client))
+    return fail("cannot bind session tickets to the client CA");
   return ctx;   // unique_ptr frees the ctx on every failure path above
 }
 
@@ -1689,16 +1775,18 @@ static Material materialOfConfig(const VqConfig *c) {
   return m;
 }
 
-// A VqConfig view over the engine's retained TLS policy plus `m`'s certificate
+// A VqConfig view over the engine's retained TLS policy, `client_ca_pem` (a
+// reload stages a new one before the engine adopts it) and `m`'s certificate
 // material: what makeCtx needs to build a per-host context, or rebuild one after
 // the caller's pointers are gone. Going through makeCtx is the point -- a host
 // context inherits the client verification, cipher suites and TLS 1.3 pinning of
 // the default one instead of drifting from it.
-static VqConfig ctxConfig(const Engine *e, const Material &m) {
+static VqConfig ctxConfig(const Engine *e, const Material &m,
+                          const std::string &client_ca_pem) {
   VqConfig c = e->cfg;    // policy fields (its string pointers were cleared)
   c.tls_cipher_suites = e->cipher_suites.c_str();
   c.client_ca_file = e->client_ca_file.c_str();
-  c.client_ca_pem = e->client_ca_pem.c_str();
+  c.client_ca_pem = client_ca_pem.c_str();
   c.cert_file = m.cert_file.c_str();
   c.key_file = m.key_file.c_str();
   c.cert_pem = m.cert_pem.c_str();
@@ -1722,12 +1810,13 @@ static VqConfig ctxConfig(const Engine *e, const Material &m) {
 // (#352), and taking the material as a parameter is what lets it stage a
 // REPLACEMENT host set the same way (#356).
 static bool buildSniCtxs(Engine *e, const std::vector<Material> &mats,
+                         const std::string &client_ca_pem,
                          std::vector<SslCtxPtr> &out,
                          std::string *err = nullptr) {
   std::vector<SslCtxPtr> built;
   built.reserve(mats.size());
   for (const auto &m : mats) {
-    VqConfig c = ctxConfig(e, m);
+    VqConfig c = ctxConfig(e, m, client_ca_pem);
     std::string why;
     SslCtxPtr hc = makeCtx(&c, &why);
     if (!hc) {
@@ -1858,7 +1947,8 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   // served the default certificate and aborted, while the same request over TCP
   // got the right one (#374).
   if (!e->sni.empty()) {
-    if (!buildSniCtxs(e.get(), e->sni, e->sni_ctx, &gEngineError))
+    if (!buildSniCtxs(e.get(), e->sni, e->client_ca_pem, e->sni_ctx,
+                      &gEngineError))
       return nullptr;
     SSL_CTX_set_tlsext_servername_callback(e->ssl_ctx.get(), servernameCb);
     SSL_CTX_set_tlsext_servername_arg(e->ssl_ctx.get(), e.get());
@@ -1881,7 +1971,7 @@ const char *vq_engine_last_error(VqEngine *eng) {
 
 int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
                           const char *key_file, const VqSniCert *sni,
-                          size_t sni_len) {
+                          size_t sni_len, const char *client_ca_pem) {
   auto *e = reinterpret_cast<Engine *>(eng);
   e->last_error.clear();
   // Build a complete replacement context and publish it only once every piece
@@ -1947,7 +2037,9 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   // ctxConfig carries over the verify policy, cipher suites, version pinning
   // and client CA, so the replacement is the same context with new material.
   m.key_password = e->key_pw;
-  VqConfig c = ctxConfig(e, m);
+  const std::string caPem =
+      client_ca_pem && client_ca_pem[0] ? client_ca_pem : e->client_ca_pem;
+  VqConfig c = ctxConfig(e, m, caPem);
   SslCtxPtr fresh = makeCtx(&c, &e->last_error);
   if (!fresh) return -1;
   // The per-host rebuild joins the same transaction: a per-host certificate
@@ -1974,7 +2066,7 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   }();
   std::vector<SslCtxPtr> freshSni;
   if (!sniM.empty()) {
-    if (!buildSniCtxs(e, sniM, freshSni, &e->last_error)) return -1;
+    if (!buildSniCtxs(e, sniM, caPem, freshSni, &e->last_error)) return -1;
     SSL_CTX_set_tlsext_servername_callback(fresh.get(), servernameCb);
     SSL_CTX_set_tlsext_servername_arg(fresh.get(), e);
   }
@@ -1994,6 +2086,7 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   // paths rather than the ones configured at startup. Nothing is persisted on a
   // rejection, matching reloadTlsConfig.
   e->def_material = m;
+  e->client_ca_pem = caPem;
   return 0;
 }
 
@@ -2190,6 +2283,12 @@ size_t vq_stream_backlog(VqConn *conn, int64_t stream_id) {
   return s ? s->body.backlog() : 0;
 }
 
+size_t vq_stream_unsent(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  Stream *s = c->stream(stream_id);
+  return s ? static_cast<size_t>(s->body.end - s->body.sent) : 0;
+}
+
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {
   auto *c = reinterpret_cast<Conn *>(conn);
   Stream *s = c->stream(stream_id);
@@ -2285,8 +2384,51 @@ void vq_stream_consume(VqConn *conn, int64_t stream_id, size_t n) {
     // is being reset): there is no stream window worth replenishing.
     if (stream_id >= 0)
       ngtcp2_conn_extend_max_stream_offset(c->conn, stream_id, n);
-    ngtcp2_conn_extend_max_offset(c->conn, n);
+    if (c->held) c->owedData += n;
+    else ngtcp2_conn_extend_max_offset(c->conn, n);
   }
+}
+
+int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  std::vector<int64_t> late;
+  int result = 0;
+  for (auto &[id, s] : c->streams) {
+    if (s->headDone) continue;
+    if (held) s->headAt = now + 1;
+    else if (!s->headAt) s->headAt = now;
+    if (now - s->headAt >= limit) late.push_back(id);
+    else result |= VQ_HEADS_PENDING;
+  }
+  for (int64_t id : late) {
+    result |= VQ_HEADS_CUT;
+    vq_stream_cut(conn, id, NGHTTP3_H3_REQUEST_REJECTED);
+    if (Stream *s = c->stream(id)) {
+      s->headDone = true;           // seen to; it stays until the client lets go
+      std::vector<std::string>().swap(s->hdrStore);
+    }
+  }
+  return result;
+}
+
+void vq_conn_credit_heads(VqConn *conn, int64_t gap) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  for (auto &[id, s] : c->streams)
+    if (!s->headDone && s->headAt) s->headAt += gap;
+}
+
+void vq_conn_hold(VqConn *conn, int on) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  c->held = on != 0;
+  if (c->held || !c->conn) return;
+  if (c->owedData) ngtcp2_conn_extend_max_offset(c->conn, c->owedData);
+  if (c->owedStreams) ngtcp2_conn_extend_max_streams_bidi(c->conn, c->owedStreams);
+  c->owedData = c->owedStreams = 0;
+}
+
+void vq_stream_extend(VqConn *conn, int64_t stream_id, size_t n) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  if (c->conn) ngtcp2_conn_extend_max_stream_offset(c->conn, stream_id, n);
 }
 
 void vq_conn_goaway(VqConn *conn) {
@@ -2317,6 +2459,10 @@ void vq_conn_close(VqConn *conn, uint64_t app_error) {
     ngtcp2_ccerr_set_application_error(&c->ccerr, app_error, nullptr, 0);
     c->wantClose = true;
   }
+}
+
+int vq_conn_failed(VqConn *conn) {
+  return reinterpret_cast<Conn *>(conn)->wantClose ? 1 : 0;
 }
 
 void vq_conn_close_graceful(VqConn *conn, uint64_t app_error) {

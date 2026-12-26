@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>relay</title>
+<style>
+  body { font: 16px/1.5 system-ui; max-width: 44rem; margin: 2rem auto; padding: 0 1rem }
+  form, fieldset { display: flex; gap: .5rem; flex-wrap: wrap; margin: 0 0 1rem }
+  input, button, select { font: inherit; padding: .3rem .5rem }
+  #text { flex: 1 }
+  #log { list-style: none; padding: 0; font-family: ui-monospace, monospace; font-size: 14px }
+  #log li { border-top: 1px solid #8884; padding: .2rem 0; overflow-wrap: anywhere }
+  .note { opacity: .6 }
+</style>
+<h1>relay</h1>
+<fieldset>
+  <input id="channel" value="lobby" aria-label="Channel" required maxlength="64" pattern="[\w\-]+">
+  <input id="member" aria-label="Name" required maxlength="64" pattern="[\w\-]+">
+  <select id="how" aria-label="Transport"><option>sse<option>ws</select>
+  <button id="join">Subscribe</button>
+</fieldset>
+<form id="send"><input id="text" placeholder="Say something" aria-label="Message">
+  <button>Publish</button></form>
+<p>Here now: <span id="who"></span></p>
+<ul id="log"></ul>
+<script>
+const $ = id => document.getElementById(id)
+$('member').value = 'guest-' + Math.random().toString(36).slice(2, 6)
+let last = '', channel, stop = () => {}
+
+const token = async (scope, channel) => {
+  const r = await fetch('/demo/token?' + new URLSearchParams(
+    { scope, channel, member: $('member').value }))
+  if (!r.ok) throw new Error('no token: ' + r.status)
+  return (await r.json()).token
+}
+const add = (text, note) => {
+  const li = document.createElement('li')
+  li.textContent = text
+  if (note) li.className = 'note'
+  $('log').prepend(li)
+}
+const got = (id, name, data) => {
+  last = id
+  if (name == 'message') add(id + '  ' + data.from + ': ' + data.text)
+  else add(id + '  ' + name, true)
+}
+
+function join() {
+  if (![$('channel'), $('member')].every(i => i.reportValidity())) return
+  stop()
+  if (channel != $('channel').value) { last = ''; channel = $('channel').value }
+  const how = $('how').value, to = channel
+  let over = false, open, timer
+  stop = () => { over = true; clearTimeout(timer); open?.close() }
+  const again = why => {
+    if (over) return
+    add(why + ', trying again', true)
+    timer = setTimeout(connect, 500 + Math.random() * 1000)
+  }
+  // Both ways resume after the last id, whichever replica answers.
+  const connect = async () => {
+    let t
+    try { t = await token('sub', to) } catch (e) { return again(e.message) }
+    if (over) return
+    const url = '/channels/' + to + '/' + how + '?' + new URLSearchParams(
+      { token: t, ...(last && { last_event_id: last }) })
+    if (how == 'sse') {
+      const es = open = new EventSource(url)
+      for (const name of ['message', 'open', 'reset'])
+        es.addEventListener(name, e => {
+          if (e.data !== undefined) got(e.lastEventId, name, JSON.parse(e.data))
+        })
+      es.onerror = () => {
+        // The browser comes back by itself, but not after an answer such as the 401
+        // for a token that has expired.
+        if (es.readyState == EventSource.CLOSED) again('refused')
+        else add('disconnected, the browser reconnects', true)
+      }
+    } else {
+      const ws = open = new WebSocket('wss://' + location.host + url)
+      ws.onmessage = e => { const m = JSON.parse(e.data); got(m.id, m.event, m.data) }
+      ws.onclose = e => again('closed with ' + e.code)
+    }
+  }
+  connect()
+}
+$('join').onclick = join
+$('send').onsubmit = async e => {
+  e.preventDefault()
+  try {
+    const r = await fetch('/channels/' + channel + '/events', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + await token('pub', channel),
+                 'idempotency-key': crypto.randomUUID() },
+      body: JSON.stringify({ data: { from: $('member').value, text: $('text').value } }),
+    })
+    if (!r.ok) throw new Error(r.status)
+    $('text').value = ''
+  } catch (e) { add('publish failed: ' + e.message, true) }
+}
+setInterval(async () => {
+  try {
+    const r = await fetch('/channels/' + channel + '/presence?token=' + await token('sub', channel))
+    if (r.ok) $('who').textContent = Object.keys((await r.json()).members).join(', ')
+  } catch {}
+}, 2000)
+join()
+</script>

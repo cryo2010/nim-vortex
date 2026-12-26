@@ -21,9 +21,10 @@ proc aH(req: Request, res: Response) {.gcsafe.} = res.send(Http200, "a")
 proc itemH(req: Request, res: Response) {.gcsafe.} = res.send(Http200, req.param("id"))
 proc deepH(req: Request, res: Response) {.gcsafe.} = res.send(Http200, "deep")
 
-# A mix that makes match() traverse shared nodes: exact, param, nested, and a
-# 404 (walks the whole trie without matching). Every request touches the root.
-const paths = ["/", "/a", "/a/42", "/b/c/d", "/nope"]
+# A mix that makes match() traverse shared nodes: exact, param, nested,
+# multi-segment captures, and a 404 (walks the whole trie without matching).
+# Every request touches the root.
+const paths = ["/", "/a", "/a/42", "/b/c/d", "/m/1/2/x/3", "/m/1/2", "/nope"]
 
 proc oneReq(port: Port, path: string) =
   var s = newSocket(buffered = false)
@@ -45,6 +46,7 @@ when isMainModule:
   router.get("/a", aH)
   router.get("/a/:id", itemH)
   router.get("/b/c/d", deepH)
+  router.get("/m/*id/x/*more", itemH)
   router.post("/up", rootH, streaming = true)   # a streaming route -> streamPredicate runs per request
   let srv = newVortex(router.toHandler,
                       initVortexConfig(numThreads = 4, reusePort = true),

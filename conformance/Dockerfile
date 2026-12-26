@@ -33,6 +33,8 @@ RUN python -m venv /opt/redbot && \
 ENV PATH="/opt/redbot/bin:${PATH}"
 
 WORKDIR /vortex
+COPY conformance/nimble_seed.sh /tmp/nimble_seed.sh
+RUN sh /tmp/nimble_seed.sh   # so nimble needs no index from another site
 RUN nimble install -y "nimcrypto@>= 0.6.0"   # core dep (HMAC for signed cookies)
 COPY src ./src
 COPY conformance ./conformance

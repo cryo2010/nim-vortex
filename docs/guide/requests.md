@@ -70,13 +70,14 @@ proc handler(req: Request, res: Response) =
 | `req.isSecure` | `bool` | arrived over TLS/HTTPS or QUIC; behind a trusted proxy, reflects the forwarded proto (so Secure cookies / HSTS gate correctly after termination) |
 | `req.origin` | `string` | `Origin` header |
 | `req.originAllowed(allowed, allowMissing = false)` | `bool` | Origin allowlist check (CSWSH defense) |
-| `req.clientCertSubject` | `string` | mTLS client-cert subject DN; "" if none |
+| `req.clientCertSubject` | `string` | mTLS client-cert subject DN in one-line form, for logs; "" if none |
+| `req.clientCert` | `ClientCert` | verified mTLS client certificate: `present`, `subject`, `issuer`, `serial`, `fingerprint` (SHA-256), `san`; parsed at each call |
 
 ### Streaming the body
 
 | Member | Type | Description |
 |--------|------|-------------|
-| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](/guide/streaming#upload)); on HTTP/1.1 it also answers `Expect: 100-continue` |
+| `req.onBody(cb, manualAck = false)` | `void` | register an inbound body sink (see [Upload](/guide/streaming#upload)); on HTTP/1.1 it also answers `Expect: 100-continue`, which `req.read()` does when it first has to wait |
 | `req.ackBody(n)` | `void` | grant flow-control credit for consumed body bytes (see [Upload](/guide/streaming#upload)) |
 | `req.stream(chunk, last): body` | `template` | consume the request body chunk by chunk (see [Upload](/guide/streaming#upload)) |
 | `req.read()` | `Future[string]` | pull the next request-body chunk (async adapter; see [Upload](/guide/streaming#upload)) |
@@ -111,6 +112,7 @@ return their defaults rather than race the loop:
 | Member | Off-loop value |
 |--------|----------------|
 | `req.header`, `req.path`, `req.body`, `req.param`, `req.clientCertSubject` | `""` |
+| `req.clientCert` | empty (`present` is false) |
 | `req.contentLength` | `0` |
 | `req.method` | `HttpGet` (so the method reads as GET there) |
 | `req.isSecure`, `req.isWebSocketUpgrade`, `req.bodyComplete` | `false` |
@@ -129,3 +131,29 @@ the `blocking:` body included:
   a 500 in the `blocking:` form, a `BlockingDefectError` at the await in the
   awaitable one. With assertions off (`-d:danger` or `--assertions:off`) the
   write is dropped. Pass headers to `send` there instead.
+
+## When the client leaves
+
+`req.onDisconnect` runs a callback once if the request is over before you
+answered it, so work can stop that nobody waits for any more:
+
+```nim
+proc report(req: Request, res: Response) {.gcsafe.} =
+  let job = jobs.start(req.param("id"), res)
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    jobs.cancel(job)
+    res.send(Http503))
+```
+
+- It runs when the client disconnects or resets the stream, and when the server
+  gives up on the request (a timeout, a body over the limit, the end of the
+  shutdown grace).
+- It does not run once you ended the request yourself with `send`, `finish`,
+  `abort` or an exception, or accepted a WebSocket (use `ws.onClose`).
+- It runs on the loop thread, from the event loop and never inside another call
+  of yours, and before `config.onComplete` reports the request.
+- Register it on the loop thread, before a `blocking:` block rather than in it (it
+  asserts). Registered after the client has left, it still runs.
+- Over HTTP/1.1 a client that only closed its sending side looks like one that
+  left, so the callback runs for it too. It can still be answered, and its
+  connection stays open until it is: end the request, in the callback or soon after.

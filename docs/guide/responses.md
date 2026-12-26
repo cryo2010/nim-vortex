@@ -70,7 +70,7 @@ Two helpers build header pairs to pass in `res.send`'s `headers`:
 | `res.write(data)` | `bool` | append a streamed chunk (sync); `false` signals backpressure, a dead connection, or an (unsupported) call from off the loop thread |
 | `await res.write(chunk)` | `Future[void]` | append a chunk and await the drain (async adapter) |
 | `res.finish()` | `void` | end a streamed response cleanly (emits `res.trailers`, if any) |
-| `res.abort()` | `void` | truncate a streamed response (error mid-body) |
+| `res.abort()` | `void` | truncate a streamed response (error mid-body, or a client too slow to wait for), or a `res.sendFile` from the call on |
 | `res.trailers[name] = v` | `void` | set a response *trailer* emitted after the streamed body: the chunked trailer section on h1, a trailing `HEADERS` frame on h2 and h3. Same shape as `res.headers`; set before `res.finish` |
 | `res.onDrain(cb)` | `void` | fire `cb` once (one-shot) when the streamed-response write backlog has drained (rule per protocol under [Download](/guide/streaming#download)). Register after a `false` write or at any other time, before or after `sendHead`; it never fires inside the registration call, but can fire inside a later `res.write` on the same response. Re-registering from `cb` without writing fires it again on every loop pass while drained (a setImmediate). On an HTTP/2 `HEAD` response a registration after `sendHead` is dropped |
 | `res.drained()` | `Future[void]` | awaitable drain (async adapter); safe after any write, not only one that returned `false`. Completes at once when nothing is queued; on HTTP/2 it can complete with `bufferedAmount > 0` (under the mark) |

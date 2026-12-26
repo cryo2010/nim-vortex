@@ -172,7 +172,7 @@ proc wStreamUpload() {.async.} =
       var hdrs = initHeaders()
       hdrs.add("x-sha1", sha)
       let t0 = getMonoTime()
-      let r = await api.request(POST, "/upload", headers = hdrs, bodyStream = producer)
+      let r = await api.request(POST, "/upload", headers = hdrs, body = BodyProducer(producer))
       record(inNanoseconds(getMonoTime() - t0).float / 1e9, r.status)
     except CatchableError:
       inc errs

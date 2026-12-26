@@ -22,6 +22,7 @@
 import std/[os, times, strutils, uri, httpcore, options]
 from std/posix import nil          # qualified: its open/close would shadow File's
 from std/oserrors import osLastError
+import ./filesource
 import ./request
 from ./conditional import evalPreconditions, ifRangeApplies,
                           pcProceed, pcNotModified, pcFailed, httpDate,
@@ -30,14 +31,23 @@ from ./conditional import evalPreconditions, ifRangeApplies,
 type
   StaticOptions* = object
     index*: string          ## directory index file ("" disables; default index.html)
-    cacheControl*: string   ## Cache-Control value ("" omits the header)
+    cacheControl*: string   ## Cache-Control value ("" omits the header). Sent
+                            ## with the file and a 304, not with an error
     etag*: bool             ## emit ETag and honor If-None-Match
+    entityTag*: string      ## the ETag of the one file `sendFile` serves, such
+                            ## as the digest it is stored under ("" makes one
+                            ## from size and modification time). Bare, or as in
+                            ## the header: `"abc"`, or `W/"abc"` for a weak one
     lastModified*: bool     ## emit Last-Modified and honor If-Modified-Since
+    contentType*: string    ## Content-Type for every file served with these
+                            ## options ("" picks it from the file extension)
 
 proc staticOptions*(index = "index.html", cacheControl = "",
-                    etag = true, lastModified = true): StaticOptions =
+                    etag = true, lastModified = true,
+                    contentType = "", entityTag = ""): StaticOptions =
   StaticOptions(index: index, cacheControl: cacheControl,
-                etag: etag, lastModified: lastModified)
+                etag: etag, lastModified: lastModified,
+                contentType: contentType, entityTag: entityTag)
 
 # --- MIME ------------------------------------------------------------------
 
@@ -72,6 +82,9 @@ proc mimeType(path: string): string =
   of "pdf": "application/pdf"
   of "mp4": "video/mp4"
   of "webm": "video/webm"
+  of "m3u8": "application/vnd.apple.mpegurl"      # HLS playlist (RFC 8216 4)
+  of "ts": "video/mp2t"                           # HLS MPEG-TS segment
+  of "m4s": "video/iso.segment"                   # HLS/DASH fMP4 segment
   of "ogg", "ogv": "video/ogg"
   of "mp3": "audio/mpeg"
   of "wav": "audio/wav"
@@ -82,9 +95,23 @@ proc mimeType(path: string): string =
 
 # --- HTTP-date + validators ------------------------------------------------
 
-proc makeEtag(size: int64, mtime: Time): string =
-  ## Strong validator from size + mtime; opaque to the client.
-  "\"" & $size & "-" & $mtime.toUnix & "\""
+proc makeEtag(size, sec, nsec: int64): string =
+  ## Validator from size + mtime, opaque to the client. Down to the nanosecond,
+  ## as far as the file system keeps them, so that a file rewritten within the
+  ## second is not taken for the old one.
+  "\"" & $size & "-" & $sec & "-" & $nsec & "\""
+
+const badTag = "!"            ## what headerTag makes of a tag it cannot send
+
+proc headerTag(tag: string): string =
+  ## `StaticOptions.entityTag` as an ETag field value (RFC 9110 8.8.3).
+  if tag.len == 0: return ""
+  var first = if tag.startsWith("W/\""): 2 else: 0
+  let quoted = tag.len >= first + 2 and tag[first] == '"' and tag[^1] == '"'
+  if quoted: inc first
+  for i in first ..< tag.len - ord(quoted):
+    if tag[i] <= ' ' or tag[i] in {'"', '\x7F'}: return badTag
+  if quoted: tag else: "\"" & tag & "\""
 
 # Conditional-request evaluation (If-Match / If-None-Match / If-(Un)Modified-
 # Since / If-Range) is shared with request.serveContent -- see conditional.nim.
@@ -110,148 +137,93 @@ proc resolveTail(raw: string): (bool, string) =
       parts.add seg
   (true, parts.join("/"))
 
+proc within(real, root: string): bool =
+  ## Whether `real` is `root` or below it, both as expandFilename gives them. Not
+  ## isRelativeTo, which takes a file named `..x` in the root for one outside.
+  real == root or root == "/" or
+    (real.len > root.len and real[root.len] == '/' and real.startsWith(root))
+
 # --- worker: stat, validate, range, read, send -----------------------------
 
 proc notFound(res: Response) = res.send(Http404, "404 Not Found")
 
 proc serverError(res: Response) = res.send(Http500, "500 Internal Server Error")
 
-proc readAt(path: string, start: int64, buf: pointer, length: int): int
-           {.raises: [IOError].} =
-  ## Read `length` bytes of `path` at offset `start` into `buf` (a loop-owned
-  ## pool buffer). No allocation -- the read buffer IS the message.
-  ##
-  ## Fills the buffer: `pread` is retried until `length` bytes are in, so a
-  ## SHORT result means one thing only, end of file, and a failure raises. Both
-  ## of those distinctions are load-bearing (#248-style truncation, class D of
-  ## the stress soak). `read(2)` may legally return fewer bytes than asked for
-  ## on a regular file, and the previous single buffered `readBuffer` call
-  ## additionally RAISED on a short read whose stream had its error flag set --
-  ## discarding the bytes it had already copied. Either way the caller saw 0 or a
-  ## short count and could not tell "the file ended here" from "this read did not
-  ## finish", so it reported the shortfall as end-of-body and closed a
-  ## Content-Length-delimited response short of its declared length.
-  if buf == nil or length <= 0: return 0
-  let fd = posix.open(path.cstring, posix.O_RDONLY)
-  if fd < 0: raise newException(IOError, "cannot open: " & path)
-  try:
-    let p = cast[ptr UncheckedArray[byte]](buf)
-    while result < length:
-      let n = posix.pread(fd, addr p[result], length - result,
-                          posix.Off(start + int64(result)))
-      if n > 0: result += n
-      elif n == 0: break                             # genuine end of file
-      elif cint(osLastError()) == posix.EINTR: continue
-      else: raise newException(IOError, "read failed: " & path)
-  finally:
-    discard posix.close(fd)
-
-proc readSlice(path: string, start, length: int): string =
-  ## `length` bytes at `start`, short only at end of file (see readAt); a read
-  ## failure raises IOError, which every caller answers with a status code.
-  result = newString(length)
-  if length > 0:
-    let n = readAt(path, int64(start), addr result[0], length)
-    result.setLen(n)
-
 const
-  fileStreamChunk = 256 * 1024      ## bytes per worker read hop. Larger chunks
-                                    ## amortize the per-hop open/lseek/close
-                                    ## (readAt reopens each hop): a 1 GiB file
-                                    ## is ~4K hops, not ~8K (issue #274). MUST be
-                                    ## <= connection.fileChunkCap (the pool
-                                    ## buffer each hop fills); keep the two equal.
+  fileStreamChunk = 256 * 1024      ## the first chunk of a streamed file; the
+                                    ## loop reads the rest in pool buffers of
+                                    ## connection.fileChunkCap
   fileStreamThreshold = 512 * 1024  ## stream full-file GETs larger than this
 
-proc readChunkTramp(req: Request, res: Response, data: string)
-                   {.nimcall, gcsafe.} =
-  ## Worker: read the next chunk into the pool buffer whose pointer rides in
-  ## `data` ("path\0offset\0remaining\0bufptr"), then hand the buffer back. The
-  ## worker never allocates the payload -- it fills a buffer the loop owns.
-  ##
-  ## A hop that cannot deliver its `want` bytes reports `fileChunkFailed`, which
-  ## makes the loop ABORT the response (see request.applyFileChunk). It must
-  ## never report the shortfall as the end of the body: the head is already on
-  ## the wire with the Content-Length taken from stat, so a clean terminator here
-  ## claims a complete response that is short of its declared length -- over
-  ## HTTP/2 a client sees END_STREAM and raises (stress soak class D), and over
-  ## HTTP/1 keep-alive framing desyncs.
-  let f = data.split('\0')
-  var buf: pointer = nil
-  if f.len >= 4:
-    buf = cast[pointer](try: parseUInt(f[3]) except CatchableError: 0'u)
-  template giveUp =
-    emitFileChunk(res, buf, fileChunkFailed, "",
-                  cast[pointer](readChunkTramp), true)
-    return
-  if f.len < 4: giveUp
-  let path = f[0]
-  let off = try: parseBiggestInt(f[1]) except CatchableError: -1'i64
-  let remaining = try: parseBiggestInt(f[2]) except CatchableError: -1'i64
-  if off < 0 or remaining <= 0: giveUp     # a hop is dispatched only with bytes
-                                           # left to read; anything else is a
-                                           # mangled continuation, not an EOF
-  let want = int(min(int64(fileStreamChunk), remaining))
-  var got = -1
-  try: got = readAt(path, off, buf, want)
-  except CatchableError: got = -1
-  if got < want: giveUp                    # failed, or the file shrank under us
-  let nextRemaining = remaining - int64(got)
-  let last = nextRemaining <= 0
-  let nextRead = if last: ""
-                 else: path & '\0' & $(off + int64(got)) & '\0' & $nextRemaining
-  emitFileChunk(res, buf, got, nextRead, cast[pointer](readChunkTramp), last)
+proc readWindow(file: FileSource, length: int, buf: var string): bool =
+  buf = newString(length)
+  length == 0 or file.readNext(addr buf[0], length)
 
 proc serveResolved(req: Request, res: Response, data: string)
                   {.nimcall, gcsafe.} =
-  ## Worker body: `data` packs candidate\0rootReal\0index\0cacheControl\0flags
+  ## Worker body: `data` packs
+  ## candidate\0rootReal\0index\0cacheControl\0contentType\0entityTag\0flags
   ## (flags = <etag><lastModified> as '0'/'1'). rootReal "" = trusted path
   ## (sendFile), skip the containment check.
   let f = data.split('\0')
-  if f.len != 5: notFound(res); return
+  if f.len != 7: notFound(res); return
   let candidate = f[0]
   let rootReal = f[1]
   let index = f[2]
   let cacheControl = f[3]
-  let useEtag = f[4].len >= 1 and f[4][0] == '1'
-  let useLastMod = f[4].len >= 2 and f[4][1] == '1'
+  let contentType = f[4]
+  let entityTag = f[5]
+  let useEtag = f[6].len >= 1 and f[6][0] == '1'
+  let useLastMod = f[6].len >= 2 and f[6][1] == '1'
+  if entityTag == badTag: serverError(res); return
 
   # Resolve symlinks + normalize; missing path -> 404. Containment closes any
   # symlink that points outside the root.
   var real: string
   try: real = expandFilename(candidate)
   except CatchableError: notFound(res); return
-  if rootReal.len > 0 and real != rootReal and not real.isRelativeTo(rootReal):
+  if rootReal.len > 0 and not real.within(rootReal):
     notFound(res); return
 
-  var info: FileInfo
-  try: info = getFileInfo(real)
-  except CatchableError: notFound(res); return
-  if info.kind == pcDir:
+  # From here on everything is said of, and read from, this one open file. It is
+  # closed when the last holder lets go of it (see FileSource).
+  var st: posix.Stat
+  var file = openFileSource(real, st)
+  if not file.isNil and posix.S_ISDIR(st.st_mode):
     if index.len == 0: notFound(res); return
     real = real / index
     # Re-resolve + re-check containment (R8): the index entry may itself be a
-    # symlink pointing outside the root. Without this, getFileInfo would follow
+    # symlink pointing outside the root. Without this, opening it would follow
     # it and serve a file outside the served directory.
     if rootReal.len > 0:
       try: real = expandFilename(real)
       except CatchableError: notFound(res); return
-      if real != rootReal and not real.isRelativeTo(rootReal):
-        notFound(res); return
-    try: info = getFileInfo(real)
-    except CatchableError: notFound(res); return
-    if info.kind == pcDir: notFound(res); return
+      if not real.within(rootReal): notFound(res); return
+    file = openFileSource(real, st)
+    if not file.isNil and posix.S_ISDIR(st.st_mode): notFound(res); return
+  if file.isNil:
+    # Out of descriptors or memory is the server's trouble, not a missing file.
+    let err = cint(osLastError())
+    if err in [posix.EMFILE, posix.ENFILE, posix.ENOMEM, posix.EIO]:
+      serverError(res)
+    else: notFound(res)
+    return
 
-  let size = info.size
-  let mtime = info.lastWriteTime
-  let etag = makeEtag(size, mtime)
+  let size = int64(st.st_size)
+  let mtime = initTime(int64(st.st_mtim.tv_sec), int(st.st_mtim.tv_nsec))
+  let etag = if entityTag.len > 0: entityTag
+             else: makeEtag(size, int64(st.st_mtim.tv_sec),
+                            int64(st.st_mtim.tv_nsec))
   let lastMod = httpDate(mtime)
 
   var hdrs: seq[(string, string)]
   hdrs.add ("Accept-Ranges", "bytes")
   if useEtag: hdrs.add ("ETag", etag)
   if useLastMod: hdrs.add ("Last-Modified", lastMod)
-  if cacheControl.len > 0: hdrs.add ("Cache-Control", cacheControl)
+  # Cache-Control is about the file: not on a 412 or 416, which a cache would then
+  # keep and answer later requests with.
+  let caching = if cacheControl.len > 0: @[("Cache-Control", cacheControl)]
+                else: @[]
 
   # Preconditions (RFC 9110 13.2.2): If-Match / If-Unmodified-Since -> 412, then
   # If-None-Match / If-Modified-Since -> 304. Shared with request.serveContent.
@@ -260,7 +232,7 @@ proc serveResolved(req: Request, res: Response, data: string)
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       condEtag, condLastMod, req.method in {HttpGet, HttpHead})
-  of pcNotModified: res.send(Http304, "", hdrs); return
+  of pcNotModified: res.send(Http304, "", hdrs & caching); return
   of pcFailed:      res.send(HttpCode(412), "", hdrs); return
   of pcProceed:     discard
 
@@ -270,7 +242,8 @@ proc serveResolved(req: Request, res: Response, data: string)
   var s = 0'i64
   var e = size - 1
   var partial = false
-  let rangeHdr = req.header("range")
+  let rangeHdr = if req.method in {HttpGet, HttpHead}: req.header("range")
+                 else: ""             # RFC 9110 14.2: no other method has ranges
   if rangeHdr.len > 0 and size > 0:
     if ifRangeApplies(req.header("if-range"), condEtag, condLastMod):
       let (satisfiable, ranges) = parseRanges(rangeHdr, size)
@@ -282,8 +255,9 @@ proc serveResolved(req: Request, res: Response, data: string)
       # one window -- request.serveContent handles multipart/byteranges).
       if ranges.len == 1:
         s = ranges[0].start; e = ranges[0].finish; partial = true
+  hdrs.add caching
 
-  let mime = mimeType(real)
+  let mime = if contentType.len > 0: contentType else: mimeType(real)
   # The byte window to serve: the requested range, or the whole file.
   let startOff = if partial: s else: 0'i64
   let respLen  = if partial: e - s + 1 else: size
@@ -295,43 +269,29 @@ proc serveResolved(req: Request, res: Response, data: string)
   # body -- never read the file. The response codec drops the body for HEAD, so
   # this streams zero bytes and just carries the right Content-Length/-Range.
   if req.method == HttpHead:
-    emitFileStart(res, status, mime, hdrs, respLen, "", "",
-                  cast[pointer](readChunkTramp), true)
+    emitFileStart(res, status, mime, hdrs, respLen, "", FileSource())
     return
 
   # Stream any large window -- full file OR a large range -- so the whole thing
   # never sits in memory at once (a partial range is NOT inherently small: e.g.
   # `Range: bytes=1-` on a multi-GB file). Only small responses are buffered.
-  if respLen > fileStreamThreshold:
-    let want = int(min(int64(fileStreamChunk), respLen))
-    var first: string
-    try: first = readSlice(real, int(startOff), want)
-    except CatchableError: notFound(res); return
-    if first.len < want:
-      # stat sized the window at respLen but the file cannot supply even the
-      # first `want` bytes of it, so the Content-Length about to be declared
-      # would be a lie. Nothing has been sent yet -- answer with a status code
-      # rather than opening a body that can only end short.
-      serverError(res); return
-    let got = int64(first.len)
-    let remaining = respLen - got
-    let last = remaining <= 0
-    let nextRead = if last: ""
-                   else: real & '\0' & $(startOff + got) & '\0' & $remaining
-    emitFileStart(res, status, mime, hdrs, respLen, first, nextRead,
-                  cast[pointer](readChunkTramp), last)
-    return
-
+  let streamed = respLen > fileStreamThreshold
+  file.window(startOff, respLen)
   var body: string
-  try:
-    body = if partial: readSlice(real, int(startOff), int(respLen))
-           else: readFile(real)
-  except CatchableError: notFound(res); return
+  if not file.readWindow(if streamed: fileStreamChunk else: int(respLen), body):
+    # The file cannot supply the bytes its size promised, so the Content-Length
+    # about to be declared would be a lie. Nothing has been sent yet: answer with
+    # a status code rather than opening a body that can only end short.
+    serverError(res); return
+  if streamed:
+    emitFileStart(res, status, mime, hdrs, respLen, body, move file)
+    return
   hdrs.add ("Content-Type", mime)
   res.send(HttpCode(status), body, hdrs)
 
 proc pack(candidate, rootReal: string, opts: StaticOptions): string =
   candidate & '\0' & rootReal & '\0' & opts.index & '\0' & opts.cacheControl &
+    '\0' & opts.contentType & '\0' & headerTag(opts.entityTag) &
     '\0' & (if opts.etag: "1" else: "0") & (if opts.lastModified: "1" else: "0")
 
 # --- public API ------------------------------------------------------------
@@ -341,6 +301,12 @@ proc sendFile*(res: Response, path: string, opts = staticOptions()) =
   ## worker pool. Honors conditional requests and ranges. Call from a handler
   ## (router-free): `res.sendFile("public/index.html")`. Request and Response
   ## are the same handle; the worker rebuilds both from it.
+  ##
+  ## In a `blocking:` body (or on any other thread) it may be called too: the
+  ## body's own request is answered by its worker, once, like a `send` there.
+  ##
+  ## `opts.entityTag` names the content, for a file whose digest is known. A tag
+  ## with whitespace, a control character or a quote inside is answered 500.
   dispatchBlockingData(
     Request(core: res.core, fd: res.fd, gen: res.gen, stream: res.stream,
             serial: res.serial),
@@ -358,9 +324,14 @@ proc staticHandler*(rootDir: string, opts = staticOptions()): RequestHandler =
   ## ```
   ##
   ## `rootDir` is resolved once here (at setup), and the resolved path bounds
-  ## every request (symlinks included), so traversal cannot escape it.
+  ## every request (symlinks included), so traversal cannot escape it. "" is the
+  ## current directory, like ".". Raises
+  ## ValueError for `opts.entityTag`, which one file has and a directory has not.
+  if opts.entityTag.len > 0:
+    raise newException(ValueError,
+      "staticHandler serves many files: they cannot share one entityTag")
   let rootReal =
-    try: expandFilename(rootDir)
+    try: expandFilename(if rootDir.len > 0: rootDir else: ".")
     except CatchableError: rootDir
   proc (req: Request, res: Response) {.gcsafe.} =
     let (ok, rel) = resolveTail(req.param("*"))

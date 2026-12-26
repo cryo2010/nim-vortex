@@ -79,8 +79,9 @@ task testchronos, "Test the chronos async adapter (needs chronos)":
   # also reads chronos's dispatcher state, which differs under
   # -d:chronosStrictReentrancy (implied by -d:chronosPreviewV5); TESTING.md has
   # the command for that variant of this suite.
-  exec "nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src " &
-       "-o:tests/test_adapter_chronos tests/test_adapter.nim"
+  for t in ["test_adapter", "test_adapter_loops", "test_adapter_ws"]:
+    exec "nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src " &
+         "-o:tests/" & t & "_chronos tests/" & t & ".nim"
 
 taskRequires "leakcheck", "chronos >= 4.0.0"
 
@@ -136,6 +137,8 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #  - test_thread_race: start()/shutdown handler-closure refcount race.
   #  - test_blocking_race: a req.blocking: worker reading a snapshot, not live
   #    h2 state (C3 / IMP2) -- concurrent h2c blocking requests.
+  #  - test_http2_blocking_input: an h2 connection's input processed while its
+  #    workers run (#430).
   #  - test_blocking_args: req.blocking(a, b, ...) box ORC refcount must be
   #    touched on one thread only (loop wasMoves it to the worker) -- guards the
   #    loop-decref vs worker-incref race that surfaced as an ASan use-after-free.
@@ -146,8 +149,31 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #    exits, and the pool stopping after the last loop (#435).
   #  - test_shutdown_threads: sends from an app thread while loops exit. It
   #    detaches one loop on purpose, hence report_thread_leaks=0.
-  for t in ["test_thread_race", "test_blocking_race", "test_blocking_args",
-            "test_router_race", "test_drain_blocking", "test_shutdown_threads"]:
+  #  - test_ratelimit_shared: one RateLimiter called from several loops, workers
+  #    and plain threads at once (#432).
+  #  - test_hooks_race: onComplete/onError closures called from every loop and
+  #    worker thread, and onDisconnect (#430, #431).
+  #  - test_offloop_send: sends and sendFile (its descriptor moves between the
+  #    loop and the workers) from blocking bodies and an app thread (#424).
+  #  - test_drain_delay: isDraining from another thread during a close (#430).
+  #  - test_worker_hooks: worker hooks and gauges read from other threads (#430).
+  #  - test_loop_post: tasks posted from many threads to loops that end (#431).
+  #  - test_ws_limits: WebSocket sends and their byte counts across threads (#431).
+  #  - test_ref_crossing: refs moved to a loop or a worker (#431).
+  #  - test_adapter_loops, test_adapter_ws: the same with an async adapter, an
+  #    awaited req.blocking included (#431).
+  for t in ["test_thread_race", "test_blocking_race",
+            "test_http2_blocking_input", "test_blocking_args",
+            "test_router_race", "test_drain_blocking", "test_shutdown_threads",
+            "test_ratelimit_shared", "test_hooks_race",
+            "test_offloop_send",
+            "test_drain_delay",
+            "test_worker_hooks",
+            "test_loop_post",
+            "test_ws_limits",
+            "test_ref_crossing",
+            "test_adapter_loops",
+            "test_adapter_ws"]:
     exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"
@@ -385,3 +411,51 @@ task testssl, "TLS configuration scan via testssl.sh (Docker)":
   # it over a private docker network, checking protocols/ciphers/vulnerabilities;
   # it fails on any HIGH/CRITICAL finding.
   exec "sh conformance/testssl/run.sh"
+
+# The projects under examples/. CI calls their run.sh directly, because nimble can
+# hide a task's exit code (nim-lang/nimble#1802).
+
+task exampleGateway, "Example: a reverse proxy in front of two origins, until Ctrl-C (Docker)":
+  # HTTP/1.1, 2 and 3 in, HTTP/2 and mTLS HTTP/1.1 out, on https://localhost:8443/
+  # (GATEWAY_PORT to change). See examples/gateway/README.md.
+  exec "sh examples/gateway/run.sh up"
+
+task exampleGatewayTest, "Example gateway: backpressure, truncation, failover, rotation (Docker)":
+  # GATEWAY_BYTES=1073741824 stalls transfers of 1 GiB instead of 256 MiB.
+  exec "sh examples/gateway/run.sh test"
+
+task exampleHls, "Live HLS origin with a demo publisher, until Ctrl-C (Docker)":
+  # Prints the player, playlist and metrics URLs. See examples/hls/README.md.
+  exec "sh examples/hls/run.sh up"
+
+task exampleHlsTest, "End-to-end suite of the HLS origin: ffmpeg, navi, chaos (Docker)":
+  # Knobs: HLS_PROFILE=full (200 viewers for 60 s), HLS_VIEWERS, HLS_LOAD_SECONDS.
+  exec "sh examples/hls/run.sh test"
+
+task exampleOrders, "Example: a multi-tenant order API on Postgres, until Ctrl-C (Docker)":
+  # Two replicas behind HAProxy; see examples/orders/README.md.
+  exec "sh examples/orders/run.sh up"
+
+task exampleOrdersTest, "Example orders: rolling deploys under load, reconciled (Docker)":
+  exec "sh examples/orders/run.sh test"
+
+task exampleRegistry, "Example: OCI container registry, until Ctrl-C (Docker)":
+  # examples/registry: HTTPS (h1/h2/h3) and a plaintext port, on 127.0.0.1. Prints
+  # its users and how to push. Settings: see the top of its run.sh.
+  exec "sh examples/registry/run.sh up"
+
+task exampleRegistryTest, "Example: OCI container registry, all its checks (Docker)":
+  # Official OCI conformance suite, skopeo, crane, navi over h1/h2/h3, vanishing
+  # clients, full disk, kill -9. REGISTRY_BIG_MIB=2100 moves an image over 2 GiB.
+  exec "sh examples/registry/run.sh test"
+
+task exampleRelay, "Example: realtime event hub with SSE, WebSockets and Redis (Docker)":
+  # Two chronos replicas behind HAProxy, with a browser demo at
+  # https://localhost:8443/ (RELAY_HOST_PORT to change). Runs until Ctrl-C. See
+  # examples/relay/README.md.
+  exec "sh examples/relay/run.sh up"
+
+task exampleRelayTest, "Test the realtime event hub example (Docker)":
+  # Restarts, kills, stalled readers and more against the running stack, with
+  # nim-navi clients. RELAY_SUBSCRIBERS=2000 for the full profile.
+  exec "sh examples/relay/run.sh test"

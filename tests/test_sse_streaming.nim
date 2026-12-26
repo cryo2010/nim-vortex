@@ -7,7 +7,7 @@
 ##     sync template (4b) and echoes the byte count.
 ## Plus pure structural checks on the StreamRoutes predicate.
 
-import std/[unittest, net, strutils, httpcore]
+import std/[unittest, net, strutils, httpcore, atomics, os, monotimes, times]
 import vortex/[settings, request, server, streaming]
 import ./helper
 
@@ -45,6 +45,12 @@ proc pathOnly(req: Request): string =
   let q = result.find('?')
   if q >= 0: result.setLen(q)
 
+const
+  events = 512                            ## of 64 KiB: more than a socket takes
+  eventLen = 64 * 1024
+
+var cut: Atomic[bool]                     ## the server aborted it
+
 proc handler(req: Request, res: Response) {.gcsafe.} =
   case req.pathOnly
   of "/events":
@@ -61,6 +67,17 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     discard s.send("e\nf")
     discard s.send("g\n")
     s.close()
+  of "/cut", "/cut-now":
+    # A client far behind, whom the server gives up on.
+    let s = res.sse()
+    for i in 0 ..< events: discard s.send(repeat('x', eventLen))
+    doAssert s.bufferedAmount > 0
+    if req.pathOnly == "/cut-now":
+      s.abort()
+      cut.store(true)
+    else: s.loop.post(s, proc(s: SseStream) {.gcsafe.} =
+      s.abort()
+      cut.store(true))
   of "/withsse":
     # #269: the bare block form, unchanged.
     res.withSse(s):
@@ -244,6 +261,29 @@ withServer(RequestHandler(handler), initVortexConfig(numThreads = 1, workerThrea
       check "X-Stream: report" in head
       check "Cache-Control: no-cache, no-transform" in head   # still applied
       check dechunk(body) == "retry: 3000\n\n" & "data: opts\n\n"
+
+  suite "abort does not wait for a client that is behind (#431)":
+    for path in ["/cut", "/cut-now"]:
+      test path:
+        let s = newSocket()
+        defer: s.close()
+        s.connect("127.0.0.1", srv.port)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        while not cut.load: sleep(10)       # reads nothing until then
+        cut.store(false)
+        sleep(300)
+        var got = 0
+        var over = false
+        let t0 = getMonoTime()
+        var buf = newString(eventLen)
+        while not over and (getMonoTime() - t0).inSeconds < 20:
+          let n = try: s.recv(addr buf[0], buf.len, 5000)
+                  except TimeoutError: break
+                  except CatchableError: 0
+          got += max(0, n)
+          over = n <= 0
+        check over
+        check got in 1 ..< events * eventLen
 
   suite "router-free inbound streaming (streamPaths + req.stream)":
     test "the upload body is streamed to the handler and counted":

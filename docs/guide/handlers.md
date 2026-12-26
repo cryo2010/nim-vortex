@@ -46,6 +46,14 @@ that never returns holds its worker until shutdown, where `shutdownHardTimeout`
 The pool keeps taking work while the server drains, so a request in flight at a
 stop request can finish, blocking calls included, within `shutdownGrace`.
 
+Over HTTP/1.1 a connection waits for its blocking body, since its responses go out
+in order. Over HTTP/2 and HTTP/3 the other requests on the connection do not wait.
+One HTTP/2 or HTTP/3 connection can have `maxConcurrentStreams` such bodies queued
+or running, holding request bodies of `max(h2ConnWindow, maxBodySize)` in all
+(`h3ConnWindow` on HTTP/3). At either limit the server takes no more from an
+HTTP/2 connection until one is done, and gives an HTTP/3 client no credit for more
+data or streams.
+
 ### What may cross to the worker
 
 Only **value data** may cross to the worker. A `ref`, `ptr`, or `closure` (or a
@@ -91,8 +99,9 @@ the block does not run and the line raises `RequestGoneError`. There are two
 ways to get there, and the error's `answered` field tells them apart:
 
 - **The client left** (`answered` is false): it disconnected, or its HTTP/2 or
-  HTTP/3 stream was reset. Uncaught, the error unwinds the handler, so each
-  `finally` runs, and sends and logs nothing.
+  HTTP/3 stream was reset. It is false as well when vortex ended the request over
+  the handler's head, with a `413` for its body or a timeout. Uncaught, the error
+  unwinds the handler, so each `finally` runs, and sends and logs nothing.
 - **The response is already complete** (`answered` is true): `res.send`,
   `res.finish`, `res.abort` or `res.sendFile` came first, or a `sendHead` for a
   HEAD request. This holds whatever the response's size, however much of it is

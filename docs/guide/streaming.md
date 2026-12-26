@@ -68,9 +68,10 @@ was malformed or the declared length did not match, or the server shut down.
 When it cannot know (later than that, or on another thread) it reports false.
 
 The `req.stream` template is the inbound mirror of `res.stream`: its block runs
-per chunk. If the block raises, a streamed response already in progress is
-aborted, but a request that has not been answered stays unanswered, so catch
-errors in the block and send a status yourself:
+per chunk. If the block raises, the request is answered `500`, or a streamed
+response already in progress is aborted. The block then does not run again for
+that request, not even with `last = true`, so release what it holds before the
+exception leaves it:
 
 ```nim
 req.stream(chunk, last):        # sync: `last` marks the final chunk
@@ -96,13 +97,28 @@ proc upload(req: Request, res: Response) {.async.} =
 app.post("/upload", upload, streaming = true)
 ```
 
-A plain sync handler does not need the router: `vortex/streaming` builds the same
+A handler does not need the router: `vortex/streaming` builds the same
 `streamRoute` predicate directly (`streamPaths(...)`, `streamAll()`,
 `streamWhen(pred)`), passed as
-`newVortex(handler, streamRoute = streamPaths("/upload"))`. The async
-`req.read()` / `req.stream(chunk)` forms do need a router route registered with
-`streaming = true`: anywhere else they see an empty body, and `req.stream(chunk)`
-then acknowledges the upload with an empty `200`.
+`newVortex(handler, streamRoute = streamPaths("/upload"))`, for a sync or an async
+handler. The predicate decides per request: one it does not pick is buffered as
+usual, with the body in `req.body`.
+
+A streaming handler runs as soon as the headers are in, so it can refuse an upload
+before asking for it: check the token or the declared length, and answer without
+reading. Over HTTP/1.1 a client that sent `Expect: 100-continue` gets the
+`100 Continue` only from `req.onBody` (or the sync `req.stream`) or from the first
+`req.read()` that has to wait, and `bodyTimeout` does not run until then. A
+response that streams while it reads (`res.sendHead`, `res.sse`) asks for the body
+too: a 2xx status is preceded by the `100 Continue`. Any other status tells the
+client not to send it, so a read after that ends at once, with `req.bodyComplete`
+false, unless the client had started sending. After a
+refusal an HTTP/1.1 connection closes, as the unread body is still in the way;
+over HTTP/2 and HTTP/3 only the stream ends.
+
+`req.read()` and `req.stream(chunk)` need a request whose body streams. On a
+buffered one, or in a `req.doAsync:` block of a sync handler, `req.read()` fails
+with a `ValueError` (a `500` if uncaught) rather than pass for an empty body.
 
 Streaming works on HTTP/1.1 (Content-Length and chunked), HTTP/2, and HTTP/3 (`last` is true on
 the final call, which comes once). Ordinary routes are unchanged and still get `req.body`; the
@@ -166,6 +182,10 @@ purely a memory / callback trade-off (a 1 MiB chunk retains more per stream
 and earns fewer drain callbacks than a 64 KiB one), and no chunk size can
 stall the stream.
 
+An `onDrain` callback that raises, `s.onDrain` of an SSE stream too, cuts its
+response as `res.abort()` does, and [`onError`](/guide/observability#exceptions-onerror) hears of the
+exception. Other requests of an HTTP/2 or HTTP/3 connection go on.
+
 `false` is not exclusively backpressure: a dead connection and a call from off
 the loop thread also return it. Streaming is loop-thread only (the handler, an
 async continuation, an `onDrain` callback, a loop timer), so check `req.isAlive`
@@ -193,7 +213,8 @@ HTTP/2 and HTTP/3 (identical framing across all three); pass `contentLength` for
 a length-delimited body instead (as file serving does), and `finish` emits
 any `res.trailers` on all three. On a mid-stream error call `res.abort()` rather than `finish`:
 HTTP/1.1 closes the connection before the terminating chunk, HTTP/2 and HTTP/3
-reset the stream, so the client sees the transfer was cut short.
+reset the stream, so the client sees the transfer was cut short. What a slow client
+has not taken by then is dropped, while `finish` waits for it.
 
 A body that declared a `contentLength` and then ends at a different length is
 treated as that same truncation, whichever way `finish` was reached: the server
