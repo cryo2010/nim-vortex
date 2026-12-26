@@ -1339,9 +1339,11 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
   var hb = ""
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, code)
-  if serverHeader.len > 0:
+  # The handler's own Server and Date win: a proxy passes the origin's on.
+  if serverHeader.len > 0 and not hasField(extraHeaders, "server"):
     encodeHeader(hb, "server", serverHeader)
-  encodeHeader(hb, "date", dateStr)
+  if not hasField(extraHeaders, "date"):
+    encodeHeader(hb, "date", dateStr)
   if contentType.len > 0:
     encodeHeader(hb, "content-type", contentType)
   if altSvc.len > 0:
@@ -1667,9 +1669,11 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   var hb = ""
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, code)
-  if serverHeader.len > 0:
+  # The handler's own Server and Date win: a proxy passes the origin's on.
+  if serverHeader.len > 0 and not hasField(extraHeaders, "server"):
     encodeHeader(hb, "server", serverHeader)
-  encodeHeader(hb, "date", dateStr)
+  if not hasField(extraHeaders, "date"):
+    encodeHeader(hb, "date", dateStr)
   if contentType.len > 0 and not bodiless:
     encodeHeader(hb, "content-type", contentType)
   if not bodiless:

@@ -1260,8 +1260,10 @@ proc buildRespHeaders(core: ptr LoopCore, code: int, contentType: string,
                       secHeaders: openArray[(string, string)] = []):
                       seq[(string, string)] =
   result.add (":status", $code)
-  if core.serverHeader.len > 0: result.add ("server", core.serverHeader)
-  result.add ("date", core.dateStr)
+  # The handler's own Server and Date win: a proxy passes the origin's on.
+  if core.serverHeader.len > 0 and not hasField(extra, "server"):
+    result.add ("server", core.serverHeader)
+  if not hasField(extra, "date"): result.add ("date", core.dateStr)
   if contentType.len > 0 and not bodiless: result.add ("content-type", contentType)
   if not bodiless and bodyLen >= 0: result.add ("content-length", $bodyLen)
   for (name, val) in extra:

@@ -4,6 +4,7 @@
 import std/[unittest, net, strutils, osproc, tables]
 import std/httpclient except Response
 import vortex/[settings, request, server, routing]
+import ./helper
 
 proc poweredBy(next: RequestHandler): RequestHandler =
   # middleware sets a header before the handler runs (the primary use case)
@@ -40,6 +41,21 @@ proc r307(req: Request, res: Response) {.gcsafe.} = res.redirect("/dest", preser
 proc r308(req: Request, res: Response) {.gcsafe.} =
   res.redirect("/dest", permanent = true, preserveMethod = true)
 
+const own = @[("Date", "Thu, 01 Jan 1970 00:00:00 GMT"), ("Server", "origin")]
+
+proc ownDate(req: Request, res: Response) {.gcsafe.} = res.send(Http200, "x", own)
+proc ownDateStream(req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http200, headers = own)
+  res.write("x")
+  res.finish()
+proc streamed204(req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http204, headers = @[("X-A", "1")])
+  res.write("never sent")
+  res.finish()
+proc streamed304(req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http304, "text/plain", @[("ETag", "\"v\"")], contentLength = 100)
+  res.finish()
+
 var rt = newRouter()
 rt.use(poweredBy)
 rt.get("/plain", plain)
@@ -47,6 +63,10 @@ rt.get("/html", html)
 rt.get("/override", override)
 rt.get("/cookies", cookies)
 rt.get("/echo-req", echoReq)
+rt.get("/own-date", ownDate)
+rt.get("/own-date-stream", ownDateStream)
+rt.get("/s204", streamed204)
+rt.get("/s304", streamed304)
 rt.get("/r301", r301)
 rt.get("/r302", r302)
 rt.get("/r307", r307)
@@ -97,6 +117,45 @@ suite "res.headers":
       "curl -s -D - -o /dev/null --http2-prior-knowledge " & base & "/plain")
     check rc == 0
     check "x-powered-by: vortex" in output.toLowerAscii
+
+suite "what a proxy passes on (#432)":
+  # The heads of two responses on one HTTP/1.1 connection: the second proves that
+  # the first ended where the client thinks it did.
+  proc h1Head(path: string): string =
+    let raw = rawExchange(srv.port,
+      "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n" &
+      "GET /plain HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+    check raw.endsWith("\r\n\r\nhi")
+    let second = raw.rfind("HTTP/1.1 200")
+    raw[0 ..< second].toLowerAscii
+  proc h2Head(path: string): string =
+    let (o, rc) = h2curl("-m 10 -D - -o /dev/null " & base & path)
+    check rc == 0
+    o.toLowerAscii
+
+  test "the application's Date and Server replace the automatic ones":
+    for path in ["/own-date", "/own-date-stream"]:
+      for head in [h1Head(path), h2Head(path)]:
+        check head.count("\ndate:") == 1
+        check "date: thu, 01 jan 1970" in head
+        check head.count("\nserver:") == 1
+        check "server: origin" in head
+    check h1Head("/plain").count("\ndate:") == 1
+
+  test "a streamed 204 or 304 has no body and no body framing":
+    let r204 = h1Head("/s204")
+    check r204.startsWith("http/1.1 204")
+    check "x-a: 1" in r204
+    check r204.endsWith("\r\n\r\n")
+    let r304 = h1Head("/s304")
+    check r304.startsWith("http/1.1 304")
+    check "etag: \"v\"" in r304
+    check r304.endsWith("\r\n\r\n")
+    for head in [r204, r304, h2Head("/s204"), h2Head("/s304")]:
+      check "transfer-encoding" notin head
+      check "content-length" notin head
+      check "content-type" notin head
+    check " 204" in h2Head("/s204")
 
 suite "redirect status codes":
   test "302 default (temporary, may downgrade to GET)":

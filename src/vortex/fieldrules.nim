@@ -21,6 +21,12 @@ func eqIgnoreAsciiCase*(s: string, lit: static string): bool =
     if c != lit[i]: return false
   true
 
+func hasField*(headers: openArray[(string, string)], lit: static string): bool =
+  ## Whether `headers` has a field with this (lowercase) name. Allocation-free.
+  for i in 0 ..< headers.len:
+    if eqIgnoreAsciiCase(headers[i][0], lit): return true
+  false
+
 func isLowerAscii*(s: string): bool =
   ## True when `s` contains no ASCII uppercase letter, i.e. it is already in
   ## HTTP/2 lowercase wire form and needs no `toLowerAscii` copy.

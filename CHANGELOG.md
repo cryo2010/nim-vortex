@@ -363,6 +363,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: a malformed request is reset with `H3_MESSAGE_ERROR` (it was
   `H3_FRAME_UNEXPECTED`), and one refused for the connection's limit on buffered bodies
   with `H3_REQUEST_REJECTED`, which a client may retry.
+- `sendHead` with a 204 or 304 sends the head alone and ends the response, on
+  HTTP/1.1, 2 and 3. It used to announce a chunked body on HTTP/1.1, which RFC 9112
+  forbids for a 204 and which desynchronised a client that trusts the status. (#432)
+- A `Date` or `Server` header the application sets replaces the automatic one, so a
+  proxy can pass on the origin's. The response used to carry both. (#432)
 - `res.sendFile` ignores a `Range` header on methods other than GET and HEAD (RFC
   9110 14.2), as `req.serveContent` does. (#429)
 - A static file or directory in the served root whose name starts with `..`, such
