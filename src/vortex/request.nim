@@ -4301,6 +4301,14 @@ proc flushHandshake(req: Request) {.raises: [].} =
   try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
   except Exception: discard
 
+proc listField(req: Request, name: string): string =
+  ## All lines of a list field as one: RFC 6455 lets a handshake repeat both its
+  ## extensions and its subprotocols (11.3.2, 11.3.4).
+  for (n, v) in req.headers:
+    if cmpIgnoreCase(n, name) == 0:
+      if result.len > 0: result.add ", "
+      result.add v
+
 proc acceptWebSocket*(req: Request,
                       protocols: openArray[string] = []): WebSocket =
   ## Complete the handshake and switch to WebSocket mode. Loop thread only;
@@ -4333,8 +4341,8 @@ proc acceptWebSocket*(req: Request,
       if h3c != nil and
           h3WsAccept(req.core, h3c, uint64(req.stream), req.fd, req.gen,
                      req.core.config.maxWsMessage,
-                     req.header("sec-websocket-extensions"),
-                     req.header("sec-websocket-protocol"), protocols):
+                     req.listField("sec-websocket-extensions"),
+                     req.listField("sec-websocket-protocol"), protocols):
         flushHandshake(req)
     return
   let c = liveConn(req)
@@ -4342,16 +4350,16 @@ proc acceptWebSocket*(req: Request,
   if req.stream != 0:
     # HTTP/2 (RFC 8441): reply 200 on the stream and attach a WsConn.
     if h2WsAccept(c, req.stream, req.core.config.maxWsMessage,
-                  req.header("sec-websocket-extensions"),
-                  req.header("sec-websocket-protocol"), protocols,
+                  req.listField("sec-websocket-extensions"),
+                  req.listField("sec-websocket-protocol"), protocols,
                   req.core.dateStr, req.core.serverHeader):
       flushHandshake(req)
     return
   if c.rs.responded or c.ws != nil: return
   discard wsAccept(req.core, c, req.header("sec-websocket-key"),
                    req.core.config.maxWsMessage,
-                   req.header("sec-websocket-extensions"),
-                   req.header("sec-websocket-protocol"), protocols)
+                   req.listField("sec-websocket-extensions"),
+                   req.listField("sec-websocket-protocol"), protocols)
   if c.peerHalfClosed:
     c.closeAfterFlush = true   # the client is done sending: no close handshake
                                # can follow, and nothing else would end this

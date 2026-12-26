@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `req.acceptWebSocket` sees every subprotocol a client offers when it sends more than
+  one `Sec-WebSocket-Protocol` field, on all protocols, and likewise extensions. All
+  but the first field were ignored. (#432)
 - An HTTP/1.1 client over TLS that ends its sending side with a `close_notify`
   gets its answer, as one that half-closes a plaintext connection does. The
   requests that arrived together with it were dropped unread, along with the last
