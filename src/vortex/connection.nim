@@ -145,7 +145,8 @@ type
     wsBacklog: Table[WsKey, int]     ## under `lock`: what the loop itself has
                                      ## unsent, entries for the slow ones only
     wsApplied: Table[WsKey, int]     ## loop thread only: bytes of `wsTaken` that
-                                     ## have reached the loop's own count
+                                     ## have reached the loop's own count and not
+                                     ## the one in `wsBacklog`
     waking: Atomic[int]
                       ## pushes between appending and writing the wakeup, so the
                       ## descriptor is not closed (and its number reused) under
@@ -986,6 +987,7 @@ proc pushWsFrame*(ob: ptr Outbox, msg: sink OutMsg, limit: int) =
   let key: WsKey = (msg.fd, msg.gen, msg.stream)
   let size = msg.data.len
   acquire ob.lock
+  let ahead = ob.wsTaken.getOrDefault(key).bytes + ob.wsBacklog.getOrDefault(key)
   if ob.closed:
     release ob.lock
     return
@@ -994,12 +996,11 @@ proc pushWsFrame*(ob: ptr Outbox, msg: sink OutMsg, limit: int) =
     if t.over:
       release ob.lock
       return
-    over = limit > 0 and
-      size > limit - t.bytes - ob.wsBacklog.getOrDefault(key)
+    over = limit > 0 and size > limit - ahead - t.bytes
     if over: t.over = true
     else: t.bytes += size
   do:
-    over = limit > 0 and size > limit - ob.wsBacklog.getOrDefault(key)
+    over = limit > 0 and size > limit - ahead
     ob.wsQueued[key] = WsTally(bytes: (if over: 0 else: size), over: over)
   if over:
     ob.append(OutMsg(kind: omWsOverflow, fd: key[0], gen: key[1], stream: key[2]))
@@ -1059,12 +1060,23 @@ proc noteApplied*(ob: ptr Outbox) =
   ob.wsTaken.clear()
   release ob.lock
 
+proc wsUnsettled*(ob: ptr Outbox, key: WsKey): bool {.inline.} =
+  ## Has the loop taken over frames of this WebSocket since it last published its
+  ## backlog? Loop thread only.
+  ob != nil and ob.wsApplied.len > 0 and key in ob.wsApplied   # nil: a unit test's
+
 proc noteWsBacklog*(ob: ptr Outbox, key: WsKey, bytes: int) =
-  ## Publish what a WebSocket has unsent on its loop. Loop thread only.
+  ## Publish what a WebSocket has unsent on its loop. The frames taken over so far
+  ## are part of that, or gone out: they stop counting as taken in the same step,
+  ## so that no other thread sees them twice or not at all. Loop thread only.
+  var applied: int
+  discard ob.wsApplied.pop(key, applied)
   acquire ob.lock
   if not ob.closed:
     if bytes > 0: ob.wsBacklog[key] = bytes
     else: ob.wsBacklog.del key
+    if applied > 0:
+      ob.wsTaken.withValue(key, t): t.bytes -= applied
   release ob.lock
 
 proc wsQueuedBytes*(ob: ptr Outbox, key: WsKey, onLoop: bool): int =
