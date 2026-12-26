@@ -789,7 +789,7 @@ proc forwardedFor*(req: Request): seq[string] =
 
 proc fromTrustedProxy*(req: Request): bool =
   ## True when the direct peer is in `settings.trustedProxies` (which must be
-  ## non-empty). Forwarding headers (X-Forwarded-*, RFC 7239 Forwarded) are
+  ## non-empty). Forwarding headers (`X-Forwarded-*`, RFC 7239 Forwarded) are
   ## believed only from such a peer -- a request straight from a client can forge
   ## them, so with no trustedProxies configured this is always false (fail safe).
   req.core != nil and req.core.config.trustedProxies.len > 0 and
