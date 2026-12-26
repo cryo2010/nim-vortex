@@ -144,6 +144,8 @@ type
     wsTaken: Table[WsKey, WsTally]   ## under `lock`: those the loop is applying
     wsBacklog: Table[WsKey, int]     ## under `lock`: what the loop itself has
                                      ## unsent, entries for the slow ones only
+    wsApplied: Table[WsKey, int]     ## loop thread only: bytes of `wsTaken` that
+                                     ## have reached the loop's own count
     waking: Atomic[int]
                       ## pushes between appending and writing the wakeup, so the
                       ## descriptor is not closed (and its number reused) under
@@ -878,7 +880,8 @@ proc newOutbox*(): ptr Outbox =
   result.wakeWrite = w
 
 proc sealOutbox*(ob: ptr Outbox): seq[OutMsg] =
-  ## Drop everything pushed from now on, and hand over what is queued.
+  ## Drop everything pushed from now on, and hand over what is queued. Loop thread
+  ## only, like the drain it is the last of.
   acquire ob.lock
   ob.closed = true
   swap(result, ob.msgs)
@@ -886,6 +889,7 @@ proc sealOutbox*(ob: ptr Outbox): seq[OutMsg] =
   reset ob.wsTaken
   reset ob.wsBacklog
   release ob.lock
+  reset ob.wsApplied
 
 proc closeOutbox*(ob: ptr Outbox) =
   ## Drop what is queued and everything pushed from now on. Idempotent.
@@ -1039,10 +1043,16 @@ proc drain*(ob: ptr Outbox, into: var seq[OutMsg]) =
   if ob.wsQueued.len > 0: swap(ob.wsTaken, ob.wsQueued)
   release ob.lock
 
+proc noteApplying*(ob: ptr Outbox, msg: OutMsg) =
+  ## The loop is about to take over this WebSocket frame of its last `drain`: from
+  ## here its own count has it. Loop thread only.
+  ob.wsApplied.mgetOrPut((msg.fd, msg.gen, msg.stream), 0) += msg.data.len
+
 proc noteApplied*(ob: ptr Outbox) =
   ## The loop is through with the messages of its last `drain`: their WebSocket
   ## frames are on the wire or in the backlogs it published. Loop thread only.
   if ob.wsTaken.len == 0: return      # only this thread writes it
+  ob.wsApplied.clear()
   acquire ob.lock
   ob.wsTaken.clear()
   release ob.lock
@@ -1063,6 +1073,7 @@ proc wsQueuedBytes*(ob: ptr Outbox, key: WsKey, onLoop: bool): int =
            ob.wsTaken.getOrDefault(key).bytes
   if not onLoop: result += ob.wsBacklog.getOrDefault(key)
   release ob.lock
+  if onLoop: result -= ob.wsApplied.getOrDefault(key)
 
 func bodilessStatus*(code: int): bool {.inline.} =
   ## RFC 9110 8.6: 1xx, 204, and 304 responses carry no representation, so
