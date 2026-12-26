@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A coroutine that is ready again each time it yields no longer waits 1 ms after every
+  eighth turn, on asyncdispatch and chronos. That limited, for example, a proxied
+  download from one HTTP/2 origin to about 50 MB/s. (#432)
 - `req.acceptWebSocket` sees every subprotocol a client offers when it sends more than
   one `Sec-WebSocket-Protocol` field, on all protocols, and likewise extensions. All
   but the first field were ignored. (#432)

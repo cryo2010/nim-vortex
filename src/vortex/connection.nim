@@ -525,8 +525,8 @@ type
     ## one place instead of loose fields on LoopCore.
     pumpHook*: proc (): int {.nimcall, gcsafe.}
       ## Registered by an adapter; called once per loop iteration to run
-      ## ready async callbacks. Returns a max selector timeout in ms, or
-      ## -1 for no constraint.
+      ## ready async callbacks. Returns a max selector timeout in ms, 0
+      ## while more is ready, or -1 for no constraint.
     teardownHook*: proc () {.nimcall, gcsafe.}
       ## Registered by an adapter alongside pumpHook; called once when the loop
       ## thread exits, to release the adapter's thread-local dispatcher (its
