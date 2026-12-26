@@ -2847,13 +2847,25 @@ template stream*(res: Response, contentType: string, body: untyped) =
 template stream*(res: Response, body: untyped) =
   res.stream(Http200, "application/octet-stream", [], body)
 
+proc failSink*(req: Request) =
+  ## Internal: a `req.stream` block raised. Answer 500, or cut the streamed
+  ## response already in progress; a response already complete stands.
+  let res = response(req)
+  if res.responded: res.abort()
+  else: res.send(Http500, "500 Internal Server Error")
+
 template stream*(req: Request, chunk, last, body: untyped) =
   ## Consume a streaming request body: `body` runs on the loop thread for each
   ## chunk as it arrives, with `chunk: openArray[char]` and `last: bool` in
   ## scope. The inbound mirror of `res.stream` (which produces a body; this
   ## consumes one). Sugar over `req.onBody`; use in a handler dispatched for a
-  ## streaming route. If `body` raises, the response is aborted (mirroring
-  ## `res.stream`).
+  ## streaming route.
+  ##
+  ## If `body` raises, the request is answered `500`, like any handler that
+  ## raises, or a streamed response already in progress is aborted (mirroring
+  ## `res.stream`). Either way `body` does not run again: the rest of the upload
+  ## is discarded, and there is no `last` call, so release what the block holds
+  ## before letting an exception out of it.
   ##
   ## `last` also comes, once, when the client disconnects or resets partway, so
   ## check `req.bodyComplete` before treating the upload as done:
@@ -2865,11 +2877,17 @@ template stream*(req: Request, chunk, last, body: untyped) =
   ##       else: sink.discard()
   block:
     let capturedReq = req
+    var failed = false
     capturedReq.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      if failed: return
       try:
         body
       except CatchableError:
-        response(capturedReq).abort())
+        failed = true
+        failSink(capturedReq)
+      except Defect:
+        failed = true        # the loop closes the connection, as for a handler
+        raise)
 
 # --- Server-Sent Events (text/event-stream) ---------------------------------
 

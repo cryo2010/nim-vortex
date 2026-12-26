@@ -297,6 +297,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key earned back too few tokens, or none. (#432)
 - `rateLimit` stores a key longer than 64 bytes as a digest, so the cap on the
   number of buckets also bounds the memory when keys come from a header. (#432)
+- An exception in a sync `req.stream(chunk, last)` block answers `500` when no
+  response was started, instead of leaving the client without an answer. A streamed
+  response in progress is still aborted. The block does not run again for that
+  request; it used to run for every later chunk. (#440)
 - `newVortex(asyncHandler, streamRoute = ...)` delivers the request body to
   `req.read()` and `req.stream(chunk)` on both async adapters. It used to read as
   empty, so an upload was acknowledged with a `200` and lost. The predicate decides

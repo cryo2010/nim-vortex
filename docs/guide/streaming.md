@@ -68,9 +68,10 @@ was malformed or the declared length did not match, or the server shut down.
 When it cannot know (later than that, or on another thread) it reports false.
 
 The `req.stream` template is the inbound mirror of `res.stream`: its block runs
-per chunk. If the block raises, a streamed response already in progress is
-aborted, but a request that has not been answered stays unanswered, so catch
-errors in the block and send a status yourself:
+per chunk. If the block raises, the request is answered `500`, or a streamed
+response already in progress is aborted. The block then does not run again for
+that request, not even with `last = true`, so release what it holds before the
+exception leaves it:
 
 ```nim
 req.stream(chunk, last):        # sync: `last` marks the final chunk
