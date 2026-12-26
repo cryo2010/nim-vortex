@@ -479,6 +479,29 @@ suite "ws.abort (#431)":
       c.close()
       srv.close()
 
+  when defined(ssl) and not defined(plainHttp):
+    for closing in [false, true]:
+      test "wss: a client that is behind is cut" &
+          (if closing: ", its close frame still queued" else: ""):
+        let (cert, key) = makeCertPair("vortex_ws_abort_")
+        defer: removeDir(cert.parentDir)
+        let srv = start(cert, key, limit = 0)
+        let s = openWss(srv.port)
+        let ws = s.identify()
+        for i in 0 ..< behind div chunk: ws.send(repeat('x', chunk))
+        if closing: ws.close(4001, "bye")
+        check until(proc(): bool = ws.bufferedAmount in 1 .. behind)
+        sleep(200)
+        check closes.load == 0
+        ws.abort()
+        check until(proc(): bool = closes.load == 1, 5000)
+        check closeCode.load == 1006
+        check aborted.load
+        check ws.bufferedAmount == 0
+        check s.rest in 0 ..< behind
+        s.close()
+        srv.close()
+
 suite "an onDrain that raises ends its WebSocket (#430)":
   test "h1: the connection, once the client has what was sent":
     let srv = start(limit = 0)
