@@ -603,6 +603,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     # that aggregate, which is meant for request bodies (#263). h3WsAccept hands
     # the bytes to the WsConn (#259).
     let wsCap = satAdd(h3c.core.config.maxWsMessage, 1024)
+    if len > 0: st.bodyAt = h3c.core.nowSec         # (h3SweepUploads)
     if st.body.len + int(len) > wsCap:
       # Over the WebSocket bound before acceptance: there is no WsConn yet to
       # carry the 1009 close wsFeed would send, so reject the handshake by
@@ -866,13 +867,14 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
   ## bodyTimeout for the request bodies still arriving: end each whose client has
   ## sent none of it for `limit` seconds although it could, and nothing else on the
   ## connection. As with HTTP/2, a client that takes its response meanwhile is not
-  ## idle. True if a stream was reset. An Extended CONNECT has no body to wait for.
+  ## idle. True if a stream was reset. An accepted WebSocket is not covered, as
+  ## the keepalive is (wsPingInterval); a CONNECT that nobody accepts is (#436).
   if conn.vq == nil: return false
   let connSpent = conn.creditSpent(holding)
   var late: seq[uint64]
   for sid, st in conn.streams.mpairs:
-    if not st.headersDone or st.finSeen or st.isWsConnect or st.rejected or
-        st.refused: continue
+    if not st.headersDone or st.finSeen or st.ws != nil or st.wsFinished or
+        st.rejected or st.refused: continue
     let acked = st.respBodyWritten - int64(vqStreamUnacked(conn.vq, int64(sid)))
     if connSpent or st.uncredited.spent(gStreamWindow):
       st.bodyAt = now + 1                  # it may end any time before the next look
