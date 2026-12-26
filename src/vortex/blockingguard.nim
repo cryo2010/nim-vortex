@@ -19,9 +19,13 @@ proc isIsolatedType(t: NimNode): bool =
   t.kind == nnkBracketExpr and t.len >= 1 and t[0].eqIdent("Isolated")
 
 type Walk = object
-  seen: seq[string]
+  seen: array[bool, seq[NimNode]]   ## by `generic`, whose rules differ, and by
+                                    ## symbol: two types may share a name
   isolated: bool          ## look inside Isolated[T] too, which else is allowed
   generic: bool           ## inside a generic object, see reaches
+
+const plainCallConvs = ["nimcall", "cdecl", "inline", "noinline", "stdcall",
+  "safecall", "syscall", "fastcall", "thiscall", "noconv", "member"]
 
 proc reaches(w: var Walk, t: NimNode): bool
 
@@ -34,8 +38,9 @@ proc recListReaches(w: var Walk, rl: NimNode): bool =
     of nnkRecCase:
       if w.reaches(def[0][^2]): return true                 # discriminator type
       for i in 1 ..< def.len:                                # of/else branches
-        if def[i][^1].kind == nnkRecList and w.recListReaches(def[i][^1]):
-          return true
+        let fields = def[i][^1]                              # one field is bare
+        if w.recListReaches(if fields.kind == nnkRecList: fields
+                            else: newTree(nnkRecList, fields)): return true
     else: discard
   false
 
@@ -48,8 +53,8 @@ proc reaches(w: var Walk, t: NimNode): bool =
   ## is as a rule how a container or a thread-safe handle (`SharedPtr[T]`) is made.
   var n = t
   if n.kind == nnkSym:
-    if n.repr in w.seen: return false        # break recursive types
-    w.seen.add n.repr
+    if n in w.seen[w.generic]: return false             # break recursive types
+    w.seen[w.generic].add n
     n = n.getTypeImpl
   case n.kind
   of nnkPtrTy:
@@ -57,15 +62,17 @@ proc reaches(w: var Walk, t: NimNode): bool =
     # that is never freed, made for use from other threads.
     return not w.generic and not n[0].eqIdent("LoopCore")
   of nnkRefTy: return true
-  of nnkProcTy:
-    return n.len > 1 and n[1].kind == nnkPragma and
-           n[1].findChild(it.eqIdent"closure") != nil
+  of nnkProcTy, nnkIteratorTy:                # a closure, unless it says otherwise
+    if n.len > 1 and n[1].kind == nnkPragma:
+      for p in n[1]:
+        if p.kind in {nnkIdent, nnkSym} and p.strVal in plainCallConvs: return false
+    return true
   of nnkBracketExpr:
     if isIsolatedType(n) and not w.isolated: return false
     for i in 1 ..< n.len:                     # seq[T] / array[I,T] / Table[K,V] ...
       if n[i].kind != nnkIntLit and w.reaches(n[i]): return true
-    if n.repr in w.seen: return false
-    w.seen.add n.repr
+    if n in w.seen[w.generic]: return false
+    w.seen[w.generic].add n
     let impl = n.getTypeImpl
     if impl.kind in {nnkBracketExpr, nnkSym}: return false      # seq and the like
     let outer = w.generic
