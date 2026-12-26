@@ -243,7 +243,7 @@ suite "a server that is never closed":
     srv.close()
 
 suite "handles used from the application's own thread":
-  proc app() {.thread.} =
+  proc app(id: int) {.thread.} =   # not Thread[void]: joinThread copies one that small
     {.gcsafe.}:
       let ws = appWs
       let res = appRes
@@ -268,8 +268,8 @@ suite "handles used from the application's own thread":
       let kept = get(srv.port, "/kept")
       let (s, _) = openWs(srv.port, "/ws", timeoutMs = 20_000)
       check until(proc(): bool = appReady.load == 2)
-      var t: Thread[void]
-      createThread(t, app)
+      var t: Thread[int]
+      createThread(t, app, 0)
       check kept.readHttpResponse(20_000).body == "answer"
       check s.recvFrame().payload == "tick"
       srv.close()
