@@ -58,6 +58,16 @@ proc app(): Router =
       else: raise newException(ValueError, "secret in onMessage")
     ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
       raise newException(ValueError, "secret in onClose"))
+  r.get("/ws-drain", proc (req: Request, res: Response) {.gcsafe.} =
+    let ws = req.acceptWebSocket()
+    ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
+      raise newException(ValueError, "secret in ws.onDrain")
+    for i in 1 .. 50: ws.send(repeat('d', 60_000))
+    ws.loop.post(ws, proc (ws: WebSocket) {.nimcall, gcsafe.} =
+      for i in 1 .. 3000:                        # one of these empties the backlog
+        ws.send("x")
+        if ws.bufferedAmount == 0: break
+        sleep 1))
   r.get("/ok", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, "ok"))
 
@@ -162,6 +172,13 @@ suite "onError over HTTP/1.1":
         check got[0].msg == "secret in onMessage"
         check got[1].msg == "secret in onClose"
       s.close()
+
+  test "a WebSocket onDrain that a ws.send comes to call":
+    let (s, _) = openWs(srv.port, "/ws-drain")
+    sleep 300                                    # until the socket is full
+    check s.recvUntilClose(1000).len > 3_000_000
+    check one().msg == "secret in ws.onDrain"
+    s.close()
 
 suite "onError: the rest":
   test "one line on stderr per exception without a hook, one line whatever it says":

@@ -835,6 +835,17 @@ proc wsBackpressure*(core: ptr LoopCore, c: ptr Connection) =
   w.backedUp = true
   wsNoteBacklog(core, c, w)
 
+proc wsFireDrain*(core: ptr LoopCore, w: WsConn) =
+  ## Call `onDrain`, on every protocol. A raise is reported here and goes on: it
+  ## may be a `ws.send` that empties the backlog, which lets nothing out (#430).
+  if w.onDrain == nil: return
+  noteDrainFire(core)             # #421
+  forgetReported()
+  try: w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
+  except Exception as e:
+    reportWsError(core, w.fd, w.stream, e)
+    raise
+
 proc wsDrained*(core: ptr LoopCore, c: ptr Connection) =
   ## The write buffer just emptied. If this connection had been backed up,
   ## clear the flag and fire onDrain so the app can resume sending. Loop
@@ -843,9 +854,7 @@ proc wsDrained*(core: ptr LoopCore, c: ptr Connection) =
   wsNoteBacklog(core, c, w)
   if w.backedUp:
     w.backedUp = false
-    if w.onDrain != nil:
-      noteDrainFire(core)         # #421
-      w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
+    wsFireDrain(core, w)
 
 # --- public send/close API --------------------------------------------------
 
