@@ -838,16 +838,25 @@ proc wsBackpressure*(core: ptr LoopCore, c: ptr Connection) =
   w.backedUp = true
   wsNoteBacklog(core, c, w)
 
+proc wsMarkAborted*(w: WsConn) =
+  ## Nothing more is sent (`overflow`), and dropSlowWs takes it down.
+  w.aborted = true
+  w.overflow = true
+
 proc wsFireDrain*(core: ptr LoopCore, w: WsConn) =
-  ## Call `onDrain`, on every protocol. A raise is reported here and goes on: it
-  ## may be a `ws.send` that empties the backlog, which lets nothing out (#430).
+  ## Call `onDrain`, on every protocol. One that raises will not go on with what it
+  ## was sending, so the WebSocket is aborted, as `res.onDrain`'s response is, and
+  ## not the other requests of the connection. By the loop, as this may be inside a
+  ## `ws.send` that emptied the backlog.
   if w.onDrain == nil: return
   noteDrainFire(core)             # #421
   forgetReported()
   try: w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
   except Exception as e:
     reportWsError(core, w.fd, w.stream, e)
-    raise
+    if not w.ended:
+      wsMarkAborted(w)
+      wsQueueDue(core, w)
 
 proc wsDrained*(core: ptr LoopCore, c: ptr Connection) =
   ## The write buffer just emptied. If this connection had been backed up,
@@ -1036,16 +1045,12 @@ proc close*(ws: WebSocket, code: uint16 = 1000, reason = "") {.gcsafe, raises: [
   except Exception:
     discard
 
-proc wsMarkAborted*(w: WsConn) =
-  ## Nothing more is sent (`overflow`), and dropSlowWs takes it down.
-  w.aborted = true
-  w.overflow = true
-
 proc abort*(ws: WebSocket) {.raises: [].} =
   ## End the WebSocket without a close frame, and without waiting for a client that
   ## is behind: what it has not taken is dropped, and the connection is cut (HTTP/2
   ## and HTTP/3: the stream is reset). `onClose` gets code 1006, soon after and never
-  ## inside this call. Works after `close` too, to bound how long a slow client may
+  ## inside this call; one that had run, for a close frame of the client's, does not
+  ## run again. Works after `close` too, to bound how long a slow client may
   ## take to read up to the close frame. No-op if the connection is gone. Safe from
   ## any thread.
   withWsConn(ws, _, w,

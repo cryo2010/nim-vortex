@@ -1123,7 +1123,10 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         let cb = c.rs.onRespDrain
         c.rs.onRespDrain = nil
         noteDrainFire(addr loop.core)       # #421
-        cb(addr loop.core, c.fd, c.gen, 0)  # resume a streamed body
+        let res = Response(core: addr loop.core, fd: c.fd, gen: c.gen,
+                           serial: c.reqSerial)
+        try: cb(addr loop.core, c.fd, c.gen, 0)  # resume a streamed body
+        except Exception: res.abort()       # as in runDrainKicks
       return
     else:
       # HTTP/2: the socket drained c.wbuf; run the write scheduler to refill it

@@ -107,6 +107,10 @@ proc handler(req: Request, res: Response) {.async.} =
     elif data == "drown": drown(ws)
     elif data == "bye": ws.close(1000)
     elif data == "flood": ws.send(repeat('f', 3_900_000))
+    elif data == "drip":
+      ws.onDrain = proc(ws: WebSocket) {.gcsafe.} =
+        raise newException(ValueError, "onDrain raised")
+      ws.send(repeat('d', 200_000))
     elif data == "big bye":
       ws.send(repeat('x', 200_000))
       ws.close(1000)

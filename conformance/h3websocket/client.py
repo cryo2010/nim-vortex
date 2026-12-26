@@ -869,6 +869,18 @@ async def run_raise(host, port):
                 bad.send_ws(OP_TEXT, b"hello")
                 await asyncio.wait_for(bad.terminated.wait(), timeout=5)
             assert await booms() == count
+        # An onDrain that raises costs its WebSocket, not the connection (#430).
+        assert await holder.open_ws("server", "/") == "200"
+        sid = holder._sid
+        holder.send_ws(OP_TEXT, b"drip")
+        for _ in range(100):
+            if sid in holder._resets:
+                break
+            await asyncio.sleep(0.05)
+        assert holder._resets.get(sid) == H3_REQUEST_CANCELLED, holder._resets
+        assert await holder.open_ws("server", "/") == "200"
+        holder.send_ws(OP_TEXT, b"why?")
+        assert b"aborted" in (await holder.recv_ws())[-1][1]
     print("a raise closes its own connection and no other OK")
 
 

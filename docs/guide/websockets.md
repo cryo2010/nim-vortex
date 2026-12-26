@@ -145,7 +145,9 @@ message or burst you send at once.
 
 `ws.close` waits for the client to read what is queued, however slowly it does. To end
 a WebSocket without waiting, call `ws.abort()`, on its own or some time after
-`ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may.
+`ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may. If the
+client's close frame came first, `onClose` has run with the client's code and does
+not run again. An `onDrain` that raises ends its WebSocket the same way.
 
 In the other direction, `ws.messages` and `ws.receive` hold at most
 `maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is
