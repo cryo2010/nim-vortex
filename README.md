@@ -1712,8 +1712,9 @@ let config = initVortexConfig(
 ### Server lifecycle
 
 A stop request (SIGINT or SIGTERM under `serve`, or `requestShutdown` / `close`)
-drains the server: the listeners close, requests in flight finish, WebSockets get
-their 1001 close, and whatever is still open after `shutdownGrace` seconds is cut.
+drains the server: the listeners close, requests in flight finish, those whose body
+is still arriving included, WebSockets get their 1001 close, and whatever is still
+open after `shutdownGrace` seconds is cut.
 
 A load balancer finds out only from a refused connection, unless you give it
 notice. With `drainDelay` the server first goes on serving as before, new

@@ -1466,6 +1466,9 @@ proc processInput(loop: Loop, c: ptr Connection) =
     if c.rs.life == nil and not c.rs.responded and c.rlen > c.parser.reqStart:
       beginLife(addr loop.core, c.rs, HttpProtocol.Http11, c.remoteAddr)
     let res = c.parser.parse(c.rbuf, c.rlen, loop.limits, c.chunkBody)
+    # One that was still arriving when the drain began is answered, and closes
+    # the connection (#430). Parsing its head has just set keepAlive.
+    if loop.draining: c.parser.keepAlive = false
     case res
     of prHead:
       # The route is known now, so its own limit applies before any body byte,
@@ -3100,9 +3103,10 @@ proc activeH3Conns(loop: Loop): int =
       if loop.core.h3slots[i].conn != nil: inc result
 
 proc h1InFlight(c: ptr Connection): bool {.inline.} =
-  ## An HTTP/1 request was handed to its handler and is not finished: the
-  ## response is owed or mid-stream, or the body is still streaming in.
-  c.awaitingResponse or c.rs.reqStreaming
+  ## An HTTP/1 request has begun and is not finished: it is still arriving, its
+  ## head or its body (#430), or the handler has it and the response is owed,
+  ## mid-stream, or the body is still streaming in.
+  c.awaitingResponse or c.rs.reqStreaming or c.parser.inBody or c.rlen > 0
 
 proc closeDrainingWs(loop: Loop, force = false) =
   ## Graceful shutdown: send every open HTTP/2 and HTTP/3 WebSocket its 1001
@@ -3178,7 +3182,7 @@ proc markDrain(loop: Loop, c: ptr Connection) =
     c.closeAfterFlush = true              # a complete response still in the buffer
     loop.flushOut(c)
   else:
-    loop.closeConn(c)                     # idle keep-alive / partial request
+    loop.closeConn(c)                     # idle keep-alive
 
 proc beginDrain(loop: Loop) =
   ## Enter graceful shutdown: stop accepting, tell live connections to finish,

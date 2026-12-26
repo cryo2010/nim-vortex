@@ -384,6 +384,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first one registered used to win for both. A path that is only the
   beginning of a longer route now falls through to a more general route that
   matches it (`/a/b` to `/a/*` beside `/a/b/c`) instead of answering 404. (#429)
+- An HTTP/1.1 request still being received when a graceful shutdown begins, an
+  upload to a buffered route for one, is now read to its end and answered within
+  `shutdownGrace`, with `Connection: close`. Its connection used to be closed at
+  once. HTTP/2, HTTP/3 and streaming routes already finished theirs. (#430)
 - A WebSocket no longer waits for the end of a download on the same connection.
   A response keeps its turn among those of the same urgency until it is complete
   (RFC 9218, unless it is incremental), and over HTTP/2 and HTTP/3 that held for
