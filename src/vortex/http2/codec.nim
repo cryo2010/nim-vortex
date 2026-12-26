@@ -1830,10 +1830,10 @@ proc h2SetOnBody*(c: ptr Connection, sid: uint32, cb: BodyCb,
 
 proc overLimit(h2: H2Conn, st: H2Stream, more: int): bool =
   ## Whether `more` body bytes would take this request past its limit. A route's
-  ## own maxBodySize counts the whole body. The server's bounds what is held in
-  ## memory, so on a streaming route without its own only the undelivered part.
-  let have = if st.rs.reqStreaming and st.rs.bodyLimit.isSome: st.bodyReceived
-             else: int64(st.body.len)
+  ## own maxBodySize counts the whole body. The server's applies to a body held in
+  ## memory, so not to a streaming route's: there the receive window bounds that.
+  if st.rs.reqStreaming and st.rs.bodyLimit.isNone: return false
+  let have = if st.rs.reqStreaming: st.bodyReceived else: int64(st.body.len)
   int64(more) > int64(st.rs.bodyCap(h2.maxBody)) - have
 
 proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =

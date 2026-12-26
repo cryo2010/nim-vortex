@@ -283,5 +283,28 @@ suite "maxBodySize on the wire":
         fs.hasResponse(me))
       check frames.status(sid) == "200"
 
+  test "h2: without a limit of its own a streaming route takes any body":
+    const n = 200_000
+    let small = initVortexConfig(numThreads = 1, maxBodySize = 2000)
+    withServer(rt.toHandler, small, rt.streamPredicate, srv):
+      for path in ["/str", "/hold/any"]:       # read as it comes, and late
+        var c = newH2TestConn(srv.port)
+        defer: c.close()
+        var f = ""
+        f.addRequest(1, @{":method": "POST", ":scheme": "http", ":path": path,
+                          ":authority": "h"}, endStream = false)
+        for i in 1 .. n div 10_000:
+          f.addData(1, "x".repeat(10_000), endStream = i == n div 10_000)
+        c.sendRaw(f)
+        if path == "/hold/any":
+          sleep 300
+          let go = connectTimeout(srv.port, 5000)
+          go.send("GET /go HTTP/1.1\r\nHost: h\r\n\r\n")
+          check go.readHttpResponse(5000).body == "went"
+          go.close()
+        let frames = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+          fs.hasResponse(1) or fs.goawayError >= 0)
+        check decodeHeaders(frames.headerPayload(1))[0] == (":status", "200")
+
 for f in walkFiles(base & ".*"): removeFile(f)
 echo "route body limit ok"
