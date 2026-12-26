@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On macOS, a server started on port 0 no longer gets a port that another program
+  already uses on `127.0.0.1`, which then received the IPv4 loopback connections
+  meant for the server. (#432)
 - A coroutine that is ready again each time it yields no longer waits 1 ms after every
   eighth turn, on asyncdispatch and chronos. That limited, for example, a proxied
   download from one HTTP/2 origin to about 50 MB/s. (#432)

@@ -361,11 +361,30 @@ proc openBoundSocket(host: string, port: Port, sockType: SockType,
   fd.setBlocking(false)
   fd
 
+when defined(macosx):
+  proc boundPort*(fd: SocketHandle): Port
+
+  proc bindFreePort(sockType: SockType, proto: Protocol,
+                    reusePort: bool): SocketHandle =
+    ## Bind "::" to a port that is free for IPv4 too. Asked for any port on "::",
+    ## macOS also hands out one that another socket holds on 127.0.0.1, and that
+    ## socket then gets the IPv4 loopback connections. So an IPv4 socket picks
+    ## the port, and holds it until "::" is bound.
+    let pick = openBoundSocket("127.0.0.1", Port(0), sockType, proto,
+                               reusePort = false)
+    try: openBoundSocket("::", boundPort(pick), sockType, proto, reusePort)
+    finally: pick.close()
+
 proc bindListener(settings: VortexConfig, sockType: SockType,
                   proto: Protocol): SocketHandle =
   ## Bind with the configured address, or dual-stack ("::") by default.
   ## The default falls back to IPv4 ("0.0.0.0") on hosts without IPv6.
   let host = if settings.address.len > 0: settings.address else: "::"
+  when defined(macosx):
+    if settings.port == Port(0) and host == "::":
+      for _ in 0 ..< 8:                # a pick can lose to an IPv6 listener
+        try: return bindFreePort(sockType, proto, settings.reusePort)
+        except OSError: discard
   try:
     result = openBoundSocket(host, settings.port, sockType, proto,
                              settings.reusePort)
