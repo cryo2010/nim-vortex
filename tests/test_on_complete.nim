@@ -337,7 +337,7 @@ suite "onComplete over HTTP/2":
       f.addRequest(3, fields("POST", "/echo", {"content-length": "5000"}),
                    endStream = false)
       c.sendRaw f
-      check take1().httpMethod == "POST"
+      check take1().line == "POST /echo  413 28 HTTP/2 completed"
       f = ""
       f.addRequest(5, fields("GET", "/never"))
       f.addRstStream(5, errCancel)
@@ -352,7 +352,8 @@ suite "onComplete over HTTP/2":
       check reported() == 0
       c.close()
       let i = take1()
-      check i.line == "GET /big /big 200 65535 HTTP/2 client gone"
+      # The connection window, less the 28 bytes the 413 above took from it.
+      check i.line == "GET /big /big 200 65507 HTTP/2 client gone"
 
   test "an Extended CONNECT is complete with its 200":
     withApp srv:
