@@ -410,8 +410,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Such calls now run the cycle collector on the thread that gives the value away;
   calls that pass plain values do not. (#431)
 - `req.blocking` rejects a generic object with a `ref` or a closure in one of its
-  fields (`DoublyLinkedList[int]`) at compile time, like any other object. Such a
-  value was shared with the worker unnoticed; wrap it in `isolate(...)`. (#431)
+  fields (`DoublyLinkedList[int]`) at compile time, like any other object. So it does
+  a `proc` type without a calling convention, which is a closure, a `ref` that is the
+  only field of its `case` branch, and one in a type that has its name in common with
+  a plain one. Such a value was shared with the worker unnoticed; wrap it in
+  `isolate(...)`. (#431)
 - `headerTimeout` covers a request head that does not arrive whole over HTTP/3,
   where nothing did, and is a total over HTTP/2, where every byte received
   extended the wait. HTTP/3 resets the stream, or closes the connection if it
