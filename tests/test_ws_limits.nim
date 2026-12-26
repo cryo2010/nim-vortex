@@ -59,6 +59,7 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
 proc resume(ws: WebSocket) {.gcsafe.} = ws.resumeReading()
 proc bye(ws: WebSocket) {.gcsafe.} = ws.close(4001, "bye")
 proc nap(ms: int) {.gcsafe.} = sleep(ms)
+proc look(ws: WebSocket) {.gcsafe.} = peak.store(ws.bufferedAmount)
 
 proc start(cert = "", key = "", limit = cap, ping = 0, message = 1024 * 1024): Vortex =
   for a in [addr got, addr disorder, addr peak, addr closes, addr closeCode]:
@@ -133,6 +134,20 @@ suite "maxWsSendBacklog (#431)":
     check peak.load in 1 .. cap
     check c.echoes(3, "still here")
     c.close()
+    srv.close()
+
+  test "a task counts the bytes that other threads sent ahead of it once":
+    let srv = start()
+    let s = openWs(srv.port, timeoutMs = 10_000).sock
+    let ws = s.identify()
+    check ws.loop.post(300, nap)                  # so that all share one pass
+    sleep(50)
+    for i in 0 ..< 10: ws.send(repeat('x', 1000))
+    peak.store(-1)
+    check ws.loop.post(ws, look)
+    check until(proc(): bool = peak.load >= 0)
+    check peak.load <= 10 * 1004
+    s.close()
     srv.close()
 
   test "a sender on another thread is held to it, and can see the bytes":

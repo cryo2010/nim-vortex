@@ -2887,6 +2887,7 @@ proc processOutbox(loop: Loop) =
       # One guard for every kind: the rest of the batch still has pins to
       # release and responses to deliver.
       try:
+        if m.kind == omWs: loop.core.outbox.noteApplying(m)
         if m.kind == omTask:
           loop.runTask(m)
           h3Touched = true         # it may have written to any stream
