@@ -220,3 +220,8 @@ else:
         let e = one()
         check (e.info.httpMethod, e.info.path, e.info.route, e.info.protocol) ==
               ("GET", path, route, HttpProtocol.Http3)
+      # Not a CatchableError: closed, as over HTTP/1.1, not left without an answer.
+      let (outp, rc) = h3curl(h3, u & "/defect")
+      check outp.len == 0 and rc notin [0, 28]       # 28: timed out
+      check one().msg == "secret"
+      check h3curl(h3, u & "/ok")[0] == "ok"

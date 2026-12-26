@@ -788,6 +788,56 @@ async def run_send_backlog(host, port):
     print("send backlog past its limit drops the WebSocket OK")
 
 
+async def run_raise(host, port):
+    """A callback or handler that raises ends its own connection, and only that.
+
+    While the loop is held, one client's request and then another's arrive, so both
+    are in the batch the server takes next. The first raises: its connection is
+    closed, as over HTTP/1.1 and HTTP/2, and the second client gets its answer. A
+    raise in a message that arrives on its own closes the connection too, and that
+    message is not delivered again.
+    """
+    async with client_ctx(host, port) as holder:
+        assert await holder.open_ws("server", "/") == "200"
+
+        async def booms():
+            holder.send_ws(OP_TEXT, b"booms?")
+            return (await holder.recv_ws())[0][1]
+
+        for case in ("message", "handler"):
+            async with client_ctx(host, port) as bad, \
+                    client_ctx(host, port) as other:
+                holder.send_ws(OP_TEXT, b"nap")
+                await asyncio.sleep(0.2)
+                if case == "message":
+                    opening = asyncio.ensure_future(bad.open_ws(
+                        "server", "/", pipelined=ws_frame(OP_TEXT, b"boom")))
+                else:
+                    bad.get("server", "/defect")
+                await asyncio.sleep(0.1)
+                sid = other.get("server", "/big")
+                await asyncio.wait_for(bad.terminated.wait(), timeout=5)
+                for _ in range(100):
+                    if sid in other._ended:
+                        break
+                    await asyncio.sleep(0.05)
+                assert len(other._by_stream.get(sid, b"")) == 200_000, \
+                    f"{case}: the other client's request was lost"
+                if case == "message":
+                    opening.cancel()
+        assert await booms() == b"1"
+
+        async with client_ctx(host, port) as bad:
+            assert await bad.open_ws("server", "/") == "200"
+            bad._http.send_data(bad._sid, ws_frame(OP_TEXT, b"boom"),
+                                end_stream=False)
+            bad.transmit()
+            bad.send_ws(OP_TEXT, b"hello")
+            await asyncio.wait_for(bad.terminated.wait(), timeout=5)
+        assert await booms() == b"2"
+    print("a raise closes its own connection and no other OK")
+
+
 async def run_drain(host, port):
     """A graceful shutdown closes every WebSocket with one 1001 (#437).
 
@@ -894,6 +944,7 @@ async def run(host, port):
     await run_gone(host, port)
     await run_receive_queue(host, port)
     await run_send_backlog(host, port)
+    await run_raise(host, port)
     await run_drain(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 

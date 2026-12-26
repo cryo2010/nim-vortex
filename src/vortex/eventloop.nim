@@ -2428,37 +2428,43 @@ when not defined(plainHttp):
         # WebSocket pump below makes (#237).
         let ready = h3ConnOf(addr loop.core, h3SlotFd(slot), gen)
         if ready == nil or not h3StreamAlive(ready, sid) or
-            h3StreamRejected(ready, sid):
+            h3StreamRejected(ready, sid) or h3Failed(ready):
           continue
-        let req = Request(core: addr loop.core, fd: h3SlotFd(slot),
-                          gen: gen, stream: uint32(sid),
-                          bodyWhole: h3BodyWhole(ready, sid))
+        # A raise ends its own connection and no more: the list may hold other
+        # clients' requests, and it has been taken.
         try:
-          {.gcsafe.}:
-            loop.callHandler(req, response(req))
-        except CatchableError:
-          h3Apply(addr loop.core, h3SlotFd(slot), gen, uint32(sid),
-                  500, "text/plain", [], "500 Internal Server Error")
-        # A freshly-accepted RFC 9220 WebSocket may hold frames the client
-        # pipelined with the Extended CONNECT handshake (they arrived before the
-        # handler ran and were seeded into the WsConn by h3WsAccept). Pump them
-        # now that the handler has installed onMessage -- otherwise they sit in
-        # inBuf until the client happens to send more (#259) -- and deliver a
-        # deferred peer-close if the client half-closed before we accepted
-        # (#261). The ngPump below puts any frames this produced on the wire.
-        # Twin of the h2 post-accept pump in dispatchH2.
-        let h3c = h3ConnOf(addr loop.core, h3SlotFd(slot), gen)
-        if h3c != nil and h3StreamAlive(h3c, sid):
-          # Resolve the WsConn ref before feeding: wsFeed can tear the stream
-          # down, invalidating any ptr into the streams table.
-          let stp = h3StreamPtr(h3c, sid)
-          let w = if stp.ws != nil: WsConn(stp.ws) else: nil
-          if w != nil and (w.inBuf.len > 0 or w.preAcceptFin):
-            if w.inBuf.len > 0:
-              wsFeed(addr loop.core, nil, w, "")
-            if w.preAcceptFin and h3StreamAlive(h3c, sid):
-              w.preAcceptFin = false
-              wsPeerClosed(addr loop.core, nil, w)
+          let req = Request(core: addr loop.core, fd: h3SlotFd(slot),
+                            gen: gen, stream: uint32(sid),
+                            bodyWhole: h3BodyWhole(ready, sid))
+          try:
+            {.gcsafe.}:
+              loop.callHandler(req, response(req))
+          except CatchableError:
+            h3Apply(addr loop.core, h3SlotFd(slot), gen, uint32(sid),
+                    500, "text/plain", [], "500 Internal Server Error")
+          # A freshly-accepted RFC 9220 WebSocket may hold frames the client
+          # pipelined with the Extended CONNECT handshake (they arrived before the
+          # handler ran and were seeded into the WsConn by h3WsAccept). Pump them
+          # now that the handler has installed onMessage -- otherwise they sit in
+          # inBuf until the client happens to send more (#259) -- and deliver a
+          # deferred peer-close if the client half-closed before we accepted
+          # (#261). The ngPump below puts any frames this produced on the wire.
+          # Twin of the h2 post-accept pump in dispatchH2.
+          let h3c = h3ConnOf(addr loop.core, h3SlotFd(slot), gen)
+          if h3c != nil and h3StreamAlive(h3c, sid):
+            # Resolve the WsConn ref before feeding: wsFeed can tear the stream
+            # down, invalidating any ptr into the streams table.
+            let stp = h3StreamPtr(h3c, sid)
+            let w = if stp.ws != nil: WsConn(stp.ws) else: nil
+            if w != nil and (w.inBuf.len > 0 or w.preAcceptFin):
+              if w.inBuf.len > 0:
+                wsFeed(addr loop.core, nil, w, "")
+              if w.preAcceptFin and h3StreamAlive(h3c, sid):
+                w.preAcceptFin = false
+                wsPeerClosed(addr loop.core, nil, w)
+        except Exception as e:
+          reportWsError(addr loop.core, h3SlotFd(slot), uint32(sid), e)
+          h3Fail(ready)
     ngHandleExpiry()
     # Everything buffered up to here goes out in this pump, so a flush request
     # from a send earlier in this pass is satisfied; only a send after it (none
@@ -2830,6 +2836,11 @@ proc driveWsDue(loop: Loop) =
       reportWsError(addr loop.core, w.fd, w.stream, e)
       if c != nil and c.state != csFree:
         loop.closeConn(c, RequestOutcome.Aborted)
+      when not defined(plainHttp):
+        if w.fd < 0:
+          let h3c = h3ConnOf(addr loop.core, w.fd, w.gen)
+          if h3c != nil: h3Fail(h3c)
+          loop.h3FlushPending = true
   loop.releaseBatchFlushes()
 
 proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
@@ -2841,7 +2852,7 @@ proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
     if m.fd < 0:
       when not defined(plainHttp):
         let h3c = h3ConnOf(addr loop.core, m.fd, m.gen)
-        if h3c != nil: h3GracefulClose(h3c)
+        if h3c != nil: h3Fail(h3c)
         h3Touched = true
     else:
       let c = conn(addr loop.core, m.fd, m.gen)
