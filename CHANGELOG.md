@@ -363,6 +363,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: a malformed request is reset with `H3_MESSAGE_ERROR` (it was
   `H3_FRAME_UNEXPECTED`), and one refused for the connection's limit on buffered bodies
   with `H3_REQUEST_REJECTED`, which a client may retry.
+- A WebSocket close without a status code is reported to `onClose` and
+  `ws.receive` as 1005 (RFC 6455 7.1.5) and answered with a close without one; it
+  was reported and answered as 1000. `ws.close(1005)` sends such a close, where it
+  used to put the reserved code on the wire. The registered codes 1012 to 1014 are
+  accepted from clients. (#432)
 - `sendHead` with a 204 or 304 sends the head alone and ends the response, on
   HTTP/1.1, 2 and 3. It used to announce a chunked body on HTTP/1.1, which RFC 9112
   forbids for a 204 and which desynchronised a client that trusts the status. (#432)

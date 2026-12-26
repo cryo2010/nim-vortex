@@ -443,8 +443,9 @@ proc validUtf8(s: openArray[char]): bool =
 
 proc validCloseCode(code: uint16): bool =
   ## RFC 6455 7.4: application-usable close codes. Excludes the reserved
-  ## 1004/1005/1006/1015, the unassigned 1016..2999, and 0..999.
-  code in {1000'u16, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011} or
+  ## 1004/1005/1006/1015, the unassigned 1016..2999, and 0..999. 1012-1014 were
+  ## added to the IANA registry after the RFC.
+  code in {1000'u16, 1001, 1002, 1003, 1007 .. 1014} or
   (code >= 3000 and code <= 4999)
 
 proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
@@ -508,7 +509,7 @@ proc handleFrame(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     if fr.payload.len == 1:
       failClose(core, c, w, 1002)
       return false
-    var code = 1000'u16
+    var code = closeNoStatus             # RFC 6455 7.1.5: none given
     var reason = ""
     if fr.payload.len >= 2:
       code = (uint16(uint8(fr.payload[0])) shl 8) or uint16(uint8(fr.payload[1]))
@@ -521,7 +522,7 @@ proc handleFrame(core: ptr LoopCore, c: ptr Connection, w: WsConn,
         return false
     if not w.closeSent:
       w.closeSent = true
-      wsOut(c, w)[].appendClose(code)      # echo the (valid) code back
+      wsOut(c, w)[].appendClose(code)      # echo the (valid) code, or its absence
     w.wantClose = true
     notifyClose(core, c, w, code, reason)
     result = false
@@ -1003,7 +1004,8 @@ proc ping*(ws: WebSocket, data: openArray[char] = "") {.raises: [].} =
 proc close*(ws: WebSocket, code: uint16 = 1000, reason = "") {.gcsafe, raises: [].} =
   ## Start the closing handshake: queue a close frame and close the transport
   ## (the connection for HTTP/1.1, the stream for HTTP/2) once it flushes.
-  ## Safe from any thread.
+  ## Safe from any thread. 1005, which `onClose` reports for a close without a
+  ## code, sends a close without a code.
   try:
     withWsConn(ws, c, w,
       (var frame = "";
