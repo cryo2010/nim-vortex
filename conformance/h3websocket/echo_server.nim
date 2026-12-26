@@ -13,8 +13,8 @@
 ##
 ## A "shutdown" message starts a graceful shutdown, for the drain case (#437), so
 ## it is the client's last. "work" answers from a `ws.blocking:` body, "/late"
-## accepts its handshake after a pause and "/slow" is an ordinary request that
-## takes as long: each is in flight when the drain begins. The onClose of a
+## accepts its handshake after a pause, "/soon" after a short one, and "/slow" is an
+## ordinary request that takes as long as "/late": each is in flight when the drain begins. The onClose of a
 ## "/raise" WebSocket raises. "big bye" sends more than a small window holds and
 ## closes, "flood" sends far more than a round trip carries, and "closes?" reports
 ## how many onClose callbacks have run. A "/gone" handler starts a `req.blocking:`
@@ -79,6 +79,7 @@ proc late(req: Request) {.async.} =
 
 proc handler(req: Request, res: Response) {.async.} =
   if req.path == "/late": await late(req)
+  if req.path == "/soon": await sleepAsync(200)
   let path = req.path
   let ws = req.acceptWebSocket(["chat", "superchat"])
   ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
@@ -169,6 +170,7 @@ when isMainModule:
   rt.ws("/queue", queued)
   rt.ws("/late", handler)
   rt.ws("/never", never)
+  rt.ws("/soon", handler)
   rt.ws("/raise", handler)
   rt.ws("/gone", handler)
   rt.get("/slow", slow)

@@ -50,16 +50,25 @@ proc handler(req: Request, res: Response) {.async.} =
     while ws.isAlive: await nap(20)
   discard ended.fetchAdd(1)
 
+proc late(req: Request, res: Response) {.async.} =
+  ## Accepts after an await, as a proxy does that dials its origin first.
+  await nap(50)
+  let ws = req.acceptWebSocket()
+  ws.messages(msg): ws.send(msg)
+  discard ended.fetchAdd(1)
+
 var app = newRouter()
+app.ws("/late", late)
 app.ws("/", handler)
 app.ws("/leave", handler)
 app.ws("/close", handler)
 
-proc start(limit = queue): Vortex =
+proc start(limit = queue, tls = ("", "")): Vortex =
   for a in [addr got, addr disorder, addr ended, addr held]: a[].store(0)
   gate.store(false)
   newVortex(app.toHandler, initVortexConfig(numThreads = 1,
-    maxWsReceiveQueue = limit, maxWsMessageSize = 8192)).start(0)
+    maxWsReceiveQueue = limit, maxWsMessageSize = 8192,
+    certFile = tls[0], keyFile = tls[1])).start(0)
 
 proc numbered(i: int): string = "#" & $i & " " & repeat('n', 1000)
 
@@ -184,6 +193,28 @@ suite backend & ": the ws.messages queue (#431)":
       check fr.payload == (if path == "/leave": "\x03\xe8" else: "\x0f\xa0")
       s.close()
       check until(proc(): bool = ended.load == 1)
+    srv.close()
+
+  test "an accept after an await: the handshake is answered at once (#432)":
+    let srv = start()
+    let began = getMonoTime()
+    let s = openWs(srv.port, "/late", timeoutMs = 5000).sock
+    check (getMonoTime() - began).inMilliseconds < 3000
+    s.sendText("hello")
+    check s.recvFrame().payload == "hello"
+    # As with an accept inside the handler, a client that half-closes ends it.
+    discard posix.shutdown(s.getFd, SHUT_WR)
+    check until(proc(): bool = ended.load == 1)
+    s.close()
+    var c = newH2TestConn(srv.port)
+    c.openStream(1, "/late")
+    var fr = c.readFrames(3000, until = proc(fr: seq[Frame]): bool =
+      fr.hasResponse(1))
+    check fr.hasResponse(1)
+    c.sendRaw(text(1, "hello"))
+    fr = c.readFrames(3000, until = proc(fr: seq[Frame]): bool = fr.wsData(1).len > 0)
+    check fr.wsData(1).len == 1
+    c.close()
     srv.close()
 
   test "a client that goes away while the queue is full":
