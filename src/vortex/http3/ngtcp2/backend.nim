@@ -193,6 +193,8 @@ type
                              ## body bytes, or its window shut or opened since;
                              ## 0 = it is owed none
     windowShut: bool         ## the last sweep saw the client's window shut on them
+    bodyAt: int64            ## nowSec from which bodyTimeout counts (h3SweepUploads)
+    ackedSeen: int64         ## response body bytes the client had acknowledged then
 
   H3Conn* = ref object of RootObj
     core*: ptr LoopCore
@@ -225,6 +227,7 @@ var
   gUdpFd {.threadvar.}: cint
   gMaxBody {.threadvar.}: int                # the server's maxBodySize
   gMaxStreams {.threadvar.}: int             # maxConcurrentStreams
+  gStreamWindow {.threadvar.}: int           # h3 stream recv window
   gConnWindow {.threadvar.}: uint64          # h3 connection recv window (#254 cap)
   gLocalSa {.threadvar.}: array[128, byte]   # bound local sockaddr (for the QUIC path)
   gLocalLen {.threadvar.}: cuint
@@ -500,6 +503,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
         endLife(h3c.core, st.rs, RequestOutcome.Aborted)
         vqStreamReset(h3c.vq, sid, 0x0105); h3c.streams.del(usid); return
   st.headersDone = true
+  st.bodyAt = h3c.core.nowSec
   if usid > h3c.lastStreamId: h3c.lastStreamId = usid
   # Streaming route or ws-connect dispatch on headers; body flows via onBody.
   if not st.isWsConnect and hasStreamRoute(h3c.core) and
@@ -630,7 +634,9 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
     refuseBody(h3c, usid)
     return
-  if len > 0: h3c.stall.moved = true   # an upload in progress (h3SweepStall)
+  if len > 0:
+    h3c.stall.moved = true             # an upload in progress (h3SweepStall)
+    st.bodyAt = h3c.core.nowSec        # (h3SweepUploads)
   let old = st.body.len
   st.body.setLen(old + int(len))
   if len > 0: copyMem(addr st.body[old], data, int(len))
@@ -830,6 +836,48 @@ proc h3SweepStall*(conn: H3Conn, now, limit: int64): StallSweep =
     dropStream(conn, sid, RequestOutcome.Aborted)
   ssReset
 
+proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
+  ## bodyTimeout for the request bodies still arriving: end each whose client has
+  ## sent none of it for `limit` seconds although it could, and nothing else on the
+  ## connection. As with HTTP/2, a client that takes its response meanwhile is not
+  ## idle. `holding`: the server withholds the connection's credit (h3SyncHold).
+  ## True if a stream was reset. An Extended CONNECT has no body to wait for.
+  if conn.vq == nil: return false
+  # ngtcp2 tells the client of new credit once it is more than a quarter of the
+  # window. So when three quarters are not credited the client may be blocked: it
+  # is the handler that has to go on, and the clock starts when it has.
+  template spent(uncredited, window: int): bool =
+    uncredited >= window - window div 4
+  var held = 0
+  for st in conn.streams.values: held += st.uncredited
+  let connSpent = holding or
+    (gConnWindow > 0 and held.spent(int(gConnWindow)))
+  var late: seq[uint64]
+  for sid, st in conn.streams.mpairs:
+    if not st.headersDone or st.finSeen or st.isWsConnect or st.rejected or
+        st.refused: continue
+    let acked = st.respBodyWritten - int64(vqStreamUnacked(conn.vq, int64(sid)))
+    if connSpent or st.uncredited.spent(gStreamWindow):
+      st.bodyAt = now + 1                  # it may end any time before the next look
+    elif acked > st.ackedSeen: st.bodyAt = now
+    elif now - st.bodyAt >= limit: late.add sid
+    st.ackedSeen = max(st.ackedSeen, acked)
+  for sid in late:
+    if conn.vq == nil or sid notin conn.streams: continue     # a callback's doing
+    template st: H3Stream = conn.streams[sid]
+    if st.rs.responded and not st.rs.respStreaming:
+      # Answered in full, and the client was told to stop (stopIfRequestOpen). It
+      # may still be reading the answer, so only a waiting handler is let go.
+      releaseSink(conn, sid)
+      continue
+    vqStreamCut(conn.vq, int64(sid), 0x010c)         # H3_REQUEST_CANCELLED
+    dropStream(conn, sid, RequestOutcome.Aborted)
+    result = true
+
+proc h3CreditUploads*(conn: H3Conn, gap: int64) =
+  ## The loop did not run for `gap` seconds, see creditStall in the event loop.
+  for st in conn.streams.mvalues: st.bodyAt += gap
+
 proc h3CreditStall*(conn: H3Conn, gap: int64) =
   ## h3 twin of h2CreditStall.
   conn.stall.credit(gap)
@@ -955,6 +1003,8 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   gUdpFd = udpFd
   gMaxBody = maxBody
   gConnWindow = uint64(connRecvWindow)
+  # 0 = the shim's default, see tp.initial_max_stream_data_bidi_remote there.
+  gStreamWindow = if streamRecvWindow > 0: streamRecvWindow else: 1024 * 1024
   gMaxStreams = maxStreams
   var cfg: VqConfig
   cfg.user = core

@@ -2977,8 +2977,9 @@ proc creditStall(loop: Loop, gap: int64) =
   when not defined(plainHttp):
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
-      if slot.conn != nil and slot.totalPins == 0:
-        h3CreditStall(H3Conn(slot.conn), gap)
+      if slot.conn == nil: continue
+      h3CreditUploads(H3Conn(slot.conn), gap)
+      if slot.totalPins == 0: h3CreditStall(H3Conn(slot.conn), gap)
   for r in loop.core.wsIdle:
     wsCreditStall(WsConn(r), gap)   # h2/h3 ws keepalive stamps (h1 rides above)
   # ngtcp2's idle and loss timers are absolute stamps of the same kind, but they
@@ -3009,7 +3010,8 @@ proc unsentInKernel(fd: int32): int =
 
 when not defined(plainHttp):
   proc sweepH3Stalls(loop: Loop) =
-    ## The HTTP/3 side of h2SweepStall. QUIC's idle timeout does not end such a
+    ## bodyTimeout over HTTP/3: uploads that stand still, and the HTTP/3 side of
+    ## h2SweepStall. QUIC's idle timeout does not end such a
     ## connection: our own keep-alive PINGs, which the client's stack answers by
     ## itself, hold it open.
     let limit = loop.settings.bodyTimeout
@@ -3018,6 +3020,10 @@ when not defined(plainHttp):
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
       if slot.conn == nil: continue
+      # Pinned or not: it ends single streams, as a client's reset does, and what
+      # the workers do for other requests must not suspend it.
+      if h3SweepUploads(H3Conn(slot.conn), loop.core.nowSec, limit, slot.holding):
+        acted = true
       if slot.totalPins > 0:
         slot.stallSkipped = true               # conn is not ours to touch now
         continue
