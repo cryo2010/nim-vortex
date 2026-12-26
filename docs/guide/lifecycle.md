@@ -102,3 +102,25 @@ proc started(loop: LoopHandle) = echo "loop ", loop.id, " is up"
 
 app.serve(8080, config = initVortexConfig(onLoopStart = started))
 ```
+
+## Open event streams at shutdown
+
+An event stream has no end of its own, so a graceful shutdown waits for it until
+`shutdownGrace` is up and then cuts it, without a proper end. End the streams when
+the drain begins instead, from `onLoopDrain`, which runs on each loop:
+
+```nim
+proc endStreams(loop: LoopHandle) =
+  for s in streams:                   # the per-loop list from the example above
+    discard s.send("", event = "reconnect")
+    s.close()
+  streams.setLen(0)
+
+app.serve(8080, config = initVortexConfig(onLoopDrain = endStreams))
+```
+
+Each client then gets the last event and a clean end of stream on HTTP/1.1, 2 and
+3, reconnects to another server with its `Last-Event-ID`, and the server exits as
+soon as the last one is through. The listener is closed by then, so nobody comes
+back here. An async handler that loops on its own stream can check `req.isDraining`
+on each turn instead.
