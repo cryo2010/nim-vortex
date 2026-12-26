@@ -497,6 +497,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
           rejectStream(h3c, usid, 0x010e)
           return
         endLife(h3c.core, st.rs, RequestOutcome.Aborted)
+        h3c.bufferedBytes -= st.bufferedCounted    # release its reservation (#254)
         vqStreamReset(h3c.vq, sid, 0x010e); h3c.streams.del(usid); return
       st.trailers.add (name, val)
     return

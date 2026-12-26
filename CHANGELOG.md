@@ -357,6 +357,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `res.abort` and `s.abort` over HTTP/1.1 drop what a slow client has not taken, as
   over HTTP/2 and HTTP/3. The connection stayed open until the client had read it all,
   which took as long as the client liked. (#431)
+- HTTP/3: an upload reset for a malformed trailer section no longer counts against
+  what its connection may hold in unfinished request bodies. Uploads that followed on
+  the connection could be refused. (#439)
 - `req.remoteAddress` is always the connection's own IPv4 address. With several loops
   on macOS or on Linux with musl it could be that of a connection another loop accepted
   at the same time, and with it the key of `rateLimit` and the address in access logs.
