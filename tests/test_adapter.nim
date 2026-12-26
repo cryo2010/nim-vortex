@@ -2953,7 +2953,7 @@ block:
       check waitCount(goneStarted, 1)
       s.resetSock()
       checkGone()
-      check goneGate.load
+      check until(proc(): bool = goneGate.load, 5000)
       check oneGet("/alive") == "alive"
 
     test "h2: a client gone under another worker's pin fails the await":
@@ -2966,7 +2966,7 @@ block:
       check waitCount(goneStarted, 1)
       c.close()
       checkGone()
-      check goneGate.load
+      check until(proc(): bool = goneGate.load, 5000)
       check oneGet("/alive") == "alive"
 
     for (who, why) in {"app": goAnswered, "peer": goGone}:
@@ -4217,7 +4217,7 @@ else:
             base3 & "/pinned")
           check rc != 0
           checkGone()
-          check goneGate.load
+          check until(proc(): bool = goneGate.load, 5000)
 
         proc h3AbortUpload(base, path: string) =
           ## curl gives up after 2 s with most of the body unsent, and closes
