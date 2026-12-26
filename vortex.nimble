@@ -79,8 +79,9 @@ task testchronos, "Test the chronos async adapter (needs chronos)":
   # also reads chronos's dispatcher state, which differs under
   # -d:chronosStrictReentrancy (implied by -d:chronosPreviewV5); TESTING.md has
   # the command for that variant of this suite.
-  exec "nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src " &
-       "-o:tests/test_adapter_chronos tests/test_adapter.nim"
+  for t in ["test_adapter", "test_adapter_loops"]:
+    exec "nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src " &
+         "-o:tests/" & t & "_chronos tests/" & t & ".nim"
 
 taskRequires "leakcheck", "chronos >= 4.0.0"
 
@@ -156,13 +157,15 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #    loop and the workers) from blocking bodies and an app thread (#424).
   #  - test_drain_delay: isDraining from another thread during a close (#430).
   #  - test_worker_hooks: worker hooks and gauges read from other threads (#430).
+  #  - test_loop_post: tasks posted from many threads to loops that end (#431).
   for t in ["test_thread_race", "test_blocking_race",
             "test_http2_blocking_input", "test_blocking_args",
             "test_router_race", "test_drain_blocking", "test_shutdown_threads",
             "test_ratelimit_shared", "test_hooks_race",
             "test_offloop_send",
             "test_drain_delay",
-            "test_worker_hooks"]:
+            "test_worker_hooks",
+            "test_loop_post"]:
     exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"

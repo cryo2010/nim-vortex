@@ -54,3 +54,51 @@ all requests are done, within `shutdownHardTimeout`. An error in one is logged.
 `req.workerStats` (also on the object `start` returns, from any thread) has the
 pool's gauges: `workers`, `busy`, `queued` (bodies waiting for a worker) and
 `shed` (bodies refused at `maxBlockingQueue`, a running total).
+
+## Work on an event loop
+
+Each connection belongs to one event loop, a thread of its own, and only that
+thread may write to its `SseStream`s and streamed responses. `post` hands a task
+to a loop from any thread:
+
+```nim
+var streams {.threadvar.}: seq[SseStream]       # one list per loop
+
+proc events(req: Request, res: Response) =
+  streams.add res.sse()
+
+proc deliver(event: string) {.gcsafe.} =        # runs on the loop
+  var i = 0
+  while i < streams.len:
+    if streams[i].alive:
+      discard streams[i].send(event)
+      inc i
+    else: streams.del(i)
+
+# on the thread that receives the events, with `server` what start() returned
+for loop in server.loops: loop.post(event, deliver)
+```
+
+`post` returns `true` when the task will run: exactly once, on the loop's own
+thread, never inside the call, and in the order of the calls made by one thread.
+It returns `false` once the loop has ended, and the task then never runs. A loop
+that is draining still takes tasks and runs all it took before it ends. Only
+values may cross, as with `req.blocking(...)`: a ref, ptr or closure is a compile
+error, `isolate(...)` moves a uniquely-owned ref in, and handles (`WebSocket`,
+`Response`, `SseStream`) may cross as they are. With an async adapter the task may
+start a coroutine. Nothing limits how many tasks may wait.
+
+A loop handle comes from `server.loops`, `req.loop`, `ws.loop`, `s.loop`, or
+`currentLoop()` on the loop itself. It can be kept and used at any time, after the
+server has closed too. `loop.id` is its index in `server.loops` and never changes.
+
+Three settings run code on every loop's own thread: `onLoopStart` before it serves
+(`start` waits for it and raises if it raised), `onLoopDrain` when a graceful
+shutdown begins, after `drainDelay`, and `onLoopStop` as the last thing, with all
+connections gone and all tasks done:
+
+```nim
+proc started(loop: LoopHandle) = echo "loop ", loop.id, " is up"
+
+app.serve(8080, config = initVortexConfig(onLoopStart = started))
+```

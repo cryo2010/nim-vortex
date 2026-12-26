@@ -27,6 +27,8 @@ export signing        # CookieMac + sign/verify for signed cookies (and app use)
 export PathParams, ResponseHeaders, WorkerStats
 import ./workerpool
 import ./filesource
+import ./loops
+export loops except loopOfThread, installAsync
 import ./http1/parser as h1parser
 import ./http1/codec as h1codec
 import ./http2/codec as h2codec
@@ -183,6 +185,11 @@ proc workerStats*(req: Request): WorkerStats =
   ##   res.send(Http200, "vortex_workers_busy " & $w.busy & "\n" &
   ##                     "vortex_blocking_shed_total " & $w.shed & "\n")
   req.core.shared.workerStats
+
+proc loop*(h: Request | Response | WebSocket): LoopHandle {.inline.} =
+  ## The event loop that owns this connection, to `post` work to it from another
+  ## thread. Any thread, any time.
+  LoopHandle(core: h.core)
 
 proc isAlive*(req: Request): bool =
   ## True while the client is still connected (this request's stream is open).
@@ -3192,10 +3199,10 @@ proc send*(s: SseStream, data: string, event = "", id = "",
   ## is a no-op that returns false, which a producer reads as backpressure and
   ## waits out for good, so it asserts instead (compiled out under
   ## `--assertions:off` / `-d:danger`, where it is the silent no-op `res.write`
-  ## is). Hand the payload to the loop thread and send it there.
+  ## is). Hand the payload to the loop thread and send it there: `s.loop.post`.
   assert currentThreadId() == s.res.core.threadId,
     "SseStream.send is loop-thread only; a worker cannot push events " &
-    "(hand the payload to the loop thread and send it from there)"
+    "(send it from its own loop: s.loop.post(data, task))"
   var f = ""
   if id.len > 0:
     # A sanitized id can come back empty ("\r\n", "\0", any mix of the three
@@ -3248,6 +3255,10 @@ proc comment*(s: SseStream, text = ""): bool {.discardable, raises: [].} =
     "SseStream.comment is loop-thread only; a worker cannot send a heartbeat " &
     "(schedule it on the loop thread instead)"
   s.res.write(": " & sseSanitize(text) & "\n\n")
+
+proc loop*(s: SseStream): LoopHandle {.inline.} = s.res.loop
+  ## The event loop that owns this stream. Any other thread sends on it with
+  ## `post`.
 
 proc bufferedAmount*(s: SseStream): int = s.res.bufferedAmount
   ## Bytes queued for the SSE stream but not yet written to the socket.

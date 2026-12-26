@@ -68,6 +68,10 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
     core.hooks.ioFdHook = ioFd          # the loop watches the dispatcher (#419)
     core.hooks.ioReadyHook = onIoReady
 
+installAsync = proc (core: ptr LoopCore) {.nimcall, gcsafe.} = ensurePump(core)
+  # For what the application runs on a loop outside any request: the loop hooks
+  # and the tasks posted to it.
+
 proc complete(req: Request, failed: bool) {.gcsafe.} =
   ## 500 on failure, then flush/resume the connection (send is a no-op
   ## if the body already answered).

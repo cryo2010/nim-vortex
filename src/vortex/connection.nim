@@ -76,8 +76,15 @@ type
     omFileChunk,              ## one more chunk of a streamed file
     omSendFile,               ## dispatch a sendFile called off the loop: `user`
                               ## is the worker proc, `data` its argument
-    omBlockingDone            ## an awaitable req.blocking worker finished: `user`
+    omBlockingDone,           ## an awaitable req.blocking worker finished: `user`
                               ## is a BlockingResultBase; run its completion
+    omTask                    ## a task posted to the loop (loops.post): `user` is
+                              ## its box, `buf` the TaskRun that runs and frees
+                              ## it. For the loop, not for a connection: fd and
+                              ## gen mean nothing
+
+  TaskRun* = proc (box: pointer, run: bool) {.nimcall, gcsafe.}
+    ## Run a posted task, or with `run = false` only free it.
 
   OutMsg* = object
     ## A message produced off-loop (worker thread), routed back to the
@@ -617,6 +624,7 @@ type
     ## What stays per loop and server start is this struct and its Outbox, under
     ## 1 KB, plus the strings of `trustedProxies`.
     threadId*: int            ## owning thread; respond() routes on this
+    id*: int                  ## the loop's index in its server
     outbox*: ptr Outbox
     config*: LoopConfig       ## read-only per-loop policy derived from settings
     shared*: ptr ServerShared ## the server's own, never freed
@@ -698,6 +706,13 @@ type
       ## races the worker would orphan the future + its suspended continuation
       ## (the response releases the connection pin one message before
       ## `omBlockingDone`, so the connection count alone can hit 0 too early).
+
+  LoopHandle* = object
+    ## One of a server's event loops. A plain value: copy it, keep it, use it from
+    ## any thread at any time, after the server has closed too. From `req.loop`,
+    ## `ws.loop`, `currentLoop()`, the server's `loops`, or a loop hook. See
+    ## loops.nim.
+    core*: ptr LoopCore       ## internal
 
 # --- the connection table ---------------------------------------------------
 #
@@ -845,13 +860,17 @@ proc newOutbox*(): ptr Outbox =
   result.wakeRead = r
   result.wakeWrite = w
 
-proc closeOutbox*(ob: ptr Outbox) =
-  ## Drop what is queued and everything pushed from now on. Idempotent.
-  var left: seq[OutMsg]
+proc sealOutbox*(ob: ptr Outbox): seq[OutMsg] =
+  ## Drop everything pushed from now on, and hand over what is queued.
   acquire ob.lock
   ob.closed = true
-  swap(left, ob.msgs)
+  swap(result, ob.msgs)
   release ob.lock
+
+proc closeOutbox*(ob: ptr Outbox) =
+  ## Drop what is queued and everything pushed from now on. Idempotent.
+  for m in sealOutbox(ob):
+    if m.kind == omTask: cast[TaskRun](m.buf)(m.user, run = false)
 
 proc closeOutboxFds*(ob: ptr Outbox) =
   ## Close a closed outbox's wakeup descriptor. Only after the loop has exited and
@@ -897,7 +916,7 @@ proc drainWake*(ob: ptr Outbox) {.raises: [], gcsafe.} =
     while posix.read(ob.wakeRead, addr buf[0], buf.len) == buf.len:
       discard     # a short read, or -1 with EAGAIN, means the pipe is empty
 
-proc push*(ob: ptr Outbox, msg: sink OutMsg) =
+proc tryPush*(ob: ptr Outbox, msg: sink OutMsg): bool =
   ## Queue a message for the owning loop, waking it only on the empty ->
   ## non-empty transition (#338): a worker streaming frames used to pay a wakeup
   ## write() per message and the loop woke for one-message batches. Coalescing is
@@ -915,11 +934,11 @@ proc push*(ob: ptr Outbox, msg: sink OutMsg) =
   ##    so the next push is a transition and triggers.
   ##
   ## Safe at any time, after the server has closed as well: a closed outbox drops
-  ## the message (see LoopCore).
+  ## the message (see LoopCore), and the result is false.
   acquire ob.lock
   if ob.closed:
     release ob.lock
-    return
+    return false
   let wasEmpty = ob.msgs.len == 0
   if wasEmpty: discard ob.waking.fetchAdd(1, moRelaxed)
   ob.msgs.add msg
@@ -927,6 +946,11 @@ proc push*(ob: ptr Outbox, msg: sink OutMsg) =
   if wasEmpty:
     wakeLoopFd(ob.wakeWrite)
     discard ob.waking.fetchSub(1, moRelease)
+  true
+
+proc push*(ob: ptr Outbox, msg: sink OutMsg) =
+  ## tryPush for a message whose fate the sender does not follow.
+  discard ob.tryPush(msg)
 
 var retiredCores: Atomic[ptr LoopCore]
   ## Every retired LoopCore. Nothing reads the list; it keeps them reachable, so a

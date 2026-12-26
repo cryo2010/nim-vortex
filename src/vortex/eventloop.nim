@@ -37,6 +37,8 @@ import ./oplog
 import ./request
 import ./workerpool
 import ./filesource
+import ./startgate
+import ./loops
 import ./proxyprotocol
 import ./http1/parser as h1parser
 import ./http1/codec as h1codec
@@ -205,6 +207,11 @@ type
     quicReloadSeen: int          # last reload generation this loop applied
     connCount: int               # live TCP connections (maxConnections cap)
     draining: bool               # graceful shutdown in progress
+    gate: ptr StartGate          # start() waits for onLoopStart; nil once told
+    started: bool                # onLoopStart is done: onLoopStop is due
+    noWait: bool                 # do not wait on the selector this once: a hook
+                                 # ran outside the pass that would have pumped and
+                                 # flushed what it started
     drainAt: int64               # monotonic ms at which the drain begins, set when
                                  # the stop request is seen; 0 = none seen
     drainDeadline: int64         # monotonic sec; force-close remaining after
@@ -2750,6 +2757,46 @@ proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
       if c != nil: loop.closeConn(c, RequestOutcome.Aborted)
   except Exception: discard
 
+proc runHook(loop: Loop, hook: LoopHook, name: string) =
+  ## A hook of the application's that must not end the loop.
+  if hook == nil: return
+  if installAsync != nil: installAsync(addr loop.core)
+  try: hook(LoopHandle(core: addr loop.core))
+  except Exception as e: opLog(hookError(name, e))
+  loop.noWait = true
+
+proc runTask(loop: Loop, m: OutMsg) =
+  ## A task posted to this loop (loops.post).
+  if installAsync != nil: installAsync(addr loop.core)
+  try: cast[TaskRun](m.buf)(m.user, run = true)
+  except Exception as e: opLog(hookError("a task posted to event loop " &
+                                         $loop.core.id, e))
+
+proc startLoop(loop: Loop) =
+  ## Run onLoopStart and report to the start() that waits for it.
+  let hook = loop.settings.onLoopStart
+  var err: ref Exception
+  if hook != nil:
+    if installAsync != nil: installAsync(addr loop.core)
+    try: hook(LoopHandle(core: addr loop.core))
+    except Exception as e: err = e
+    loop.noWait = true
+  loop.started = err == nil
+  if loop.gate != nil:
+    loop.gate.arrive(if err == nil: "" else: hookError("onLoopStart", err))
+    loop.gate = nil
+  if err != nil: raise newException(CatchableError, hookError("onLoopStart", err))
+
+proc stopLoop(loop: Loop) =
+  ## The end of the application's work on this loop: from here `post` refuses, what
+  ## it had accepted runs, and then onLoopStop. Both of run's exits come here, with
+  ## the selector and the async dispatcher still in place.
+  if not loop.started: return
+  loop.started = false
+  for m in sealOutbox(loop.core.outbox):
+    if m.kind == omTask: loop.runTask(m)
+  loop.runHook(loop.settings.onLoopStop, "onLoopStop")
+
 proc processOutbox(loop: Loop) =
   ## Apply worker-produced responses: unpin, write out, resume parsing. Each
   ## message is dispatched to a per-transport handler (see applyBlockingDone /
@@ -2763,7 +2810,10 @@ proc processOutbox(loop: Loop) =
       # One guard for every kind: the rest of the batch still has pins to
       # release and responses to deliver.
       try:
-        if m.kind == omBlockingDone:
+        if m.kind == omTask:
+          loop.runTask(m)
+          h3Touched = true         # it may have written to any stream
+        elif m.kind == omBlockingDone:
           loop.applyBlockingDone(m, h3Touched)
         elif m.fd < 0:
           when not defined(plainHttp):
@@ -3195,6 +3245,9 @@ proc beginDrain(loop: Loop) =
     except CatchableError: discard
     discard posix.close(cint(loop.listenFd))   # free the port for a replacement
     loop.listenFd = -1
+  # With the connections still as they were, so that the application can finish
+  # its streams, or send a last message ahead of a WebSocket's 1001.
+  loop.runHook(loop.settings.onLoopDrain, "onLoopDrain")
   # Ahead of markDrain: a connection whose WebSockets were all it had is then
   # already without streams, and markDrain closes it at once.
   loop.closeDrainingWs()
@@ -3420,6 +3473,13 @@ proc runEvents(loop: Loop) =
     except Exception as e:
       opLog("onComplete raised " & $e.name & ": " & e.msg)
 
+template contained(body: untyped) =
+  ## A sweep over all connections, run outside the event branch's
+  ## per-connection guard: a raise for one of them must not end the loop thread.
+  ## The sweep resumes on the next pass.
+  try: body
+  except Exception: discard
+
 proc releaseOnAbort(loop: Loop) =
   ## run's exception exit (#423): release what its normal tail and the drain
   ## would have, each step contained so the exception in flight is the one
@@ -3437,6 +3497,7 @@ proc releaseOnAbort(loop: Loop) =
   ## here too, and are set to -1 like beginDrain does, so runLoopThread closes
   ## only the ones a loop never took over (newLoop failed) and never a number
   ## this loop already closed and another thread may have reused.
+  contained: loop.stopLoop()
   if loop.adapterFd >= 0:
     try: loop.selector.unregister(loop.adapterFd)
     except CatchableError, Defect: discard
@@ -3464,13 +3525,6 @@ proc releaseOnAbort(loop: Loop) =
     discard posix.close(cint(loop.udpFd))
     loop.udpFd = -1
 
-template contained(body: untyped) =
-  ## A sweep over all connections, run outside the event branch's
-  ## per-connection guard: a raise for one of them must not end the loop thread.
-  ## The sweep resumes on the next pass.
-  try: body
-  except Exception: discard
-
 proc run*(loop: Loop) =
   when not defined(release):
     var auditedSec = 0'i64
@@ -3494,6 +3548,7 @@ proc run*(loop: Loop) =
       # selector nothing closes, and every client of this loop hangs on a
       # socket nothing serves (#423).
       loop.releaseOnAbort()
+  loop.startLoop()
   while true:
     if not loop.draining and loop.shared.isDraining and loop.drainDue():
       contained: loop.tick()          # refresh nowSec before arming the deadline
@@ -3542,6 +3597,9 @@ proc run*(loop: Loop) =
       # a cap that predates it, up to the 1 s idle wait (#421).
       timeoutMs = 0
     if loop.core.events.len > 0: timeoutMs = 0     # runEvents owes a report
+    if loop.noWait:
+      loop.noWait = false
+      timeoutMs = 0
     if loop.core.drainKicks.len > 0:
       # A res.onDrain registration (from the async pump, a timer, an onDrain
       # callback) is owed a pass that fires it if the response is already
@@ -3717,6 +3775,8 @@ proc run*(loop: Loop) =
             " unfinished blocking: task(s); the loop cannot exit until they " &
             "return (a handler that never returns will block shutdown -- " &
             "blocking: bodies must finish)")
+  loop.runEvents()                # onLoopStop comes after the requests' hooks
+  loop.stopLoop()
   tailRan = true
   when not defined(plainHttp):
     if loop.udpFd >= 0:
@@ -3743,8 +3803,9 @@ proc run*(loop: Loop) =
 type LoopThreadArg* = tuple
   ## Plain-data bundle for starting a loop on its own thread; the Loop
   ## itself is constructed inside the thread (refs never cross threads).
-  ## The outbox is created by the caller (see connection.newOutbox) and
-  ## released by the caller after workers and loops have stopped.
+  ## The LoopCore and its outbox are created by the caller, so that a handle to
+  ## the loop exists from the start. The loop retires the one, and the caller
+  ## closes the other after workers and loops have stopped.
   ##
   ## No refs, the handlers included: the Thread holding this tuple is destroyed by
   ## whichever thread closes the server. ORC keeps its cycle candidates in a
@@ -3756,7 +3817,7 @@ type LoopThreadArg* = tuple
   shared: ptr ServerShared   ## see LoopCore: never freed
   listenFd: SocketHandle
   pool: pointer
-  outbox: ptr Outbox
+  core: ptr LoopCore         ## with its `id`, `outbox` and `shared` set
   tls: pointer
   udpFd: SocketHandle
   streamRoute: RawClosure
@@ -3765,6 +3826,7 @@ type LoopThreadArg* = tuple
   alive: ptr Atomic[int]     ## shared live-loop counter; decremented when this
                              ## loop thread exits so a timed shutdown can detect a
                              ## loop wedged by a stuck worker (nil = not tracked)
+  gate: ptr StartGate        ## start() waiting for onLoopStart (nil without one)
 
 proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   # An unhandled exception escaping a thread proc aborts the whole process.
@@ -3773,17 +3835,19 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   # loop failing degrades the server instead of killing it. Close this loop's
   # listeners so its share of connections isn't blackholed by a dead listener.
   var loopOwnsFds = false     # the Loop took over the listeners (see except)
-  let core = createShared(LoopCore)
-  core.outbox = arg.outbox
+  let core = arg.core
   core.config.onComplete = arg.onComplete
   core.config.onError = arg.onError
   core.config.tracksRequests = arg.onComplete.prc != nil or arg.onError.prc != nil
-  core.shared = arg.shared
+  loopOfThread = core
+  var owesGate = arg.gate != nil
   try:
     let loop = newLoop(core, arg.settings, arg.handler, arg.shared,
                        arg.listenFd, arg.pool, arg.tls, arg.udpFd,
                        arg.streamRoute, arg.quicReload)
     loopOwnsFds = true
+    loop.gate = arg.gate
+    owesGate = false
     loop.run()
   except CatchableError, Defect:
     opLog("event-loop thread exited on error: " & getCurrentExceptionMsg())
@@ -3792,6 +3856,7 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
     # arg's numbers again here could close a descriptor another thread has
     # since been handed under the same number (#423).
     if not loopOwnsFds:
+      if owesGate: arg.gate.arrive()     # this loop is lost, the server serves on
       if arg.listenFd != osInvalidSocket:
         discard posix.close(cint(arg.listenFd))
       if arg.udpFd != osInvalidSocket:

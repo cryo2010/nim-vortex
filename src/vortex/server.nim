@@ -12,7 +12,7 @@ when defined(nimdoc):
   const osInvalidSocket = SocketHandle(-1)
 else:
   import std/[posix, nativesockets, net]
-import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool
+import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate
 when not defined(plainHttp):
   import ./transport/tls
   # CertReload lives in transport/tls; the per-loop ngtcp2 engine is built in
@@ -136,6 +136,8 @@ type
                                 ## what the loops call, owned by the Vortex
                                 ## object (see abandon)
     outboxes: seq[ptr Outbox]
+    cores: seq[ptr LoopCore]    ## one per loop, never freed; kept after teardown,
+                                ## for `loops`
     pool: ptr WorkerPool
     shared: ptr ServerShared    ## this server's own stop signal; never freed, and
                                 ## kept here after teardown for isDraining
@@ -209,6 +211,12 @@ proc workerStats*(server: Server): WorkerStats =
   ## the same. After the server has closed, `shed` keeps its total and the rest
   ## read 0.
   server.shared.workerStats
+
+proc loops*(server: Server): seq[LoopHandle] =
+  ## The server's event loops, by `id`: `server.loops[i].id == i`. Empty for a
+  ## server that was never started; after it has closed the handles are still safe
+  ## to use, and refuse tasks. Any thread. See `post`.
+  for core in server.cores: result.add LoopHandle(core: core)
 
 proc retireShutdownRecord(server: var Server) =
   ## Unpublish and free this server's ShutdownRecord. Once this returns no stop
@@ -371,6 +379,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   # fd exhaustion, createThread). Unwind everything acquired so far, the
   # registration included, so a caught-and-retried start() does not leak
   # threads, fds, memory, or one of the registry's 256 slots for good (#418).
+  var gate: ptr StartGate      # freed once nothing can report to it any more
   try:
     result.pool = createShared(WorkerPool)
     result.pool.start(numWorkers, settings.maxBlockingQueue, result.shared,
@@ -423,24 +432,37 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
 
     result.threads = newSeq[Thread[LoopThreadArg]](numLoops)
     result.outboxes = newSeq[ptr Outbox](numLoops)
+    result.cores = newSeq[ptr LoopCore](numLoops)
+    if settings.onLoopStart != nil: gate = newStartGate(numLoops)
     for i in 0 ..< numLoops:
       result.outboxes[i] = newOutbox()
+      result.cores[i] = createShared(LoopCore)
+      result.cores[i].id = i
+      result.cores[i].outbox = result.outboxes[i]
+      result.cores[i].shared = result.shared
       result.shutdown.wake[i].store(result.outboxes[i].wakeWrite, moRelease)
       createThread(result.threads[i], runLoopThread,
                    (settings: cfg, handler: result.handler,
                     shared: result.shared, listenFd: fds[i],
                     pool: cast[pointer](result.pool),
-                    outbox: result.outboxes[i], tls: result.tls,
+                    core: result.cores[i], tls: result.tls,
                     udpFd: udpFds[i],
                     streamRoute: result.streamRoute, quicReload: result.quicReload,
                     onComplete: result.onComplete, onError: result.onError,
-                    alive: result.loopsAlive))
+                    alive: result.loopsAlive, gate: gate))
       inc result.startedLoops
+    if gate != nil:
+      let err = gate.await()
+      if err.len > 0: raise newException(CatchableError, err)
+      freeStartGate gate
   except CatchableError:
     # Stop and join any loops already started (they own their listen/udp fds and
     # close them on exit), then free everything else and re-raise.
     fire(result.shutdown, slStopNow)   # wakes the started loops
     for i in 0 ..< result.startedLoops: joinThread result.threads[i]
+    if gate != nil: freeStartGate gate
+    for i in result.startedLoops ..< result.cores.len:   # nobody has a handle
+      if result.cores[i] != nil: deallocShared result.cores[i]
     for i in result.startedLoops ..< numLoops:   # fds of loops that never started
       if fds[i] != osInvalidSocket: discard posix.close(cint(fds[i]))
       if udpFds[i] != osInvalidSocket: discard posix.close(cint(udpFds[i]))
@@ -752,6 +774,10 @@ proc isDraining*(v: Vortex): bool =
 proc workerStats*(v: Vortex): WorkerStats =
   ## The worker pool's gauges (see the `Server` overload). Any thread, any time.
   v.server.workerStats
+
+proc loops*(v: Vortex): seq[LoopHandle] =
+  ## This server's event loops, to `post` tasks to (see the `Server` overload).
+  v.server.loops
 
 proc acceptDrops*(v: Vortex): AcceptDrops =
   ## Accept-path drops per cause (see the `Server` overload for what each one
