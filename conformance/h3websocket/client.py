@@ -839,7 +839,7 @@ async def run_raise(host, port):
             holder.send_ws(OP_TEXT, b"booms?")
             return (await holder.recv_ws())[0][1]
 
-        for case in ("message", "handler"):
+        for case in ("message", "handler", "predicate"):
             async with client_ctx(host, port) as bad, \
                     client_ctx(host, port) as other:
                 holder.send_ws(OP_TEXT, b"nap")
@@ -848,7 +848,7 @@ async def run_raise(host, port):
                     opening = asyncio.ensure_future(bad.open_ws(
                         "server", "/", pipelined=ws_frame(OP_TEXT, b"boom")))
                 else:
-                    bad.get("server", "/defect")
+                    bad.get("server", "/defect" if case == "handler" else "/predicate")
                 await asyncio.sleep(0.1)
                 sid = other.get("server", "/big")
                 await asyncio.wait_for(bad.terminated.wait(), timeout=5)

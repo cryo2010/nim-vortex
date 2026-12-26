@@ -28,7 +28,7 @@
 ## and aborts a moment later, "bye cut" closes in between.
 ##
 ## "pause" stops reading and has a posted task resume it. "nap" holds the loop, so that what arrives meanwhile is one batch; "boom" raises,
-## as does a "/defect" handler, with an exception that is not a CatchableError; and
+## as do a "/defect" handler and the streaming predicate for "/predicate", with an exception that is not a CatchableError; and
 ## "booms?" reports how many "boom" there were.
 ##
 ## Another server, on UDP 4435, has eight loops. "stop many" shuts it down.
@@ -40,6 +40,7 @@
 import std/[os, strutils]
 import vortex/[settings, server, routing]
 import vortex/asyncdispatch
+from vortex/connection import LoopCore, StreamRouteCb
 
 var app, many: Vortex
 var closes {.threadvar.}: int                 # one loop thread
@@ -161,6 +162,12 @@ proc hold(req: Request, res: Response) {.async.} =
     sleep(7_000)
     res.send(Http200, "held")
 
+proc picky(pred: StreamRouteCb): StreamRouteCb =
+  result = proc (core: ptr LoopCore, fd: int32, gen, stream: uint32): bool {.gcsafe.} =
+    if Request(core: core, fd: fd, gen: gen, stream: stream).path == "/predicate":
+      raise newException(ValueError, "predicate raised")
+    pred(core, fd, gen, stream)
+
 proc never(req: Request, res: Response) {.async.} =
   await sleepAsync(60_000)
 
@@ -185,7 +192,7 @@ when isMainModule:
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
-  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, maxWsSendBacklog = 5_000_000, maxWsReceiveQueue = 64 * 1024, headerTimeout = 3, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1), rt.streamPredicate).start(4433)
+  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, maxWsSendBacklog = 5_000_000, maxWsReceiveQueue = 64 * 1024, headerTimeout = 3, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1), picky(rt.streamPredicate)).start(4433)
   # With little room, to reach the bound on what its workers hold of a client.
   var small = newRouter()
   small.post("/hold", hold)

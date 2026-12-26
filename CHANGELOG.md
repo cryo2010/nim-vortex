@@ -403,10 +403,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/3 responses in flight. The first loop to finish closed its UDP socket, which
   moved the clients of the others to a loop that did not know them; they waited for
   the end of `shutdownGrace` and were cut. (#437)
-- Over HTTP/3, a handler that raises a `Defect`, or a WebSocket callback or body
-  sink that raises, closes its own connection, as over HTTP/1.1 and HTTP/2. It used
-  to stay open with the request unanswered, and other requests that had arrived with
-  it could go unanswered too. (#430)
+- Over HTTP/3, a handler that raises a `Defect`, or a WebSocket callback, body sink
+  or `streamRoute` predicate that raises, closes its own connection, as over
+  HTTP/1.1 and HTTP/2. It used to stay open with the request unanswered, and other
+  requests that had arrived with it could go unanswered too. (#430)
 - A ref moved to a worker with `req.blocking(isolate(...))`, or returned or raised
   by an awaited `req.blocking`, no longer corrupts memory. With `--mm:orc` a value
   whose type can form cycles crashed the server after some hundreds of requests.
