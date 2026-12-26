@@ -5,7 +5,7 @@
 # having touched the adapter on that loop thread yet. Also refs that cross threads
 # through an awaited req.blocking (test_ref_crossing.nim has the sync forms).
 import std/[unittest, net, httpcore, strutils, os, atomics, monotimes]
-from std/times import inMilliseconds
+from std/times import inMilliseconds, cpuTime
 import vortex/[settings, server, routing]
 import vortex/http2/frames
 import ./helper
@@ -99,7 +99,14 @@ proc slowWork(req: Request, res: Response) {.async.} =
     "a result"
   discard arrived.fetchAdd(got.len)
 
+proc turns(req: Request, res: Response) {.async.} =
+  ## Work that is ready again each time it yields, as a client library reading a
+  ## fast connection is.
+  for i in 0 ..< 16_000: await sleepMs(0)
+  res.send(Http200, "done")
+
 let app = newRouter()
+app.get("/turns", turns)
 app.get("/slow-work", slowWork)
 app.get("/crossing", crossing)
 app.get("/events", events)
@@ -152,6 +159,21 @@ suite suiteName & "an awaited req.blocking":
         raise newException(ValueError, "pump failed"))
     check until(proc(): bool = stops.load == 1)
     check until(proc(): bool = arrived.load == "a result".len)
+    s.close()
+    srv.close()
+
+suite suiteName & "a coroutine that yields":
+  test "is resumed at once, and the loop sleeps when it is done (#432)":
+    let srv = server(hooks = false)
+    let s = connectTimeout(srv.port, 5000)
+    let t = getMonoTime()
+    s.send("GET /turns HTTP/1.1\r\nHost: x\r\n\r\n")
+    check s.readHttpResponse(60_000).body == "done"
+    # The pump takes 8 turns a pass: 2 s of waits if each pass slept 1 ms.
+    check ms(t) < 1500
+    let cpu = cpuTime()
+    sleep 1000
+    check cpuTime() - cpu < 0.2
     s.close()
     srv.close()
 

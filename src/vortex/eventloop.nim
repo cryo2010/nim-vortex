@@ -3787,8 +3787,9 @@ proc run*(loop: Loop) =
       timeoutMs = int(clamp(loop.drainAt - monoMs(), 1'i64, 1000'i64))
     if loop.pumpCap >= 0:
       # An adapter has pending async operations: bound the wait so
-      # timer/IO completions from its dispatcher aren't starved.
-      timeoutMs = min(timeoutMs, max(1, loop.pumpCap))
+      # timer/IO completions from its dispatcher aren't starved. 0: it has work
+      # that is ready now, and 1 ms of sleep per pass would cap its speed.
+      timeoutMs = min(timeoutMs, loop.pumpCap)
     if loop.adapterFd == -2:
       # The dispatcher's fd could not be watched (registerAdapterFd): nothing
       # wakes the loop for its I/O, so bound the wait as the pumps did (#419).
