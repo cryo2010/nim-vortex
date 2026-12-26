@@ -422,6 +422,13 @@ task exampleHlsTest, "End-to-end suite of the HLS origin: ffmpeg, navi, chaos (D
   # Knobs: HLS_PROFILE=full (200 viewers for 60 s), HLS_VIEWERS, HLS_LOAD_SECONDS.
   exec "sh examples/hls/run.sh test"
 
+task exampleOrders, "Example: a multi-tenant order API on Postgres, until Ctrl-C (Docker)":
+  # Two replicas behind HAProxy; see examples/orders/README.md.
+  exec "sh examples/orders/run.sh up"
+
+task exampleOrdersTest, "Example orders: rolling deploys under load, reconciled (Docker)":
+  exec "sh examples/orders/run.sh test"
+
 task exampleRegistry, "Example: OCI container registry, until Ctrl-C (Docker)":
   # examples/registry: HTTPS (h1/h2/h3) and a plaintext port, on 127.0.0.1. Prints
   # its users and how to push. Settings: see the top of its run.sh.
