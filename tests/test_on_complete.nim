@@ -364,7 +364,8 @@ suite "onComplete over HTTP/2":
       check reported() == 0
 
 let h3 = findH3Curl()
-if h3.len == 0: echo "SKIP: no HTTP/3-capable curl found (h3 half of the suite)"
+if h3.len == 0 or defined(plainHttp):
+  echo "SKIP: no HTTP/3-capable curl or no TLS (h3 half of the suite)"
 else:
   suite "onComplete over HTTP/3":
     let (cert, key) = makeCertPair("vortex_hooks_h3_")

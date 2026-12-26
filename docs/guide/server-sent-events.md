@@ -28,6 +28,18 @@ backpressure (with assertions off, `-d:danger` or `--assertions:off`, they do
 nothing and return `false`). Hand the payload to the loop thread and send it there.
 `req.lastEventId` gives the `Last-Event-ID` a client echoes on reconnect.
 
+`s.onDisconnect` tells you when the client goes away, without a write to find it
+out. Use it to unsubscribe:
+
+```nim
+let s = res.sse()
+subscribers.add s
+s.onDisconnect(proc (s: SseStream) {.gcsafe.} = subscribers.remove s)
+```
+
+It runs once, on the loop thread, and not after your own `s.close` or `s.abort`.
+See `req.onDisconnect` in [Requests](/guide/requests#when-the-client-leaves) for the rules.
+
 ## Heartbeats
 
 Send a heartbeat on a stream that can go quiet, every 15 to 30 seconds say. Over

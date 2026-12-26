@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `config.onError` receives every exception application code lets escape, with
   the request it came from: sync handlers, `blocking:` bodies, async handlers on
   both adapters, body sinks, and drain and WebSocket callbacks. (#430)
+- `req.onDisconnect` and `SseStream.onDisconnect` run a callback once, on the loop
+  thread, when a request is over before the application answered it: the client
+  left, or the server gave up on it. Until now `isAlive` had to be polled. (#431)
 - `RequestGoneError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` raises when its body was not run because the
   request is over. Its `answered` field tells a complete response (true) from a

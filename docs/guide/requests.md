@@ -131,3 +131,25 @@ the `blocking:` body included:
   a 500 in the `blocking:` form, a `BlockingDefectError` at the await in the
   awaitable one. With assertions off (`-d:danger` or `--assertions:off`) the
   write is dropped. Pass headers to `send` there instead.
+
+## When the client leaves
+
+`req.onDisconnect` runs a callback once if the request is over before you
+answered it, so work can stop that nobody waits for any more:
+
+```nim
+proc report(req: Request, res: Response) {.gcsafe.} =
+  let job = jobs.start(req.param("id"), res)
+  req.onDisconnect(proc (req: Request) {.gcsafe.} = jobs.cancel(job))
+```
+
+- It runs when the client disconnects or resets the stream, and when the server
+  gives up on the request (a timeout, the end of the shutdown grace).
+- It does not run once you ended the request yourself with `send`, `finish`,
+  `abort` or an exception, or accepted a WebSocket (use `ws.onClose`).
+- It runs on the loop thread, from the event loop and never inside another call
+  of yours, and before `config.onComplete` reports the request.
+- Register it on the loop thread, before a `blocking:` block rather than in it (it
+  asserts). Registered after the client has left, it still runs.
+- Over HTTP/1.1 a client that only closed its sending side looks like one that
+  left, so the callback runs for it too. It can still be answered.

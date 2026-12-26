@@ -2068,6 +2068,77 @@ block:
 # adapter's own closure, which turns the Defect into a failed future and so a
 # 500, as the asyncdispatch transform does for any async body.
 
+proc hGoneFuture(req: Request, res: Response) {.async.} =
+  # The await ends with the client, not with a timer.
+  let left = newFuture[void]("left")
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    if not left.finished: left.complete())
+  await left
+  record(RequestInfo(path: "resumed"))
+
+proc hGoneSse(req: Request, res: Response) {.async.} =
+  let s = res.sse()
+  let left = newFuture[void]("left")
+  s.onDisconnect(proc (s: SseStream) {.gcsafe.} =
+    if not left.finished: left.complete())
+  await left
+  record(RequestInfo(path: "resumed"))
+
+proc hGoneNever(req: Request, res: Response) {.async.} =
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    record(RequestInfo(path: "never")))
+  await sleepMs(1)
+  res.send(Http200, "ok")
+
+proc hGoneRaise(req: Request, res: Response) {.async.} =
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    record(RequestInfo(path: "never")))
+  await sleepMs(1)
+  raise newException(ValueError, "after registering")
+
+block:
+  let goneRouter = newRouter()
+  goneRouter.get("/future", hGoneFuture)
+  goneRouter.get("/sse", hGoneSse)
+  goneRouter.get("/never", hGoneNever)
+  goneRouter.get("/raise", hGoneRaise)
+  suite suiteName & " (onDisconnect, #431)":
+    test "a departing client resumes the handler that waits for it (#431)":
+      var srv = newVortex(goneRouter.toHandler,
+                          initVortexConfig(numThreads = 1)).start(0)
+      defer: srv.close()
+      for path in ["/future", "/sse"]:
+        let s = connectTimeout(srv.port)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        sleep(100)
+        check reported() == 0
+        s.close()
+        check take1().path == "resumed"
+        var c = newH2TestConn(srv.port)
+        var f = ""
+        f.addRequest(1, [(":method", "GET"), (":scheme", "http"),
+                         (":path", path), (":authority", "x")])
+        c.sendRaw f
+        sleep(100)
+        check reported() == 0
+        c.sendRst(1)
+        check take1().path == "resumed"
+        c.close()
+
+    test "one that is answered, or fails, hears nothing (#431)":
+      var srv = newVortex(goneRouter.toHandler, initVortexConfig(
+        numThreads = 1, onError = recordError)).start(0)
+      defer: srv.close()
+      for path in ["/never", "/raise"]:
+        let s = connectTimeout(srv.port)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        check s.readHttpResponse(3000).ok
+        s.close()
+        discard h2curl("http://127.0.0.1:" & $srv.port & path)
+      sleep(100)
+      check reported() == 0
+      check takeErrors(2).len == 2
+
 proc hDefectAfterAwait(req: Request, res: Response) {.async.} =
   await sleepMs(1)
   raise newException(IndexDefect, "handler defect (#423)")

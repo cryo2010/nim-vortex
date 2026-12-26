@@ -1118,6 +1118,7 @@ proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
   var nv = toVq(hdrs)
   let sendBody = body.len > 0 and not st.isHead and not bodiless
   st.rs.noteStatus(code)
+  dropGone(st.rs)
   if sendBody: st.rs.noteSent(body.len)
   vqSubmitResponse(conn.vq, int64(sid), cint(code), addr nv[0], csize_t(nv.len),
     (if sendBody: cast[ptr uint8](unsafeAddr body[0]) else: nil),

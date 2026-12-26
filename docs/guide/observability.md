@@ -1,3 +1,7 @@
+---
+description: "Access logs, metrics and error reporting with onComplete and onError."
+---
+
 # Observability
 
 Without a hook these cost nothing: no per-request record is kept.

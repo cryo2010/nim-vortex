@@ -56,10 +56,14 @@ type
 
   RequestLife* = ref object
     ## Internal: what is tracked of a request while it is open. It exists only
-    ## while something asked for it, so a server without hooks pays a nil check
-    ## per event. Loop thread only.
+    ## while something asked for it (a hook, an `onDisconnect`), so others pay a
+    ## nil check per event. Loop thread only.
     info*: RequestInfo
     started: int64            ## monotonic, ns
+    over*: bool               ## concluded: `info` is complete, and is reported.
+                              ## Not set on one that only carries onGone
+    onGone*: seq[proc () {.gcsafe.}]
+                              ## `onDisconnect` callbacks (#431), run before that
     endPos*: int64            ## HTTP/1 and HTTP/2, once the response is complete:
                               ## where it ends in the bytes given to the socket
 
@@ -88,6 +92,7 @@ proc setHead*(life: RequestLife, headers: openArray[(string, string)]) =
     elif name == ":path": life.info.setTarget(val)
 
 proc conclude*(life: RequestLife, outcome: RequestOutcome) =
+  life.over = true
   life.info.outcome = outcome
   life.info.duration = initDuration(
     nanoseconds = getMonoTime().ticks - life.started)

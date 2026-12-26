@@ -1633,6 +1633,7 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   if h2.streams[sid].rs.responded: return
   h2.streams[sid].rs.responded = true
   h2.streams[sid].rs.noteStatus(code)
+  dropGone(h2.streams[sid].rs)
   let skipBody = h2.streams[sid].isHead
   let bodiless = bodilessStatus(code)
   var hb = ""

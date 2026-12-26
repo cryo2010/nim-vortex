@@ -251,8 +251,9 @@ type
     fwdCached*: bool          ## RFC 7239 Forwarded parsed once per request
     cachedForwarded*: seq[tuple[forr, proto, host: string]]
                               ## its elements, reused by forwardedProto/Host/clientIp
-    life*: RequestLife        ## the request as `config.onComplete` will see it;
-                              ## nil without a hook, and once it is over (#430)
+    life*: RequestLife        ## the request as `config.onComplete` will see it,
+                              ## and its onDisconnect callbacks (#431); nil
+                              ## without either, and once it is over (#430)
 
   H2Held* = object
     ## The request bodies held for an HTTP/2 connection's `blocking:` tasks. Each
@@ -642,7 +643,8 @@ type
       ## answered: reported too often rather than not at all.
     clientLeftNext*: int
     events*: seq[RequestLife]
-      ## Requests that are over, for the loop to report at the end of its pass
+      ## Requests that are over (or whose client is, for `onDisconnect`), for the
+      ## loop to report at the end of its pass
       ## (eventloop.runEvents): a hook is never called from inside the code that
       ## ended the request, which may itself be a handler's `res.send` (#430).
       ## While non-empty the selector does not wait.
@@ -1277,14 +1279,24 @@ template noteSent*(rs: RequestState, n: int) =
   ## `n` more response body bytes are on their way.
   if rs.life != nil: rs.life.info.bytesSent += n
 
+proc fireGone*(core: ptr LoopCore, rs: var RequestState) {.raises: [].} =
+  ## The client is gone, or the request was ended over the application's head:
+  ## its onDisconnect callbacks are due, once (#431).
+  if rs.life != nil and rs.life.onGone.len > 0:
+    core.events.add RequestLife(onGone: move rs.life.onGone)
+
+proc dropGone*(rs: var RequestState) {.inline.} =
+  ## The application ended the request itself: there is nothing to tell it.
+  if rs.life != nil: rs.life.onGone.setLen(0)
+
 proc endLife*(core: ptr LoopCore, rs: var RequestState,
               outcome: RequestOutcome) {.raises: [].} =
   ## The request is over, now. (HTTP/1 goes through endH1.)
   if rs.life == nil: return
+  if outcome == RequestOutcome.Completed: dropGone(rs)
   let life = move rs.life
-  if core.config.onComplete.prc == nil: return
-  life.conclude(outcome)
-  core.events.add life
+  if core.config.onComplete.prc != nil: life.conclude(outcome)
+  if life.over or life.onGone.len > 0: core.events.add life
 
 proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
                 rs: var RequestState) {.raises: [].} =
@@ -1293,6 +1305,7 @@ proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
   if c.pendingOut == 0 or core.config.onComplete.prc == nil:
     endLife(core, rs, RequestOutcome.Completed)
   else:
+    dropGone(rs)
     rs.life.endPos = c.stall.taken + c.pendingOut
     c.ending.add move rs.life
 

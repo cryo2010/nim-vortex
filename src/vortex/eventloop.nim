@@ -311,8 +311,8 @@ proc callHandler(loop: Loop, req: Request, res: Response) {.inline.} =
     cast[proc (req: Request, res: Response, env: pointer) {.nimcall, gcsafe.}](
       loop.handlerRaw.prc)(req, res, loop.handlerRaw.env)
   except Exception as e:
-    req.reportError(e)               # while the request is still there (#430);
-    raise                            # the caller answers or cuts
+    req.handlerRaised(e)             # while the request is still there; the
+    raise                            # caller answers or cuts
 
 proc reportCaught(loop: Loop, c: ptr Connection, e: ref Exception) =
   ## A raise that reached the loop. A handler, body sink or drain callback has
@@ -1089,6 +1089,7 @@ proc respondError(loop: Loop, c: ptr Connection, code: HttpCode) =
   c.rs.responded = true
   c.rs.noteStatus(int(code))
   c.rs.noteSent(msg.len)
+  fireGone(addr loop.core, c.rs)     # whatever a pending handler sends is lost
   endH1(addr loop.core, c)
   c.closeAfterFlush = true
   c.lingerClose = true       # drain the peer so the error is delivered, no RST
@@ -1602,6 +1603,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     # would have it read the rest of that body as the next request. A streamed
     # response still open (a failed worker behind a sendHead) is cut, as below.
     c.rs.respStreaming = false
+    dropGone(c.rs)
     endH1(addr loop.core, c, RequestOutcome.Aborted)
     if loop.finishEarly(c): loop.flushOut(c)
   elif c.closeAfterFlush:
@@ -1614,6 +1616,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     # let the next response's bytes be read as chunk data of this one (response
     # desync). Flush whatever is buffered and close instead of resetting.
     c.rs.respStreaming = false
+    dropGone(c.rs)
     endH1(addr loop.core, c, RequestOutcome.Aborted)
     c.state = csClosing
     c.closeAfterFlush = true
@@ -1952,6 +1955,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
         loop.closeConn(c)
         return
       c.peerHalfClosed = true
+      fireGone(addr loop.core, c.rs)   # all that HTTP/1 shows of a client leaving
       break
     else:
       let err = cint(osLastError())
@@ -3335,6 +3339,11 @@ proc runEvents(loop: Loop) =
   let batch = move loop.core.events
   let hook = loop.core.config.onComplete
   for life in batch:
+    for cb in life.onGone:
+      noteDrainFire(addr loop.core)      # it may complete a Future (#421)
+      try: cb()
+      except Exception: discard          # reported by onDisconnect's wrapper
+    if not life.over: continue
     try:
       {.gcsafe.}:
         cast[proc (info: RequestInfo, env: pointer) {.nimcall.}](

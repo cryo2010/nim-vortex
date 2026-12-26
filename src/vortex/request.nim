@@ -1215,6 +1215,15 @@ proc reportError*(req: Request, e: ref Exception) {.raises: [].} =
   except Exception: discard            # the error matters more than its request
   req.core.reportError(info, e)
 
+proc handlerRaised*(req: Request, e: ref Exception) {.raises: [].} =
+  ## Internal: a handler let `e` escape, and so ended its request itself: no
+  ## onDisconnect after it (#431).
+  req.reportError(e)
+  try:
+    let rs = reqState(req)
+    if rs != nil: dropGone(rs[])
+  except CatchableError: discard
+
 # --- responding -------------------------------------------------------------
 
 proc withSecHeaders*(core: ptr LoopCore,
@@ -2583,6 +2592,11 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
   except Exception:
     return false
 
+proc endedByApp(res: Response) =
+  ## `finish` or `abort` of a response under way: no onDisconnect after it.
+  let rs = reqState(res)
+  if rs != nil and rs.responded: dropGone(rs[])
+
 proc finish*(res: Response) {.raises: [].} =
   ## Terminate a streaming response: the chunked 0-chunk plus any `res.trailers`
   ## on HTTP/1.1, a final DATA then a trailing HEADERS section on HTTP/2 and
@@ -2598,6 +2612,7 @@ proc finish*(res: Response) {.raises: [].} =
   ## missed.
   try:
     if currentThreadId() != res.core.threadId: return
+    res.endedByApp()
     # Pull any pending res.trailers (loop-thread only, so no lock needed).
     var trailers: seq[(string, string)]
     let tkey = reqKey(res.fd, res.gen, res.stream, res.serial)
@@ -2884,6 +2899,7 @@ proc abort*(res: Response) {.raises: [].} =
   ## `await res.drained()` resumes and finds `write` returning false.
   try:
     if currentThreadId() != res.core.threadId: return
+    res.endedByApp()
     if res.fd < 0:
       when not defined(plainHttp):
         let h3c = h3ConnOf(res.core, res.fd, res.gen)
@@ -2995,6 +3011,68 @@ template stream*(req: Request, chunk, last, body: untyped) =
       except Defect:
         failed = true        # the loop closes the connection, as for a handler
         raise)
+
+# --- the client going away (#431) ---------------------------------------------
+
+proc answered(req: Request, rs: ptr RequestState): bool =
+  ## The application has ended its response, or made it a WebSocket.
+  if not rs.responded: return false
+  if req.stream != 0 and req.fd >= 0:
+    let c = liveConn(req)
+    c == nil or h2Stream(c, req.stream).respPhase != rpStreaming
+  else: not rs.respStreaming
+
+proc onDisconnect*(req: Request, cb: proc(req: Request) {.gcsafe.}) {.raises: [].} =
+  ## Run `cb` on the loop thread, once, if this request is over before the
+  ## application answered it in full: the client disconnected or reset the
+  ## stream, or the server gave up on it (a timeout, the end of the shutdown
+  ## grace). For work that would otherwise go on for nobody: cancel a query,
+  ## leave a subscriber list.
+  ##
+  ##   req.onDisconnect(proc(req: Request) {.gcsafe.} = jobs.cancel(id))
+  ##
+  ## It does not run once the application has ended the request itself, by a
+  ## `send`, `finish`, `abort` or an exception, even if the client leaves with
+  ## bytes of the response unsent; `config.onComplete` tells that. A `sendFile`
+  ## under way still counts as unanswered. An accepted WebSocket ends it too: use
+  ## `ws.onClose`.
+  ##
+  ## Any number of callbacks may be registered; they run in order, before
+  ## `config.onComplete` hears of the request. None runs inside this call or
+  ## inside another of the application's: each is called from the event loop, at
+  ## the end of its current pass. If the client had already left, `cb` runs then
+  ## too. On a request already answered it never runs. Its exceptions go to
+  ## `config.onError`.
+  ##
+  ## On HTTP/1.1 a client that closes only its sending side looks the same as one
+  ## that left, so `cb` runs for it as well. The response can still be sent, and
+  ## such a client receives it.
+  ##
+  ## Loop thread only, asserted: in a `blocking:` body it fails. Register before
+  ## the block; `cb` can run while the body does.
+  assert currentThreadId() == req.core.threadId,
+    "onDisconnect is loop-thread only; register it before the blocking: body"
+  if currentThreadId() != req.core.threadId: return
+  let user = cb
+  let call = proc () {.gcsafe.} =
+    forgetReported()
+    try: user(req)
+    except Exception as e: req.reportError(e)
+  try:
+    let rs = reqState(req)
+    var left = rs == nil and
+               reqKey(req.fd, req.gen, req.stream, req.serial) in req.core.clientLefts
+    if rs != nil:
+      if req.answered(rs): return
+      if req.fd < 0: left = req.core.h3slots[h3SlotOf(req.fd)].closeReq
+      else:
+        let c = liveConn(req)
+        left = c.closeRequested or (req.stream == 0 and c.peerHalfClosed)
+    if left: req.core.events.add RequestLife(onGone: @[call])
+    elif rs != nil:
+      if rs.life == nil: rs.life = RequestLife()
+      rs.life.onGone.add call
+  except CatchableError: discard     # the lookups only raise on what was just checked
 
 # --- Server-Sent Events (text/event-stream) ---------------------------------
 
@@ -3139,6 +3217,19 @@ proc comment*(s: SseStream, text = ""): bool {.discardable, raises: [].} =
 proc bufferedAmount*(s: SseStream): int = s.res.bufferedAmount
   ## Bytes queued for the SSE stream but not yet written to the socket.
   ## Loop-thread only: zero from any other thread.
+
+proc onDisconnect*(s: SseStream, cb: proc(s: SseStream) {.gcsafe.}) {.raises: [].} =
+  ## `req.onDisconnect` for an SSE stream: run `cb` once if the client goes away
+  ## before the stream is closed, to stop producing and unsubscribe. No write is
+  ## needed to find out, unlike with `s.alive` on HTTP/1.1.
+  ##
+  ##   let s = res.sse()
+  ##   hub.subscribe(id, s)
+  ##   s.onDisconnect(proc(s: SseStream) {.gcsafe.} = hub.unsubscribe(id))
+  let captured = cb
+  Request(core: s.res.core, fd: s.res.fd, gen: s.res.gen, stream: s.res.stream,
+          serial: s.res.serial).onDisconnect(proc(req: Request) {.gcsafe.} =
+    captured(s))
 
 proc onDrain*(s: SseStream, cb: proc(s: SseStream) {.gcsafe.}) =
   ## Fire `cb` (loop thread) when a backed-up SSE stream's write backlog

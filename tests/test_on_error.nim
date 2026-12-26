@@ -186,7 +186,8 @@ suite "onError: the rest":
       check e.info.header(":authority").startsWith("127.0.0.1")
 
 let h3 = findH3Curl()
-if h3.len == 0: echo "SKIP: no HTTP/3-capable curl found (h3 half of the suite)"
+if h3.len == 0 or defined(plainHttp):
+  echo "SKIP: no HTTP/3-capable curl or no TLS (h3 half of the suite)"
 else:
   suite "onError over HTTP/3":
     test "a handler and a worker":
