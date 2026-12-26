@@ -568,7 +568,7 @@ proc hCutBlocking(req: Request, res: Response) {.async.} =
 
 proc hNoReader(req: Request, res: Response) {.gcsafe.} =
   ## A sync streaming route: nothing feeds `req.read` here, so the pull loop
-  ## ends at once with the body still on its way.
+  ## fails instead of passing for an empty upload (#439).
   req.doAsync:
     req.stream(chunk):
       discard chunk
@@ -3347,7 +3347,7 @@ withServer(appRouter.toHandler,
       defer: s.close()
       s.send("POST /no-reader HTTP/1.1\r\nHost: x\r\n" &
              "Content-Length: 5\r\n\r\nhe")
-      check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 400")
+      check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 500")
 
     test "a body read on a request dispatched as buffered is whole (body sink)":
       let plain = newVortex(appRouter.toHandler, initVortexConfig(numThreads = 1)).start(0)
@@ -4021,6 +4021,8 @@ else:
           checkResumedOnEnd()
           discard p.curlRc(kill = true)
   removeDir(certFile.parentDir)
+
+include ./adapter_bodystream
 
 for i in 0 ..< earlyThreadsUsed: joinThread(earlyThreads[i])
 echo "server shut down cleanly"

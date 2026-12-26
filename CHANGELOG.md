@@ -297,6 +297,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key earned back too few tokens, or none. (#432)
 - `rateLimit` stores a key longer than 64 bytes as a digest, so the cap on the
   number of buckets also bounds the memory when keys come from a header. (#432)
+- `newVortex(asyncHandler, streamRoute = ...)` delivers the request body to
+  `req.read()` and `req.stream(chunk)` on both async adapters. It used to read as
+  empty, so an upload was acknowledged with a `200` and lost. The predicate decides
+  per request: one it does not pick keeps the buffered `req.body`. The same goes
+  for a handler wrapped with `toHandler`, and a `req.onBody` sink of the handler's
+  own still gets the whole body. (#439)
+- `req.read()` fails with a `ValueError` where nothing feeds it (a buffered route, a
+  `req.doAsync:` block of a sync handler, a thread that is not the request's loop)
+  instead of returning `""`, which reads as the end of the body. Reads past the end
+  of a streamed body still return `""`. (#439)
 - A WebSocket no longer waits for the end of a download on the same connection.
   A response keeps its turn among those of the same urgency until it is complete
   (RFC 9218, unless it is incremental), and over HTTP/2 and HTTP/3 that held for

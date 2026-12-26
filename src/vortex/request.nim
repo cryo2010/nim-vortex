@@ -1955,6 +1955,28 @@ proc signed*(c: Cookies, name, secret: string,
 
 # --- streaming request bodies (inbound) -------------------------------------
 
+proc ackBody*(req: Request, n: int) {.gcsafe.}
+
+proc isStreamed*(req: Request): bool =
+  ## Whether the server's `streamRoute` predicate picked this request, so its
+  ## body streams to the handler instead of being buffered. Loop thread only.
+  ## Internal: the async adapters choose how to serve `req.read()` by it.
+  if not hasStreamRoute(req.core): return false
+  let rs = reqState(req)
+  rs != nil and rs.reqStreaming
+
+proc bodyUnclaimed*(req: Request): bool =
+  ## Internal: the request is open, and its body has gone neither to a sink nor to
+  ## a reader (one that was dropped since included, see noteBodyDropped).
+  let rs = reqState(req)
+  rs != nil and not rs.bodySplit and not (rs.bodyTaken and rs.bodyEnded)
+
+proc noteBodyDropped*(req: Request) =
+  ## Internal: an adapter's reader is going away with part of the body unread, so
+  ## nobody gets the whole of it, and `req.bodyComplete` stays false.
+  let rs = reqState(req)
+  if rs != nil: rs.bodySplit = true
+
 proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
              {.gcsafe.}, manualAck = false) =
   ## Register a sink for the request body, called on the loop thread as bytes
@@ -1987,11 +2009,24 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## adapters use `manualAck` and ack on `read()`. Loop-thread only: a no-op
   ## from any other thread (#420).
   if currentThreadId() != req.core.threadId: return
-  let rs = reqState(req)
+  var rs = reqState(req)
+  let hook = req.core.hooks.takeUnreadHook
+  var unread = ""
+  if rs != nil and not rs.bodySplit and hook != nil and
+      hook(reqKey(req.fd, req.gen, req.stream, req.serial), unread):
+    # An async handler that uses a sink of its own instead of req.read: the
+    # adapter's reader holds all there is so far, and the sink starts with that.
+    let whole = rs.bodyTaken and rs.bodyEnded
+    rs.onBodyCb = nil
+    if whole or unread.len > 0: cb(unread, whole)
+    req.ackBody(unread.len)
+    if whole: return
+    rs = reqState(req)
+    if rs != nil and rs.onBodyCb != nil: return   # cb registered another
+  elif rs != nil and rs.bodyTaken and not rs.bodyEnded: rs.bodySplit = true
   if rs == nil or (rs.bodyTaken and rs.bodyEnded):
     req.endSink(cb)
     return
-  if rs.bodyTaken: rs.bodySplit = true
   if req.fd < 0:
     when not defined(plainHttp):
       let h3c = h3ConnOf(req.core, req.fd, req.gen)

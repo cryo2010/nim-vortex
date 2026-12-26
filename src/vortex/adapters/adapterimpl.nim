@@ -49,6 +49,9 @@ proc teardownAdapter() {.nimcall, gcsafe.}
 proc readerBodyComplete(key: ReqKey): bool {.nimcall, gcsafe.}
   ## LoopCore.hooks.bodyCompleteHook (defined with the body readers, below).
 
+proc takeUnread(key: ReqKey, data: var string): bool {.nimcall, gcsafe.}
+  ## LoopCore.hooks.takeUnreadHook (likewise).
+
 proc ensurePump*(core: ptr LoopCore) {.inline.} =
   ## Idempotent; called automatically by the entry points below, each of which
   ## is about to hand the dispatcher work: a watched future, or a handler that
@@ -61,6 +64,7 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
     core.hooks.teardownHook = teardownAdapter
     core.hooks.pendingHook = watchedPending
     core.hooks.bodyCompleteHook = readerBodyComplete
+    core.hooks.takeUnreadHook = takeUnread
     core.hooks.ioFdHook = ioFd          # the loop watches the dispatcher (#419)
     core.hooks.ioReadyHook = onIoReady
 
@@ -230,9 +234,10 @@ proc write*(res: Response, data: string) {.async.} =
 # --- pull-based request-body reading (await req.read) -----------------------
 #
 # The core delivers the body push-style via req.onBody; this wraps that into an
-# awaitable read(). A streaming route (the `stream` registrations below) sets up
-# a per-request reader and feeds it from onBody; the handler pulls chunks with
-# `await req.read()`, getting "" at end of body.
+# awaitable read(). A streamed request (a `streaming = true` route, or one the
+# server's `streamRoute` predicate picked) gets a per-request reader, fed from
+# onBody; the handler pulls chunks with `await req.read()`, getting "" at end of
+# body.
 
 # --- generic single-consumer awaitable reader ------------------------------
 # A queue with at most one parked waiter, shared by the request-body reader
@@ -254,6 +259,7 @@ type
     onConsume: proc (item: T) {.gcsafe, raises: [].}
     whole: bool                    ## body reader: the body ended for real, not
                                    ## at a teardown (req.bodyComplete, #434)
+    touched: bool                  ## take() was called
 
 proc park[T](r: AwaitableReader[T], fut: Future[T]) =
   ## Suspend a take() on this reader. Only a core callback running on the loop
@@ -312,6 +318,7 @@ proc take[T](r: AwaitableReader[T]): Future[T] =
   ## single waiter (a concurrent second reader is rejected -- it would leak the
   ## first future). raises-safe under chronos's strict async effect tracking.
   result = newFuture[T]("AwaitableReader.take")
+  r.touched = true
   if r.queue.len > 0:
     result.complete(r.dequeue())
   elif r.closed:
@@ -336,6 +343,19 @@ proc readerBodyComplete(key: ReqKey): bool {.nimcall, gcsafe.} =
     let r = bodyReaders.getOrDefault(key)
     r != nil and r.whole
 
+proc takeUnread(key: ReqKey, data: var string): bool {.nimcall, gcsafe.} =
+  ## The handler registers a sink of its own (#439): hand over what the reader
+  ## queued, unless the body was already being read through it.
+  {.gcsafe.}:
+    let r = bodyReaders.getOrDefault(key)
+    if r == nil: return false
+    if r.touched:
+      r.markEof("")            # nothing feeds it now: release a parked read
+      return false
+    for chunk in r.queue: data.add chunk
+    bodyReaders.del(key)
+    true
+
 proc toStr(a: openArray[char]): string =
   result = newString(a.len)
   if a.len > 0: copyMem(addr result[0], unsafeAddr a[0], a.len)
@@ -352,8 +372,13 @@ proc newBodyReader(req: Request): AwaitableReader[string] =
 
 proc read*(req: Request): Future[string] =
   ## Await the next request-body chunk in an async streaming handler; resolves
-  ## to "" at end of body. Only meaningful on a route registered with the async
-  ## `stream` below (or a `streamRoute` predicate); otherwise resolves to "".
+  ## to "" at end of body. For a request whose body streams: a router route with
+  ## `streaming = true`, or one the server's `streamRoute` predicate picked
+  ## (`newVortex(handler, streamRoute = streamPaths("/upload"))`).
+  ##
+  ## Anywhere else nothing feeds it, and it fails with a `ValueError` rather than
+  ## pass for an empty body (#439): on a buffered route (use `req.body`), in a
+  ## `doAsync` block of a sync handler (use `req.onBody`), or off the loop thread.
   ##
   ## "" also comes when the client went away partway through, so check
   ## `req.bodyComplete` after it before storing or acknowledging the upload; the
@@ -362,7 +387,17 @@ proc read*(req: Request): Future[string] =
                                           req.serial))
   if r == nil:
     result = newFuture[string]("request.read")
-    result.complete("")
+    # A task the handler detached finds no reader either, once the handler has
+    # returned: that is an end, whole or cut short as req.bodyComplete says.
+    if req.core.threadId != getThreadId():
+      result.fail(newException(ValueError,
+        "req.read() belongs on the request's own loop thread"))
+    elif req.bodyUnclaimed:
+      result.fail(newException(ValueError,
+        "req.read() has no body stream to read: the route is not streaming " &
+        "(register it with streaming = true, pass newVortex a streamRoute, or " &
+        "use req.body)"))
+    else: result.complete("")
   else:
     result = r.take()
 
@@ -372,12 +407,12 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
     {.gcsafe.}:
       let r = newBodyReader(req)
       let k = reqKey(req.fd, req.gen, req.stream, req.serial)
-      bodyReaders[k] = r
       req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
         # Before the feed: it can resume the handler, which may ask at once.
         if last: r.whole = req.bodyComplete
         if chunk.len > 0: r.feed(toStr(chunk))
         if last: r.markEof(""), manualAck = true)
+      bodyReaders[k] = r       # after onBody, which takes over from a reader here
       let fut = h(req, res)
       onCompleted(fut):
         # unpark before dropping: if the handler unwound while a read was still
@@ -386,6 +421,7 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
         # every later read of this request, instead of never completing.
         let stale = bodyReaders.getOrDefault(k)
         if stale != nil:
+          if not stale.drained: req.noteBodyDropped()
           stale.markEof("")
           stale.unpark()
         bodyReaders.del(k)
@@ -480,15 +516,22 @@ proc ws*(r: Router, path: string, h: AsyncRequestHandler) =
 proc toHandler*(h: AsyncRequestHandler): RequestHandler =
   ## Adapt an async handler to the core handler type (route parameters
   ## arrive via req.params either way).
+  ##
+  ## A request the server's `streamRoute` predicate picks is served as by a
+  ## `streaming = true` route: the handler runs at once and `await req.read()`
+  ## pulls the body. Any other request is buffered, with the body in `req.body`.
   let inner = h
+  let streamed = streamToHandler(h)
   proc (req: Request, res: Response) {.gcsafe.} =
     {.gcsafe.}:
-      watch(req, inner(req, res))
+      if req.isStreamed: streamed(req, res)
+      else: watch(req, inner(req, res))
 
 proc newVortex*(h: AsyncRequestHandler, config = initVortexConfig(),
                 streamRoute: StreamRouteCb = nil): Vortex =
   ## Build a server directly from an async handler (wraps it with `toHandler`),
-  ## so `newVortex(handler)` works without the explicit wrap.
+  ## so `newVortex(handler)` works without the explicit wrap. `streamRoute`
+  ## decides per request which bodies stream to `req.read()` (see `toHandler`).
   newVortex(toHandler(h), config, streamRoute)
 
 proc route(r: Router, meth: HttpMethod, path: string,

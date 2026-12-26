@@ -1,0 +1,155 @@
+# Included by test_adapter.nim, so it runs on both async backends: which async
+# handlers get a request body to `req.read()`, and what the others are told.
+
+import vortex/streaming
+
+var lateReads: Atomic[int]         # reads made after the handler returned
+var lateWhole: Atomic[int]         # of those, the ones told the body was whole
+
+proc readAll(req: Request): Future[int] {.async.} =
+  while true:
+    let chunk = await req.read()
+    if chunk.len == 0: break
+    result += chunk.len
+
+proc readOutcome(req: Request): Future[string] {.async.} =
+  ## What one more read says: "end", "data", or the error's name.
+  try:
+    let chunk = await req.read()
+    return if chunk.len == 0: "end" else: "data"
+  except CatchableError as e: return $e.name
+
+proc hDirect(req: Request, res: Response) {.async.} =
+  ## One handler for every path: the server's predicate picks what streams.
+  upOpened.atomicInc
+  case req.path
+  of "/upload":
+    let n = await req.readAll()
+    res.send(Http200, "read " & $n & "," & $req.bodyComplete & "," &
+                      (await req.readOutcome()))
+  of "/upload-block":
+    var n = 0
+    req.stream(chunk): n += chunk.len
+    upBytes.atomicInc(n)
+  of "/upload-sink":
+    # A sink of its own, after the body had time to reach the reader.
+    await sleepMs(100)
+    countSink(req, proc(n: int) {.gcsafe.} =
+      res.send(Http200, "sink " & $n & "," & $req.bodyComplete))
+  of "/upload-sink-now":
+    countSink(req, proc(n: int) {.gcsafe.} =
+      res.send(Http200, "sink " & $n & "," & $req.bodyComplete))
+    await sleepMs(1)
+  of "/buffered-read":
+    res.send(Http200, req.body & "," & (await req.readOutcome()))
+  of "/buffered-raise":
+    req.stream(chunk): discard chunk.len
+  else:
+    res.send(Http200, "buffered " & req.body)
+
+proc lateReader(req: Request) {.async.} =
+  await sleepMs(100)
+  if (await req.readOutcome()) == "end": lateReads.atomicInc
+  if req.bodyComplete: lateWhole.atomicInc
+  response(req).send(Http200, "late")
+
+proc hLeavesEarly(req: Request, res: Response) {.async.} =
+  ## Returns with a task still reading; reads to the end itself on /whole.
+  upOpened.atomicInc
+  if req.path == "/whole": discard await req.readAll()
+  detach lateReader(req)
+
+const directPaths = ["/upload", "/upload-block", "/upload-sink",
+                     "/upload-sink-now"]
+
+proc h2Post(port: Port, path, body: string): string =
+  ## One h2c POST with HEADERS and the body in one write; the response body.
+  var c = newH2TestConn(port)
+  defer: c.close()
+  var f = ""
+  f.addRequest(1, @[(":method", "POST"), (":scheme", "http"), (":path", path),
+    (":authority", "localhost")], endStream = false)
+  f.addData(1, body, endStream = true)
+  c.sendAll(f)
+  for x in c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftData) > 0):
+    if x.typ == uint8(ord(ftData)): result.add x.payload
+
+suite suiteName & ": newVortex(handler, streamRoute) (#439)":
+  withServer(hDirect, initVortexConfig(numThreads = 1),
+             streamPaths(directPaths), srvD):
+    proc post(path, headers, first: string, rest = ""): HttpResp =
+      ## `rest` follows once the handler runs, so before the whole body is in.
+      upOpened.store(0)
+      let s = connectTimeout(srvD.port, 5000)
+      defer: s.close()
+      s.send("POST " & path & " HTTP/1.1\r\nHost: x\r\n" & headers &
+             "\r\n\r\n" & first)
+      if rest.len > 0:
+        check waitCount(upOpened, 1, 5000)     # dispatched without the rest
+        s.send(rest)
+      s.readHttpResponse(5000)
+
+    test "the body reaches req.read(), over HTTP/1.1 and HTTP/2":
+      check post("/upload", "Content-Length: 5", "he", "llo").body ==
+        "read 5,true,end"
+      check post("/upload", "Content-Length: 5", "hello").body ==
+        "read 5,true,end"
+      check post("/upload", "Transfer-Encoding: chunked", "2\r\nhe\r\n",
+                 "3\r\nllo\r\n0\r\n\r\n").body == "read 5,true,end"
+      check post("/upload", "Content-Length: 0", "").body == "read 0,true,end"
+      check srvD.port.h2Post("/upload", "hello") == "read 5,true,end"
+
+    test "the block form reads every byte before its 200":
+      upBytes.store(0)
+      check post("/upload-block", "Content-Length: 5", "he", "llo").head
+        .startsWith("HTTP/1.1 200")
+      check upBytes.load == 5
+
+    test "a request the predicate does not pick keeps req.body":
+      check post("/other", "Content-Length: 5", "hello").body == "buffered hello"
+      check srvD.port.h2Post("/other", "hello") == "buffered hello"
+
+    test "a sink of the handler's own still gets the whole body":
+      for path in ["/upload-sink", "/upload-sink-now"]:
+        check post(path, "Content-Length: 5", "hello").body == "sink 5,true"
+        check post(path, "Content-Length: 5", "he", "llo").body == "sink 5,true"
+        check srvD.port.h2Post(path, "hello") == "sink 5,true"
+
+    test "a read with no body stream fails instead of passing for the end":
+      check post("/buffered-read", "Content-Length: 5", "hello").body ==
+        "hello,ValueError"
+      check srvD.port.h2Post("/buffered-read", "hello") == "hello,ValueError"
+      check post("/buffered-raise", "Content-Length: 5", "hello").head
+        .startsWith("HTTP/1.1 500")
+
+  test "a read after the handler returned is the end, whole only if it was read":
+    withServer(hLeavesEarly, initVortexConfig(numThreads = 1), streamAll(), srvL):
+      for (path, body, whole) in [("/whole", "hello", 1), ("/cut", "hello", 0),
+                                  ("/cut", "he", 0)]:
+        lateReads.store(0); lateWhole.store(0)
+        let s = connectTimeout(srvL.port, 5000)
+        s.send("POST " & path & " HTTP/1.1\r\nHost: x\r\n" &
+               "Content-Length: 5\r\n\r\n" & body)
+        check s.readHttpResponse(5000).body == "late"
+        check waitCount(lateReads, 1, 5000)
+        check lateWhole.load == whole
+        s.close()
+
+when not defined(plainHttp):
+  suite suiteName & ": newVortex(handler, streamRoute) over HTTP/3 (#439)":
+    test "h3: streamed and buffered":
+      let bin = findH3Curl()
+      if bin.len == 0: skip()
+      else:
+        let (certFile, keyFile) = makeCertPair("vortex_direct_h3_")
+        withServer(hDirect, initVortexConfig(numThreads = 1,
+                     certFile = certFile, keyFile = keyFile),
+                   streamPaths(directPaths), srvD3):
+          for (path, want) in [("/upload", "read 5,true,end"),
+                               ("/upload-sink", "sink 5,true"),
+                               ("/other", "buffered hello"),
+                               ("/buffered-read", "hello,ValueError")]:
+            check h3curl(bin, "-d hello https://localhost:" & $srvD3.port &
+                         path) == (want, 0)
+        removeDir(certFile.parentDir)

@@ -498,6 +498,12 @@ type
       ## handler resumes after a disconnect has freed the request's own state,
       ## which is when `req.bodyComplete` matters most; the adapter's reader
       ## outlives it, to the end of the handler. False for an unknown key.
+    takeUnreadHook*: proc (key: ReqKey, data: var string): bool
+                       {.nimcall, gcsafe.}
+      ## Registered by an adapter alongside pumpHook: a sink is being registered
+      ## (`req.onBody`) for `key`. If the adapter's reader has it and nothing was
+      ## read from it yet, drop the reader, move what it queued into `data` and
+      ## return true: the sink then gets the whole body (#439).
     kick*: proc (loopPtr: pointer, fd: int32, gen: uint32,
                  stream: uint32, serial: uint32) {.nimcall, gcsafe.}
       ## Flush/resume after a deferred same-thread respond (async

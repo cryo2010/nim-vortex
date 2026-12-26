@@ -30,7 +30,8 @@ export json                 ## so req.json / res.send(json) are usable without a
 export settings
 export request except dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
-                      clientLeftMsg, answeredMsg  # internal; use req.blocking
+                      clientLeftMsg, answeredMsg,  # internal; use req.blocking
+                      isStreamed, bodyUnclaimed, noteBodyDropped  # internal
 export server
 export routing
 export cors

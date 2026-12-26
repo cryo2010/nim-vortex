@@ -96,13 +96,16 @@ proc upload(req: Request, res: Response) {.async.} =
 app.post("/upload", upload, streaming = true)
 ```
 
-A plain sync handler does not need the router: `vortex/streaming` builds the same
+A handler does not need the router: `vortex/streaming` builds the same
 `streamRoute` predicate directly (`streamPaths(...)`, `streamAll()`,
 `streamWhen(pred)`), passed as
-`newVortex(handler, streamRoute = streamPaths("/upload"))`. The async
-`req.read()` / `req.stream(chunk)` forms do need a router route registered with
-`streaming = true`: anywhere else they see an empty body, and `req.stream(chunk)`
-then acknowledges the upload with an empty `200`.
+`newVortex(handler, streamRoute = streamPaths("/upload"))`, for a sync or an async
+handler. The predicate decides per request: one it does not pick is buffered as
+usual, with the body in `req.body`.
+
+`req.read()` and `req.stream(chunk)` need a request whose body streams. On a
+buffered one, or in a `req.doAsync:` block of a sync handler, `req.read()` fails
+with a `ValueError` (a `500` if uncaught) rather than pass for an empty body.
 
 Streaming works on HTTP/1.1 (Content-Length and chunked), HTTP/2, and HTTP/3 (`last` is true on
 the final call, which comes once). Ordinary routes are unchanged and still get `req.body`; the
