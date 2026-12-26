@@ -656,6 +656,9 @@ type
     code*: uint16
     reason*: string
 
+func queueCost(m: WsMessage): int = m.data.len + sizeof(WsMessage)
+  ## What a queued message counts for: empty ones take memory too.
+
 var wsReaders {.threadvar.}: Table[(int32, uint32, uint32), AwaitableReader[WsMessage]]
 
 proc installWsReader*(ws: WebSocket) {.raises: [].} =
@@ -667,8 +670,20 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
     if wsReaders.hasKey(key): return
     let r = AwaitableReader[WsMessage](queue: initDeque[WsMessage]())
     wsReaders[key] = r
+    # Reading pauses while the queue is over the limit. That cannot lock up: only
+    # taking a message lifts the pause, a handler that takes none has no use for
+    # more, and one that ends the loop or closes the WebSocket lifts it as well.
+    let limit = ws.core.config.maxWsReceiveQueue
+    let queued = new int
+    r.onConsume = proc(m: WsMessage) {.gcsafe, raises: [].} =
+      queued[] -= m.queueCost
+      if limit > 0 and queued[] <= limit div 2:
+        ws.resumeReading()               # does nothing unless it is paused
     ws.onMessage = proc(s: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
-      r.feed(WsMessage(data: data, kind: kind))
+      let m = WsMessage(data: data, kind: kind)
+      queued[] += m.queueCost
+      r.feed(m)
+      if limit > 0 and queued[] >= limit: s.pauseReading()
     ws.onClose = proc(s: WebSocket, code: uint16, reason: string) {.gcsafe.} =
       r.markEof(WsMessage(closed: true, code: code, reason: reason))
       # Nothing left to hand out (no parked receive and no queued messages): drop
@@ -689,6 +704,7 @@ proc clearWsReader*(ws: WebSocket) {.raises: [].} =
     wsReaders.del(key)
     ws.onMessage = nil
     ws.onClose = nil
+    ws.resumeReading()          # the client's close is still to be read
   except Exception:
     discard
 

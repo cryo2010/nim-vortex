@@ -436,6 +436,8 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
       result.core.secHeaders.add ("Strict-Transport-Security",
                                   "max-age=63072000; includeSubDomains")
   result.core.config.maxWsMessage = settings.maxWsMessageSize
+  result.core.config.maxWsSendBacklog = settings.maxWsSendBacklog
+  result.core.config.maxWsReceiveQueue = settings.maxWsReceiveQueue
   result.core.config.wsPingInterval = settings.wsPingInterval
   result.core.config.wsPongTimeout = settings.wsPongTimeout
   result.core.config.wsCompression = settings.wsCompression
@@ -587,15 +589,21 @@ proc checkBodyPause(loop: Loop) =
     assert paused == loop.bodyPausedConns,
       "bodyPausedConns drift: " & $loop.bodyPausedConns & " vs " & $paused
 
+proc recvHeld(loop: Loop, c: ptr Connection): bool {.inline.} =
+  ## Something keeps the recv loop from reading on: a worker's pin, a body or a
+  ## WebSocket's messages the application is behind with.
+  c.readsHeld or loop.bodyBehind(c) or wsReadHeld(c)
+
 proc checkParked(loop: Loop) =
   ## Debug-only audit, once a second: a connection whose reads are parked must
-  ## have something left to unpark it, a worker pin or an unpaid body debt.
+  ## have something left to unpark it, a worker pin, an unpaid body debt or a
+  ## paused WebSocket.
   ## Nothing else would: no readable event is reported and no deadline runs.
   when not defined(release):
     for c in loop.core.conns.slots:
       if c.state == csActive and c.readParked:
-        assert c.readsHeld or loop.bodyBehind(c),
-          "reads parked with no pin and no body debt (unacked " &
+        assert loop.recvHeld(c) or wsResumeQueued(c),
+          "reads parked with nothing to unpark them (unacked " &
           $c.bodyUnacked & ")"
 
 proc queueSslReady(loop: Loop, c: ptr Connection) =
@@ -617,8 +625,7 @@ proc noteSslPending(loop: Loop, c: ptr Connection) =
     if not tlsPending(c.ssl):
       c.sslPending = false
       return
-    if loop.bodyBehind(c) or c.readsHeld:
-      c.sslPending = true
+    if loop.recvHeld(c): c.sslPending = true
     else:
       loop.queueSslReady(c)
 
@@ -630,7 +637,7 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## where a second recv loop would corrupt rbuf mid-move -- the queue defers it
   ## to the loop. The same paths let the selector report what waits in the kernel
   ## again (unparkReads).
-  if c.readsHeld or loop.bodyBehind(c): return
+  if loop.recvHeld(c): return
   loop.unparkReads(c)
   when not defined(plainHttp):
     if c.sslPending and c.state == csActive: loop.queueSslReady(c)
@@ -1018,7 +1025,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             progress = true
             continue
           of tlsWantWrite:
-            if c.ws != nil: wsBackpressure(c)
+            if c.ws != nil: wsBackpressure(addr loop.core, c)
             loop.armWrite(c, progress)
             if c.h2 != nil and c.pendingOut < respHighWater:
               drainResume()
@@ -1033,7 +1040,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             # the peer's bytes arrive; the write-stall deadline stays armed, for
             # this flush *is* stalled. The parked producers are notified exactly as
             # the WANT_WRITE arm does: to them this is the same stall.
-            if c.ws != nil: wsBackpressure(c)
+            if c.ws != nil: wsBackpressure(addr loop.core, c)
             loop.dropWriteInterest(c)
             loop.armWriteDeadline(c, progress)
             if c.h2 != nil and c.pendingOut < respHighWater:
@@ -1052,7 +1059,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         let err = cint(osLastError())
         if err == EINTR: continue
         if err == EAGAIN or err == EWOULDBLOCK:
-          if c.ws != nil: wsBackpressure(c)
+          if c.ws != nil: wsBackpressure(addr loop.core, c)
           loop.armWrite(c, progress)
           if c.h2 != nil and c.pendingOut < respHighWater:
             drainResume()
@@ -1840,6 +1847,10 @@ const h2RecvBufferCap = 1024 * 1024
   ## frame is <= max frame size); it only bounds what is read ahead while
   ## input is paused behind `blocking:` work (inputPausePins).
 
+const wsCompactAt = 64 * 1024
+  ## An HTTP/1.1 WebSocket's receive buffer grows to this under load, and further
+  ## only for a message that needs it.
+
 proc handleRead(loop: Loop, c: ptr Connection) =
   # processInput (called from the grow branches below) can transition the
   # connection out of csActive -- e.g. a frame-size / protocol error queues a
@@ -1890,6 +1901,14 @@ proc handleRead(loop: Loop, c: ptr Connection) =
       # tail records it (noteSslPending) so the resume re-drives the connection
       # instead of waiting for an event that never comes (#366).
       break
+    if c.wsReadHeld: break               # paused: the rest waits in the kernel
+    if c.rlen == c.rbuf.len and c.ws != nil and c.inputPausePins == 0 and
+        c.rbuf.len >= min(wsCompactAt, satAdd(loop.settings.maxWsMessageSize, 1024)):
+      # Dispatch what is complete before asking for room: many small messages, as
+      # after a pause, are no flood. One message that fills the buffer grows it.
+      loop.processInput(c)
+      if c.state != csActive: returnAfterStateChange()
+      if c.wsReadHeld or c.rlen < c.rbuf.len: continue
     if c.rlen == c.rbuf.len:
       if c.h2 != nil:
         # HTTP/2: process buffered frames to compact consumed bytes, so the
@@ -2035,7 +2054,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   loop.noteSslPending(c)
   # A pinned connection has room again if its body was streamed out of rbuf just
   # now: then the selector has to go on reporting what waits.
-  if c.state == csActive and (nowPaused or
+  if c.state == csActive and (nowPaused or c.wsReadHeld or
       (pinnedFull and c.readsHeld and c.rlen == c.rbuf.len)):
     loop.parkReads(c)
     return
@@ -2140,7 +2159,7 @@ proc driveSslReady(loop: Loop) =
   for (fd, gen) in loop.sslReadyScratch:
     let c = conn(addr loop.core, fd, gen)   # nil once closed or recycled
     if c == nil or c.state != csActive or c.ssl == nil: continue
-    if loop.bodyBehind(c) or c.readsHeld:
+    if loop.recvHeld(c):
       c.sslPending = true
       continue
     try:
@@ -2493,6 +2512,24 @@ proc resumeWsStream(loop: Loop, c: ptr Connection, w: WsConn) =
                                 stream: w.stream))
   else: wsResume(addr loop.core, c, w)
 
+proc dropSlowWs(loop: Loop, c: ptr Connection, w: WsConn) =
+  ## Close a WebSocket whose client is more than maxWsSendBacklog behind. The
+  ## backlog is given up with it, so there is no close frame: it would have to wait
+  ## behind the bytes the client does not take. `c` is nil for h3.
+  if w.ended or w.isClosing: return
+  wsGiveUp(w)
+  if c == nil:
+    when not defined(plainHttp):
+      h3WsAbort(w)
+      loop.h3FlushPending = true
+  elif c.h2 != nil:
+    h2WsAbort(c, w.stream)
+    loop.flushOut(c)
+  else:
+    c.wbuf = ""                  # now, though a worker's pin may defer the close
+    c.wpos = 0
+    loop.closeConn(c)
+
 proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
   ## An awaitable req.blocking worker finished. Release the boxed result and
   ## complete the future *regardless of connection state* -- on shutdown or after
@@ -2538,7 +2575,7 @@ when not defined(plainHttp):
     # bookkeeping: a stale ws message must never fall through to unpinH3ThenSkip
     # and steal a pin the slot's *current* occupant took for an in-flight
     # blocking: task (which would let the loop free the slot under that worker).
-    if m.kind in {omWs, omWsClose, omWsDone}:
+    if m.kind in {omWs, omWsClose, omWsDone, omWsOverflow}:
       if not staleH3(slot, m.gen):
         if m.kind == omWsDone:
           # An h3 ws.blocking worker finished: release the per-stream pin and pump
@@ -2547,6 +2584,9 @@ when not defined(plainHttp):
           doAssert m.release == prNone
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
           if w != nil: loop.resumeWsStream(nil, w)
+        elif m.kind == omWsOverflow:
+          let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
+          if w != nil: loop.dropSlowWs(nil, w)
         else:
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
           if w != nil: wsFlushRaw(addr loop.core, nil, w, m.data, m.kind == omWsClose)
@@ -2604,6 +2644,10 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
     if w != nil:
       loop.deferBatchFlush(c)
       wsFlushRaw(addr loop.core, c, w, m.data, m.kind == omWsClose)
+    return
+  if m.kind == omWsOverflow:
+    let w = wsConnForStream(addr loop.core, c, m.stream)
+    if w != nil: loop.dropSlowWs(c, w)
     return
   if m.kind == omWsDone:
     # A ws.blocking worker finished: release its pin and resume dispatching frames
@@ -2741,6 +2785,34 @@ proc releaseBatchFlushes(loop: Loop): bool {.discardable.} =
     loop.pendingFlush.setLen(0)
   raised or loop.core.drainFires != fires
 
+proc driveWsDue(loop: Loop) =
+  ## Settle what a `send`, a flush or a `resumeReading` left to the loop (see
+  ## wsQueueDue): drop the WebSockets that are too far behind, and go on with those
+  ## whose reading was resumed.
+  if loop.core.wsDue.len == 0: return
+  for r in takeDue(addr loop.core):
+    let w = WsConn(r)
+    if w.ended: continue
+    let c = if w.fd >= 0: conn(addr loop.core, w.fd, w.gen) else: nil
+    if w.fd >= 0 and (c == nil or c.closeRequested or c.state != csActive):
+      continue
+    try:
+      if wsOverLimit(addr loop.core, c, w): loop.dropSlowWs(c, w)
+      elif w.resumeDue and not w.readPaused:
+        w.resumeDue = false
+        if c == nil:
+          wsFeed(addr loop.core, nil, w, "")
+          loop.h3FlushPending = true
+        elif c.h2 != nil:
+          loop.deferBatchFlush(c)
+          wsFeed(addr loop.core, c, w, "")
+        else:
+          if c.inputPausePins == 0: loop.processInput(c)
+          if c.state == csActive: loop.sslResumeCheck(c)
+    except Exception:            # a callback raised: as in run()
+      if c != nil and c.state != csFree: loop.closeConn(c)
+  loop.releaseBatchFlushes()
+
 proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
   ## Applying `m` raised. That is user code: a handler, body sink or message
   ## callback run when the release of the message's pin resumed the connection's
@@ -2827,6 +2899,7 @@ proc processOutbox(loop: Loop) =
     # from the selector's event branch, ahead of this iteration's pump, which
     # runs the continuation and computes a fresh wake cap (#421).
     loop.releaseBatchFlushes()
+    loop.core.outbox.noteApplied()
   # Recycle every sendFile read buffer from this batch back to the pool -- once,
   # here, so a buffer is returned exactly once whether its stream was alive (the
   # data was copied above) or the connection had died (the data is discarded).
@@ -3589,6 +3662,7 @@ proc run*(loop: Loop) =
       # this a body that paused and then resumed stalls until some unrelated
       # event happens to wake the loop (#366).
       timeoutMs = 0
+    if loop.core.wsDue.len > 0: timeoutMs = 0     # see driveWsDue
     if loop.pumpOwed:
       # The last pump's held flushes ran after it computed pumpCap, and one of
       # them may have completed a Future (a WebSocket onDrain turned into one, an
@@ -3693,6 +3767,7 @@ proc run*(loop: Loop) =
     # same pass (#366). Anything queued after this point (an ack from the async
     # pump, a worker unpinning) rides the next pass, which does not wait.
     loop.driveSslReady()
+    loop.driveWsDue()
     # Fire the res.onDrain registrations that are already drained (#403). Ahead
     # of h3Drive, so what a resumed h3 producer writes goes out this pass, and of
     # the pump, so a res.drained() it completes resumes its handler this pass.

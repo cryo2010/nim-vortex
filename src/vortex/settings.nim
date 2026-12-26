@@ -126,6 +126,15 @@ type
     maxBodySize*: int         ## 413 when exceeded
     initialBufferSize*: int   ## per-connection read/write buffer starting size
     maxWsMessageSize*: int    ## largest inbound WebSocket message (close 1009 over it)
+    maxWsSendBacklog*: int    ## most unsent bytes one WebSocket may have. A client
+                              ## that reads too slowly for what it is sent is
+                              ## dropped there (onClose 1006, for a close frame
+                              ## could not get past the backlog). Set it above the
+                              ## largest message or burst you send. 0 = no limit
+    maxWsReceiveQueue*: int   ## bytes of messages `ws.messages` / `ws.receive`
+                              ## (async) hold for a slow handler; then the server
+                              ## stops reading that WebSocket until half of them
+                              ## are taken. 0 = no limit
     wsCompression*: bool      ## negotiate permessage-deflate (only with -d:wsDeflate)
     compress*: bool           ## gzip/brotli eligible responses (needs -d:httpGzip/httpBrotli)
     decompressRequest*: bool  ## transparently decode a gzip/br/zstd request body
@@ -317,6 +326,8 @@ proc initVortexConfig*(
     maxBodySize = 8 * 1024 * 1024,
     initialBufferSize = 8 * 1024,
     maxWsMessageSize = 1024 * 1024,
+    maxWsSendBacklog = 64 * 1024 * 1024,
+    maxWsReceiveQueue = 1024 * 1024,
     wsCompression = true,
     compress = false,
     decompressRequest = false,

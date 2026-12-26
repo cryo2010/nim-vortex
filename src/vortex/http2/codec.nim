@@ -1011,6 +1011,7 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   let backlog = st.pendingBody.len - st.pendingPos
   w.h2Pending = backlog
   wsOutputMoved(w, backlog)
+  wsNoteBacklog(h2.core, c, w)
   if backlog == 0:
     if w.wantClose:
       h2WsFinalize(h2, c, sid)
@@ -1191,6 +1192,9 @@ proc handlePriorityUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   elif psid > h2.lastStreamId and h2.pendingPriority.len < maxPendingPriority:
     h2.pendingPriority[psid] = field            # ahead of HEADERS: apply on open
 
+proc creditStream(h2: H2Conn, c: ptr Connection, sid: uint32, n: int) {.gcsafe.}
+  ## Forward declaration; with the receive windows below.
+
 proc wsFlushH2(core: ptr LoopCore, c: ptr Connection,
                w: WsConn) {.nimcall, gcsafe.} =
   ## `WsConn.flush` for HTTP/2: append produced frames to the stream's
@@ -1207,8 +1211,12 @@ proc wsFlushH2(core: ptr LoopCore, c: ptr Connection,
     w.outBuf.setLen 0
     st.pendingIsLast = false
     h2.syncSendState(st)                 # backlog grew (#339)
+    w.h2Pending = st.pendingBody.len - st.pendingPos
+    if st.sendWindow <= 0 or h2.connSendWindow <= 0: w.backedUp = true
+  h2.creditStream(c, sid, wsTakeCredit(w))
   h2.h2Enqueue(sid)
   h2.h2Schedule(c)
+  wsNoteBacklog(core, c, w)              # nothing went out: a shut window
 
 proc h2SetPriority*(c: ptr Connection, sid: uint32, urgency: uint8,
                     incremental: bool) {.raises: [].} =
@@ -2040,6 +2048,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # A streaming body's DATA payload has its connection-window credit deferred
   # to consumption (set below); 0 means credit the whole frame eagerly.
   var streamingConnDefer = 0
+  var wsHeld = false             # a paused WebSocket: see wsHoldsCredit
   if sid notin h2.streams and
       h2.absorbAfterReset(sid, fh.length, (fh.flags and flagEndStream) != 0):
     # We reset this stream with NO_ERROR after its complete response, and the
@@ -2070,11 +2079,16 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       c.stall.moved = true                # an upload in progress (h2SweepStall)
     if st.ws != nil:
       # RFC 8441 WebSocket stream: DATA payload is WebSocket framing.
-      wsFeed(h2.core, c, WsConn(st.ws),
+      let w = WsConn(st.ws)
+      wsFeed(h2.core, c, w,
                c.rbuf.toOpenArray(dataStart, dataStart + dataLen - 1))
-      if (fh.flags and flagEndStream) != 0 and sid in h2.streams and
-          h2.streams[sid].ws != nil:
-        wsPeerClosed(h2.core, c, WsConn(h2.streams[sid].ws))
+      if sid in h2.streams and h2.streams[sid].ws == w:
+        if wsHoldsCredit(w):
+          w.uncredited += fh.length      # wsFlushH2 returns them
+          wsHeld = true
+        if (fh.flags and flagEndStream) != 0:
+          h2.noteEndStream(h2.streams[sid])
+          wsPeerClosed(h2.core, c, w)
     elif st.bodyRefused or
         (not st.isWsConnect and h2.overLimit(st, dataLen)):
       # Over the limit now, or the rest of a body that was: dropped, with only
@@ -2176,7 +2190,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     if fh.streamId in h2.streams and
         not h2.streams[fh.streamId].endStreamSeen and
         not h2.streams[fh.streamId].rs.reqStreaming and
-        not h2.streams[fh.streamId].bodyRefused:
+        not h2.streams[fh.streamId].bodyRefused and not wsHeld:
       h2.creditStream(c, fh.streamId, fh.length)
 
 proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,

@@ -27,10 +27,13 @@ MASK = b"\x21\x43\x65\x87"
 
 
 def ws_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
-    assert len(payload) < 126
     out = bytearray()
     out.append((0x80 if fin else 0) | opcode)
-    out.append(0x80 | len(payload))                 # mask bit + 7-bit length
+    if len(payload) < 126:
+        out.append(0x80 | len(payload))             # mask bit + 7-bit length
+    else:
+        out.append(0x80 | 126)
+        out += len(payload).to_bytes(2, "big")
     out += MASK
     out += bytes(payload[i] ^ MASK[i % 4] for i in range(len(payload)))
     return bytes(out)
@@ -517,6 +520,80 @@ async def run_gone(host, port):
     print("refused req.blocking tells who closed the WebSocket OK")
 
 
+async def run_receive_queue(host, port):
+    """`ws.messages` that nobody takes from holds the client up (#431).
+
+    The queue takes 64 KB, and then the stream's window (1 MiB) is not renewed, so
+    most of what this client sends stays with it, while another WebSocket on the
+    connection still answers. Once the handler goes on, everything arrives in
+    order, and so does a FIN that was behind it.
+    """
+    def message(i):
+        return ws_frame(OP_TEXT, str(i).encode().ljust(1000))
+
+    async with client_ctx(host, port) as client:
+        for count, fin in ((3000, False), (500, True)):
+            assert await client.open_ws("server", "/queue") == "200"
+            sid = client._sid
+            for i in range(count):
+                client._http.send_data(sid, message(i), end_stream=False)
+            # The server answers a FIN at once, so then nothing the handler sends
+            # comes back on the stream.
+            last = message(count) if fin else ws_frame(OP_TEXT, b"sum")
+            client._http.send_data(sid, last, end_stream=fin)
+            client.transmit()
+            await asyncio.sleep(1.5)
+            sender = client._quic._streams[sid].sender
+            unsent = len(sender._buffer)
+            if fin:
+                assert unsent == 0, f"{unsent} bytes left, all should fit"
+            else:
+                assert unsent > 1_500_000, f"only {unsent} bytes held up"
+            assert await client.open_ws("server", "/") == "200"
+            client.send_ws(OP_TEXT, b"beside")
+            assert (await client.recv_ws())[0] == (OP_TEXT, b"beside")
+            assert sid not in client._ended, "the FIN overtook the messages"
+            client.send_ws(OP_TEXT, b"go")
+            want = (OP_CLOSE, b"\x03\xe8") if fin else (OP_TEXT, f"{count} 0".encode())
+            frames = []
+            for _ in range(200):
+                await asyncio.sleep(0.05)
+                frames, _ = parse_ws(client._by_stream.get(sid, bytearray()))
+                if frames:
+                    break
+            assert frames == [want], f"{count} messages, fin={fin}: {frames}"
+            if fin:
+                await asyncio.sleep(1)
+                client.send_ws(OP_TEXT, b"sum?")
+                got = (await client.recv_ws())[0][1]
+                assert got == f"{count + 1} 0".encode(), f"before the FIN: {got}"
+    print("full receive queue holds the client up, nothing lost OK")
+
+
+async def run_send_backlog(host, port):
+    """A client that takes nothing is dropped at `maxWsSendBacklog` (#431).
+
+    Only its stream: H3_REQUEST_CANCELLED, and onClose with a reason that names the
+    setting. The server's 1 s `wsPongTimeout` and 3 s `bodyTimeout` would act on it
+    as well, but later and without that reason.
+    """
+    async with client_ctx(host, port, max_stream_data=20000) as client:
+        client._quic._write_stream_limits = lambda *a, **k: None
+        assert await client.open_ws("server", "/") == "200"
+        stuck = client._sid
+        client.send_ws(OP_TEXT, b"drown")
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if stuck in client._resets:
+                break
+        assert client._resets.get(stuck) == H3_REQUEST_CANCELLED, client._resets
+        assert await client.open_ws("server", "/") == "200"
+        client.send_ws(OP_TEXT, b"why?")
+        why = (await client.recv_ws())[0][1]
+        assert b"maxWsSendBacklog" in why, f"onClose reason {why!r}"
+    print("send backlog past its limit drops the WebSocket OK")
+
+
 async def run_drain(host, port):
     """A graceful shutdown closes every WebSocket with one 1001 (#437).
 
@@ -617,6 +694,8 @@ async def run(host, port):
     await run_pinned_reader(host, port)
     await run_beside_download(host, port)
     await run_gone(host, port)
+    await run_receive_queue(host, port)
+    await run_send_backlog(host, port)
     await run_drain(host, port)
     print("RESULT: all HTTP/3 WebSocket cases passed.")
 

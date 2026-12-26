@@ -289,6 +289,8 @@ proc validateConfig(s: VortexConfig) =
   for (name, val) in [
       ("maxHeaderSize", s.maxHeaderSize), ("maxBodySize", s.maxBodySize),
       ("maxWsMessageSize", s.maxWsMessageSize), ("headerTimeout", s.headerTimeout),
+      ("maxWsSendBacklog", s.maxWsSendBacklog),
+      ("maxWsReceiveQueue", s.maxWsReceiveQueue),
       ("bodyTimeout", s.bodyTimeout), ("keepAliveTimeout", s.keepAliveTimeout),
       ("responseTimeout", s.responseTimeout), ("shutdownGrace", s.shutdownGrace),
       ("drainDelay", s.drainDelay),

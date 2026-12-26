@@ -511,6 +511,8 @@ rejection when exceeded, and the handler never runs for a rejected request:
 | `maxHeaderCount` | 100 | number of header fields; `431` when exceeded (HTTP/1; HTTP/2 and HTTP/3 bound the decoded header list by size) |
 | `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, the request is answered `413`, on every protocol. A route can have [its own](#a-body-limit-per-route) |
 | `maxWsMessageSize` | 1 MiB | largest inbound WebSocket message; close `1009` over it |
+| `maxWsSendBacklog` | 64 MiB | unsent bytes one WebSocket may have; a client further behind is dropped (`onClose` 1006); 0 = no limit |
+| `maxWsReceiveQueue` | 1 MiB | bytes of messages `ws.messages` holds for a slow handler before the server stops reading that WebSocket; 0 = no limit |
 | `initialBufferSize` | 8 KiB | per-connection read/write buffer starting size (grows as needed) |
 | `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection |
 | `maxResetStreams` | 512 | HTTP/2 peer resets before `GOAWAY` (rapid-reset defense) |
@@ -1592,8 +1594,29 @@ router.addRoute(HttpConnect, "/chat", wsToHandler(chatLeg))
 
 When you push faster than a peer can read, `ws.send` parks the overflow in the
 write buffer: `ws.bufferedAmount` reports that backlog (bytes) and `ws.onDrain`
-fires when it empties, so you can throttle a producer and resume from the drain
-(read `bufferedAmount` from a loop-thread callback, not another thread).
+fires when it empties, so you can throttle a producer and resume from the drain.
+Any thread may read `ws.bufferedAmount`, and it counts what other threads have
+sent from the moment `ws.send` returns, so a publisher on its own thread can skip
+or disconnect the slow ones itself.
+
+A client that falls more than `maxWsSendBacklog` bytes behind (64 MiB by default,
+0 for no limit) is dropped: `onClose` gets code 1006 with a reason that names the
+setting, and what was queued is freed. There is no close frame, as it would have to
+wait behind bytes the client does not take; on HTTP/2 and HTTP/3 only that stream
+is reset. Set the limit to what one slow client may cost you, but above the largest
+message or burst you send at once.
+
+In the other direction, `ws.messages` and `ws.receive` hold at most
+`maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is
+behind. Then the server stops reading that WebSocket, which holds the client up,
+and goes on once half of them are taken. With callbacks, or a queue of your own, do
+the same with `ws.pauseReading()` and `ws.resumeReading()` on the loop thread. While
+reading is paused:
+
+- `ws.send` and `ws.close` work, and other WebSockets on the connection go on;
+- the client's pings and its close wait their turn behind its messages, and there is
+  no keepalive, so a client that leaves may go unnoticed until reading resumes: do
+  not leave a WebSocket paused for good.
 
 Works over `ws://` and, with a cert, `wss://`. Fragmented messages are
 reassembled (bounded by `maxWsMessageSize`), ping/pong and the close handshake

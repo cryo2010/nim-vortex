@@ -21,6 +21,11 @@
 ## half a second after its handshake, and "gone?" reports how the last one was
 ## refused; "bye" has the server close.
 ##
+## "/queue" reads with `ws.messages` and stops after its first message until another
+## WebSocket says "go"; "sum" answers how many came before it and how many of those
+## out of order, as does "sum?" elsewhere once the loop has ended. "drown" sends without end, whatever the client takes, and "why?"
+## reports the last onClose reason (#431).
+##
 ## `maxResetStreams` is 1: the stalled responses the server cuts, two on one
 ## connection, must not count toward it.
 
@@ -31,6 +36,27 @@ import vortex/asyncdispatch
 var app: Vortex
 var closes {.threadvar.}: int                 # one loop thread
 var gone {.threadvar.}: string
+var why {.threadvar.}: string
+var go {.threadvar.}: bool
+var sum {.threadvar.}: string
+
+proc drown(ws: WebSocket) {.gcsafe.} =
+  if not ws.isAlive: return
+  ws.send(repeat('d', 64 * 1024))
+  ws.loop.post(ws, drown)
+
+proc queued(req: Request, res: Response) {.async.} =
+  let ws = req.acceptWebSocket()
+  var n, bad = 0
+  ws.messages(msg):
+    if msg == "sum": ws.send($n & " " & $bad)
+    else:
+      if parseInt(msg.strip) != n: inc bad
+      inc n
+      if n == 1:
+        go = false
+        while not go: await sleepAsync(10)
+  sum = $n & " " & $bad
 
 proc blockLate(req: Request) {.async.} =
   await sleepAsync(500)
@@ -48,12 +74,17 @@ proc handler(req: Request, res: Response) {.async.} =
   let ws = req.acceptWebSocket(["chat", "superchat"])
   ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
     inc closes
+    why = reason
     if path == "/raise": raise newException(ValueError, "onClose raised")
   ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
     if data == "proto?": ws.send(ws.subprotocol)
     elif data == "shutdown": {.gcsafe.}: app.requestShutdown()
     elif data == "closes?": ws.send($closes)
     elif data == "gone?": ws.send(gone)
+    elif data == "why?": ws.send(why)
+    elif data == "sum?": ws.send(sum)
+    elif data == "go": go = true
+    elif data == "drown": drown(ws)
     elif data == "bye": ws.close(1000)
     elif data == "flood": ws.send(repeat('f', 3_900_000))
     elif data == "big bye":
@@ -92,6 +123,7 @@ proc big(req: Request, res: Response) {.async.} =
 when isMainModule:
   var rt = newRouter()
   rt.ws("/", handler)                         # h1 GET upgrade + Extended CONNECT
+  rt.ws("/queue", queued)
   rt.ws("/late", handler)
   rt.ws("/raise", handler)
   rt.ws("/gone", handler)
@@ -103,6 +135,6 @@ when isMainModule:
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
-  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1)).start(4433)
+  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, maxWsSendBacklog = 5_000_000, maxWsReceiveQueue = 64 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1)).start(4433)
   echo "listening on ", int(app.port)
   app.waitFor()
