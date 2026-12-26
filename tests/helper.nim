@@ -50,10 +50,15 @@ proc rawExchange*(port: Port, data: string, timeoutMs = 2000): string =
   s.recvUntilClose(timeoutMs)
 
 proc connectTimeout*(port: Port, ms = 2000): Socket =
-  ## Connect to 127.0.0.1:port with a receive timeout already applied.
+  ## Connect to 127.0.0.1:port with a receive timeout already applied. A refused
+  ## connect raises and leaves no descriptor behind.
   result = newSocket(buffered = false)
-  result.connect("127.0.0.1", port)
-  result.setRecvTimeout(ms)
+  try:
+    result.connect("127.0.0.1", port)
+    result.setRecvTimeout(ms)
+  except CatchableError:
+    result.close()
+    raise
 
 type HttpResp* = tuple[ok: bool, head, body, trailers: string]
 

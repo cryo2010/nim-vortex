@@ -70,8 +70,7 @@ proc sendAndDrain*(c: var H2TestConn, data: string, chunk = 4096) =
 
 proc newH2TestConn*(port: Port): H2TestConn =
   ## Connect and send the client preface plus an empty SETTINGS frame.
-  result.sock = newSocket(buffered = false)
-  result.sock.connect("127.0.0.1", port)
+  result.sock = connectTimeout(port, 0)      # 0: none, as readFrames sets its own
   var hello = preface
   hello.addFrameHeader(0, ftSettings, 0, 0)
   result.sock.send(hello)
