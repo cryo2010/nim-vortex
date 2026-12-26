@@ -557,6 +557,24 @@ async def run_malformed(host, port):
         print("malformed request reset with H3_MESSAGE_ERROR OK")
 
 
+async def run_bad_trailers(host, port):
+    """Uploads reset for a malformed trailer section leave no reservation behind.
+
+    The second listener holds 65,536 bytes of unfinished bodies per connection.
+    """
+    async with client_ctx(host, port + 1) as client:
+        client._http = H3Connection(client._quic)
+        for _ in range(3):
+            sid = client.post("server", "/none", b"x" * 40_000)
+            await asyncio.sleep(0.3)
+            assert sid not in client._resets, "an upload was refused"
+            client._http.send_headers(sid, [(b"te", b"trailers")], end_stream=True)
+            client.transmit()
+            code = await client.reset_of(sid, 5)
+            assert code == H3_MESSAGE_ERROR, f"malformed trailers: reset with {code}"
+        print("malformed trailers release what the upload held OK")
+
+
 async def run_stalled_headers(host, port):
     """headerTimeout (3 s here) ends request streams without a whole header section.
 
@@ -1003,6 +1021,7 @@ async def run(host, port):
     await run_stalled_upload(host, port)
     await run_unaccepted(host, port)
     await run_malformed(host, port)
+    await run_bad_trailers(host, port)
     await run_stalled_headers(host, port)
     await run_pinned_reader(host, port)
     await run_beside_download(host, port)
