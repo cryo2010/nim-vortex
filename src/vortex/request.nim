@@ -2394,8 +2394,14 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
   ## delimited (keep-alive) body instead -- used by file serving. Loop-thread
   ## only (call from the handler or an async/onDrain callback, not a worker).
   ## `{.raises: [].}` (contained) so it composes in strict-effect async bodies.
+  ##
+  ## A 204 or 304 has no body, so its head is the whole response: it carries no
+  ## framing, `contentLength` is ignored, and `write` and `finish` do nothing.
   try:
     if currentThreadId() != res.core.threadId: return
+    if bodilessStatus(int(code)):
+      sendRaw(res, code, "", "", headers)
+      return
     # Merge any pending res.headers (set via res.headers[...] before this call)
     # with the send-arg headers, exactly as the buffered path does in
     # applyResponse/h3Apply -- the streaming/file head used to drop them (R14).

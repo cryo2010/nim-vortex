@@ -40,6 +40,14 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     res.write("streamed ")
     res.write("h3!")
     res.finish()
+  of "/owndate":
+    res.sendHead(Http200, headers = @[("Date", "Thu, 01 Jan 1970 00:00:00 GMT"),
+                                      ("Server", "origin")])
+    res.finish()
+  of "/s204":
+    res.sendHead(Http204, contentLength = 5)
+    res.write("never")
+    res.finish()
   of "/pendingct":
     res.headers["Content-Type"] = "application/json"   # wins over sendHead's
     res.sendHead(Http200, "text/plain")
@@ -190,6 +198,16 @@ withServer(RequestHandler(handler),
       check output.endsWith("0")
 
     test "a pending Content-Type yields exactly one content-type on a streamed head":
+      let (own, orc) = h3curl("-D - -o /dev/null " & base & "/owndate")
+      check orc == 0                      # the application's Date and Server (#432)
+      check own.toLowerAscii.count("\ndate:") == 1
+      check "server: origin" in own.toLowerAscii
+      check own.toLowerAscii.count("\nserver:") == 1
+      let (bare, brc) = h3curl("-D - " & base & "/s204")
+      check brc == 0                      # a 204 has no body, streamed or not
+      check " 204" in bare
+      check "content-length" notin bare.toLowerAscii
+      check "never" notin bare
       let (output, rc) = h3curl("-D - -o /dev/null " & base & "/pendingct")
       check rc == 0
       check output.toLowerAscii.count("content-type:") == 1
