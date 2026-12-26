@@ -472,10 +472,10 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
           # ready list. Dropping the stream here would strand it: cbStreamClose
           # would find nothing and its sink would never see an end (#434).
           # Reject it instead, as a content-length mismatch is (#237).
-          rejectStream(h3c, usid, 0x0105)
+          rejectStream(h3c, usid, 0x010e)
           return
         endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-        vqStreamReset(h3c.vq, sid, 0x0105); h3c.streams.del(usid); return
+        vqStreamReset(h3c.vq, sid, 0x010e); h3c.streams.del(usid); return
       st.trailers.add (name, val)
     return
   let arr = cast[ptr UncheckedArray[VqHeader]](hdrs)
@@ -486,7 +486,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   case classifyH3Headers(st.headers)
   of h3hInvalid:
     endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-    vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
+    vqStreamReset(h3c.vq, sid, 0x010e)   # H3_MESSAGE_ERROR
     h3c.streams.del(usid)
     return
   of h3hWebSocket: st.isWsConnect = true
@@ -503,7 +503,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
       of clOk: st.contentLength = cl
       else:
         endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-        vqStreamReset(h3c.vq, sid, 0x0105); h3c.streams.del(usid); return
+        vqStreamReset(h3c.vq, sid, 0x010e); h3c.streams.del(usid); return
   st.headersDone = true
   st.bodyAt = h3c.core.nowSec
   if usid > h3c.lastStreamId: h3c.lastStreamId = usid
@@ -665,7 +665,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       # only the flag stops it running afterwards. Drop what was buffered too --
       # the sink does not exist yet on that path, so the bytes would otherwise
       # sit in st.body until cbStreamClose.
-      rejectStream(h3c, usid, 0x0105)          # H3_MESSAGE_ERROR
+      rejectStream(h3c, usid, 0x010e)          # H3_MESSAGE_ERROR
       return
     deliverBody(h3c, usid, false)
   elif len > 0 and h3c.vq != nil:
@@ -679,14 +679,15 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     # The eager connection-window credit above means MAX_DATA does NOT bound
     # buffered memory; an independent per-connection aggregate does. cap >=
     # the largest limit, so any single upload fits; concurrent trickled bodies that
-    # together exceed it get the offender H3_MESSAGE_ERROR reset rather than pinning maxBody x streams
-    # of memory (#254).
+    # together exceed it get the offender reset with H3_REQUEST_REJECTED (it was not
+    # processed, so it may be retried, as over h2) rather than pinning maxBody x
+    # streams of memory (#254).
     st.bufferedCounted += int(len)
     h3c.bufferedBytes += int(len)
     if h3c.bufferedBytes > max(int(gConnWindow), max(gMaxBody, h3c.routeCap)):
       h3c.bufferedBytes -= st.bufferedCounted
       endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-      vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
+      vqStreamReset(h3c.vq, sid, 0x010b)   # H3_REQUEST_REJECTED
       h3c.streams.del(usid)
 
 proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
@@ -708,7 +709,7 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
     # the handler has not necessarily run yet (everything up to the FIN can
     # arrive in one read batch), so flag the stream and let the dispatcher drop
     # the queued entry (#237).
-    rejectStream(h3c, usid, 0x0105)            # H3_MESSAGE_ERROR
+    rejectStream(h3c, usid, 0x010e)            # H3_MESSAGE_ERROR
   elif st.rs.reqStreaming:
     st.rs.bodyEnded = true
     deliverBody(h3c, usid, true)

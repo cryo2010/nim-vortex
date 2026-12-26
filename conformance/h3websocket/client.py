@@ -24,6 +24,7 @@ OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x2, 0x8, 0x9, 0xA
 H3_NO_ERROR = 0x100
 H3_REQUEST_REJECTED = 0x10B
 H3_REQUEST_CANCELLED = 0x10C
+H3_MESSAGE_ERROR = 0x10e
 MASK = b"\x21\x43\x65\x87"
 
 
@@ -462,7 +463,7 @@ async def run_stalled_reader(host, port):
             if busy:
                 assert await client.open_ws("server", "/") == "200"
             while sid not in client._ended:
-                assert not client.terminated.is_set(), "a slow reader was cut off"
+                assert not client.terminated.is_set(), f"a slow reader was cut off ({kind}, {last - start:.0f}s)"
                 assert not client._resets, "a slow reader was reset"
                 await asyncio.sleep(0.2)
                 if busy:
@@ -519,6 +520,24 @@ async def run_unaccepted(host, port):
         assert code == H3_REQUEST_CANCELLED, f"unaccepted CONNECT: {code}"
         assert await client.open_ws("server", "/late") == "200"
         print("CONNECT that nobody accepts reset OK")
+
+
+async def run_malformed(host, port):
+    """A request vortex finds malformed is reset with H3_MESSAGE_ERROR.
+
+    An unknown method passes nghttp3, which closes the connection itself for what
+    it finds malformed.
+    """
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        sid = client._quic.get_next_available_stream_id()
+        client._http.send_headers(sid, [
+            (b":method", b"BREW"), (b":scheme", b"https"),
+            (b":authority", b"server"), (b":path", b"/")], end_stream=True)
+        client.transmit()
+        code = await client.reset_of(sid, 5)
+        assert code == H3_MESSAGE_ERROR, f"malformed request: reset with {code}"
+        print("malformed request reset with H3_MESSAGE_ERROR OK")
 
 
 async def run_stalled_headers(host, port):
@@ -868,6 +887,7 @@ async def run(host, port):
     await run_stalled_reader(host, port)
     await run_stalled_upload(host, port)
     await run_unaccepted(host, port)
+    await run_malformed(host, port)
     await run_stalled_headers(host, port)
     await run_pinned_reader(host, port)
     await run_beside_download(host, port)

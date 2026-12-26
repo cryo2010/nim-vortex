@@ -348,6 +348,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `req.remoteAddress` is always the connection's own IPv4 address. With several loops
   on macOS or on Linux with musl it could be that of a connection another loop accepted
   at the same time, and with it the key of `rateLimit` and the address in access logs.
+- HTTP/3: a malformed request is reset with `H3_MESSAGE_ERROR` (it was
+  `H3_FRAME_UNEXPECTED`), and one refused for the connection's limit on buffered bodies
+  with `H3_REQUEST_REJECTED`, which a client may retry.
 - `res.sendFile` ignores a `Range` header on methods other than GET and HEAD (RFC
   9110 14.2), as `req.serveContent` does. (#429)
 - A static file or directory in the served root whose name starts with `..`, such
