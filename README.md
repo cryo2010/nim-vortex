@@ -1371,6 +1371,10 @@ purely a memory / callback trade-off -- a 1 MiB chunk retains more per stream
 and earns fewer drain callbacks than a 64 KiB one -- and no chunk size can
 stall the stream.
 
+An `onDrain` callback that raises, `s.onDrain` of an SSE stream too, cuts its
+response as `res.abort()` does, and [`onError`](#exceptions-onerror) hears of the
+exception. Other requests of an HTTP/2 or HTTP/3 connection go on.
+
 `false` is not exclusively backpressure: a dead connection and a call from off
 the loop thread also return it. Streaming is loop-thread only (the handler, an
 async continuation, an `onDrain` callback, a loop timer), so check `req.isAlive`
@@ -1630,7 +1634,9 @@ message or burst you send at once.
 
 `ws.close` waits for the client to read what is queued, however slowly it does. To end
 a WebSocket without waiting, call `ws.abort()`, on its own or some time after
-`ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may.
+`ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may. If the
+client's close frame came first, `onClose` has run with the client's code and does
+not run again. An `onDrain` that raises ends its WebSocket the same way.
 
 In the other direction, `ws.messages` and `ws.receive` hold at most
 `maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is

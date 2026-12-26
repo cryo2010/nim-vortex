@@ -16,6 +16,7 @@ import ./wsclient
 const
   cap = 1024 * 1024
   chunk = 64 * 1024
+  behind = 32 * 1024 * 1024      ## more than any socket buffer takes
 
 var
   current: WebSocket             ## the one that last said "me"
@@ -28,6 +29,7 @@ var
   named: Atomic[bool]            ## the last onClose reason named the setting
   aborted: Atomic[bool]          ## ... or said that the server aborted it
   held: Atomic[bool]             ## see hold
+  poured: Atomic[bool]           ## "drip" or "pour" has sent it all
   paced: Atomic[int]             ## ms `pace` waited, -1 until it is through
 
 proc flood(ws: WebSocket) {.gcsafe.} =
@@ -49,6 +51,12 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     elif data == "flood": flood(ws)
     elif data == "burst":
       for i in 0 ..< 200: ws.send(repeat('b', 1000))
+    elif data == "drip" or data == "pour":
+      ws.onDrain = proc(ws: WebSocket) {.gcsafe.} =
+        raise newException(ValueError, "onDrain raised")
+      for i in 0 ..< (if data == "drip": 10 else: behind div chunk):
+        ws.send(repeat('x', chunk))
+      poured.store(true)
     elif data == "pause": ws.pauseReading()
     elif data.startsWith("#"):
       if parseInt(data[1 ..< data.find(' ')]) != got.load: discard disorder.fetchAdd(1)
@@ -59,8 +67,6 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     named.store("maxWsSendBacklog" in reason)
     aborted.store("aborted" in reason)
     discard closes.fetchAdd(1)
-
-const behind = 32 * 1024 * 1024           ## more than any socket buffer takes
 
 proc resume(ws: WebSocket) {.gcsafe.} = ws.resumeReading()
 proc dropNow(ws: WebSocket) {.gcsafe.} =
@@ -108,6 +114,19 @@ proc identify(s: Socket): WebSocket =
   s.sendText("me")
   check until(proc(): bool = known.load)
   current
+
+when defined(ssl) and not defined(plainHttp):
+  proc openWss(port: Port): Socket =
+    let ctx = newContext(verifyMode = CVerifyNone)
+    result = newSocket(buffered = false)
+    ctx.wrapSocket(result)
+    result.connect("localhost", port)
+    result.send("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+           "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
+           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    var head = ""
+    while not head.endsWith("\r\n\r\n"): head.add result.recv(1, 5000)
+    check head.startsWith("HTTP/1.1 101")
 
 proc openStream(c: var H2TestConn, sid: uint32) =
   var f = ""
@@ -460,6 +479,47 @@ suite "ws.abort (#431)":
       c.close()
       srv.close()
 
+suite "an onDrain that raises ends its WebSocket (#430)":
+  test "h1: the connection, once the client has what was sent":
+    let srv = start(limit = 0)
+    let s = openWs(srv.port, timeoutMs = 10_000).sock
+    poured.store(false)
+    s.sendText("pour")
+    # Read nothing before: a send that emptied the backlog would call onDrain.
+    check until(proc(): bool = poured.load)
+    var total = 0
+    var buf = newString(chunk)
+    while true:                          # straight from the socket: `recv` is slow
+      let n = posix.recv(s.getFd, addr buf[0], buf.len, cint(0))
+      if n <= 0: break
+      total += n
+    check total == behind + behind div chunk * 10       # and no close frame
+    check until(proc(): bool = closes.load == 1)
+    check closeCode.load == 1006
+    check aborted.load
+    s.close()
+    srv.close()
+
+  test "h2: the stream, not its siblings":
+    let srv = start()
+    var c = newH2TestConn(srv.port)
+    c.openStream(1)
+    c.openStream(3)
+    check c.echoes(3, "hi")
+    var f = text(1, "drip")
+    f.addWindowUpdate(0, 10_000_000)
+    f.addWindowUpdate(1, 10_000_000)
+    c.sendRaw(f)
+    let fr = c.readFrames(10_000, until = proc(fr: seq[Frame]): bool =
+      fr.rstError(1) >= 0)
+    check fr.wsData(1).len == 10
+    check fr.rstError(1) == int(errCancel)
+    check until(proc(): bool = closes.load == 1)
+    check closeCode.load == 1006
+    check c.echoes(3, "still here")
+    c.close()
+    srv.close()
+
 # --- pauseReading -----------------------------------------------------------
 
 const many = 40_000                       ## 1 KB each: past any socket buffer
@@ -515,16 +575,7 @@ suite "pauseReading holds the client up (#431)":
       let (cert, key) = makeCertPair("vortex_ws_pause_")
       defer: removeDir(cert.parentDir)
       let srv = start(cert, key, message = 4096)
-      let ctx = newContext(verifyMode = CVerifyNone)
-      let s = newSocket(buffered = false)
-      ctx.wrapSocket(s)
-      s.connect("localhost", srv.port)
-      s.send("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
-             "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
-             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
-      var head = ""
-      while not head.endsWith("\r\n\r\n"): head.add s.recv(1, 5000)
-      check head.startsWith("HTTP/1.1 101")
+      let s = openWss(srv.port)
       discard s.identify()
       # Everything in as few records as possible, the pause at their start.
       var burst = buildFrame(0x1, "pause")

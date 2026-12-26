@@ -404,9 +404,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `res.sendFile`, `staticHandler` and `req.serveContent` no longer send the
   configured `Cache-Control` with a 412 or 416, which allowed a cache to keep the
   error and answer later requests for the file with it. (#428)
-- A `res.onDrain` callback that raises cuts its response on every protocol. Unless
-  the bytes it waited for had just left over HTTP/1.1, the client was left waiting
-  for the rest until a timeout. (#430)
+- A `res.onDrain` callback that raises cuts its response on every protocol, and a
+  `ws.onDrain` its WebSocket. Unless the bytes it waited for had just left over
+  HTTP/1.1, the client was left waiting for the rest until a timeout. (#430)
 - On Linux, a graceful shutdown of a server with several loops no longer holds up
   HTTP/3 responses in flight. The first loop to finish closed its UDP socket, which
   moved the clients of the others to a loop that did not know them; they waited for

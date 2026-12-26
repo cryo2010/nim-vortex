@@ -45,6 +45,11 @@ proc app(): Router =
         for i in 1 .. writes: res.write(repeat('d', 30_000))
         res.onDrain(proc (res: Response) {.gcsafe.} =
           raise newException(ValueError, "secret in onDrain")))
+  r.get("/sse-drain", proc (req: Request, res: Response) {.gcsafe.} =
+    let s = res.sse()
+    for i in 1 .. 100: discard s.send(repeat('d', 30_000))
+    s.onDrain(proc (s: SseStream) {.gcsafe.} =
+      raise newException(ValueError, "secret in onDrain")))
   r.get("/ws", proc (req: Request, res: Response) {.gcsafe.} =
     let ws = req.acceptWebSocket()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
@@ -149,6 +154,13 @@ suite "onError over HTTP/1.1":
       s.close()
       discard takeErrors(1, 100)             # a sink hears of its end too
 
+  test "an onDrain callback that a slow client leads to":
+    for path in ["/drain-later", "/sse-drain"]:
+      let r = rawExchange(srv.port, get(path))
+      check r.len > 3_000_000
+      check not r.endsWith("0\r\n\r\n")          # cut, not ended as if complete
+      check one().msg == "secret in onDrain"
+
   test "a pipelined Defect that the answer before it leads to":
     let s = connectTimeout(srv.port)
     defer: s.close()
@@ -190,7 +202,9 @@ suite "onError over HTTP/1.1":
   test "a WebSocket onDrain that a ws.send comes to call":
     let (s, _) = openWs(srv.port, "/ws-drain")
     sleep 300                                    # until the socket is full
-    check s.recvUntilClose(1000).len > 3_000_000
+    let began = epochTime()
+    check s.recvUntilClose(6000).len > 3_000_000
+    check epochTime() - began < 5                # ended, not left open
     check one().msg == "secret in ws.onDrain"
     s.close()
 
@@ -246,7 +260,7 @@ suite "onError: the rest":
       check (e.info.httpMethod, e.info.path, e.info.route, e.info.protocol) ==
             ("GET", path, route, HttpProtocol.Http2)
       check e.info.header(":authority").startsWith("127.0.0.1")
-    for args in ["/drain", "/drain-sent"]:
+    for args in ["/drain", "/drain-sent", "/drain-later", "/sse-drain"]:
       check h2curl("-m 5 " & u & args)[1] notin [0, 28]        # 28: timed out
       check one().msg == "secret in onDrain"
 
@@ -281,6 +295,7 @@ else:
       let u = "https://127.0.0.1:" & $srv.port
       for (args, msg) in [("/defect", "secret"), ("/drain", "secret in onDrain"),
                           ("/drain-later", "secret in onDrain"),
+                          ("/sse-drain", "secret in onDrain"),
                           ("/sink -d abc", "secret in a sink")]:
         checkpoint args
         let (outp, rc) = h3curl(h3, u & args)
