@@ -198,7 +198,9 @@ suite "graceful drain: sync blocking (#435)":
       let s = connectTimeout(srv.port, 10_000)
       s.send(get("/gated"))
       socks.add s
-    check until(proc(): bool = entered.load == 1)
+    # All four, not just the one that runs: the drain would close a connection
+    # whose request has not reached the pool yet, and rightly so.
+    check until(proc(): bool = entered.load == 1 and srv.workerStats.queued == 3)
     var k: Closer
     k.beginClose(srv)
     sleep(2500)                     # past the grace: every connection is closed
