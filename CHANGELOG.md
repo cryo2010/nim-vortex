@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after its last connection and task. `start` waits for the start hooks and
   raises if one of them did. With an async adapter hooks and tasks may start
   coroutines. (#431)
+- Open SSE streams can be ended cleanly at a graceful shutdown, from `onLoopDrain`,
+  or by an async handler that checks `req.isDraining`: clients get a proper end of
+  stream on HTTP/1.1, 2 and 3 instead of a cut when `shutdownGrace` is up. (#431)
 - A `WebSocket`, `Response` or `LoopHandle` may be passed to `req.blocking(...)`,
   whose compile-time check used to reject it for the pointer it holds. (#431)
 - `onWorkerStart` and `onWorkerStop` are new settings: hooks run once on each

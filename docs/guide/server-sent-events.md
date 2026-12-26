@@ -50,6 +50,12 @@ has only finished sending and still reads, so an idle stream stays open, with
 `s.alive` true, until the next write finds the client gone. No timeout ends it
 either: `writeTimeout` runs only while output is waiting.
 
+## Shutdown
+
+A graceful shutdown cuts a stream that is still open when `shutdownGrace` is up. How
+to end the streams cleanly when it begins is in
+[Server lifecycle](/guide/lifecycle#open-event-streams-at-shutdown).
+
 ## Payload encoding
 
 An empty `data` is emitted as two empty `data:` fields, so a payload-free event

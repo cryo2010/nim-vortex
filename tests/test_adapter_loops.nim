@@ -6,8 +6,10 @@
 import std/[unittest, net, httpcore, strutils, os, atomics, monotimes]
 from std/times import inMilliseconds
 import vortex/[settings, server, routing]
+import vortex/http2/frames
 import ./helper
 import ./drainhelper
+import ./h2client
 when defined(vortexChronos):
   import vortex/chronos as nhsasync
   const suiteName = "chronos: "
@@ -45,10 +47,30 @@ proc events(req: Request, res: Response) {.async.} =
   s.close()
   discard ended.fetchAdd(1)
 
+proc parked(req: Request, res: Response) {.async.} =
+  ## Its stream is ended by onLoopDrain, while it waits for room to write.
+  let s = res.sse()
+  streams.add s
+  while s.alive:
+    if not s.send(repeat('x', 1000)): await s.drained()
+    else: await sleepMs(1)
+  discard ended.fetchAdd(1)
+
+proc onDrain(loop: LoopHandle) {.gcsafe.} =
+  proc farewell() {.async.} =
+    ## A coroutine may do it too.
+    await sleepMs(100)
+    for s in streams:
+      discard s.send("bye")
+      s.close()
+    streams.setLen(0)
+  {.gcsafe.}: detach farewell()
+
 proc ok(req: Request, res: Response) {.async.} = res.send(Http200, "ok")
 
 let app = newRouter()
 app.get("/events", events)
+app.get("/parked", parked)
 app.get("/", ok)
 
 proc server(hooks = true): Vortex =
@@ -107,3 +129,35 @@ suite suiteName & "loop hooks and posted tasks (#431)":
     s.close()
     check k.finishClose() < 5000
     check ended.load == 1
+
+  test "onLoopDrain ends the streams of parked handlers, on h1 and h2":
+    for a in [addr ticks, addr ended, addr stops]: a[].store(0)
+    let srv = newVortex(app.toHandler, initVortexConfig(numThreads = 1,
+      shutdownGrace = 20, onLoopDrain = onDrain)).start(0)
+    let s = connectTimeout(srv.port, 5000)
+    s.send("GET /parked HTTP/1.1\r\nHost: x\r\n\r\n")
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, {":method": "GET", ":scheme": "http", ":authority": "x",
+                     ":path": "/parked"})
+    c.sendRaw(f)
+    sleep(1500)                     # the h2 stream has used up its window
+    var k: Closer
+    k.beginClose(srv)
+    check s.recvUntilClose(8000).endsWith("data: bye\n\n\r\n0\r\n\r\n")
+    s.close()
+    var body = ""
+    var ends = false
+    f = ""
+    f.addWindowUpdate(0, 10_000_000)
+    f.addWindowUpdate(1, 10_000_000)
+    c.sendRaw(f)
+    for x in c.readFrames(8000):
+      if x.typ == uint8(ftData) and x.streamId == 1:
+        body.add x.payload
+        ends = (x.flags and flagEndStream) != 0
+    check body.endsWith("data: bye\n\n")
+    check ends
+    c.close()
+    check k.finishClose() < 10_000
+    check ended.load == 2
