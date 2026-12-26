@@ -671,6 +671,8 @@ proc closeConn(loop: Loop, c: ptr Connection,
     # open (reserving the fd number and the slot) until it unpins.
     c.closeRequested = true
     c.state = csClosing
+    if c.ws != nil: wsNoteBacklog(addr loop.core, c, WsConn(c.ws))
+    elif c.h2 != nil: h2WsNoteBacklogs(c)
     return
   # Committed to freeing this slot: mark it closing BEFORE firing any teardown
   # callback below. Those callbacks resume suspended producers/consumers so their
