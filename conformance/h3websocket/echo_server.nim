@@ -26,7 +26,7 @@
 ## out of order, as does "sum?" elsewhere once the loop has ended. "drown" sends without end, whatever the client takes, and "why?"
 ## reports the last onClose reason (#431).
 ##
-## "nap" holds the loop, so that what arrives meanwhile is one batch; "boom" raises,
+## "pause" stops reading and has a posted task resume it. "nap" holds the loop, so that what arrives meanwhile is one batch; "boom" raises,
 ## as does a "/defect" handler, with an exception that is not a CatchableError; and
 ## "booms?" reports how many "boom" there were.
 ##
@@ -96,6 +96,9 @@ proc handler(req: Request, res: Response) {.async.} =
       inc booms
       raise newException(ValueError, "onMessage raised")
     elif data == "nap": sleep(700)
+    elif data == "pause":
+      ws.pauseReading()
+      ws.loop.post(ws, proc(ws: WebSocket) {.nimcall, gcsafe.} = ws.resumeReading())
     elif data == "sum?": ws.send(sum)
     elif data == "go": go = true
     elif data == "drown": drown(ws)

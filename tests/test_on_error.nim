@@ -3,7 +3,7 @@
 ## logged without one. The async handlers are in test_adapter.nim, on both
 ## backends.
 
-import std/[unittest, net, os, strutils, httpcore]
+import std/[unittest, net, os, strutils, httpcore, times, sugar]
 import vortex
 import ./helper, ./wsclient, ./hooklog
 
@@ -38,6 +38,13 @@ proc app(): Router =
     res.sendHead(Http200, "text/plain")
     res.onDrain(proc (res: Response) {.gcsafe.} =
       raise newException(ValueError, "secret in onDrain")))
+  for (path, writes) in [("/drain-sent", 10), ("/drain-later", 100)]:
+    capture writes:
+      r.get(path, proc (req: Request, res: Response) {.gcsafe.} =
+        res.sendHead(Http200, "text/plain")
+        for i in 1 .. writes: res.write(repeat('d', 30_000))
+        res.onDrain(proc (res: Response) {.gcsafe.} =
+          raise newException(ValueError, "secret in onDrain")))
   r.get("/ws", proc (req: Request, res: Response) {.gcsafe.} =
     let ws = req.acceptWebSocket()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
@@ -112,12 +119,20 @@ suite "onError over HTTP/1.1":
     for (req, msg) in [
         (get("/sink", "POST", "Content-Length: 3\r\n") & "abc", "secret in a sink"),
         (get("/sugar", "POST", "Content-Length: 3\r\n") & "abc", "secret in a stream"),
-        (get("/drain"), "secret in onDrain")]:
+        (get("/drain"), "secret in onDrain"),
+        (get("/drain-sent"), "secret in onDrain")]:
+      checkpoint req.splitLines[0]
       let s = connectTimeout(srv.port)
       s.send(req)
       let e = one()
       check e.msg == msg
       check e.info.httpMethod.len > 0
+      let began = epochTime()
+      let r = s.recvUntilClose(4000)
+      if "/sugar" in req: check r.startsWith("HTTP/1.1 500")
+      else:
+        check epochTime() - began < 3           # closed, not left waiting for more
+        check not r.endsWith("0\r\n\r\n")        # nor ended as if complete
       s.close()
       discard takeErrors(1, 100)             # a sink hears of its end too
 
@@ -200,6 +215,9 @@ suite "onError: the rest":
       check (e.info.httpMethod, e.info.path, e.info.route, e.info.protocol) ==
             ("GET", path, route, HttpProtocol.Http2)
       check e.info.header(":authority").startsWith("127.0.0.1")
+    for args in ["/drain", "/drain-sent"]:
+      check h2curl("-m 5 " & u & args)[1] notin [0, 28]        # 28: timed out
+      check one().msg == "secret in onDrain"
 
 let h3 = findH3Curl()
 if h3.len == 0 or defined(plainHttp):
@@ -220,8 +238,25 @@ else:
         let e = one()
         check (e.info.httpMethod, e.info.path, e.info.route, e.info.protocol) ==
               ("GET", path, route, HttpProtocol.Http3)
-      # Not a CatchableError: closed, as over HTTP/1.1, not left without an answer.
-      let (outp, rc) = h3curl(h3, u & "/defect")
-      check outp.len == 0 and rc notin [0, 28]       # 28: timed out
-      check one().msg == "secret"
-      check h3curl(h3, u & "/ok")[0] == "ok"
+
+    test "a raise leaves no request without an answer":
+      let (cert, key) = makeCertPair("vortex_onerror_h3_")
+      defer: removeDir(cert.parentDir)
+      var cfg = config(recordError)
+      cfg.certFile = cert
+      cfg.keyFile = key
+      let srv = app().start(0, config = cfg)
+      defer: srv.close()
+      let u = "https://127.0.0.1:" & $srv.port
+      for (args, msg) in [("/defect", "secret"), ("/drain", "secret in onDrain"),
+                          ("/drain-later", "secret in onDrain"),
+                          ("/sink -d abc", "secret in a sink")]:
+        checkpoint args
+        let (outp, rc) = h3curl(h3, u & args)
+        if "/sink" in args and rc == 0:              # the body came with the head,
+          check outp == plain500                     # so the handler raised
+        else: check rc notin [0, 28]                 # 28: timed out
+        let got = takeErrors(1)
+        check got.len > 0 and got[0].msg == msg      # a sink hears of its end too
+        discard takeErrors(1, 100)
+        check h3curl(h3, u & "/ok")[0] == "ok"

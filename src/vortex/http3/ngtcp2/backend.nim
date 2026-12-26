@@ -339,14 +339,15 @@ proc classifyH3Headers*(headers: openArray[(string, string)]): H3HeaderKind =
   of rhWebSocket: h3hWebSocket
 
 # --- shim callbacks (all loop-thread) ---------------------------------------
-proc h3GracefulClose*(conn: H3Conn) {.gcsafe.}
+proc h3GracefulClose*(conn: H3Conn, code = 0'u64) {.gcsafe.}
+proc h3StreamAbort*(conn: H3Conn, sid: uint64) {.gcsafe.}
 
 proc h3Fail*(conn: H3Conn) =
   ## A handler or callback of this connection raised past its own handling: close
   ## the connection, as over HTTP/1.1 and HTTP/2. Until that is on the wire,
   ## nothing more of what the client sends reaches the application.
   conn.failed = true
-  h3GracefulClose(conn)
+  h3GracefulClose(conn, 0x0102)                # H3_INTERNAL_ERROR
 
 proc h3Failed*(conn: H3Conn): bool = conn.failed
 
@@ -953,9 +954,11 @@ proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
       let cb = st.rs.onRespDrain
       st.rs.onRespDrain = nil
       noteDrainFire(h3c.core)               # #421
-      containing(h3c, usid):
-        cb(h3c.core, h3SlotFd(h3c.slot),
-           h3c.core.h3slots[h3c.slot].gen, uint32(usid))
+      # A raise must not leave the shim callback, and the producer will not go on
+      # with its response: cut that, as in request.runDrainKicks.
+      try: cb(h3c.core, h3SlotFd(h3c.slot),
+              h3c.core.h3slots[h3c.slot].gen, uint32(usid))
+      except Exception: h3StreamAbort(h3c, usid)
 
 proc cbConnClose(user, connUd: pointer) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
@@ -1458,7 +1461,7 @@ proc h3Shutdown*(conn: H3Conn) =
   conn.finalGoaway = true
   vqConnShutdown(conn.vq)
 
-proc h3GracefulClose*(conn: H3Conn) =
+proc h3GracefulClose*(conn: H3Conn, code = 0'u64) =
   ## Complete a clean shutdown of this connection: flush the final GOAWAY, then
   ## emit a QUIC CONNECTION_CLOSE(NO_ERROR) instead of going silent (which would
   ## force the peer to idle-time-out). Unlike h3Free this does NOT tear down the
@@ -1467,7 +1470,7 @@ proc h3GracefulClose*(conn: H3Conn) =
   ## drives h3FreeSlot. Idempotent (guarded by `closing`).
   if conn.vq == nil or conn.closing: return
   conn.closing = true
-  vqConnCloseGraceful(conn.vq, 0)
+  vqConnCloseGraceful(conn.vq, code)
 
 proc h3Free*(conn: H3Conn) =
   # Snapshot ws + parked callbacks and detach them BEFORE firing any, so a

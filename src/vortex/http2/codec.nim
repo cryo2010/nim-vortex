@@ -1036,6 +1036,8 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
     # that bounds a window the peer keeps shut (h2SweepStall, #236) or by
     # sweepWsIdle, which bounds a ping's answer and a queued close alike (#240.9).
 
+proc h2StreamAbort*(c: ptr Connection, sid: uint32) {.gcsafe.}
+
 proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## Resume streamed-response producers parked on the connection write-buffer
   ## cap (respHighWater), now that a scheduler pass, a socket drain or a
@@ -1067,7 +1069,11 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
     # strict-effect async handler (res.send -> h2Respond -> h2Schedule).
     noteDrainFire(h2.core)             # #421
     try: cb(h2.core, c.fd, c.gen, sid)
-    except Exception: discard
+    except Exception:
+      # It will not go on with the response: cut that, or the client waits for
+      # the end of it. As in runDrainKicks.
+      try: h2StreamAbort(c, sid)
+      except Exception: discard
   h2.resuming = false
 
 proc h2NextUrgency(h2: H2Conn): int =
