@@ -71,6 +71,16 @@ rt.use("/mounted", child)
 # The path's other method has the small limit; this one keeps the server's.
 rt.put("/buf/lowered", hBuffered)
 
+proc hAnswering(req: Request, res: Response) {.gcsafe.} =
+  ## Its answer is under way while the body arrives, and ends with the body.
+  res.sendHead(Http200, "text/plain")
+  discard res.write("begun ")
+  req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+    if last:
+      discard res.write("ended")
+      res.finish()
+rt.post("/answering", hAnswering, streaming = true, maxBodySize = lowered)
+
 type Framing = enum withLength = "declared", chunked
 const protos = ["--http1.1", "--http2", "--http3-only"]
 
@@ -143,6 +153,13 @@ suite "per-route maxBodySize (#429)":
             check ask("/str", serverMax + 1).startsWith("413")
           else:
             check ask("/str", raised) == "200 got " & $raised
+
+      test "a streamed answer to a body over the limit is cut " & proto:
+        let (outp, rc) = execCmdEx(curlBin & " -sk -m 20 " & proto &
+          " -X POST -T - https://localhost:" & $srv.port & "/answering < " &
+          base & ".200000")
+        check rc != 0                    # not a complete response
+        check "ended" notin outp
 
       test "a method without a route has no limit of its own " & proto:
         check post(srv.port, proto, "/str/lowered", 200_000, chunked,
