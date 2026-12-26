@@ -110,6 +110,8 @@ const
     ## buffer, and both kernel socket buffers. Without read backpressure the loop
     ## copies the whole body into the reader queue, so all 32 MiB are accepted.
 
+var bpResumed: Atomic[bool]      ## the parked consumer pulls again
+
 proc hStalled(req: Request, res: Response) {.async.} =
   ## Pull one chunk, stop consuming for a while (a slow sink), then drain. While
   ## it is parked, the delivered-but-unacked bytes must stop the socket read
@@ -117,6 +119,7 @@ proc hStalled(req: Request, res: Response) {.async.} =
   var total = 0
   total += (await req.read()).len
   await sleepAsync(bpStallMs)
+  bpResumed.store(true)
   while true:
     let chunk = await req.read()
     if chunk.len == 0: break
@@ -143,8 +146,9 @@ proc framed(body: string): string =
 
 proc uploadProbe(port: Port, chunked: bool): tuple[stalledAt: int, resp: string] =
   ## Upload bpBodyLen bytes at the parked consumer over a non-blocking socket and
-  ## record how much the server had accepted when the write first went unwritable
-  ## for 300 ms (-1 = it never stalled, i.e. no backpressure at all).
+  ## record how much the server had accepted when the consumer went on (the whole
+  ## body if that was gone by then, i.e. no backpressure at all). Not when the
+  ## socket first stays unwritable: a kernel may go on taking a little.
   let body = "u".repeat(bpBodyLen)
   let payload = if chunked: framed(body) else: body
   let head =
@@ -160,20 +164,19 @@ proc uploadProbe(port: Port, chunked: bool): tuple[stalledAt: int, resp: string]
   let flags = fcntl(cint(s.getFd), F_GETFL, 0)
   discard fcntl(cint(s.getFd), F_SETFL, flags or O_NONBLOCK)
   var off = 0
-  var lastMoved = epochTime()
   let budget = epochTime() + 30.0   # never hang the suite on a wedged upload
   result.stalledAt = -1
+  bpResumed.store(false)
   while off < payload.len and epochTime() < budget:
+    if result.stalledAt < 0 and bpResumed.load: result.stalledAt = off
     let n = posix.send(s.getFd, unsafeAddr payload[off],
                        min(64 * 1024, payload.len - off), cint(0))
     if n > 0:
       off += int(n)
-      lastMoved = epochTime()
     else:
       if errno != EAGAIN and errno != EWOULDBLOCK and errno != EINTR: break
-      if result.stalledAt < 0 and epochTime() - lastMoved > 0.3:
-        result.stalledAt = off    # unwritable for 300 ms: the server stopped reading
       sleep(2)
+  if result.stalledAt < 0: result.stalledAt = off
   discard fcntl(cint(s.getFd), F_SETFL, flags)
   result.resp = s.recvUntilClose(5000)
 
@@ -189,14 +192,14 @@ suite "async req.read() backpressure":
   test "a parked consumer stalls a Content-Length upload":
     withServer(rtb.toHandler, bcfg, rtb.streamPredicate, bsrv):
       let (stalledAt, resp) = uploadProbe(bsrv.port, chunked = false)
-      check stalledAt >= 0                 # the upload really was backpressured
-      check stalledAt < bpInFlightCap      # and bounded, not the whole body
+      check stalledAt > 0
+      check stalledAt < bpInFlightCap      # bounded, not the whole body
       check splitBody(resp) == "got " & $bpBodyLen
 
   test "a parked consumer stalls a chunked upload":
     withServer(rtb.toHandler, bcfg, rtb.streamPredicate, bsrv):
       let (stalledAt, resp) = uploadProbe(bsrv.port, chunked = true)
-      check stalledAt >= 0
+      check stalledAt > 0
       check stalledAt < bpInFlightCap
       check splitBody(resp) == "got " & $bpBodyLen
 
