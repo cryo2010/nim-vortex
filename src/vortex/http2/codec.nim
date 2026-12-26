@@ -221,6 +221,8 @@ type
                                    ## ordinary stream moved for real: response
                                    ## DATA went out, or upload bytes were consumed
                                    ## and their window returned
+    creditGiven*: bool             ## since then, an upload that had used up its
+                                   ## window got some back
     peerHeard*: bool               ## since then, input came that did not re-arm it
     backlogStreams*: int           ## streams with unsent pendingBody bytes
     windowBlockedStreams*: int     ## of those, the ones with sendWindow <= 0
@@ -1712,7 +1714,9 @@ proc creditStream(h2: H2Conn, c: ptr Connection, sid: uint32, n: int) =
   st.pendingWindow += n
   if st.pendingWindow * 2 >= h2.streamRecvWindow:
     c.wbuf.addWindowUpdate(sid, st.pendingWindow)
-    if st.ws == nil: h2.bodyProgress = true
+    if st.ws == nil:
+      h2.bodyProgress = true
+      if st.recvRemaining <= 0: h2.creditGiven = true
     st.recvRemaining += st.pendingWindow   # window grows by what we just granted
     st.pendingWindow = 0
 
@@ -1723,6 +1727,7 @@ proc creditConn(h2: H2Conn, c: ptr Connection, n: int) {.gcsafe, raises: [].} =
   h2.pendingConnWindow += n
   if h2.pendingConnWindow * 2 >= h2.connRecvWindow:
     c.wbuf.addWindowUpdate(0, h2.pendingConnWindow)
+    if h2.connRecvRemaining <= 0: h2.creditGiven = true
     h2.connRecvRemaining += h2.pendingConnWindow  # window grows by the grant
     h2.pendingConnWindow = 0
 
@@ -2722,26 +2727,36 @@ proc h2BodyDeadlineArmed*(c: ptr Connection) =
   ## The body deadline was (re)armed: measure from here.
   let h2 = h2Conn(c)
   h2.bodyProgress = false
+  h2.creditGiven = false
   h2.peerHeard = false
 
 proc h2BodyStillMoving*(c: ptr Connection): bool =
-  ## Asked when the body deadline of a connection expires. Beside a WebSocket the
-  ## passes that carry no request frame do not re-arm it (see h2Feed), and that
-  ## covers two kinds of silence which are not a stalled client: it reads a
-  ## response whose request side is still open, so it sends only WINDOW_UPDATEs,
-  ## or it holds back an upload because the server has not returned any window.
+  ## Asked when the body deadline of a connection expires: is it the server that
+  ## holds the uploads up? It is while every upload still open has used up its
+  ## window, or the connection's is used up: the client may send nothing until the
+  ## handlers read. When they do, the client gets a full bodyTimeout to go on.
+  ## HTTP/1.1 stops reading the socket and HTTP/3 has no such deadline. One client
+  ## that could send and does not is a stall, whatever its other streams wait for.
+  ##
+  ## Beside a WebSocket the passes that carry no request frame do not re-arm the
+  ## deadline (see h2Feed), and that covers another silence: the client reads a
+  ## response whose request side is still open, so it sends only WINDOW_UPDATEs.
   ## Judged by what the ordinary streams did, never by the frames themselves,
-  ## which cost a slowloris nothing. The client must have been heard from as
-  ## well, so this is no more lenient than a connection without a WebSocket.
+  ## which cost a slowloris nothing, and the client must have been heard from, so
+  ## this is no more lenient than a connection without a WebSocket.
   let h2 = h2Conn(c)
-  if h2 == nil or not h2.peerHeard: return false
-  if h2.bodyProgress: return true
-  if h2.connRecvRemaining <= 0: return true
-  # Only the uploads that are out of window excuse the client: one that could
-  # send and does not is the stall. Scanned once per bodyTimeout at most.
+  if h2 == nil: return false
+  if h2.creditGiven or (h2.peerHeard and h2.bodyProgress): return true
+  # Scanned once per bodyTimeout at most.
+  var uploads = 0
   for st in h2.streams.mvalues:
-    if st.awaitsClient and st.recvRemaining > 0: return false
-  h2.awaitingClientStreams > 0
+    if not st.awaitsClient: continue
+    # An answered or refused one is not waiting for its handler to read.
+    if st.bodyRefused or (st.rs.responded and st.respPhase != rpStreaming):
+      return false
+    if st.recvRemaining > 0 and h2.connRecvRemaining > 0: return false
+    inc uploads
+  uploads > 0
 
 proc h2CheckCounters*(c: ptr Connection) =
   ## Debug-only audit of the per-connection aggregates against a full scan: the

@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `req.blocking` rejects a generic object with a `ref` or a closure in one of its
   fields (`DoublyLinkedList[int]`) at compile time, like any other object. Such a
   value was shared with the worker unnoticed; wrap it in `isolate(...)`. (#431)
+- HTTP/2: `bodyTimeout` no longer closes a connection whose uploads have used up
+  their flow-control window while their handlers do something else: the client may
+  not send until they read, and then has the full timeout to go on. (#439)
 - `req.clientCertSubject` returns the whole subject. It was cut off at 511 bytes
   without a sign. (#432)
 - An HTTP/3 session is resumed only under the client verification policy it was
