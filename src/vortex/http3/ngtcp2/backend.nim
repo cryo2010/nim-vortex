@@ -531,10 +531,11 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   st.bodyAt = h3c.core.nowSec
   if usid > h3c.lastStreamId: h3c.lastStreamId = usid
   # Streaming route or ws-connect dispatch on headers; body flows via onBody.
-  if not st.isWsConnect and hasStreamRoute(h3c.core) and
-      callStreamRoute(h3c.core, h3SlotFd(h3c.slot),
-                      h3c.core.h3slots[h3c.slot].gen, uint32(sid)):
-    st.rs.reqStreaming = true
+  if not st.isWsConnect and hasStreamRoute(h3c.core):
+    containing(h3c, usid):
+      st.rs.reqStreaming = callStreamRoute(h3c.core, h3SlotFd(h3c.slot),
+        h3c.core.h3slots[h3c.slot].gen, uint32(sid))
+    if h3c.failed: return
   if not st.isWsConnect:
     if (st.rs.bodyLimit.isSome or not st.rs.reqStreaming) and
         st.contentLength > int64(st.rs.bodyCap(gMaxBody)):
