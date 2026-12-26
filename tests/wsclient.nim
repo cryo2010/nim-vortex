@@ -101,16 +101,16 @@ proc openWs*(port: Port, path = "/", extraHeaders = "", expectCode = 101,
   ## HTTP/1.1 WebSocket upgrade against 127.0.0.1:port. Returns the socket and
   ## the raw response head so callers can assert on Sec-WebSocket-* fields.
   ## `extraHeaders` are raw "Name: value\r\n" lines appended to the handshake.
-  result.sock = newSocket(buffered = false)
-  result.sock.connect("127.0.0.1", port)
+  result.sock = connectTimeout(port, timeoutMs)
   result.sock.send(
     "GET " & path & " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
     "Connection: Upgrade\r\nSec-WebSocket-Key: " & key & "\r\n" &
     "Sec-WebSocket-Version: 13\r\n" & extraHeaders & "\r\n")
-  result.sock.setRecvTimeout(timeoutMs)
   var one = newString(1)
   while not result.resp.endsWith("\r\n\r\n"):
     let k = recv(result.sock.getFd, addr one[0], 1, cint(0))
     if k <= 0: break
     result.resp.add one[0]
-  doAssert ($expectCode) in result.resp, result.resp
+  if ($expectCode) notin result.resp:
+    result.sock.close()
+    doAssert false, result.resp
