@@ -358,7 +358,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gets its answer, as one that half-closes a plaintext connection does. The
   requests that arrived together with it were dropped unread, along with the last
   bytes of a streamed upload, and an answer still owed or being sent was cut off.
-  For `req.onDisconnect` such a client counts as gone, on both. (#432)
+  For `req.onDisconnect` such a client counts as gone, on both. An event stream
+  therefore stays open after it until the application ends it or a write fails, so
+  one without heartbeats should end it from `onDisconnect`. A request pipelined
+  behind one that is answered later is still dropped, on both. (#432)
 - `res.abort` ends a `res.sendFile` whose head has not left yet, on every protocol.
   Until then it had no effect, and the client got the whole file. (#431)
 - `res.abort` and `s.abort` over HTTP/1.1 drop what a slow client has not taken, as
