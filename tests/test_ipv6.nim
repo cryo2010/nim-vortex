@@ -5,6 +5,9 @@
 
 import std/[unittest, net, strutils, httpcore]
 import vortex/[settings, request, server]
+when defined(macosx):
+  import std/nativesockets
+  import vortex/eventloop
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok")
@@ -40,6 +43,28 @@ suite "dual-stack IPv4/IPv6 binding":
       skip()
     else:
       check "200" in getStatus(AF_INET6, "::1")
+
+  when defined(macosx):
+    test "port 0 never picks a port that is taken on 127.0.0.1 (#432)":
+      # macOS offered such a port on "::", and the other socket then got the
+      # IPv4 connections. It hands ports out in turn, so go all the way round.
+      var held: set[uint16]
+      var holders: seq[Socket]
+      for _ in 0 ..< 50:
+        let s = newSocket()
+        s.bindAddr(Port(0), "127.0.0.1")
+        s.listen()
+        held.incl uint16(s.getLocalAddr()[1])
+        holders.add s
+      var cfg = initVortexConfig()
+      cfg.port = Port(0)
+      var taken = 0
+      for _ in 0 ..< 17_000:
+        let fd = newListenSocket(cfg)
+        if uint16(boundPort(fd)) in held: inc taken
+        fd.close()
+      for s in holders: s.close()
+      check taken == 0
 
 srv.close()
 echo "server shut down cleanly"
