@@ -359,6 +359,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests that arrived together with it were dropped unread, along with the last
   bytes of a streamed upload, and an answer still owed or being sent was cut off.
   For `req.onDisconnect` such a client counts as gone, on both. (#432)
+- `res.abort` ends a `res.sendFile` whose head has not left yet, on every protocol.
+  Until then it had no effect, and the client got the whole file. (#431)
 - `res.abort` and `s.abort` over HTTP/1.1 drop what a slow client has not taken, as
   over HTTP/2 and HTTP/3. The connection stayed open until the client had read it all,
   which took as long as the client liked. (#431)

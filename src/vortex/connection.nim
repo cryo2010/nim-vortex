@@ -1472,6 +1472,10 @@ proc fireGone*(core: ptr LoopCore, rs: var RequestState) {.raises: [].} =
   if rs.life != nil and rs.life.onGone.len > 0:
     core.events.add RequestLife(onGone: move rs.life.onGone)
 
+func fileDue*(rs: RequestState): bool {.inline.} =
+  ## `sendFile` has the request, and the head is still to come from the worker.
+  rs.fileAnswer and not rs.responded
+
 proc dropGone*(rs: var RequestState) {.inline.} =
   ## The application ended the request itself: there is nothing to tell it.
   if rs.life != nil: rs.life.onGone.setLen(0)

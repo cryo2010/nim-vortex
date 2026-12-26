@@ -3,11 +3,12 @@
 ## descriptor per response, closed however it ends, and one consistent file when
 ## it is replaced mid-download (#429), and calls from off the loop thread (#424).
 
-import std/[unittest, os, osproc, net, httpcore, strutils, sequtils, monotimes,
+import std/[unittest, sugar, os, osproc, net, httpcore, strutils, sequtils, monotimes,
             times, atomics]
 from std/posix import nil
-import vortex/[settings, request, server, routing, staticfiles]
+import vortex/[settings, request, server, routing, staticfiles, lifecycle]
 import ./helper
+import ./drainhelper
 
 let curlBin = requireH3Curl()
 let certs = makeCertPair("vortex_send_file_cert_")
@@ -61,6 +62,53 @@ proc header(g: Got, name: string): string =
 
 let cfg = initVortexConfig(numThreads = 1, workerThreads = 2,
                            certFile = certs.cert, keyFile = certs.key)
+
+var outcomes: array[RequestOutcome, Atomic[int]]
+let aborting = newRouter()
+for (file, path) in {"blob": dir / "blob", "bigblob": dir / "bigblob"}:
+  capture file, path:
+    aborting.get("/now/" & file, proc (req: Request, res: Response) {.gcsafe.} =
+      res.sendFile(path)
+      res.abort()
+      res.abort()
+      res.send(Http200, "too late"))
+    aborting.get("/posted/" & file, proc (req: Request, res: Response) {.gcsafe.} =
+      res.sendFile(path)
+      res.loop.post(res, proc (res: Response) {.nimcall, gcsafe.} = res.abort())
+      sleep 20)                             # so the head is on its way
+aborting.get("/ok", proc (req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, "ok"))
+aborting.post("/never", proc (req: Request, res: Response) {.gcsafe.} =
+  res.abort()                               # nothing was started: no effect
+  res.send(Http200, "ok"))
+
+suite "abort of a sendFile (#431)":
+  setup:
+    for o in outcomes.mitems: o.store(0)
+    var acfg = cfg
+    acfg.onComplete = proc (info: RequestInfo) {.gcsafe.} =
+      discard outcomes[info.outcome].fetchAdd(1)
+    let srv = aborting.toHandler.newVortex(acfg).start(0)
+  teardown: srv.close()
+  for proto in protos:
+    test "cuts it, whether the head has left or not " & proto:
+      for path in ["/now/blob", "/now/bigblob", "/posted/blob", "/posted/bigblob"]:
+        checkpoint path
+        let t0 = getMonoTime()
+        let u = " https://localhost:" & $srv.port
+        # The second request shares the connection where the protocol lets it.
+        let (outp, _) = execCmdEx(curlBin & " -sk -m 20 " & proto &
+          " -w '%{http_code}/%{exitcode};'" & " -o /dev/null" & u & path &
+          " --next -sk -m 20 " & proto & " -w '%{http_code}'" & u & "/ok")
+        let first = outp[0 ..< max(0, outp.find(';'))]
+        check first.len > 0 and not first.endsWith("/0")
+        checkpoint outp
+        check outp.strip.endsWith("ok200")
+        check (getMonoTime() - t0).inSeconds < 5
+      check until(proc (): bool = outcomes[RequestOutcome.Completed].load == 4)
+      check outcomes[RequestOutcome.Aborted].load == 4
+    test "is not one of a response that was not started " & proto:
+      check fetch(srv.port, proto, "/never", "-d x").body == "ok"
 
 suite "sendFile content type (#428)":
   withServer(rt.toHandler, cfg, srv):

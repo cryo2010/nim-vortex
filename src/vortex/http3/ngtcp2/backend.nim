@@ -1356,7 +1356,9 @@ proc h3StreamWrite*(conn: H3Conn, sid: uint64, data: openArray[char]): int =
 proc h3StreamAbort*(conn: H3Conn, sid: uint64) =
   ## Reset a streamed response mid-body (H3_INTERNAL_ERROR). A parked drain
   ## callback is detached first and fired after the reset (#408).
-  if conn.vq == nil or sid notin conn.streams or not conn.streams[sid].rs.respStreaming: return
+  if conn.vq == nil or sid notin conn.streams or
+      not (conn.streams[sid].rs.respStreaming or conn.streams[sid].rs.fileDue): return
+  conn.streams[sid].rs.responded = true
   conn.streams[sid].rs.respStreaming = false
   let drainCb = conn.streams[sid].rs.onRespDrain
   conn.streams[sid].rs.onRespDrain = nil
