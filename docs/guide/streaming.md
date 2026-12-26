@@ -209,7 +209,8 @@ HTTP/2 and HTTP/3 (identical framing across all three); pass `contentLength` for
 a length-delimited body instead (as file serving does), and `finish` emits
 any `res.trailers` on all three. On a mid-stream error call `res.abort()` rather than `finish`:
 HTTP/1.1 closes the connection before the terminating chunk, HTTP/2 and HTTP/3
-reset the stream, so the client sees the transfer was cut short.
+reset the stream, so the client sees the transfer was cut short. What a slow client
+has not taken by then is dropped, while `finish` waits for it.
 
 A body that declared a `contentLength` and then ends at a different length is
 treated as that same truncation, whichever way `finish` was reached: the server

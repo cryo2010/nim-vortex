@@ -837,7 +837,7 @@ through a dead connection is a safe no-op.
 | `await res.write(chunk)` | `Future[void]` | append a chunk and await the drain (async adapter) |
 | `res.finish()` | `void` | end a streamed response cleanly (emits `res.trailers`, if any) |
 | `res.trailers[name] = v` | `void` | set a response *trailer* emitted after the streamed body: the chunked trailer section on h1, a trailing `HEADERS` frame on h2 and h3. Same shape as `res.headers`; set before `res.finish` |
-| `res.abort()` | `void` | truncate a streamed response (error mid-body) |
+| `res.abort()` | `void` | truncate a streamed response (error mid-body, or a client too slow to wait for) |
 | `res.stream(code = Http200, contentType, headers = []): body` | `template` | block form of a streamed response |
 | `res.onDrain(cb)` | `void` | fire `cb` once (one-shot) when the streamed-response write backlog has drained (rule per protocol under [Download](#download)). Register after a `false` write or at any other time, before or after `sendHead`; it never fires inside the registration call, but can fire inside a later `res.write` on the same response. Re-registering from `cb` without writing fires it again on every loop pass while drained (a setImmediate). On an HTTP/2 `HEAD` response a registration after `sendHead` is dropped |
 | `res.bufferedAmount` | `int` | bytes queued but not yet written to the socket; loop-thread only (0 from another thread) |
@@ -1396,7 +1396,8 @@ HTTP/2 and HTTP/3 (identical framing across all three); pass `contentLength` for
 a length-delimited body instead (as file serving does), and `finish` emits
 any `res.trailers` on all three. On a mid-stream error call `res.abort()` rather than `finish`:
 HTTP/1.1 closes the connection before the terminating chunk, HTTP/2 and HTTP/3
-reset the stream, so the client sees the transfer was cut short.
+reset the stream, so the client sees the transfer was cut short. What a slow client
+has not taken by then is dropped, while `finish` waits for it.
 
 A body that declared a `contentLength` and then ends at a different length is
 treated as that same truncation, whichever way `finish` was reached: the server
@@ -1620,6 +1621,10 @@ setting, and what was queued is freed. There is no close frame, as it would have
 wait behind bytes the client does not take; on HTTP/2 and HTTP/3 only that stream
 is reset. Set the limit to what one slow client may cost you, but above the largest
 message or burst you send at once.
+
+`ws.close` waits for the client to read what is queued, however slowly it does. To end
+a WebSocket without waiting, call `ws.abort()`, on its own or some time after
+`ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may.
 
 In the other direction, `ws.messages` and `ws.receive` hold at most
 `maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ws.abort()` is new public API: it ends a WebSocket without waiting for a client
+  that is behind, by dropping what is queued, before or after `ws.close`. `onClose`
+  gets code 1006. (#431)
+- `examples/orders`: a multi-tenant JSON API on Postgres, deployed behind HAProxy
+  without failing a request, with a test that rolls it under load and reconciles the
+  client's record with the logs, the metrics and the database. (#430)
+- `examples/`: complete services built on vortex, each with an end-to-end suite
+  that CI runs. The first is `examples/hls`, a live HLS origin with DVR that ffmpeg
+  publishes to and plays from (`nimble exampleHls`). (#428)
 - `req.clientCert` is new public API: the verified client certificate of an mTLS
   connection on HTTP/1.1, HTTP/2 and HTTP/3, with its `subject` and `issuer` (RFC
   4514), `serial`, SHA-256 `fingerprint` and `san` entries (`SanEntry`,
@@ -345,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `res.abort` and `s.abort` over HTTP/1.1 drop what a slow client has not taken, as
+  over HTTP/2 and HTTP/3. The connection stayed open until the client had read it all,
+  which took as long as the client liked. (#431)
 - `req.remoteAddress` is always the connection's own IPv4 address. With several loops
   on macOS or on Linux with musl it could be that of a connection another loop accepted
   at the same time, and with it the key of `rateLimit` and the address in access logs.

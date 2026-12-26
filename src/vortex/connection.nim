@@ -71,6 +71,7 @@ type
     omHttp,                   ## data is a packed HTTP response (see packResponse)
     omWs,                     ## data is a ready-to-write WebSocket frame
     omWsClose,                ## data is a WebSocket close frame; close after flush
+    omWsAbort,                ## `ws.abort` from another thread
     omWsDone,                 ## a ws.blocking worker finished: unpin and resume
     omFileStart,              ## begin a streamed file: head + first chunk
     omFileChunk,              ## one more chunk of a streamed file
@@ -384,6 +385,8 @@ type
     requestCount*: int        ## HTTP/1 requests served on this connection
     awaitingResponse*: bool   ## handler deferred; parsing is paused
     closeAfterFlush*: bool
+    cutShort*: bool           ## with closeAfterFlush: `abort` ended the response, so
+                              ## output the socket does not take is dropped
     lingerClose*: bool        ## drain peer before close (reliable error delivery)
     tlsCloseNotified*: bool   ## TLS close_notify already handed to OpenSSL by the
                               ## lingering close, so closeConn must not run a
@@ -1716,6 +1719,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.flushHold = 0            # a hold never outlives its loop turn; scrub anyway
   c.closeRequested = false
   c.closeAfterFlush = false
+  c.cutShort = false
   c.lingerClose = false
   c.tlsCloseNotified = false
   c.inStreamCall = false

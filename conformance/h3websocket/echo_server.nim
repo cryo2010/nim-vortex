@@ -24,7 +24,8 @@
 ## "/queue" reads with `ws.messages` and stops after its first message until another
 ## WebSocket says "go"; "sum" answers how many came before it and how many of those
 ## out of order, as does "sum?" elsewhere once the loop has ended. "drown" sends without end, whatever the client takes, and "why?"
-## reports the last onClose reason (#431).
+## reports the last onClose reason (#431). "cut" sends more than a small window holds
+## and aborts a moment later, "bye cut" closes in between.
 ##
 ## "pause" stops reading and has a posted task resume it. "nap" holds the loop, so that what arrives meanwhile is one batch; "boom" raises,
 ## as does a "/defect" handler, with an exception that is not a CatchableError; and
@@ -107,6 +108,12 @@ proc handler(req: Request, res: Response) {.async.} =
     elif data == "big bye":
       ws.send(repeat('x', 200_000))
       ws.close(1000)
+    elif data == "cut" or data == "bye cut":
+      ws.send(repeat('x', 200_000))
+      if data == "bye cut": ws.close(1000)
+      ws.doAsync:
+        await sleepAsync(200)
+        ws.abort()
     elif data == "work":
       ws.blocking(data):
         sleep(1500)
