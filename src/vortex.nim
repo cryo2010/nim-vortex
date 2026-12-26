@@ -35,6 +35,8 @@ export request except dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
                       clientLeftMsg, answeredMsg,  # internal; use req.blocking
                       isStreamed, bodyUnclaimed, noteBodyDropped,  # internal
+                      emitFileStart, applyFileStart, applyFileChunk,
+                      fileChunkFailed,
                       failSink, attachSink, promptBody, BodySink, noteRoute, reportError,
                       handlerRaised, setBodyLimit
 export server
