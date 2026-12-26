@@ -1,5 +1,6 @@
-## Optional path router: a segment tree with exact, `:param`/`{param}`,
-## and trailing `*` wildcard matching. Handlers run on the loop threads,
+## Optional path router: a segment tree matching literal segments, `:param` /
+## `{param}` (one segment), `*name` / `{*name}` (one or more segments, anywhere
+## in the path) and a trailing unnamed `*`. Handlers run on the loop threads,
 ## so the router is built once before `start` and never mutated after.
 
 import std/[strutils, httpcore, uri]
@@ -9,30 +10,34 @@ import ./connection
 proc decodeSegment(s: string): string =
   ## Percent-decode one path segment for matching and param capture (RFC 3986):
   ## `/users/j%6Fhn` matches a literal `john` and `req.param` returns decoded
-  ## text. `+` is left as-is (it is form encoding, not path). The trailing `*`
-  ## wildcard is captured raw (see match): decoding it would silently turn an
-  ## encoded `%2F`/`%2e%2e` into path structure, a traversal footgun the app
-  ## must resolve deliberately.
+  ## text. `+` is left as-is (it is form encoding, not path). A multi-segment
+  ## capture (`*`, `*name`) is handed over raw instead: decoding it would silently
+  ## turn an encoded `%2F`/`%2e%2e` into path structure, a traversal footgun the
+  ## app must resolve deliberately.
   if '%' notin s: return s          # fast path: nothing to decode
   try: decodeUrl(s, decodePlus = false)
   except CatchableError: s
 
 type
+  Route = object
+    handler: RequestHandler
+    streaming: bool           ## registered with streaming = true
+    params: seq[string]       ## the capture names of this route's own pattern,
+                              ## in path order. Not on the nodes: routes sharing
+                              ## a node may name the capture differently
+    pattern: string           ## as registered, for the request hooks (#430)
+
   RouteNodeObj = object
-    segment: string           ## literal, or param name when isParam
-    isParam: bool
-    isWild: bool              ## trailing "*": matches the rest
-    children: seq[RouteNode]  ## every child, in registration order (build + walk)
-    # Children pre-partitioned by kind so match() checks each bucket directly
-    # instead of scanning `children` three times per path segment (exact, then
-    # param, then wildcard). Populated as children are added; the trie is frozen
-    # before serving, so these stay consistent with `children`.
-    exactChildren: seq[RouteNode]
-    paramChildren: seq[RouteNode]
-    wildChild: RouteNode      ## the single trailing-"*" child, or nil
-    handlers: array[HttpMethod, RequestHandler]
-    streaming: array[HttpMethod, bool]  ## route registered via `stream`
-    pattern: string           ## the path the first route here was added with
+    segment: string           ## the literal; "" for a capture
+    exact: seq[RouteNode]
+    param: RouteNode          ## child matching any one segment, or nil
+    rest: RouteNode           ## child matching one or more segments, or nil
+    failSlot: int             ## a `rest` node below another one: its index in
+                              ## Matcher.failed, plus one. 0 for any other node
+    hasRoute: bool            ## some method has a handler here
+    routes: array[HttpMethod, Route]
+    pattern: string           ## of the first route added here, reported for a
+                              ## method no route serves (405, OPTIONS)
   RouteNode = ref RouteNodeObj
     ## The trie is built once, then shared read-only across loop threads for the
     ## process lifetime (GC-pinned in toHandler / streamPredicate). Serving-time
@@ -41,12 +46,21 @@ type
     ## incref/decref one non-atomic refcount from several threads at once and
     ## corrupt the cycle collector (an intermittent SIGSEGV under load).
 
+  RouteEntry = object
+    ## A registration as it was made, for mounting this router into another.
+    meth: HttpMethod
+    path: string
+    handler: RequestHandler
+    streaming: bool
+
   Middleware* = proc(next: RequestHandler): RequestHandler {.gcsafe.}
     ## Wraps a handler: run code before/after `next(req, res)`, or skip `next`
     ## to short-circuit (e.g. auth sending 401). Registered with `router.use`.
 
   Router* = ref object
     root: RouteNode
+    entries: seq[RouteEntry]  ## every route, in registration order
+    failSlots: int            ## how many nodes have a failSlot
     notFound*: RequestHandler ## default: plain 404
     middleware: seq[Middleware]
 
@@ -54,7 +68,14 @@ type
     ## Raised at registration when the same (method, path) is registered twice
     ## (directly or via a sub-router mount). A route table is built once at
     ## startup, so a duplicate is a programming error worth failing hard on
-    ## rather than silently letting the last registration win.
+    ## rather than silently letting the last registration win. Patterns that
+    ## differ only in capture names (`/a/:id` and `/a/:name`) are the same path.
+
+  RoutePatternError* = object of ValueError
+    ## Raised at registration for a path pattern the router cannot match as
+    ## written: an unnamed `*` that is not the last segment, a capture without a
+    ## name, or a segment that mixes a capture with other text (`{id}.json`,
+    ## `:id.json`, `*.js`).
 
 proc defaultNotFound(req: Request, res: Response) {.gcsafe.} =
   res.send(Http404, "404 Not Found")
@@ -62,35 +83,65 @@ proc defaultNotFound(req: Request, res: Response) {.gcsafe.} =
 proc newRouter*(): Router =
   Router(root: RouteNode(), notFound: defaultNotFound)
 
-proc addRouteNode(router: Router, path: string): RouteNode =
+type SegmentKind = enum skExact, skParam, skRest
+
+proc parseSegment(path, seg: string): tuple[kind: SegmentKind, name: string] =
+  ## Classify one pattern segment; `name` is the capture's name or the literal.
+  template bad(why: string) =
+    raise newException(RoutePatternError,
+      "unsupported route pattern '" & path & "': " & why)
+  if seg == "*": return (skRest, "*")
+  var inner = seg
+  if seg[0] == '{' and seg[^1] == '}' and seg.len > 1:
+    inner = seg[1 ..< ^1]
+    result = if inner.startsWith("*"): (skRest, inner.substr(1))
+             else: (skParam, inner)
+  elif seg[0] == ':': result = (skParam, seg.substr(1))
+  elif seg[0] == '*': result = (skRest, seg.substr(1))
+  else: result = (skExact, seg)
+  if result.name.len == 0: bad("'" & seg & "' names no parameter")
+  for c in result.name:
+    if (if result.kind == skExact: c in {'*', '{', '}'}
+        else: c notin {'a'..'z', 'A'..'Z', '0'..'9', '_', '-', '\x80'..'\xFF'}):
+      bad("'" & seg & "' mixes a capture with other text; a capture is a " &
+          "whole segment (:name, {name}, *name or {*name}) and its name is " &
+          "letters, digits, '_' and '-'")
+
+proc addRouteNode(router: Router, path: string, names: var seq[string]): RouteNode =
+  ## The node for `path`, created as needed. The whole pattern is checked before
+  ## the first node is, so a refused one leaves the router as it was.
+  var segs: seq[tuple[kind: SegmentKind, name: string]]
+  for raw in path.split('/'):
+    if raw.len == 0: continue
+    if segs.len > 0 and segs[^1] == (skRest, "*"):
+      raise newException(RoutePatternError, "unsupported route pattern '" &
+        path & "': '*' must be the last segment; name the capture (*name) to " &
+        "match segments after it")
+    segs.add parseSegment(path, raw)
   var node = router.root
-  for rawSeg in path.split('/'):
-    if rawSeg.len == 0: continue
-    var seg = rawSeg
-    var isParam = false
-    var isWild = false
-    if seg == "*":
-      isWild = true
-    elif seg[0] == ':':
-      isParam = true
-      seg = seg.substr(1)
-    elif seg.len > 1 and seg[0] == '{' and seg[^1] == '}':
-      isParam = true
-      seg = seg[1 ..< ^1]
-    var next: RouteNode = nil
-    for child in node.children:
-      if child.isWild == isWild and child.isParam == isParam and
-          (isParam or isWild or child.segment == seg):
-        next = child
-        break
-    if next == nil:
-      next = RouteNode(segment: seg, isParam: isParam, isWild: isWild)
-      node.children.add next
-      if isWild: node.wildChild = next
-      elif isParam: node.paramChildren.add next
-      else: node.exactChildren.add next
+  var belowRest = false
+  for (kind, name) in segs:
+    var next: RouteNode
+    case kind
+    of skExact:
+      for child in node.exact:
+        if child.segment == name: next = child
+      if next == nil:
+        next = RouteNode(segment: name)
+        node.exact.add next
+    of skParam:
+      if node.param == nil: node.param = RouteNode()
+      next = node.param
+    of skRest:
+      if node.rest == nil:
+        node.rest = RouteNode()
+        if belowRest:
+          inc router.failSlots
+          node.rest.failSlot = router.failSlots
+      next = node.rest
+      belowRest = true
+    if kind != skExact: names.add name
     node = next
-    if isWild: break
   node
 
 proc addRoute*(router: Router, meth: HttpMethod, path: string,
@@ -99,13 +150,27 @@ proc addRoute*(router: Router, meth: HttpMethod, path: string,
   ## dispatched at headers-complete (before the body) so it can `req.onBody(...)`
   ## to consume the body incrementally instead of it being buffered into
   ## `req.body`; only meaningful for body-bearing methods (POST/PUT/PATCH).
-  let node = router.addRouteNode(path)
-  if node.handlers[meth] != nil:
+  ##
+  ## A segment of `path` is a literal, `:name` or `{name}` (any one segment,
+  ## percent-decoded), or `*name` or `{*name}` (one or more segments, raw, `/`
+  ## included). The unnamed `*`, read as `req.param("*")`, may only come last. A
+  ## pattern that cannot be matched as written raises `RoutePatternError`.
+  ##
+  ## When several patterns match a path, segments are compared from the left and
+  ## a literal beats a one-segment capture, which beats a multi-segment one. Of
+  ## the ways to split a path at a multi-segment capture the shortest capture
+  ## that leads to a match wins, so `/x/*name/tags` is chosen over `/x/*name`.
+  var names: seq[string]
+  let node = router.addRouteNode(path, names)
+  if node.routes[meth].handler != nil:
     raise newException(RouteConflictError,
       "duplicate route: " & $meth & " " & path & " is already registered")
-  node.handlers[meth] = handler
-  node.streaming[meth] = streaming
-  if node.pattern.len == 0: node.pattern = path
+  node.routes[meth] = Route(handler: handler, streaming: streaming, params: names,
+                            pattern: path)
+  if not node.hasRoute: node.pattern = path
+  node.hasRoute = true
+  router.entries.add RouteEntry(meth: meth, path: path, handler: handler,
+                                streaming: streaming)
 
 proc use*(r: Router, mw: Middleware) =
   ## Register a middleware. Middleware run in registration order (the first
@@ -128,14 +193,9 @@ proc use*(parent: Router, prefix: string, child: Router) =
     result = h                                   # no child middleware -> unchanged
     for i in countdown(child.middleware.high, 0):
       result = child.middleware[i](result)
-  proc walk(node: RouteNode, path: string) =
-    for m in HttpMethod:
-      if node.handlers[m] != nil:
-        parent.addRoute(m, prefix & path, wrap(node.handlers[m]), node.streaming[m])
-    for c in node.children:
-      let seg = if c.isWild: "*" elif c.isParam: ":" & c.segment else: c.segment
-      walk(c, path & "/" & seg)
-  walk(child.root, "")
+  let entries = child.entries
+  for e in entries:
+    parent.addRoute(e.meth, prefix & "/" & e.path, wrap(e.handler), e.streaming)
 
 proc get*(r: Router, path: string, h: RequestHandler, streaming = false) =
   r.addRoute(HttpGet, path, h, streaming)
@@ -160,83 +220,121 @@ proc segEq(path: string, i, j: int, s: string): bool {.inline.} =
     if path[i + k] != s[k]: return false
   true
 
-proc match(node: RouteNode, path: string, start: int,
-           params: var PathParams): ptr RouteNodeObj =
-  ## Recursive segment match: exact children win over params over wildcard.
-  ## Returns a raw `ptr` into the (pinned) trie -- see RouteNode -- so no shared
-  ## ORC refcount is touched during a concurrent lookup.
-  var i = start
-  while i < path.len and path[i] == '/': inc i
-  if i >= path.len:
-    return cast[ptr RouteNodeObj](node)
-  var j = i
-  var hasPct = false
-  while j < path.len and path[j] != '/':
-    if path[j] == '%': hasPct = true
-    inc j
-  # Decode the segment only when it is percent-encoded (rare). On the common
-  # literal path, byte-compare exact children against the raw slice (segEq, no
-  # alloc) and substr only when a param actually captures -- so a clean route like
-  # /plaintext or /echo allocates no per-segment substring.
-  let decoded = if hasPct: decodeSegment(path.substr(i, j - 1)) else: ""
-  # Exact matches first, then params, then the wildcard -- each bucket is a
-  # pre-partitioned child list (see RouteNodeObj), so no per-segment rescan of
-  # the full child set. `{.cursor.}` locals keep the concurrent lookup off the
-  # shared nodes' ORC refcounts (see RouteNode).
-  for k in 0 ..< node.exactChildren.len:
-    let child {.cursor.} = node.exactChildren[k]
-    if (if hasPct: child.segment == decoded else: segEq(path, i, j, child.segment)):
-      let found = match(child, path, j, params)
+type
+  Capture = object
+    first, last: int          ## path[first ..< last]
+    decode: bool              ## a one-segment capture (see decodeSegment)
+  Matcher = object
+    path: string              ## request path without its query
+    captures: seq[Capture]
+    failed: seq[bool]         ## by failSlot - 1: this node cannot match
+
+proc match(node: RouteNode, m: var Matcher, start: int): ptr RouteNodeObj
+     {.gcsafe.}
+
+proc matchRest(node: RouteNode, m: var Matcher, start: int): ptr RouteNodeObj =
+  ## Match `node`, a multi-segment capture beginning at `start` (a segment's
+  ## first byte): try what follows it after one segment, then two, and take the
+  ## whole remainder last.
+  ##
+  ## Only a node below another multi-segment capture can be tried from more than
+  ## one start, and those starts only grow, because the capture above grows. The
+  ## first attempt has then tried every end a later one could, so once it fails
+  ## the node is done for (`failed`). Each node thus scans the path once, and a
+  ## lookup costs at most the number of nodes times the path's length however
+  ## many captures the patterns hold.
+  if node.failSlot > 0:
+    if m.failed.len < node.failSlot: m.failed.setLen(node.failSlot)
+    if m.failed[node.failSlot - 1]: return nil
+  let depth = m.captures.len
+  m.captures.add Capture(first: start, last: m.path.len)
+  if node.exact.len > 0 or node.param != nil or node.rest != nil:
+    var i = start
+    while true:
+      while i < m.path.len and m.path[i] != '/': inc i
+      let stop = i
+      while i < m.path.len and m.path[i] == '/': inc i
+      if i >= m.path.len: break
+      m.captures[depth].last = stop
+      let found = match(node, m, i)
       if found != nil: return found
-  for k in 0 ..< node.paramChildren.len:
-    let child {.cursor.} = node.paramChildren[k]
-    params.add (child.segment, if hasPct: decoded else: path.substr(i, j - 1))
-    let found = match(child, path, j, params)
-    if found != nil: return found
-    params.setLen(params.len - 1)
-  if node.wildChild != nil:
-    let child {.cursor.} = node.wildChild
-    params.add ("*", path.substr(i))     # raw remainder (see decodeSegment)
-    return cast[ptr RouteNodeObj](child)
+    m.captures[depth].last = m.path.len
+  if node.hasRoute: return cast[ptr RouteNodeObj](node)
+  m.captures.setLen(depth)
+  if node.failSlot > 0: m.failed[node.failSlot - 1] = true
   nil
 
-proc matchPath(router: Router, req: Request,
-               params: var PathParams): ptr RouteNodeObj =
+proc match(node: RouteNode, m: var Matcher, start: int): ptr RouteNodeObj =
+  ## Match the path from `start` against `node`'s children: literals, then the
+  ## one-segment capture, then the multi-segment one. A node no route ends at is
+  ## no match, so a longer pattern passing through it cannot hide a more general
+  ## one. Returns a raw `ptr` into the (pinned) trie -- see RouteNode -- so no
+  ## shared ORC refcount is touched during a concurrent lookup.
+  var i = start
+  while i < m.path.len and m.path[i] == '/': inc i
+  if i >= m.path.len:
+    return if node.hasRoute: cast[ptr RouteNodeObj](node) else: nil
+  var j = i
+  var hasPct = false
+  while j < m.path.len and m.path[j] != '/':
+    if m.path[j] == '%': hasPct = true
+    inc j
+  if node.exact.len > 0:
+    # Decode only a percent-encoded segment (rare); otherwise byte-compare the
+    # raw slice (segEq), so a literal route allocates nothing here.
+    let decoded = if hasPct: decodeSegment(m.path.substr(i, j - 1)) else: ""
+    for k in 0 ..< node.exact.len:
+      let child {.cursor.} = node.exact[k]
+      if (if hasPct: child.segment == decoded
+          else: segEq(m.path, i, j, child.segment)):
+        let found = match(child, m, j)
+        if found != nil: return found
+  if node.param != nil:
+    let child {.cursor.} = node.param
+    m.captures.add Capture(first: i, last: j, decode: hasPct)
+    let found = match(child, m, j)
+    if found != nil: return found
+    m.captures.setLen(m.captures.len - 1)
+  if node.rest != nil:
+    let child {.cursor.} = node.rest
+    return matchRest(child, m, i)
+  nil
+
+proc matchPath(router: Router, req: Request, m: var Matcher): ptr RouteNodeObj =
   ## Strip the query string off the request path and match it against the trie,
-  ## filling `params`. Shared by `route` and `streamPredicate` so their path
+  ## filling `m`. Shared by `route` and `streamPredicate` so their path
   ## normalization cannot drift apart. Returns a ptr into the pinned trie, or nil.
-  var path = req.path
-  let q = path.find('?')
-  if q >= 0: path.setLen(q)
-  router.root.match(path, 0, params)
+  m.path = req.path
+  let q = m.path.find('?')
+  if q >= 0: m.path.setLen(q)
+  router.root.match(m, 0)
 
 proc slotFor(node: ptr RouteNodeObj, meth: HttpMethod): HttpMethod {.inline.} =
   ## The method slot that serves `meth` here: its own, but HEAD falls back to GET
   ## (the codec drops the body). Dispatch and `streamPredicate` both use it, or a
   ## HEAD for a streaming GET route would run a streaming handler as buffered.
-  if meth == HttpHead and node.handlers[HttpHead] == nil: HttpGet else: meth
+  if meth == HttpHead and node.routes[HttpHead].handler == nil: HttpGet else: meth
 
 proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   ## Look up and invoke the handler for a request; captured route
   ## parameters become req.params.
-  var params: PathParams
-  let node = router.matchPath(req, params)   # ptr into the pinned trie
+  var m: Matcher
+  let node = router.matchPath(req, m)        # ptr into the pinned trie
   if node == nil:
     router.notFound(req, res)
     return
-  req.noteRoute(node.pattern)        # "" for a node without handlers
-  var h {.cursor.} = node.handlers[node.slotFor(req.method)]
+  let slot = node.slotFor(req.method)
+  if node.routes[slot].handler != nil: req.noteRoute(node.routes[slot].pattern)
+  else: req.noteRoute(node.pattern)
+  let h {.cursor.} = node.routes[slot].handler
   if h == nil:
     # Path exists but not for this method. Build the Allow header (RFC 9110
     # 10.2.1 / 15.5.6): the methods this resource supports, plus HEAD wherever
     # GET is and OPTIONS (which the router answers automatically).
     var allow: seq[string]
-    for m in HttpMethod:
-      if node.handlers[m] != nil: allow.add $m
-    if allow.len == 0:
-      router.notFound(req, res)                 # intermediate node, no handlers
-      return
-    if node.handlers[HttpGet] != nil and "HEAD" notin allow:
+    for meth in HttpMethod:
+      if node.routes[meth].handler != nil: allow.add $meth
+    if node.routes[HttpGet].handler != nil and "HEAD" notin allow:
       allow.add "HEAD"                          # HEAD is served wherever GET is
     if "OPTIONS" notin allow:
       allow.add "OPTIONS"                        # answered automatically below
@@ -248,7 +346,12 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
       res.send(HttpCode(405), "405 Method Not Allowed",
                @{"Allow": allow.join(", ")})
     return
-  if params.len > 0:
+  if m.captures.len > 0:
+    var params = newSeqOfCap[(string, string)](m.captures.len)
+    for i, c in m.captures:
+      let raw = m.path.substr(c.first, c.last - 1)
+      params.add (node.routes[slot].params[i],
+                  if c.decode: decodeSegment(raw) else: raw)
     req.setParams(move params)
   h(req, res)
 
@@ -269,13 +372,8 @@ proc toHandler*(router: Router): RequestHandler =
 proc hasStreamRoutes*(router: Router): bool =
   ## True if any route was registered with `stream`; used to skip installing
   ## the streaming predicate (and its per-request cost) when there are none.
-  proc walk(n: RouteNode): bool =
-    for m in HttpMethod:
-      if n.streaming[m]: return true
-    for c in n.children:
-      if walk(c): return true
-    false
-  walk(router.root)
+  for e in router.entries:
+    if e.streaming: return true
 
 proc streamPredicate*(router: Router): StreamRouteCb =
   ## The `LoopCore.streamRoute` predicate for this router: matches the request
@@ -289,7 +387,7 @@ proc streamPredicate*(router: Router): StreamRouteCb =
         stream: uint32): bool {.gcsafe.} =
     {.gcsafe.}:
       let req = requestFor(core, fd, gen, stream)   # live serial (#407)
-      var params: PathParams
-      let node = r.matchPath(req, params)   # ptr into the pinned trie
+      var m: Matcher
+      let node = r.matchPath(req, m)        # ptr into the pinned trie
       if node == nil: return false
-      node.streaming[node.slotFor(req.method)]
+      node.routes[node.slotFor(req.method)].streaming

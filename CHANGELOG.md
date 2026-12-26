@@ -37,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `req.onDisconnect` and `SseStream.onDisconnect` run a callback once, on the loop
   thread, when a request is over before the application answered it: the client
   left, or the server gave up on it. Until now `isAlive` had to be polled. (#431)
+- Routes can capture several path segments under a name, anywhere in the
+  pattern: `/v2/*name/blobs/:digest` (or `{*name}`) matches
+  `/v2/team/app/blobs/x` with `name` set to `team/app`. A literal segment beats a
+  `:name` one, which beats a multi-segment one, and matching takes time
+  proportional to the path's length whatever the patterns. (#429)
 - `StaticOptions.contentType` (also a `staticOptions` argument) sets the
   `Content-Type` of a file served by `res.sendFile` or `staticHandler`, whatever
   its extension, for whole files, ranges and `HEAD`. The extension table gained
@@ -338,6 +343,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An exception that left an awaitable `req.blocking` body could corrupt the
   cycle collector's state and crash the server later: it was registered with the
   worker thread's collector and freed by the loop thread. (#430)
+- A router pattern with segments after `*` used to drop them silently and match
+  everything below the `*`. It, and any other pattern that cannot be matched as
+  written (`/a/:`, `/a/{id}.json`, `/a/*.js`), now raises the new
+  `RoutePatternError` at registration. Such segments with `*`, `{` or `}` used to
+  be taken literally. (#429)
+- Two routes that name the capture at the same position differently
+  (`GET /u/:id`, `GET /u/:owner/repos`) each see their own name in `req.param`;
+  the first one registered used to win for both. A path that is only the
+  beginning of a longer route now falls through to a more general route that
+  matches it (`/a/b` to `/a/*` beside `/a/b/c`) instead of answering 404. (#429)
 - A WebSocket no longer waits for the end of a download on the same connection.
   A response keeps its turn among those of the same urgency until it is complete
   (RFC 9218, unless it is incremental), and over HTTP/2 and HTTP/3 that held for

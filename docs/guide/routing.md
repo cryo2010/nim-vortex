@@ -5,7 +5,7 @@ description: "Path parameters, wildcards, automatic OPTIONS and 405, and mountin
 # Routing
 
 `newVortex()` gives you an app (a path router): register a handler per method,
-with `:name` path parameters and a trailing `*` wildcard, then `serve`/`start`:
+with `:name`, `*name` and trailing `*` captures in the path, then `serve`/`start`:
 
 ```nim
 proc getUser(req: Request, res: Response) =
@@ -20,6 +20,33 @@ app.serve(8080)
 (`newVortex()` with no arguments is the same as `newRouter()`; use whichever name
 reads better. Hand a router's `toHandler` and `streamPredicate` to
 `newVortex(handler, ...)` when you want to wire the server yourself.)
+
+## Path patterns
+
+Path segments can be captured four ways:
+
+| Pattern segment | Matches | `req.param` |
+|---|---|---|
+| `:name` or `{name}` | exactly one segment | percent-decoded |
+| `*name` or `{*name}` | one or more segments, anywhere in the pattern | raw, `/` included |
+| `*` | the rest of the path; last segment only | raw, as `req.param("*")` |
+
+```nim
+app.get("/v2/*name/blobs/:digest", getBlob)   # /v2/team/app/blobs/sha256:ab
+app.get("/v2/*name/tags/list", listTags)      #   name = "team/app"
+```
+
+A multi-segment capture is not decoded, so an encoded `%2F` or `%2e%2e` in it
+stays visible: validate it before using it as a file path.
+
+The order of registration does not matter. Segments are compared from the left,
+and a literal beats `:name`, which beats `*name` and `*`. A capture takes as few
+segments as lead to a match, so `/x/*name/tags` wins over `/x/*name`. The path is
+decided before the method: a path whose best route lacks the method is a 405.
+
+A pattern the router cannot match as written raises `RoutePatternError` at
+registration: an unnamed `*` before the last segment, a capture without a name,
+or one mixed with other text (`{id}.json`).
 
 Route parameters are stored eagerly at match time, so `req.param` / `req.params`
 work anywhere the handler does, including inside `blocking:` bodies. 

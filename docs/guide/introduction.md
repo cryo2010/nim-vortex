@@ -39,7 +39,7 @@ Ready to try it? [Install vortex](/guide/installation), then follow the [quick s
 - **Server-Sent Events** over the same streaming primitives.
 - **Compression**: gzip / brotli / zstd responses and gzip / brotli / zstd request
   decompression, negotiated per request (opt-in build flags).
-- **Routing** with `:name` params and `*` wildcards, plus composable
+- **Routing** with `:name` params, `*name` and `*` wildcards, plus composable
   middleware.
 - **Static file serving** with conditional requests, byte ranges, streamed
   large files, and traversal safety.

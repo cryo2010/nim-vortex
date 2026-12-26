@@ -172,6 +172,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_router.nim` | Router matching, path params, per-method dispatch, 404/405 |
 | `test_router_features.nim` | Automatic OPTIONS (Allow header), duplicate-route detection at registration, an explicit OPTIONS handler wins |
 | `test_router_middleware.nim` | `router.use` middleware: ordering/nesting, short-circuit, wraps unmatched (404) routes too |
+| `test_router_patterns.nim` | Route patterns (#429): multi-segment captures anywhere in a path, precedence between literal, one-segment and multi-segment matches, per-route capture names, patterns refused at registration, and a lookup built to backtrack that must stay cheap |
 | `test_router_mount.nim` | Mounting a child router under a path prefix: `:params` carry over, child middleware scoped to its routes |
 | `test_router_race.nim` | Concurrent route-trie traversal against a multi-threaded server (the race itself only shows under `nimble testrace` / TSan) |
 | `test_app_entry.nim` | `newVortex()` app entry: routes on the app, `start`/`serve` wire the streaming predicate |
