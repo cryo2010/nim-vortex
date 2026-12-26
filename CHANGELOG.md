@@ -345,6 +345,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `staticHandler("")` keeps to the current directory, as `staticHandler(".")` does:
+  it used to follow symlinks that lead out of it. (#429)
 - `req.clientCertSubject` returns the whole subject. It was cut off at 511 bytes
   without a sign. (#432)
 - An HTTP/3 session is resumed only under the client verification policy it was
