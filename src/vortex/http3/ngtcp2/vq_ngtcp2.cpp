@@ -846,10 +846,19 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
     // best-effort numeric peer IP from the sockaddr
     const auto *sa = reinterpret_cast<const sockaddr *>(c->peer_sa.data());
     if (!c->peer_sa.empty()) {
-      void *ap = nullptr;
-      if (sa->sa_family == AF_INET) ap = &((sockaddr_in *)sa)->sin_addr;
-      else if (sa->sa_family == AF_INET6) ap = &((sockaddr_in6 *)sa)->sin6_addr;
-      if (ap && inet_ntop(sa->sa_family, ap, host, sizeof host)) c->peer_ip = host;
+      int family = sa->sa_family;
+      const void *ap = nullptr;
+      if (family == AF_INET) ap = &((const sockaddr_in *)sa)->sin_addr;
+      else if (family == AF_INET6) {
+        const in6_addr *a6 = &((const sockaddr_in6 *)sa)->sin6_addr;
+        ap = a6;
+        // An IPv4 client of a dual-stack socket: its IPv4 address, as over TCP.
+        if (IN6_IS_ADDR_V4MAPPED(a6)) {
+          family = AF_INET;
+          ap = reinterpret_cast<const uint8_t *>(a6) + 12;
+        }
+      }
+      if (ap && inet_ntop(family, ap, host, sizeof host)) c->peer_ip = host;
     }
   }
 
