@@ -664,6 +664,9 @@ func queueCost(m: WsMessage): int = m.data.len + sizeof(WsMessage)
   ## What a queued message counts for: empty ones take memory too.
 
 var wsReaders {.threadvar.}: Table[(int32, uint32, uint32), AwaitableReader[WsMessage]]
+var unclaimed {.threadvar.}: Deque[(int32, uint32, uint32)]
+  ## Readers whose close nobody was waiting for, oldest first.
+const maxUnclaimed = 1024
 
 proc installWsReader*(ws: WebSocket) {.raises: [].} =
   ## Install ws.onMessage/onClose feeding a per-handle reader, so `receive` can
@@ -689,13 +692,20 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
       r.feed(m)
       if limit > 0 and queued[] >= limit: s.pauseReading()
     ws.onClose = proc(s: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      let told = r.waiter != nil and not r.waiter.finished
       r.markEof(WsMessage(closed: true, code: code, reason: reason))
-      # Nothing left to hand out (no parked receive and no queued messages): drop
-      # the reader now so its per-handle entry can't leak (R12). A non-empty queue
-      # is left for receive() to drain, which reaps the entry once it hits eof.
-      if r.drained:
-        r.unpark()               # markEof already answered a live waiter; this
-        wsReaders.del(key)       # only clears a cancelled one from the tally
+      r.unpark()                 # markEof already answered a live waiter; this
+                                 # only clears a cancelled one from the tally
+      # A handler busy with something else has yet to be told, code and reason
+      # included: receive() reaps the entry when it hands them out. One that never
+      # asks again must not leak it (R12), so only the last so many are kept.
+      if told: wsReaders.del(key)
+      else:
+        unclaimed.addLast key
+        if unclaimed.len > maxUnclaimed:
+          let oldest = unclaimed.popFirst()
+          let left = wsReaders.getOrDefault(oldest)
+          if left != nil and left.drained: wsReaders.del(oldest)
   except Exception:
     discard
 
@@ -892,3 +902,4 @@ proc teardownAdapter() {.nimcall, gcsafe.} =
     # connection that is gone.
     reset(bodyReaders)
     reset(wsReaders)
+    reset(unclaimed)

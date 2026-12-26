@@ -1872,6 +1872,16 @@ const wsCompactAt = 64 * 1024
   ## An HTTP/1.1 WebSocket's receive buffer grows to this under load, and further
   ## only for a message that needs it.
 
+proc endOfInput(loop: Loop, c: ptr Connection) =
+  ## The peer has ended the connection. What came with the end is still owed: the
+  ## last messages and the close frame of a WebSocket, whose sender may close right
+  ## behind them, or the last frames of an HTTP/2 upload (#432).
+  if (c.h2 != nil or c.ws != nil) and c.rlen > 0 and c.state == csActive:
+    loop.processInput(c)
+    if c.state != csFree and c.pendingOut > 0: loop.flushOut(c)
+    if c.state == csFree: return
+  loop.closeConn(c)
+
 proc handleRead(loop: Loop, c: ptr Connection) =
   # processInput (called from the grow branches below) can transition the
   # connection out of csActive -- e.g. a frame-size / protocol error queues a
@@ -2025,7 +2035,10 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           c.sslReadWantsWrite = true
           loop.armWrite(c)
           break
-        of tlsClosed, tlsError:
+        of tlsClosed:
+          loop.endOfInput(c)
+          return
+        of tlsError:
           loop.closeConn(c)
           return
     let n = recv(SocketHandle(c.fd), addr c.rbuf[c.rlen], wanted, cint(0))
@@ -2040,7 +2053,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
       # rather than dropping the request. h2/ws treat a bare FIN as the
       # connection going away.
       if c.h2 != nil or c.ws != nil:
-        loop.closeConn(c)
+        loop.endOfInput(c)
         return
       c.peerHalfClosed = true
       fireGone(addr loop.core, c.rs)   # all that HTTP/1 shows of a client leaving
