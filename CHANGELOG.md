@@ -363,6 +363,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: a malformed request is reset with `H3_MESSAGE_ERROR` (it was
   `H3_FRAME_UNEXPECTED`), and one refused for the connection's limit on buffered bodies
   with `H3_REQUEST_REJECTED`, which a client may retry.
+- The last messages and the close frame of a WebSocket arrive when the client closes
+  the connection right behind them: under TLS what came with the end was dropped, and
+  the close was reported as 1006. The last frames of an HTTP/2 connection likewise.
+  `ws.receive` reports the code and reason of a close that came in while the handler
+  was busy, where it reported 0. (#432)
 - `acceptWebSocket` after an `await` answers the handshake at once. On HTTP/1.1 the
   101 stayed in the write buffer until the first keepalive ping, 30 s by default.
   (#432)

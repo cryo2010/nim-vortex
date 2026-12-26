@@ -57,8 +57,22 @@ proc late(req: Request, res: Response) {.async.} =
   ws.messages(msg): ws.send(msg)
   discard ended.fetchAdd(1)
 
+proc tally(req: Request, res: Response) {.async.} =
+  ## Counts the messages, and the closes that arrived with their code.
+  let ws = req.acceptWebSocket()
+  ws.installWsReader()
+  while true:
+    let m = await ws.receive()
+    if m.closed:
+      if m.code == 4001 and m.reason == "bye": discard held.fetchAdd(1)
+      break
+    discard got.fetchAdd(1)
+  ws.clearWsReader()
+  discard ended.fetchAdd(1)
+
 var app = newRouter()
 app.ws("/late", late)
+app.ws("/tally", tally)
 app.ws("/", handler)
 app.ws("/leave", handler)
 app.ws("/close", handler)
@@ -216,6 +230,49 @@ suite backend & ": the ws.messages queue (#431)":
     check fr.wsData(1).len == 1
     c.close()
     srv.close()
+
+  test "what a client sends right before it closes the connection arrives (#432)":
+    const rounds = 20
+    let last = buildFrame(0x1, "last") & buildFrame(0x8, "\x0f\xa1bye")
+    var srv = start()
+    for i in 0 ..< rounds:
+      let s = openWs(srv.port, "/tally").sock
+      s.send(last)
+      s.close()
+    check until(proc(): bool = ended.load == rounds)
+    check got.load == rounds
+    check held.load == rounds
+    for i in 0 ..< rounds:
+      var c = newH2TestConn(srv.port)
+      c.openStream(1, "/tally")
+      check c.readFrames(3000, until = proc(fr: seq[Frame]): bool =
+        fr.hasResponse(1)).hasResponse(1)
+      var f = ""
+      f.addData(1, last)
+      c.sendRaw(f)
+      c.close()
+    check until(proc(): bool = ended.load == 2 * rounds)
+    check got.load == 2 * rounds
+    check held.load == 2 * rounds
+    srv.close()
+    when defined(ssl):
+      let (cert, key) = makeCertPair("vortex_adapter_ws_")
+      srv = start(tls = (cert, key))
+      let ctx = newContext(verifyMode = CVerifyNone)
+      for i in 0 ..< rounds:
+        let s = newSocket()
+        ctx.wrapSocket(s)
+        s.connect("127.0.0.1", srv.port)
+        s.send("GET /tally HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+          "Connection: Upgrade\r\nSec-WebSocket-Key: " & wsTestKey & "\r\n" &
+          "Sec-WebSocket-Version: 13\r\n\r\n")
+        while s.recvLine(3000) notin ["\r\n", ""]: discard
+        s.send(last)
+        s.close()
+      check until(proc(): bool = ended.load == rounds)
+      check got.load == rounds
+      check held.load == rounds
+      srv.close()
 
   test "a client that goes away while the queue is full":
     let srv = start()
