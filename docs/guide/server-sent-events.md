@@ -80,7 +80,8 @@ escaped there, and a client that finds a NUL in an `id` ignores that field
 outright instead of resuming from it. That means an `id` does not round-trip
 byte for byte (`"abc\0def"` comes back as `req.lastEventId == "abcdef"`), so
 encode it the same way as `data` when it must. `data` itself is not stripped
-of NUL: a client appends it to the payload. An `id` left empty by that stripping (`"\r\n"`,
+of NUL: a client appends it to the payload. Nor is it checked to be UTF-8, which the
+format requires: a client reads U+FFFD in place of each invalid byte. An `id` left empty by that stripping (`"\r\n"`,
 `"\0"`) emits no `id:` field at all, because an empty `id:` means "reset
 `Last-Event-ID`" to a client and the caller asked for no such thing. Since the
 default `id = ""` already means "no `id` field", an explicit reset is not

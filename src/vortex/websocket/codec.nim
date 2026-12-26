@@ -986,8 +986,12 @@ proc sendFrame(ws: WebSocket, op: WsOpcode,
 
 proc send*(ws: WebSocket, data: openArray[char], kind = WsKind.Text) {.raises: [].} =
   ## Send a message. Safe from any thread; a no-op if the connection is
-  ## gone. Text is not validated here (send what you mean). A client that has more
-  ## than `maxWsSendBacklog` bytes waiting is dropped, see `bufferedAmount`.
+  ## gone. A client that has more than `maxWsSendBacklog` bytes waiting is dropped,
+  ## see `bufferedAmount`.
+  ##
+  ## `WsKind.Text` must be valid UTF-8 (RFC 6455 5.6) and is not checked here: a
+  ## browser ends the connection with 1007 on text that is not. Check data from
+  ## elsewhere where it comes in, or send it as `WsKind.Binary`.
   sendFrame(ws, (if kind == WsKind.Binary: opBinary else: opText), data)
 
 proc ping*(ws: WebSocket, data: openArray[char] = "") {.raises: [].} =

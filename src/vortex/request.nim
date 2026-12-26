@@ -3214,7 +3214,9 @@ proc send*(s: SseStream, data: string, event = "", id = "",
   ## `id` ignores the field outright instead of resuming from it. So an `id`
   ## does not round-trip byte for byte (`"abc\0def"` comes back as
   ## `req.lastEventId == "abcdef"`); encode it (base64, or JSON) when it must.
-  ## `data` is not stripped: a NUL there is payload to a client. An `id` that
+  ## `data` is not stripped: a NUL there is payload to a client. It should be valid
+  ## UTF-8, which is not checked: a client reads U+FFFD in place of invalid bytes.
+  ## An `id` that
   ## sanitizes to empty is not sent at all, because an empty `id:` field means
   ## "reset Last-Event-ID" to a client, which is not what a caller passing
   ## `"\r\n"` or `"\0"` asked for. The default `id = ""` is "no id field", so

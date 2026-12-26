@@ -32,6 +32,11 @@ To negotiate a subprotocol, pass your supported list (preference order) to
 `req.acceptWebSocket(["chat", "json"])`; the first the client also offered is
 echoed and readable via `ws.subprotocol` ("" if none).
 
+`ws.send` sends text by default, which must be valid UTF-8. That is not checked: a
+browser ends the connection with 1007 on text that is not, and gets the same message
+again if it reconnects and resumes. JSON does not help, as `std/json` passes invalid
+bytes on. Check data from elsewhere where it comes in, or send it as `WsKind.Binary`.
+
 ## Blocking and async work
 
 For blocking work in response to a message (a sync DB query, file IO), use
@@ -158,7 +163,7 @@ reading is paused:
 
 Works over `ws://` and, with a cert, `wss://`. Fragmented messages are
 reassembled (bounded by `maxWsMessageSize`), ping/pong and the close handshake
-are handled for you, and text is validated as UTF-8. After `wsPingInterval`
+are handled for you, and received text is validated as UTF-8. After `wsPingInterval`
 seconds without a frame the server pings, and closes the connection if no reply
 arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). Over
 HTTP/2 and HTTP/3 a close frame the peer will not take is also given up on after
