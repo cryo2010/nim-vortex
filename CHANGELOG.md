@@ -366,6 +366,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where nothing did, and is a total over HTTP/2, where every byte received
   extended the wait. HTTP/3 resets the stream, or closes the connection if it
   carries nothing else. (#439)
+- HTTP/3: an Extended CONNECT that the application does not accept is ended by
+  `bodyTimeout`, as over HTTP/2. (#436)
 - HTTP/3: `bodyTimeout` applies to uploads. A request whose client sends none of
   its body for that long, although it could, is ended: its stream is reset, the
   handler sees the end of the body with `req.bodyComplete` false, and the other

@@ -505,6 +505,22 @@ async def run_stalled_upload(host, port):
         print("stalled upload reset, idle WebSocket beside it kept OK")
 
 
+async def run_unaccepted(host, port):
+    """A CONNECT that nobody accepts is ended by bodyTimeout, as over HTTP/2."""
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        assert await client.open_ws("server", "/") == "200"
+        try:
+            await asyncio.wait_for(client.open_ws("server", "/never"), 1)
+            raise AssertionError("it was answered")
+        except asyncio.TimeoutError:
+            pass
+        code = await client.reset_of(client._sid, 8)
+        assert code == H3_REQUEST_CANCELLED, f"unaccepted CONNECT: {code}"
+        assert await client.open_ws("server", "/late") == "200"
+        print("CONNECT that nobody accepts reset OK")
+
+
 async def run_stalled_headers(host, port):
     """headerTimeout (3 s here) ends request streams without a whole header section.
 
@@ -814,6 +830,7 @@ async def run(host, port):
     await run_shut_window(host, port)
     await run_stalled_reader(host, port)
     await run_stalled_upload(host, port)
+    await run_unaccepted(host, port)
     await run_stalled_headers(host, port)
     await run_pinned_reader(host, port)
     await run_beside_download(host, port)

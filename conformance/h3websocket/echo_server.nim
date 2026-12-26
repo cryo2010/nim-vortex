@@ -125,11 +125,15 @@ proc upload(req: Request, res: Response) {.async.} =
   while (await req.read()).len > 0: discard
   res.send(Http200, "whole " & $req.bodyComplete)
 
+proc never(req: Request, res: Response) {.async.} =
+  await sleepAsync(60_000)
+
 when isMainModule:
   var rt = newRouter()
   rt.ws("/", handler)                         # h1 GET upgrade + Extended CONNECT
   rt.ws("/queue", queued)
   rt.ws("/late", handler)
+  rt.ws("/never", never)
   rt.ws("/raise", handler)
   rt.ws("/gone", handler)
   rt.get("/slow", slow)
