@@ -162,7 +162,7 @@ type
     quicReload: pointer        ## ptr CertReload: signals loops to reload h3 certs
     port*: Port                ## actual bound port (settings may say 0)
 
-export AcceptDrops, AcceptDropCause
+export AcceptDrops, AcceptDropCause, WorkerStats
 export eventloop.acceptDrops   ## the no-argument, process-wide form (see below)
 
 proc requestShutdown*(server: var Server) =
@@ -202,6 +202,13 @@ proc isDraining*(server: Server): bool =
   ## balancer gets to see it fail while the server still accepts connections. In a
   ## handler, `req.isDraining` says the same.
   server.shared.isDraining
+
+proc workerStats*(server: Server): WorkerStats =
+  ## The worker pool's gauges, for a metrics endpoint or an autoscaler. Any thread,
+  ## any time, without waiting for the pool. In a handler, `req.workerStats` says
+  ## the same. After the server has closed, `shed` keeps its total and the rest
+  ## read 0.
+  server.shared.workerStats
 
 proc retireShutdownRecord(server: var Server) =
   ## Unpublish and free this server's ShutdownRecord. Once this returns no stop
@@ -366,7 +373,8 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   # threads, fds, memory, or one of the registry's 256 slots for good (#418).
   try:
     result.pool = createShared(WorkerPool)
-    result.pool.start(numWorkers, maxQueue = settings.maxBlockingQueue)
+    result.pool.start(numWorkers, settings.maxBlockingQueue, result.shared,
+                      settings.onWorkerStart, settings.onWorkerStop)
 
     when not defined(plainHttp):
       if settings.hasTls:
@@ -740,6 +748,10 @@ proc isDraining*(v: Vortex): bool =
   ## True once this server has been asked to stop (see the `Server` overload).
   ## Any thread, any time.
   v.server.isDraining
+
+proc workerStats*(v: Vortex): WorkerStats =
+  ## The worker pool's gauges (see the `Server` overload). Any thread, any time.
+  v.server.workerStats
 
 proc acceptDrops*(v: Vortex): AcceptDrops =
   ## Accept-path drops per cause (see the `Server` overload for what each one

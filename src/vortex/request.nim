@@ -24,7 +24,7 @@ import ./signing
 export signing        # CookieMac + sign/verify for signed cookies (and app use)   # prepArg/assertBlockingType for the blocking macros, and
                        # the re-exported std/isolation (isolate/extract/Isolated)
 
-export PathParams, ResponseHeaders
+export PathParams, ResponseHeaders, WorkerStats
 import ./workerpool
 import ./filesource
 import ./http1/parser as h1parser
@@ -173,6 +173,16 @@ proc isDraining*(req: Request): bool {.inline.} =
   ##     if req.isDraining: res.send(Http503, "draining")
   ##     else: res.send(Http200, "ok"))
   req.core.shared.isDraining
+
+proc workerStats*(req: Request): WorkerStats =
+  ## The gauges of the worker pool that runs `blocking:` bodies: workers, how many
+  ## are busy, how many bodies wait for one, and how many were refused
+  ## (`maxBlockingQueue`). For a metrics endpoint. Any thread, any time.
+  ##
+  ##   let w = req.workerStats
+  ##   res.send(Http200, "vortex_workers_busy " & $w.busy & "\n" &
+  ##                     "vortex_blocking_shed_total " & $w.shed & "\n")
+  req.core.shared.workerStats
 
 proc isAlive*(req: Request): bool =
   ## True while the client is still connected (this request's stream is open).

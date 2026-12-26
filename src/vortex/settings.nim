@@ -50,6 +50,26 @@ type
     pkcs12File*, pkcs12*: string
     keyPassword*: string
 
+  WorkerHook* = proc (worker: int) {.nimcall, gcsafe.}
+    ## `worker` tells the server's workers apart: 0 ..< workerThreads. A plain
+    ## proc, not a closure, as it runs on many threads; keep what it opens in a
+    ## `{.threadvar.}`, which the `blocking:` bodies of that worker then find:
+    ##
+    ##   var db {.threadvar.}: DbConn
+    ##   proc openDb(worker: int) {.gcsafe.} = db = open(...)
+    ##   proc closeDb(worker: int) {.gcsafe.} = db.close()
+    ##
+    ## An `onWorkerStart` that raises fails the start: `start` / `serve` raises
+    ## with its message, having stopped the workers that did start (each of those
+    ## runs `onWorkerStop`, the one that raised does not). So a server never
+    ## serves with a worker whose hook did not complete. To start without the
+    ## resource, catch the error in the hook. An `onWorkerStop` that raises is
+    ## logged to stderr.
+    ##
+    ## `onWorkerStop` runs once every event loop has finished, within
+    ## `shutdownHardTimeout`. A worker still inside a body then, which is
+    ## detached, never runs it.
+
   VortexConfig* = object
     port*: Port
     address*: string          ## bind address; "" = all interfaces, dual-stack
@@ -61,6 +81,13 @@ type
                               ## with 503 once this many tasks are queued waiting
                               ## for a free worker (0 = unbounded). Bounds a slow/
                               ## stuck blocking endpoint from queuing without limit.
+    onWorkerStart*: WorkerHook ## run by each worker before its first
+                              ## `blocking:` body, on the worker's own thread, to
+                              ## open what the bodies use: `start` returns only
+                              ## once every worker has run it, and raises if one
+                              ## of them raised (see WorkerHook)
+    onWorkerStop*: WorkerHook ## run by each worker after its last body, on the
+                              ## same thread, to close it again
     shutdownHardTimeout*: int ## seconds close()/waitFor waits for loops+workers to
                               ## finish before detaching them and returning; bounds
                               ## a `blocking:` handler that never returns from
@@ -255,6 +282,8 @@ proc initVortexConfig*(
     numThreads = 0,
     workerThreads = 0,
     maxBlockingQueue = 0,
+    onWorkerStart: WorkerHook = nil,
+    onWorkerStop: WorkerHook = nil,
     shutdownHardTimeout = 0,
     listenBacklog = 1024,
     reusePort = true,
