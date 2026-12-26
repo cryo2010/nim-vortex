@@ -786,6 +786,41 @@ proc hBeat(req: Request, res: Response) {.async.} =
     detach heartbeat()
   res.send(Http200, "beating")
 
+# --- a route's own maxBodySize on async handlers (#429) ----------------------
+
+var limitRuns: Atomic[int]
+proc hLimitBuffered(req: Request, res: Response) {.async.} =
+  limitRuns.atomicInc
+  res.send(Http200, "got " & $req.body.len)
+
+block:
+  let limitRouter = newRouter()
+  limitRouter.post("/buf", hLimitBuffered, maxBodySize = 1000)
+  limitRouter.put("/buf", hLimitBuffered, maxBodySize = 300_000)
+  limitRouter.post("/str", hUploadRead, streaming = true, maxBodySize = 1000)
+  limitRouter.put("/str", hUploadRead, streaming = true, maxBodySize = 300_000)
+  suite "per-route maxBodySize, async handlers (#429)":
+    withServer(limitRouter.toHandler, initVortexConfig(numThreads = 1,
+        maxBodySize = 100_000), limitRouter.streamPredicate, lsrv):
+      proc ask(meth, path: string, size: int, chunked: bool): string =
+        let s = connectTimeout(lsrv.port, 5000)
+        defer: s.close()
+        s.send(meth & " " & path & " HTTP/1.1\r\nHost: h\r\n" & (
+          if chunked: "Transfer-Encoding: chunked\r\n\r\n" & size.toHex(8) &
+                      "\r\n" & "x".repeat(size) & "\r\n0\r\n\r\n"
+          else: "Content-Length: " & $size & "\r\n\r\n" & "x".repeat(size)))
+        let r = s.readHttpResponse(5000)
+        r.head.split(' ')[1] & " " & r.body
+      for path in ["/buf", "/str"]:
+        for chunked in [false, true]:
+          test "raised and lowered, " & path & " chunked: " & $chunked:
+            check ask("POST", path, 1000, chunked) == "200 got 1000"
+            check ask("PUT", path, 300_000, chunked) == "200 got 300000"
+            let before = limitRuns.load
+            check ask("POST", path, 1001, chunked).startsWith("413")
+            check ask("PUT", path, 300_001, chunked).startsWith("413")
+            check limitRuns.load == before
+
 block:
   let freshRouter = newRouter()
   freshRouter.get("/noawait", hNoAwait)

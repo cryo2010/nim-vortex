@@ -3,7 +3,8 @@
 ## One H2Conn per connection, touched only by the owning loop thread
 ## (workers respond through the protocol-neutral outbox).
 
-import std/[tables, strutils, json, deques, sets]
+import std/[tables, strutils, json, deques, options, sets]
+from std/httpcore import Http413, `$`
 import ./frames, ./hpack
 import ../connection
 import ../lifecycle
@@ -41,6 +42,9 @@ type
                                      ## reconciled against contentLength at
                                      ## END_STREAM even for streaming routes,
                                      ## which do not retain the body (#237)
+    bodyRefused: bool                ## answered 413: the rest of the body is
+                                     ## dropped and the handler, if not
+                                     ## started, never is
     rs*: RequestState                ## per-request state shared with h1/h3
                                      ## (responded, lazy caches, pathParams,
                                      ## streaming flags/callbacks)
@@ -177,6 +181,9 @@ type
                               ## instruction of this value at the start of the
                               ## next response header block (-1 = none), owed when
                               ## the peer lowers SETTINGS_HEADER_TABLE_SIZE (#240.8)
+    routeCap: int             ## the largest route maxBodySize a buffered request
+                              ## on this connection had: the aggregate below must
+                              ## leave room for one such body (#429)
     bufferedBytes*: int       ## total un-dispatched buffered (non-streaming)
                               ## request-body bytes held across all streams. The
                               ## connection receive window credits buffered bodies
@@ -1808,7 +1815,50 @@ proc h2SetOnBody*(c: ptr Connection, sid: uint32, cb: BodyCb,
     h2.streams[sid].rs.bodyTaken = true
     cb(toOpenArray("", 0, -1), true)
     return
-  h2DeliverBody(h2, c, sid, h2.streams[sid].endStreamSeen)
+  h2DeliverBody(h2, c, sid, h2.streams[sid].endStreamSeen or
+                            h2.streams[sid].bodyRefused)
+
+# --- body limit -------------------------------------------------------------
+
+proc overLimit(h2: H2Conn, st: H2Stream, more: int): bool =
+  ## Whether `more` body bytes would take this request past its limit. A route's
+  ## own maxBodySize counts the whole body. The server's bounds what is held in
+  ## memory, so on a streaming route without its own only the undelivered part.
+  let have = if st.rs.reqStreaming and st.rs.bodyLimit.isSome: st.bodyReceived
+             else: int64(st.body.len)
+  int64(more) > int64(st.rs.bodyCap(h2.maxBody)) - have
+
+proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
+  ## The request body is over its limit: answer 413, unless the handler has
+  ## answered already, and take no more of it. A response that is still being
+  ## streamed is reset, as HTTP/1.1 cuts it.
+  template st: H2Stream = h2.streams[sid]
+  if st.rs.respStreaming:
+    h2.streamError(c, sid, errCancel)
+    return
+  st.bodyRefused = true
+  if st.bufferedCounted > 0:
+    h2.bufferedBytes -= st.bufferedCounted
+    st.bufferedCounted = 0
+  st.body.setLen(0)
+  if h2.core.respHeaders.len > 0:
+    h2.core.respHeaders.del reqKey(c.fd, c.gen, sid, 0)
+  h2Respond(c, 413, sid, h2.core.dateStr, h2.core.serverHeader, "text/plain", [],
+            $Http413, h2.core.altSvc, h2.core.secHeaders)
+  # Usually the response is out and the stream with it, sink included. Not if
+  # the client's window is shut: the handler must not wait for that.
+  if sid in h2.streams and st.rs.onBodyCb != nil:
+    let cb = st.rs.onBodyCb
+    st.rs.onBodyCb = nil
+    noteDrainFire(h2.core)
+    try: cb(toOpenArray("", 0, -1), true)
+    except Exception: discard
+
+proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
+  ## The request was answered 413 by the codec: its handler must not start.
+  let h2 = h2Conn(c)
+  if h2 == nil: return false
+  h2.streams.withValue(sid, st): result = st.bodyRefused
 
 # --- request validation / dispatch -----------------------------------------
 
@@ -1906,9 +1956,6 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if listSize > h2.maxHeaderList:
       h2.streamError(c, sid, errEnhanceYourCalm)
       return
-    if st.contentLength > int64(h2.maxBody):
-      h2.streamError(c, sid, errRefusedStream)
-      return
     st.headers = move(fields)
     st.headersDone = true
     st.isHead = meth == "HEAD"
@@ -1917,6 +1964,12 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if not st.isWsConnect and hasStreamRoute(h2.core) and
         callStreamRoute(h2.core, c.fd, c.gen, sid):
       st.rs.reqStreaming = true          # dispatch on headers; DATA -> onBody
+    if st.contentLength > int64(st.rs.bodyCap(h2.maxBody)):
+      if st.isWsConnect: h2.streamError(c, sid, errRefusedStream)
+      else: h2.refuseBody(c, sid)
+      return
+    if st.rs.bodyLimit.isSome and not st.rs.reqStreaming:
+      h2.routeCap = max(h2.routeCap, st.rs.bodyLimit.get)
   if st.isWsConnect and not st.dispatched:
     # Dispatch as soon as the headers are in; DATA becomes WebSocket framing.
     st.rs.bodyEnded = true         # a handshake has no request body to wait for
@@ -2022,12 +2075,18 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       if (fh.flags and flagEndStream) != 0 and sid in h2.streams and
           h2.streams[sid].ws != nil:
         wsPeerClosed(h2.core, c, WsConn(h2.streams[sid].ws))
-    elif st.body.len + dataLen > h2.maxBody:
+    elif st.bodyRefused or
+        (not st.isWsConnect and h2.overLimit(st, dataLen)):
+      # Over the limit now, or the rest of a body that was: dropped, with only
+      # the connection window credited below.
+      if (fh.flags and flagEndStream) != 0: h2.noteEndStream(st)
+      if not st.bodyRefused: h2.refuseBody(c, sid)
+    elif st.isWsConnect and st.body.len + dataLen > h2.maxBody:
       h2.streamError(c, sid, errRefusedStream)
     elif st.isWsConnect:
       # WebSocket frames can arrive in the same read batch as the Extended
       # CONNECT HEADERS, before the handler runs acceptWebSocket. Buffer them
-      # in st.body (bounded by the maxBody check above); h2WsAccept moves them
+      # in st.body (bounded by the check above); h2WsAccept moves them
       # into the WsConn's inBuf, pumped once the handler installs onMessage.
       if dataLen > 0:
         let old = st.body.len
@@ -2085,12 +2144,12 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # dispatch, and its connection-window bytes are credited eagerly (a body
       # larger than the window must be, or it could never arrive). So the
       # window does NOT bound buffered memory; an independent per-connection
-      # aggregate does. cap >= maxBody, so any single upload fits; concurrent
-      # trickled bodies that together exceed it get the offender REFUSED_STREAM
-      # (retryable) instead of pinning ~2 GiB (#235).
+      # aggregate does. cap >= the largest limit, so any single upload fits;
+      # concurrent trickled bodies that together exceed it get the offender
+      # REFUSED_STREAM (retryable) instead of pinning ~2 GiB (#235).
       st.bufferedCounted += dataLen
       h2.bufferedBytes += dataLen
-      if h2.bufferedBytes > max(h2.connRecvWindow, h2.maxBody):
+      if h2.bufferedBytes > max(h2.connRecvWindow, max(h2.maxBody, h2.routeCap)):
         h2.streamError(c, sid, errRefusedStream)
       elif (fh.flags and flagEndStream) != 0:
         h2.noteEndStream(st)
@@ -2116,7 +2175,8 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.creditConn(c, connNow)
     if fh.streamId in h2.streams and
         not h2.streams[fh.streamId].endStreamSeen and
-        not h2.streams[fh.streamId].rs.reqStreaming:
+        not h2.streams[fh.streamId].rs.reqStreaming and
+        not h2.streams[fh.streamId].bodyRefused:
       h2.creditStream(c, fh.streamId, fh.length)
 
 proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,

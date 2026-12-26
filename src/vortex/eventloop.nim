@@ -2,7 +2,7 @@
 ## nonblocking accept/read/write, request dispatch, and a coarse 1-second
 ## timeout sweep (slowloris protection without per-connection timers).
 
-import std/[selectors, httpcore, times, monotimes, atomics, oserrors]
+import std/[selectors, httpcore, times, monotimes, atomics, options, oserrors]
 when defined(nimdoc):
   # `nim doc` defines `nimdoc`, which flips std/net & std/nativesockets to their
   # winlean (Windows) socket types so Windows APIs document on any host -- that
@@ -409,6 +409,7 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
     udpFd: -1,
     adapterFd: -1)
   result.core.streamRouteRaw = streamRoute
+  result.limits.stopAtHead = hasStreamRoute(result.corePtr)
   result.core.serverHeader = settings.serverHeader
   if settings.securityHeaders:
     # OWASP Secure Headers baseline auto-injected on every response (skipping any
@@ -519,12 +520,32 @@ const
     ## Resume reading once ackBody brings the debt back below this (hysteresis so
     ## a resume isn't immediately re-paused after one small ack).
 
-func bodyBehind(c: ptr Connection): bool {.inline.} =
+const streamRecvBufferCap = 1024 * 1024
+  ## Ceiling on an HTTP/1 connection's receive buffer while it streams a request
+  ## body to a `req.onBody` handler. Past this, compact (feed onBody + drop the
+  ## delivered bytes) instead of doubling toward maxHeaderSize+maxBodySize, so a
+  ## fast upload can't pin ~maxBodySize of receive buffer per connection --
+  ## across many concurrent uploads that is gigabytes (OOM). A buffered (non
+  ## streaming) request still grows to the body cap, as it must hold the whole
+  ## body to dispatch.
+
+func streamBufferCap(loop: Loop): int {.inline.} =
+  ## streamRecvBufferCap, or the flood guard of handleRead where a small
+  ## maxBodySize puts that lower.
+  min(streamRecvBufferCap,
+      satAdd(loop.settings.maxHeaderSize, loop.settings.maxBodySize))
+
+func bodyBehind(loop: Loop, c: ptr Connection): bool {.inline.} =
   ## A manualAck body's consumer is a full read-ahead behind: nothing more is
   ## read until it acks. The live debt, where bodyReadPaused is its state as of
   ## the last read: an ack that brings it under the mark has to count at once.
-  c.rs.reqStreaming and c.rs.bodyManualAck and
-    c.bodyUnacked >= streamBodyHighWater
+  ## Likewise a handler that has not called `onBody` yet, once the buffer holds
+  ## as much as it may: the bytes wait in the kernel until it does (or answers).
+  c.rs.reqStreaming and
+    (if c.rs.bodyManualAck: c.bodyUnacked >= streamBodyHighWater
+     else: c.rs.onBodyCb == nil and not c.rs.bodyTaken and
+       not c.rs.bodyEnded and not c.endedEarly and
+       c.rlen >= loop.streamBufferCap)
 
 proc unparkReads(loop: Loop, c: ptr Connection) {.gcsafe.}
   ## Forward declaration; next to setInterest.
@@ -561,7 +582,7 @@ proc checkParked(loop: Loop) =
   when not defined(release):
     for c in loop.core.conns.slots:
       if c.state == csActive and c.readParked:
-        assert c.readsHeld or c.bodyBehind,
+        assert c.readsHeld or loop.bodyBehind(c),
           "reads parked with no pin and no body debt (unacked " &
           $c.bodyUnacked & ")"
 
@@ -584,7 +605,7 @@ proc noteSslPending(loop: Loop, c: ptr Connection) =
     if not tlsPending(c.ssl):
       c.sslPending = false
       return
-    if c.bodyBehind or c.readsHeld:
+    if loop.bodyBehind(c) or c.readsHeld:
       c.sslPending = true
     else:
       loop.queueSslReady(c)
@@ -597,7 +618,7 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## where a second recv loop would corrupt rbuf mid-move -- the queue defers it
   ## to the loop. The same paths let the selector report what waits in the kernel
   ## again (unparkReads).
-  if c.readsHeld or c.bodyBehind: return
+  if c.readsHeld or loop.bodyBehind(c): return
   loop.unparkReads(c)
   when not defined(plainHttp):
     if c.sslPending and c.state == csActive: loop.queueSslReady(c)
@@ -1156,7 +1177,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     # Rapid Reset: a stream can be RST in the same read batch after it was
     # queued as ready. Skip it so the handler (and any blocking: worker
     # task) never runs for an already-cancelled request.
-    if not h2StreamAlive(c, sid): continue
+    if not h2StreamAlive(c, sid) or h2BodyRefused(c, sid): continue
     let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
                       stream: sid, bodyWhole: h2BodyWhole(c, sid))
     try:
@@ -1207,6 +1228,21 @@ proc initH2(loop: Loop, c: ptr Connection) =
                     maxBytes: max(max(loop.settings.h2ConnWindow,
                                       loop.settings.maxBodySize), 65535))
 
+proc dropRawChunks(c: ptr Connection) =
+  ## Compact the raw receive buffer under a chunked body. The parser copied the
+  ## consumed chunk data into c.chunkBody, but its raw framing still occupies rbuf
+  ## up to parser.pos. Drop it: keep the request head [reqStart, bodyStart), which
+  ## req.header still reads, and the unparsed tail [pos, rlen). Otherwise rbuf
+  ## grows to the whole raw body on each connection. Not once a trailer field is
+  ## in: the parser's slices point at it.
+  if c.parser.pos <= c.parser.bodyStart or c.parser.trailers.len > 0: return
+  let headEnd = c.parser.bodyStart
+  let tailLen = c.rlen - c.parser.pos
+  if tailLen > 0:
+    moveMem(addr c.rbuf[headEnd], addr c.rbuf[c.parser.pos], tailLen)
+  c.rlen = headEnd + tailLen
+  c.parser.pos = headEnd
+
 proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   ## Deliver newly-arrived request-body bytes to a streaming handler's onBody.
   ## `c.bodyFed` tracks how much has been delivered; `last` is set once the
@@ -1231,31 +1267,13 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
       give(toOpenArray(c.chunkBody, c.bodyFed, c.chunkBody.len - 1), last)
       # Drop the delivered bytes so a streaming chunked upload stays O(read
       # burst) in memory, matching the Content-Length path. The parser keeps
-      # appending to the now-empty buffer; because it bounds chunkBody.len (not a
-      # running total) against maxBodySize, this also lifts that cap for a
-      # streaming route -- only the undelivered tail needs bounding. A buffered
-      # chunked request has no onBodyCb, so it is never truncated and stays
-      # capped.
+      # appending to the now-empty buffer, and counts the body against the
+      # route's limit separately (limitBody).
       c.chunkBody.setLen(0)
       c.bodyFed = 0
     elif last:
       give(toOpenArray(c.chunkBody, 0, -1), true)   # empty final chunk
-    if not last and c.parser.pos > c.parser.bodyStart:
-      # Compact the *raw* receive buffer. The parser copied the consumed chunk
-      # data into c.chunkBody (delivered above), but the raw chunk framing still
-      # occupies rbuf up to parser.pos. Drop it -- keep the request head
-      # [reqStart, bodyStart) (req.header still reads it during onBody) and the
-      # unparsed tail [pos, rlen) -- so a streaming chunked upload stays O(read
-      # burst) in rbuf instead of retaining every raw body byte. Without this
-      # rbuf grows to the whole body on each connection; across many concurrent
-      # uploads that is gigabytes (OOM). The Content-Length branch below already
-      # compacts this way; here bodyStart marks the head end (see parser).
-      let headEnd = c.parser.bodyStart
-      let tailLen = c.rlen - c.parser.pos
-      if tailLen > 0:
-        moveMem(addr c.rbuf[headEnd], addr c.rbuf[c.parser.pos], tailLen)
-      c.rlen = headEnd + tailLen
-      c.parser.pos = headEnd
+    if not last: dropRawChunks(c)
   else:
     # Content-Length. Deliver the buffered body bytes, then drop them from rbuf
     # so an arbitrarily large upload streams in O(read-burst) memory instead of
@@ -1364,7 +1382,7 @@ proc startStreamingDispatch(loop: Loop, c: ptr Connection) =
   ## Dispatch a streaming route's handler at headers-complete so it can
   ## register `req.onBody` before the body arrives. Handles both
   ## Content-Length and chunked (Transfer-Encoding) request bodies.
-  if not callStreamRoute(addr loop.core, c.fd, c.gen, 0): return
+  if not c.rs.streamRoute: return
   c.rs.reqStreaming = true
   c.bodyFed = 0
   c.bodyUnacked = 0
@@ -1446,6 +1464,15 @@ proc processInput(loop: Loop, c: ptr Connection) =
       beginLife(addr loop.core, c.rs, HttpProtocol.Http11, c.remoteAddr)
     let res = c.parser.parse(c.rbuf, c.rlen, loop.limits, c.chunkBody)
     case res
+    of prHead:
+      # The route is known now, so its own limit applies before any body byte,
+      # declared length included, is accepted.
+      c.rs.streamRoute = callStreamRoute(addr loop.core, c.fd, c.gen, 0)
+      if c.rs.bodyLimit.isSome: c.parser.limitBody(c.rs.bodyLimit.get)
+      elif c.rs.streamRoute and c.parser.chunked:
+        # Unlimited, chunk by chunk too: what the server holds of it is bounded
+        # by the receive buffer (streamBufferCap), not by maxBodySize.
+        c.parser.limitBody(high(int))
     of prNeedMore:
       if c.parser.inBody:
         # bodyTimeout is an *idle* timeout: re-arm on every read that carries
@@ -1477,6 +1504,8 @@ proc processInput(loop: Loop, c: ptr Connection) =
           # read).
           c.sent100 = true
           c.wbuf.add continue100
+        if not c.rs.reqStreaming and c.parser.chunked and c.state != csFree:
+          dropRawChunks(c)
       elif c.rlen > c.parser.reqStart and c.dlKind != dkHeader:
         # Bytes of the next request head are pending.
         c.setDeadline(loop, dkHeader)
@@ -1792,15 +1821,6 @@ const h2RecvBufferCap = 1024 * 1024
   ## frame is <= max frame size); it only bounds what is read ahead while
   ## input is paused behind `blocking:` work (inputPausePins).
 
-const streamRecvBufferCap = 1024 * 1024
-  ## Ceiling on an HTTP/1 connection's receive buffer while it streams a request
-  ## body to a `req.onBody` handler. Past this, compact (feed onBody + drop the
-  ## delivered bytes) instead of doubling toward maxHeaderSize+maxBodySize, so a
-  ## fast upload can't pin ~maxBodySize of receive buffer per connection --
-  ## across many concurrent uploads that is gigabytes (OOM). A buffered (non
-  ## streaming) request still grows to the body cap, as it must hold the whole
-  ## body to dispatch.
-
 proc handleRead(loop: Loop, c: ptr Connection) =
   # processInput (called from the grow branches below) can transition the
   # connection out of csActive -- e.g. a frame-size / protocol error queues a
@@ -1837,7 +1857,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     if c.rlen < c.rbuf.len: continue
   var pinnedFull = false       # a worker pin stopped the recv loop, see parkReads
   while true:
-    if c.bodyBehind:
+    if loop.bodyBehind(c):
       # A manualAck streaming body (an async await-req.read consumer) has fallen
       # behind: >= high-water bytes are delivered-but-unacked (its queue is full).
       # Stop pulling more -- the unread tail waits in the kernel as TCP
@@ -1889,7 +1909,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           pinnedFull = true
           break
         if c.rs.reqStreaming and c.rs.onBodyCb != nil and
-            c.rbuf.len >= streamRecvBufferCap:
+            c.rbuf.len >= loop.streamBufferCap:
           # Streaming request body at the ceiling: feed the buffered bytes to
           # onBody and drop them (feedBody compacts rbuf) instead of doubling
           # toward the whole-body cap. A fast h1 upload would otherwise pin
@@ -1904,9 +1924,18 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           # terminating blank line) pins far more than the advertised header
           # limit before rejection (#246). Mirrors the streaming/h2 branches.
           compactThenRetry()
+        if c.ws == nil and c.parser.inBody and c.parser.chunked and
+            not c.rs.reqStreaming and c.rbuf.len >= loop.settings.maxHeaderSize:
+          # Buffered chunked body: decode what is here and drop its raw framing
+          # rather than keeping the body twice. The parser also counts it now, so
+          # one over the limit gets its 413 however fast the client sends.
+          compactThenRetry()
         let cap =
           if c.ws != nil: satAdd(loop.settings.maxWsMessageSize, 1024)
-          else: satAdd(loop.settings.maxHeaderSize, loop.settings.maxBodySize)
+          elif c.rs.reqStreaming: satAdd(loop.settings.maxHeaderSize,
+                                         loop.settings.maxBodySize)
+          else: satAdd(loop.settings.maxHeaderSize,
+                       max(loop.settings.maxBodySize, int(c.parser.maxBody)))
         if c.rlen > cap:
           loop.closeConn(c, RequestOutcome.Aborted)
           return
@@ -1973,7 +2002,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # here. While paused, bodyPausedConns caps the selector wait so the async pump
   # keeps draining the consumer even though this fd has no new readable event; the
   # recv loop above stops pulling until ackBody's resume drains the debt.
-  let nowPaused = c.state == csActive and c.bodyBehind
+  let nowPaused = c.state == csActive and loop.bodyBehind(c)
   if nowPaused and not c.bodyReadPaused:
     c.bodyReadPaused = true
     inc loop.bodyPausedConns
@@ -2092,7 +2121,7 @@ proc driveSslReady(loop: Loop) =
   for (fd, gen) in loop.sslReadyScratch:
     let c = conn(addr loop.core, fd, gen)   # nil once closed or recycled
     if c == nil or c.state != csActive or c.ssl == nil: continue
-    if c.bodyBehind or c.readsHeld:
+    if loop.bodyBehind(c) or c.readsHeld:
       c.sslPending = true
       continue
     try:

@@ -1147,6 +1147,14 @@ proc setParams*(req: Request, params: sink PathParams) =
   let rs = reqState(req)
   if rs != nil: rs.pathParams = params
 
+proc setBodyLimit*(req: Request, size: int) =
+  ## Internal: give the request its route's `maxBodySize` (#429). For a streaming
+  ## predicate, which runs when the head is in and before the protocol codecs
+  ## check any body byte against the limit; without effect later.
+  if currentThreadId() != req.core.threadId: return
+  let rs = reqState(req)
+  if rs != nil: rs.bodyLimit = some(size)
+
 proc params*(req: Request): PathParams =
   ## Route parameters captured by the router ("/users/:id" etc.); empty
   ## when no router matched. Valid from any thread holding the handle,
@@ -1727,7 +1735,8 @@ proc send*[T: tuple](res: Response, code: HttpCode | int, body: T,
 when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
   proc decodeRequestBody*(req: Request, res: Response): bool =
     ## Transparently decode a gzip/br/zstd request body into `req.body` when
-    ## settings.decompressRequest is set. Bounded by maxBodySize so a
+    ## settings.decompressRequest is set. Bounded by maxBodySize (the
+    ## route's, if it has one) so a
     ## decompression bomb can't exhaust memory. Returns false (having sent 413
     ## for an over-cap body or 400 for a corrupt one) to skip the handler; true
     ## otherwise (including the no-op cases: feature off, no/other encoding,
@@ -1750,7 +1759,9 @@ when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
     if not (isGzip or isBr or isZstd): return true
     let raw = req.body
     if raw.len == 0: return true
-    let cap = if req.core.config.maxDecompressedBody > 0: req.core.config.maxDecompressedBody
+    let limit = if rs != nil: rs[].bodyCap(req.core.config.maxDecompressedBody)
+                else: req.core.config.maxDecompressedBody
+    let cap = if limit > 0: limit
               else: 512 * 1024 * 1024      # hard ceiling when maxBodySize=0
     var r: DecodeResult
     when defined(httpGzip):

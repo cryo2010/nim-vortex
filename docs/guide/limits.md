@@ -12,7 +12,7 @@ rejection when exceeded, and the handler never runs for a rejected request:
 |-------|---------|-------------|
 | `maxHeaderSize` | 16 KiB | request line + headers combined. HTTP/1.1 answers `431`, or `414` when the request line alone is too long; HTTP/2 and HTTP/3 reject the request at the protocol level, without a status |
 | `maxHeaderCount` | 100 | number of header fields; `431` when exceeded (HTTP/1; HTTP/2 and HTTP/3 bound the decoded header list by size) |
-| `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, HTTP/1.1 answers `413` and HTTP/2 and HTTP/3 reset the stream; a body that only exceeds it once decompressed gets `413` on all three |
+| `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, the request is answered `413`, on every protocol. A route can have [its own](#a-body-limit-per-route) |
 | `maxWsMessageSize` | 1 MiB | largest inbound WebSocket message; close `1009` over it |
 | `initialBufferSize` | 8 KiB | per-connection read/write buffer starting size (grows as needed) |
 | `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection |
@@ -32,7 +32,26 @@ app.serve(8080, config = initVortexConfig(
 To accept a large upload without buffering it whole, stream it; see
 [Upload](/guide/streaming#upload). Streaming bounds memory, but over HTTP/1.1 and HTTP/2 a request
 that declares a `Content-Length` above `maxBodySize` is still refused before the
-handler runs, so raise `maxBodySize` to admit it.
+handler runs, while a body of undeclared length has no total limit. Give the
+route a limit of its own to admit the one and bound the other.
+
+## A body limit per route
+
+`maxBodySize` on a route replaces the server's setting for it, larger or smaller
+(0 takes no body at all):
+
+```nim
+app.post("/login", login, maxBodySize = 4 * 1024)
+app.put("/files/*path", upload, streaming = true, maxBodySize = 1 shl 31)
+```
+
+A request over it gets a `413` over HTTP/1.1, HTTP/2 and HTTP/3 alike, whether its
+length was declared or not, and on a streaming route the limit covers the whole
+body. A declared length is refused before the handler runs; otherwise the refusal
+comes once the limit is passed, and a streaming handler that is already reading
+sees the body end with `req.bodyComplete` false. `serve` and `start` on a router
+apply it; a server built with `newVortex` needs `router.streamPredicate`, as for
+streaming routes.
 
 ## Refused connections
 

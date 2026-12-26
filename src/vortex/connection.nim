@@ -3,7 +3,7 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[atomics, locks, uri, tables, json]
+import std/[atomics, locks, options, uri, tables, json]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
@@ -242,6 +242,10 @@ type
                               ## declared length matched. Set by the codec before
                               ## it delivers that end or dispatches a handler;
                               ## a teardown never sets it
+    bodyLimit*: Option[int]   ## the route's own maxBodySize (#429); none = the
+                              ## server's. See bodyCap
+    streamRoute*: bool        ## HTTP/1: the route streams its body (reqStreaming
+                              ## once its handler was dispatched so)
     bodyTaken*: bool          ## a sink was given body bytes, or the body's end
     bodySplit*: bool          ## a second sink took over after that: no sink sees
                               ## the whole body, so req.bodyComplete stays false
@@ -1394,6 +1398,10 @@ proc closeInProgress*(c: ptr Connection): bool {.inline.} =
   ## notification must not be called back a second time.
   c.closeRequested and c.totalPins == 0
 
+proc bodyCap*(rs: RequestState, serverMax: int): int {.inline.} =
+  ## The largest body this request may have.
+  if rs.bodyLimit.isSome: rs.bodyLimit.get else: serverMax
+
 proc clearRespHeaders*(core: ptr LoopCore, fd: int32, gen: uint32) =
   ## Drop any pending `res.headers` for a connection/slot being torn down (a
   ## request that set headers but never sent). No-op when unused; the table is
@@ -1443,6 +1451,8 @@ proc resetRequest*(rs: var RequestState) =
   rs.reqStreaming = false
   rs.onBodyCb = nil
   rs.bodyEnded = false        # never carried into the next request (#434)
+  rs.bodyLimit = none(int)
+  rs.streamRoute = false
   rs.bodyTaken = false
   rs.bodySplit = false
   rs.bodyManualAck = false

@@ -22,22 +22,26 @@ let curlBin = requireCurl()
 
 const maxBody = 1_000_000
 proc handler(req: Request, res: Response) {.gcsafe.} =
-  if req.path == "/echo": res.send(Http200, req.body)
-  else: res.send(Http404)
+  res.send(Http200, req.body)
 
-var srv = newVortex(RequestHandler(handler), initVortexConfig(numThreads = 1, decompressRequest = true, maxBodySize = maxBody)).start(0)
+let routes = newRouter()
+routes.post("/echo", handler)
+routes.post("/echo/raised", handler, maxBodySize = 6_000_000)
+routes.post("/echo/lowered", handler, maxBodySize = 1000)
+var srv = newVortex(routes.toHandler, initVortexConfig(numThreads = 1,
+  decompressRequest = true, maxBodySize = maxBody), routes.streamPredicate).start(0)
 let base = "http://127.0.0.1:" & $srv.port
 let tmp = getTempDir() / "vortex_reqdecomp_" & $getCurrentProcessId()
 createDir(tmp)
 
-proc post(h2: bool, enc, file: string): (int, string) =
+proc post(h2: bool, enc, file: string, path = "/echo"): (int, string) =
   ## POST the file as the body with Content-Encoding: enc; return (status, body).
   let bodyf = tmp / "resp.bin"
   let proto = if h2: " --http2-prior-knowledge" else: ""
   let (outp, rc) = execCmdEx(curlBin & " -s" & proto & " -o " & bodyf &
     " -w '%{http_code}' --data-binary @" & file &
     " -H 'Content-Encoding: " & enc & "' -H 'Content-Type: text/plain' " &
-    base & "/echo")
+    base & path)
   check rc == 0
   (parseInt(outp.strip), readFile(bodyf))
 
@@ -74,6 +78,14 @@ suite "request-body decompression":
     test "decompression bomb over the cap -> 413 (" & enc & ")":
       let (status, _) = post(false, enc, tmp / ("bomb." & enc))
       check status == 413
+
+    test "a route's own maxBodySize bounds the decoded size (" & enc & ", #429)":
+      for h2 in [false, true]:
+        let (status, body) = post(h2, enc, tmp / ("bomb." & enc), "/echo/raised")
+        check status == 200
+        check body.len == bomb.len
+        check getFileSize(tmp / ("ok." & enc)) < 1000     # only decoded over it
+        check post(h2, enc, tmp / ("ok." & enc), "/echo/lowered")[0] == 413
 
   test "a streaming route gets the encoded bytes, on every protocol":
     # Dispatched before its body, so there is nothing to decode at that point:

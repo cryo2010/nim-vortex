@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `req.onDisconnect` and `SseStream.onDisconnect` run a callback once, on the loop
   thread, when a request is over before the application answered it: the client
   left, or the server gave up on it. Until now `isAlive` had to be polled. (#431)
+- Routes take their own `maxBodySize`, larger or smaller than the server's:
+  `app.put("/up", h, streaming = true, maxBodySize = 1 shl 30)`. Over it a request
+  is answered 413 over HTTP/1.1, HTTP/2 and HTTP/3, declared or chunked, and on a
+  streaming route it bounds the whole body. (#429)
 - Routes can capture several path segments under a name, anywhere in the
   pattern: `/v2/*name/blobs/:digest` (or `{*name}`) matches
   `/v2/team/app/blobs/x` with `name` set to `team/app`. A literal segment beats a
@@ -343,6 +347,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An exception that left an awaitable `req.blocking` body could corrupt the
   cycle collector's state and crash the server later: it was registered with the
   worker thread's collector and freed by the loop thread. (#430)
+- An HTTP/1.1 chunked upload to a streaming route is no longer refused or cut
+  when a single chunk, or what arrived in one read, is larger than `maxBodySize`,
+  and one whose handler calls `req.onBody` late waits in the socket instead of
+  being closed. A chunk size close to 2^63 is answered 413 like any other that is
+  too large. (#429)
 - A router pattern with segments after `*` used to drop them silently and match
   everything below the `*`. It, and any other pattern that cannot be matched as
   written (`/a/:`, `/a/{id}.json`, `/a/*.js`), now raises the new
@@ -2151,6 +2160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An exception that escapes application code is now one line on stderr when no
   `onError` hook is set. Most were dropped without a trace: only the 500 showed
   that something had failed. (#430)
+- HTTP/2 and HTTP/3 answer 413 for a request body over `maxBodySize`, as
+  HTTP/1.1 does, instead of resetting the stream. (#429)
 - An awaitable `req.blocking(...)` called once the response is complete (after
   `res.send`, `res.finish`, `res.abort` or `res.sendFile`) now always raises
   `RequestGoneError`, with `answered` true even if the client leaves before the

@@ -5,7 +5,8 @@
 ## (one engine per thread). Building HTTP/3 (any non -d:plainHttp build) links
 ## ngtcp2 + nghttp3 (see transport/ossl_link).
 
-import std/[tables, strutils, json, os, monotimes, atomics]
+import std/[tables, strutils, json, options, os, monotimes, atomics]
+from std/httpcore import Http413, `$`
 import ../../connection
 import ../../lifecycle
 import ../../fieldrules   # pseudo-header machine shared with the h2 codec
@@ -171,6 +172,8 @@ type
                              ## table so
                              ## cbStreamClose can return its flow-control
                              ## credit: it must never be dispatched (#237)
+    refused: bool            ## answered 413: the rest of the body is dropped and
+                             ## the handler, if not started, never is
     contentLength: int64     ## declared content-length (-1 = absent); reconciled
                              ## against bodyReceived at stream end (#257)
     bodyReceived: int64      ## cumulative DATA payload bytes received
@@ -200,6 +203,8 @@ type
     vq: ptr VqConn
     streams*: Table[uint64, H3Stream]
     closing: bool
+    routeCap: int           ## the largest route maxBodySize a buffered request on
+                            ## this connection had, as in H2Conn (#429)
     bufferedBytes: int      ## total un-dispatched buffered (non-streaming) request
                             ## -body bytes across streams; the QUIC window credits
                             ## buffered bodies eagerly, so this independent
@@ -215,7 +220,7 @@ var
   gEngine {.threadvar.}: ptr VqEngine
   gCore {.threadvar.}: ptr LoopCore
   gUdpFd {.threadvar.}: cint
-  gMaxBody {.threadvar.}: uint64             # buffered request-body cap (0 = none)
+  gMaxBody {.threadvar.}: int                # the server's maxBodySize
   gConnWindow {.threadvar.}: uint64          # h3 connection recv window (#254 cap)
   gLocalSa {.threadvar.}: array[128, byte]   # bound local sockaddr (for the QUIC path)
   gLocalLen {.threadvar.}: cuint
@@ -269,13 +274,15 @@ proc h3StreamPtr*(conn: H3Conn, sid: uint64): ptr H3Stream =
 
 proc h3StreamAlive*(conn: H3Conn, sid: uint64): bool = sid in conn.streams
 proc h3StreamRejected*(conn: H3Conn, sid: uint64): bool =
-  ## True when this stream has been reset for a malformed request-body length but
-  ## is still in the table (so cbStreamClose can return its flow-control credit).
+  ## True when this request was answered 413 for the size of its body, or its
+  ## stream has been reset for a malformed request-body length but is still in
+  ## the table (so cbStreamClose can return its flow-control credit).
   ## The dispatcher checks it before running a handler the ready list still
   ## carries from cbEndHeaders: the reset happens inside the engine pump, which
   ## finishes before the ready list is drained, so without this a request the
   ## server already rejected would still reach a streaming route (#237).
-  sid in conn.streams and conn.streams[sid].rejected
+  sid in conn.streams and
+    (conn.streams[sid].rejected or conn.streams[sid].refused)
 
 proc h3Drained*(conn: H3Conn): bool =
   ## Nothing on this connection is still worth waiting for in a graceful
@@ -329,6 +336,37 @@ proc cbAccept(user: pointer, conn: ptr VqConn, peerIp: cstring): pointer {.cdecl
 proc toStr(p: cstring, n: csize_t): string =
   result = newString(int(n))
   if n > 0: copyMem(addr result[0], p, int(n))
+
+proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
+                contentType: string, extraHeaders: openArray[(string, string)],
+                body: openArray[char],
+                secHeaders: openArray[(string, string)] = [])
+
+proc refuseBody(h3c: H3Conn, usid: uint64) =
+  ## The request body is over its limit: h3 twin of the h2 codec's refuseBody.
+  template st: H3Stream = h3c.streams[usid]
+  if st.rs.respStreaming:
+    st.rejected = true
+    st.body.setLen(0)
+    if h3c.vq != nil: vqStreamReset(h3c.vq, int64(usid), 0x010c)  # CANCELLED
+    return
+  st.refused = true
+  h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)
+  st.bufferedCounted = 0
+  st.body.setLen(0)
+  if h3c.core.respHeaders.len > 0:
+    h3c.core.respHeaders.del reqKey(h3SlotFd(h3c.slot),
+      h3c.core.h3slots[h3c.slot].gen, uint32(usid), 0)
+  h3Respond(h3c.core, h3c, usid, 413, "text/plain", [], $Http413,
+            h3c.core.secHeaders)
+  # The stream stays in the table until the client is done with it. A handler
+  # waiting for the body is not: it gets its end, as truncated, now.
+  if usid in h3c.streams and st.rs.onBodyCb != nil:
+    let cb = st.rs.onBodyCb
+    st.rs.onBodyCb = nil
+    noteDrainFire(h3c.core)
+    try: cb(toOpenArray("", 0, -1), true)
+    except Exception: discard
 
 proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
@@ -399,6 +437,13 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
       callStreamRoute(h3c.core, h3SlotFd(h3c.slot),
                       h3c.core.h3slots[h3c.slot].gen, uint32(sid)):
     st.rs.reqStreaming = true
+  if not st.isWsConnect:
+    if (st.rs.bodyLimit.isSome or not st.rs.reqStreaming) and
+        st.contentLength > int64(st.rs.bodyCap(gMaxBody)):
+      refuseBody(h3c, usid)
+      return
+    if st.rs.bodyLimit.isSome and not st.rs.reqStreaming:
+      h3c.routeCap = max(h3c.routeCap, st.rs.bodyLimit.get)
   if (st.isWsConnect or st.rs.reqStreaming) and not st.dispatched:
     if st.isWsConnect: st.rs.bodyEnded = true   # no request body to wait for
     st.dispatched = true
@@ -453,6 +498,9 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     # the bytes still in flight as uncredited so creditRemainder hands them back,
     # but never buffer them and never offer them to a sink (#237).
     if st.rs.reqStreaming: st.uncredited += int(len)
+    return
+  if st.refused:
+    if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
     return
   if st.ws != nil:
     # RFC 9220 tunnel: DATA payload is WebSocket framing.
@@ -510,19 +558,14 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
         # twice across acceptance.
         vqStreamConsume(h3c.vq, sid, len)
     return
-  if not st.rs.reqStreaming and gMaxBody > 0'u64 and
-      uint64(st.body.len) + uint64(len) > gMaxBody:
-    # Buffered request body over maxBodySize: reject with a stream reset rather
-    # than buffering unboundedly (mirrors the h2 maxBody guard in codec.nim, which
-    # is the 413 boundary). Return connection-level flow-control credit for these
-    # received-but-discarded bytes first -- they counted against MAX_DATA, so
-    # without it a client could leak the shared window with oversized requests --
-    # then STOP_SENDING+RESET the stream.
+  # The route's own limit counts the whole body; the server's applies to a body
+  # held in memory, so not to a streaming route's (see overLimit in the h2 codec).
+  if (st.rs.bodyLimit.isSome or not st.rs.reqStreaming) and
+      int64(len) > int64(st.rs.bodyCap(gMaxBody)) - st.bodyReceived:
+    # These bytes counted against MAX_DATA but are dropped: hand their credit
+    # back, or a client could leak the shared window with oversized requests.
     if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
-    h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)
-    endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-    if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
-    h3c.streams.del(usid)
+    refuseBody(h3c, usid)
     return
   if len > 0: h3c.stall.moved = true   # an upload in progress (h3SweepStall)
   let old = st.body.len
@@ -565,14 +608,13 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     # connection's MAX_DATA window and stall the peer (QUIC code 1).
     vqStreamConsume(h3c.vq, sid, len)
     # The eager connection-window credit above means MAX_DATA does NOT bound
-    # buffered memory; an independent per-connection aggregate does. cap >= maxBody
-    # so any single upload fits; concurrent trickled bodies that together exceed it
-    # get the offender H3_MESSAGE_ERROR reset rather than pinning maxBody x streams
+    # buffered memory; an independent per-connection aggregate does. cap >=
+    # the largest limit, so any single upload fits; concurrent trickled bodies that
+    # together exceed it get the offender H3_MESSAGE_ERROR reset rather than pinning maxBody x streams
     # of memory (#254).
     st.bufferedCounted += int(len)
     h3c.bufferedBytes += int(len)
-    if gMaxBody > 0'u64 and
-        h3c.bufferedBytes > max(int(gConnWindow), int(gMaxBody)):
+    if h3c.bufferedBytes > max(int(gConnWindow), max(gMaxBody, h3c.routeCap)):
       h3c.bufferedBytes -= st.bufferedCounted
       endLife(h3c.core, st.rs, RequestOutcome.Aborted)
       vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
@@ -584,7 +626,9 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
   if usid notin h3c.streams: return
   template st: H3Stream = h3c.streams[usid]
   st.finSeen = true
-  if st.rejected: return     # already reset: this FIN completes nothing (#434)
+  if st.rejected or st.refused:
+    return                   # already reset or answered: this FIN completes
+                             # nothing (#434)
   if st.ws != nil:
     wsPeerClosed(h3c.core, nil, WsConn(st.ws))
   elif st.contentLength >= 0 and st.bodyReceived != st.contentLength:
@@ -860,7 +904,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   ## keep-alive at a third of it.
   gCore = core
   gUdpFd = udpFd
-  gMaxBody = uint64(maxBody)
+  gMaxBody = maxBody
   gConnWindow = uint64(connRecvWindow)
   var cfg: VqConfig
   cfg.user = core
@@ -1252,7 +1296,7 @@ proc h3SetOnBody*(conn: H3Conn, sid: uint64, cb: BodyCb, manualAck = false) =
     conn.streams[sid].rs.bodyTaken = true
     cb(toOpenArray("", 0, -1), true)
     return
-  deliverBody(conn, sid, conn.streams[sid].finSeen)
+  deliverBody(conn, sid, conn.streams[sid].finSeen or conn.streams[sid].refused)
 
 proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) {.gcsafe.} =
   ## Replenish `n` consumed request-body bytes of a streaming h3 stream by

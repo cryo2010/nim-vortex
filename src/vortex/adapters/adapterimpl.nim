@@ -554,28 +554,35 @@ proc newVortex*(h: AsyncRequestHandler, config = initVortexConfig(),
   newVortex(toHandler(h), config, streamRoute)
 
 proc route(r: Router, meth: HttpMethod, path: string,
-           h: AsyncRequestHandler, streaming: bool) =
+           h: AsyncRequestHandler, streaming: bool, maxBodySize: int) =
   # A streaming route is dispatched at headers-complete and pulls the body with
   # `await req.read()`, so it wraps with streamToHandler; a buffered route uses
   # the plain adapter. Pass `router.streamPredicate` to `start` so the loop
   # dispatches streaming routes early.
-  if streaming: r.addRoute(meth, path, streamToHandler(h), streaming = true)
-  else: r.addRoute(meth, path, toHandler(h))
+  let handler = if streaming: streamToHandler(h) else: toHandler(h)
+  r.addRoute(meth, path, handler, streaming, maxBodySize)
 
-proc get*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpGet, path, h, streaming)
-proc post*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpPost, path, h, streaming)
-proc put*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpPut, path, h, streaming)
-proc delete*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpDelete, path, h, streaming)
-proc patch*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpPatch, path, h, streaming)
-proc head*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpHead, path, h, streaming)
-proc options*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpOptions, path, h, streaming)
+proc get*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpGet, path, h, streaming, maxBodySize)
+proc post*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpPost, path, h, streaming, maxBodySize)
+proc put*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpPut, path, h, streaming, maxBodySize)
+proc delete*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpDelete, path, h, streaming, maxBodySize)
+proc patch*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpPatch, path, h, streaming, maxBodySize)
+proc head*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpHead, path, h, streaming, maxBodySize)
+proc options*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpOptions, path, h, streaming, maxBodySize)
 
 # --- pull-loop sugar + SSE backpressure -------------------------------------
 

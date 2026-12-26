@@ -22,6 +22,7 @@ type
   Route = object
     handler: RequestHandler
     streaming: bool           ## registered with streaming = true
+    maxBodySize: int          ## largest request body, -1 = the server's limit
     params: seq[string]       ## the capture names of this route's own pattern,
                               ## in path order. Not on the nodes: routes sharing
                               ## a node may name the capture differently
@@ -52,6 +53,7 @@ type
     path: string
     handler: RequestHandler
     streaming: bool
+    maxBodySize: int
 
   Middleware* = proc(next: RequestHandler): RequestHandler {.gcsafe.}
     ## Wraps a handler: run code before/after `next(req, res)`, or skip `next`
@@ -145,11 +147,21 @@ proc addRouteNode(router: Router, path: string, names: var seq[string]): RouteNo
   node
 
 proc addRoute*(router: Router, meth: HttpMethod, path: string,
-               handler: RequestHandler, streaming = false) =
+               handler: RequestHandler, streaming = false, maxBodySize = -1) =
   ## Register `handler` for `meth path`. With `streaming = true` the handler is
   ## dispatched at headers-complete (before the body) so it can `req.onBody(...)`
   ## to consume the body incrementally instead of it being buffered into
   ## `req.body`; only meaningful for body-bearing methods (POST/PUT/PATCH).
+  ##
+  ## `maxBodySize` is the largest request body this route takes, in place of the
+  ## server's `maxBodySize` setting: a larger or a smaller one, or 0 for none.
+  ## Anything over it is answered 413, on every protocol and whether or not the
+  ## client declared a Content-Length: before the handler runs if the length was
+  ## declared or the route is buffered, otherwise once the limit is passed. On a
+  ## streaming route it bounds the whole body, which the server's setting does
+  ## only for a declared length. -1 (the default) keeps the server's setting. Like
+  ## `streaming`, it needs the router's `streamPredicate`, which `serve` and
+  ## `start` on a Router wire up.
   ##
   ## A segment of `path` is a literal, `:name` or `{name}` (any one segment,
   ## percent-decoded), or `*name` or `{*name}` (one or more segments, raw, `/`
@@ -165,12 +177,13 @@ proc addRoute*(router: Router, meth: HttpMethod, path: string,
   if node.routes[meth].handler != nil:
     raise newException(RouteConflictError,
       "duplicate route: " & $meth & " " & path & " is already registered")
-  node.routes[meth] = Route(handler: handler, streaming: streaming, params: names,
+  node.routes[meth] = Route(handler: handler, streaming: streaming,
+                            maxBodySize: maxBodySize, params: names,
                             pattern: path)
   if not node.hasRoute: node.pattern = path
   node.hasRoute = true
   router.entries.add RouteEntry(meth: meth, path: path, handler: handler,
-                                streaming: streaming)
+                                streaming: streaming, maxBodySize: maxBodySize)
 
 proc use*(r: Router, mw: Middleware) =
   ## Register a middleware. Middleware run in registration order (the first
@@ -195,22 +208,30 @@ proc use*(parent: Router, prefix: string, child: Router) =
       result = child.middleware[i](result)
   let entries = child.entries
   for e in entries:
-    parent.addRoute(e.meth, prefix & "/" & e.path, wrap(e.handler), e.streaming)
+    parent.addRoute(e.meth, prefix & "/" & e.path, wrap(e.handler), e.streaming,
+                    e.maxBodySize)
 
-proc get*(r: Router, path: string, h: RequestHandler, streaming = false) =
-  r.addRoute(HttpGet, path, h, streaming)
-proc post*(r: Router, path: string, h: RequestHandler, streaming = false) =
-  r.addRoute(HttpPost, path, h, streaming)
-proc put*(r: Router, path: string, h: RequestHandler, streaming = false) =
-  r.addRoute(HttpPut, path, h, streaming)
-proc delete*(r: Router, path: string, h: RequestHandler, streaming = false) =
-  r.addRoute(HttpDelete, path, h, streaming)
-proc patch*(r: Router, path: string, h: RequestHandler, streaming = false) =
-  r.addRoute(HttpPatch, path, h, streaming)
-proc head*(r: Router, path: string, h: RequestHandler, streaming = false) =
-  r.addRoute(HttpHead, path, h, streaming)
-proc options*(r: Router, path: string, h: RequestHandler, streaming = false) =
-  r.addRoute(HttpOptions, path, h, streaming)
+proc get*(r: Router, path: string, h: RequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.addRoute(HttpGet, path, h, streaming, maxBodySize)
+proc post*(r: Router, path: string, h: RequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.addRoute(HttpPost, path, h, streaming, maxBodySize)
+proc put*(r: Router, path: string, h: RequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.addRoute(HttpPut, path, h, streaming, maxBodySize)
+proc delete*(r: Router, path: string, h: RequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.addRoute(HttpDelete, path, h, streaming, maxBodySize)
+proc patch*(r: Router, path: string, h: RequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.addRoute(HttpPatch, path, h, streaming, maxBodySize)
+proc head*(r: Router, path: string, h: RequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.addRoute(HttpHead, path, h, streaming, maxBodySize)
+proc options*(r: Router, path: string, h: RequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.addRoute(HttpOptions, path, h, streaming, maxBodySize)
 
 proc segEq(path: string, i, j: int, s: string): bool {.inline.} =
   ## Byte-compare path[i ..< j] to `s` without allocating a substring. Valid only
@@ -370,17 +391,20 @@ proc toHandler*(router: Router): RequestHandler =
   h
 
 proc hasStreamRoutes*(router: Router): bool =
-  ## True if any route was registered with `stream`; used to skip installing
-  ## the streaming predicate (and its per-request cost) when there are none.
+  ## True if any route was registered with `streaming = true`.
   for e in router.entries:
     if e.streaming: return true
 
 proc streamPredicate*(router: Router): StreamRouteCb =
   ## The `LoopCore.streamRoute` predicate for this router: matches the request
-  ## path/method and reports whether that route is streaming. Returns nil if
-  ## the router has no streaming routes, so the server keeps the buffered fast
-  ## path at zero cost. Pass to `start(handler, settings, streamRoute = ...)`.
-  if not router.hasStreamRoutes: return nil
+  ## path/method and reports whether that route is streaming, and gives the
+  ## request the route's `maxBodySize`. Returns nil if no route is streaming or
+  ## has a limit of its own, so the server keeps the buffered fast path at zero
+  ## cost. Pass to `start(handler, settings, streamRoute = ...)`.
+  block needed:
+    for e in router.entries:
+      if e.streaming or e.maxBodySize >= 0: break needed
+    return nil
   GC_ref(router)
   let r = router
   proc (core: ptr LoopCore, fd: int32, gen: uint32,
@@ -390,4 +414,7 @@ proc streamPredicate*(router: Router): StreamRouteCb =
       var m: Matcher
       let node = r.matchPath(req, m)        # ptr into the pinned trie
       if node == nil: return false
-      node.routes[node.slotFor(req.method)].streaming
+      let route {.cursor.} = node.routes[node.slotFor(req.method)]
+      if route.handler == nil: return false # a 405 or an automatic OPTIONS
+      if route.maxBodySize >= 0: setBodyLimit(req, route.maxBodySize)
+      route.streaming
