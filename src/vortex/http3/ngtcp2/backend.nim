@@ -142,6 +142,7 @@ template vqConnConsume(conn: ptr VqConn, n: csize_t) =
 proc vqConnGoaway(conn: ptr VqConn) {.importc: "vq_conn_goaway".}
 proc vqConnShutdown(conn: ptr VqConn) {.importc: "vq_conn_shutdown".}
 proc vqConnClose(conn: ptr VqConn, appErr: uint64) {.importc: "vq_conn_close".}
+proc vqConnFailed(conn: ptr VqConn): cint {.importc: "vq_conn_failed".}
 proc vqConnCloseGraceful(conn: ptr VqConn, appErr: uint64) {.importc: "vq_conn_close_graceful".}
 proc vqConnSsl(conn: ptr VqConn): pointer {.importc: "vq_conn_ssl".}
 proc vqMaxRecvUdpPayload(): csize_t {.importc: "vq_max_recv_udp_payload".}
@@ -853,7 +854,7 @@ proc cbConnClose(user, connUd: pointer) {.cdecl.} =
     # a freed VqConn (use-after-free otherwise), and the SSL handle borrowed
     # from it goes the same way (~Conn calls SSL_free), so a later
     # req.clientCertSubject reads nil instead of freed memory.
-    h3EndAll(h3c, if h3c.closing: RequestOutcome.Aborted
+    h3EndAll(h3c, if h3c.closing or vqConnFailed(h3c.vq) != 0: RequestOutcome.Aborted
                   else: RequestOutcome.ClientGone)
     h3c.vq = nil
     h3c.ssl = nil

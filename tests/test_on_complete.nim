@@ -434,6 +434,13 @@ else:
           check i.line.endsWith("HTTP/3 client gone")
           check i.bytesSent in 1'i64 ..< int64(bigLen)
 
+    test "a request the server resets, and a connection it closes":
+      withH3 srv, u:
+        # More than was declared is a connection error: the server's doing.
+        discard h3curl(h3, "-H 'Content-Length: 5' -X POST -T - " & u &
+                       "/cut < " & filePath)
+        check take1().line == "POST /cut /cut 0 0 HTTP/3 aborted"
+
     test "a stream that outlives its request is not reported again":
       withH3 srv, u:
         # The client is stopped before it can acknowledge the reset, so the

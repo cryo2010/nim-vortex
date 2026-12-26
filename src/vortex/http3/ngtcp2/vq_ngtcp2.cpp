@@ -2408,6 +2408,10 @@ void vq_conn_close(VqConn *conn, uint64_t app_error) {
   }
 }
 
+int vq_conn_failed(VqConn *conn) {
+  return reinterpret_cast<Conn *>(conn)->wantClose ? 1 : 0;
+}
+
 void vq_conn_close_graceful(VqConn *conn, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
   // Clean shutdown: keep conn_ud valid and the Conn alive so writeConn first

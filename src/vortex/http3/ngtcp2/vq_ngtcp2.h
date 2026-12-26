@@ -310,6 +310,9 @@ void vq_conn_close(VqConn *conn, uint64_t app_error);
 /* Clean close: flush the final GOAWAY, then emit CONNECTION_CLOSE(app_error)
  * and reap (fires on_conn_close). Keeps conn_ud valid; shim-driven teardown. */
 void vq_conn_close_graceful(VqConn *conn, uint64_t app_error);
+/* Non-zero if this side closed the connection (a protocol error of the peer's,
+ * too many resets), rather than the peer or the idle timeout. */
+int vq_conn_failed(VqConn *conn);
 
 /* Peer IP (numeric, no port) of a connection; empty string if unavailable.
  * Returned pointer is owned by the shim and valid until the conn closes. */
