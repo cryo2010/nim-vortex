@@ -2,7 +2,7 @@
 ## HTTP/1.1, HTTP/2 and (with an h3 curl) HTTP/3. The async half is in
 ## test_adapter.nim, on both backends.
 
-import std/[unittest, net, os, posix, strutils, httpcore, atomics, locks,
+import std/[unittest, net, os, osproc, posix, strutils, httpcore, atomics, locks,
             monotimes, times]
 import vortex
 import ./helper, ./h2client, ./wsclient, ./hooklog, ./drainhelper
@@ -370,13 +370,11 @@ else:
         let big = cert.parentDir / "big"
         writeFile(big, repeat('x', 200_000))
         # A body over the limit that arrives with the head is refused before the
-        # handler runs, and then there is nobody to tell. curl sends its first
-        # 64 KiB that way, also from a pipe that pauses.
-        var limited: seq[string]
-        for _ in 1 .. 5:
-          discard h3curl(h3, "-X POST -T - " & u & "/limited < " & big)
-          limited = took(2, 2_000)
-          if limited.len > 0: break
+        # handler runs, and then there is nobody to tell. One byte of input makes
+        # curl send the head (`-T .`), a second before the rest.
+        discard execCmdEx("(printf x; sleep 1; cat " & big & ") | " & h3 &
+          " -sk --http3-only -m 10 -X POST -T . " & u & "/limited")
+        let limited = took(2)
         check limited.len >= 2 and limited[^2 .. ^1] == @["last", "gone"]
         discard h3curl(h3, "-m 1 " & u & "/sse")
         check took(3) == @["in", "before the head", "sse false"]
