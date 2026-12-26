@@ -2,7 +2,8 @@
 ## HTTP/1.1, HTTP/2 and (with an h3 curl) HTTP/3. The async half is in
 ## test_adapter.nim, on both backends.
 
-import std/[unittest, net, os, posix, strutils, httpcore, atomics, locks]
+import std/[unittest, net, os, posix, strutils, httpcore, atomics, locks,
+            monotimes, times]
 import vortex
 import ./helper, ./h2client, ./wsclient, ./hooklog, ./drainhelper
 
@@ -92,6 +93,17 @@ proc app(): Router =
     req.onDisconnect(proc (req: Request) {.gcsafe.} =
       note "gone"
       response(req).send(Http200, "still here"))
+    note "in")
+  r.get("/ends-sse", proc (req: Request, res: Response) {.gcsafe.} =
+    let s = res.sse()
+    s.onDisconnect(proc (s: SseStream) {.gcsafe.} =
+      s.close()
+      note "gone")
+    note "in")
+  r.get("/ends", proc (req: Request, res: Response) {.gcsafe.} =
+    req.onDisconnect(proc (req: Request) {.gcsafe.} =
+      response(req).send(Http503)
+      note "gone")
     note "in")
   r.post("/up", proc (req: Request, res: Response) {.gcsafe.} =
     req.watch()
@@ -214,6 +226,23 @@ suite "onDisconnect over HTTP/1.1":
       discard s.getFd.shutdown(SHUT_WR)
       check s.readHttpResponse.body == "still here"
       check took(1) == @["gone"]
+
+  test "ending the request in the callback gives the connection back":
+    # Over HTTP/1.1 nothing else does while the application writes nothing.
+    # The shutdown would wait for it until the grace is over.
+    for path in ["/ends-sse", "/ends"]:
+      var cfg = config()
+      cfg.shutdownGrace = 20
+      let srv = app().start(0, config = cfg)
+      let s = connectTimeout(srv.port)
+      s.send(get(path))
+      check took(1) == @["in"]
+      if path == "/ends-sse": check "200" in s.recvAvailable()
+      s.close()                         # with nothing unread: a FIN, not a RST
+      check took(1) == @["gone"]
+      let t0 = getMonoTime()
+      srv.close()
+      check (getMonoTime() - t0).inSeconds < 10
 
   test "a cut upload, a response timeout and the shutdown grace":
     withApp srv, config():
