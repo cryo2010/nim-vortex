@@ -78,6 +78,10 @@ typedef struct {
    * (mirrors the current onDrain). */
   void (*on_stream_writable)(void *user, void *conn_ud, int64_t stream_id);
 
+  /* The end of a response (its last byte and the FIN) was put in a packet. Runs
+   * inside vq_engine_pump: it must not call back into the engine. */
+  void (*on_stream_sent)(void *user, void *conn_ud, int64_t stream_id);
+
   /* The QUIC connection is gone; vortex must free its slot and stop using
    * conn_ud / the VqConn after this returns. */
   void (*on_conn_close)(void *user, void *conn_ud);
@@ -255,6 +259,9 @@ void   vq_submit_trailers(VqConn *conn, int64_t stream_id,
                           const VqHeader *hdrs, size_t n);
 void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
+/* Body bytes not yet put in a packet. The backlog above excludes what nghttp3
+ * was already handed, which is a whole chunk at a time. */
+size_t vq_stream_unsent(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
 /* vq_stream_reset for a response that still has body to send: frees that too. */

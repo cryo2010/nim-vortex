@@ -7,6 +7,7 @@ import std/[atomics, locks, uri, tables, json]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
+import ./lifecycle
 
 type
   PathParams* = seq[(string, string)]
@@ -249,6 +250,8 @@ type
     fwdCached*: bool          ## RFC 7239 Forwarded parsed once per request
     cachedForwarded*: seq[tuple[forr, proto, host: string]]
                               ## its elements, reused by forwardedProto/Host/clientIp
+    life*: RequestLife        ## the request as `config.onComplete` will see it;
+                              ## nil without a hook, and once it is over (#430)
 
   H2Held* = object
     ## The request bodies held for an HTTP/2 connection's `blocking:` tasks. Each
@@ -393,6 +396,8 @@ type
                               ## streamed response (-1 = not length-delimited);
                               ## reconciled against respBodyWritten at finish()
     respBodyWritten*: int64   ## body bytes written so far on that stream (#248)
+    ending*: seq[RequestLife] ## requests whose whole response is in wbuf but not
+                              ## yet with the kernel, in that order (#430)
 
   ConnTable* = object
     ## The fd-indexed connection slots of one loop thread, held in fixed-size
@@ -471,6 +476,7 @@ type
     trustedProxies*: seq[string]  ## CIDR/IP allowlist; forwarded headers
                                   ## (X-Forwarded-*, RFC 7239) are honored only
                                   ## from a peer in this list (empty = none)
+    onComplete*: RawClosure       ## config.onComplete, see RawClosure (#430)
 
   AdapterHooks* = object
     ## The proc-pointer vtable an async adapter / the event loop registers on a
@@ -632,6 +638,11 @@ type
       ## ordinary request never touches it. An entry pushed out reads as
       ## answered: reported too often rather than not at all.
     clientLeftNext*: int
+    events*: seq[RequestLife]
+      ## Requests that are over, for the loop to report at the end of its pass
+      ## (eventloop.runEvents): a hook is never called from inside the code that
+      ## ended the request, which may itself be a handler's `res.send` (#430).
+      ## While non-empty the selector does not wait.
     # Async-adapter integration (see adapters/). All loop-thread only.
     loopPtr*: pointer         ## the owning Loop, for kick
     hooks*: AdapterHooks      ## adapter/event-loop proc-pointer vtable (below)
@@ -1200,6 +1211,90 @@ proc credit*(s: var StallClock, gap: int64) =
 proc pendingOut*(c: ptr Connection): int {.inline.} =
   c.wbuf.len - c.wpos
 
+# --- request lifecycle (#430) ------------------------------------------------
+#
+# A request's `life` starts with it and leaves its RequestState when it ends, so
+# whatever comes later finds nil and it is reported once. An HTTP/1 or HTTP/2
+# response is over when the socket has taken its last byte: endLifeAt parks the
+# life on the connection until then.
+
+proc beginLife*(core: ptr LoopCore, rs: var RequestState,
+                protocol: HttpProtocol, remoteAddr: string) {.inline.} =
+  if core.config.onComplete.prc != nil:
+    rs.life = newRequestLife()
+    rs.life.info.protocol = protocol
+    rs.life.info.remoteAddress = remoteAddr
+
+template noteStatus*(rs: RequestState, code: int) =
+  if rs.life != nil: rs.life.info.status = code
+
+template noteSent*(rs: RequestState, n: int) =
+  ## `n` more response body bytes are on their way.
+  if rs.life != nil: rs.life.info.bytesSent += n
+
+proc endLife*(core: ptr LoopCore, rs: var RequestState,
+              outcome: RequestOutcome) {.raises: [].} =
+  ## The request is over, now. (HTTP/1 goes through endH1.)
+  if rs.life == nil: return
+  rs.life.conclude(outcome)
+  core.events.add move rs.life
+
+proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
+                rs: var RequestState) {.raises: [].} =
+  ## The whole response is in c.wbuf: over once the last of it has left.
+  if rs.life == nil: return
+  if c.pendingOut == 0: endLife(core, rs, RequestOutcome.Completed)
+  else:
+    rs.life.endPos = c.stall.taken + c.pendingOut
+    c.ending.add move rs.life
+
+proc releaseEnding*(core: ptr LoopCore, c: ptr Connection) =
+  ## The socket took bytes: report the responses it now has whole.
+  var n = 0
+  while n < c.ending.len and c.ending[n].endPos <= c.stall.taken:
+    c.ending[n].conclude(RequestOutcome.Completed)
+    core.events.add c.ending[n]
+    inc n
+  if n == c.ending.len: c.ending.setLen(0)
+  elif n > 0: c.ending = c.ending[n .. ^1]
+
+proc fillH1(c: ptr Connection) =
+  ## Copy the HTTP/1 request head out of rbuf into its life, as far as it was
+  ## parsed. Done at the end: the parser holds it until then.
+  template slice(start, len: int32): string =
+    c.rbuf.substr(int(start), int(start + len) - 1)
+  let info = addr c.rs.life.info
+  if c.parser.pathLen == 0: return           # no readable request line
+  info.httpMethod = $c.parser.httpMethod
+  info[].setTarget(slice(c.parser.pathStart, c.parser.pathLen))
+  if c.parser.minor == 0: info.protocol = HttpProtocol.Http10
+  for h in c.parser.headers:
+    info.headers.add (slice(h.nameStart, h.nameLen), slice(h.valStart, h.valLen))
+
+proc endH1*(core: ptr LoopCore, c: ptr Connection,
+            outcome = RequestOutcome.Completed) {.raises: [].} =
+  ## The HTTP/1 request on `c` is over: its whole response is in wbuf, or it is
+  ## cut short here.
+  if c.rs.life == nil: return
+  fillH1(c)
+  if outcome == RequestOutcome.Completed: endLifeAt(core, c, c.rs)
+  else: endLife(core, c.rs, outcome)
+
+proc endAllH1*(core: ptr LoopCore, c: ptr Connection, outcome: RequestOutcome) =
+  ## The connection is going away under whatever is still open on it. (HTTP/2
+  ## streams are the codec's, see h2EndAll.)
+  for life in c.ending:
+    life.info.bytesSent = max(0, life.info.bytesSent -
+                                 (life.endPos - c.stall.taken))
+    life.conclude(outcome)
+    core.events.add life
+  c.ending.setLen(0)
+  if c.rs.life != nil:
+    if c.parser.headDone or c.rs.responded:
+      c.rs.life.info.bytesSent = max(0, c.rs.life.info.bytesSent - c.pendingOut)
+      endH1(core, c, outcome)
+    else: c.rs.life = nil              # no whole head: never was a request
+
 proc holdFlush*(c: ptr Connection) {.inline.} =
   ## Take one flush hold for the batch about to run (see Connection.flushHold).
   ## Loop thread only; pair with releaseFlushHold in the same loop turn.
@@ -1259,6 +1354,7 @@ proc dropRequestEntries*(core: ptr LoopCore, c: ptr Connection) =
   ## the serial, such an entry can no longer leak into the next request, but it
   ## would otherwise sit in the table until the connection closes, one per
   ## request on a long keep-alive connection. Two O(1) len checks when unused.
+  endH1(core, c)              # every response path did; a no-op then (#430)
   if core.respHeaders.len > 0:
     core.respHeaders.del reqKey(c.fd, c.gen, 0, c.reqSerial)
   if core.respTrailers.len > 0:
@@ -1289,6 +1385,7 @@ proc resetRequest*(rs: var RequestState) =
   rs.bodyTaken = false
   rs.bodySplit = false
   rs.bodyManualAck = false
+  rs.life = nil
   rs.fwdCached = false        # keep cachedForwarded storage; overwritten on next use
 
 proc resetRequestState(c: var Connection) =
@@ -1367,5 +1464,6 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.readQuiet = false
   c.readParked = false
   c.requestCount = 0
+  c.ending.setLen(0)
   c.resetRequestState()
   c.state = csActive

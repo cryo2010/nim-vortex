@@ -92,11 +92,23 @@ struct Body {
   uint64_t base = 0;    // absolute offset of q.front()[0]
   uint64_t handed = 0;  // absolute offset already handed to nghttp3
   uint64_t end = 0;     // absolute offset just past the last enqueued byte
+  uint64_t sent = 0;    // absolute offset already put in a packet...
+  size_t sentIdx = 0, sentIn = 0;  // ...as a chunk of q and a position in it
   bool fin = false;     // no more chunks will be added
 
   void push(const uint8_t *d, size_t n) {
     if (n) q.emplace_back(reinterpret_cast<const char *>(d), n);
     end += n;
+  }
+  // `n` bytes at `p` went into a packet. Body bytes leave in order, so anything
+  // but the next unsent one is framing, out of nghttp3's own buffers.
+  void wrote(const uint8_t *p, size_t n) {
+    if (sentIdx >= q.size() ||
+        p != reinterpret_cast<const uint8_t *>(q[sentIdx].data()) + sentIn)
+      return;
+    sent += n;
+    sentIn += n;
+    if (sentIn == q[sentIdx].size()) { ++sentIdx; sentIn = 0; }
   }
   // Point v at the next un-handed run; false if nothing new is buffered.
   bool next(nghttp3_vec *v) {
@@ -118,6 +130,7 @@ struct Body {
     while (!q.empty() && base + q.front().size() <= nAbs) {
       base += q.front().size();
       q.pop_front();
+      if (sentIdx) --sentIdx;
     }
   }
   size_t backlog() const { return static_cast<size_t>(end - handed); }
@@ -1027,6 +1040,25 @@ void takeTurn(Conn *c, int64_t sid) {
   }
 }
 
+// The packet being built took `taken` bytes of what nghttp3 offered on `sid`.
+void noteWritten(Conn *c, int64_t sid, const nghttp3_vec *vec, nghttp3_ssize n,
+                 int fin, ngtcp2_ssize taken) {
+  if (taken > 0) takeTurn(c, sid);
+  if (sid & 3) return;                  // not a request stream
+  Stream *s = c->stream(sid);
+  size_t offered = 0;
+  for (nghttp3_ssize i = 0; i < n; i++) {
+    if (s && taken > static_cast<ngtcp2_ssize>(offered))
+      s->body.wrote(vec[i].base, std::min(vec[i].len,
+                                          static_cast<size_t>(taken) - offered));
+    offered += vec[i].len;
+  }
+  if (!fin) return;
+  auto &cb = c->engine->cfg.cb;
+  if (static_cast<size_t>(taken) == offered && cb.on_stream_sent && c->conn_ud)
+    cb.on_stream_sent(c->engine->cfg.user, c->conn_ud, sid);
+}
+
 void writeConn(Conn *c, uint64_t now_ns) {
   if (!c->conn || c->closed) return;
   uint8_t buf[kMaxUdpPayload];
@@ -1073,7 +1105,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
       case NGTCP2_ERR_WRITE_MORE:
         if (c->h3 && sid >= 0) {
           nghttp3_conn_add_write_offset(c->h3, sid, static_cast<size_t>(ndatalen));
-          if (ndatalen > 0) takeTurn(c, sid);
+          noteWritten(c, sid, vec, vcnt, fin, ndatalen);
         }
         continue;
       case NGTCP2_ERR_STREAM_DATA_BLOCKED:
@@ -1089,7 +1121,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
     }
     if (ndatalen >= 0 && c->h3 && sid >= 0) {
       nghttp3_conn_add_write_offset(c->h3, sid, static_cast<size_t>(ndatalen));
-      if (ndatalen > 0) takeTurn(c, sid);
+      noteWritten(c, sid, vec, vcnt, fin, ndatalen);
     }
     if (nw == 0) {
       // Nothing left to send. For a graceful close (vq_conn_close): the queued
@@ -2234,6 +2266,12 @@ size_t vq_stream_backlog(VqConn *conn, int64_t stream_id) {
   auto *c = reinterpret_cast<Conn *>(conn);
   Stream *s = c->stream(stream_id);
   return s ? s->body.backlog() : 0;
+}
+
+size_t vq_stream_unsent(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  Stream *s = c->stream(stream_id);
+  return s ? static_cast<size_t>(s->body.end - s->body.sent) : 0;
 }
 
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {

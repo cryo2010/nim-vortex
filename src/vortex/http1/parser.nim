@@ -110,6 +110,10 @@ proc inBody*(p: RequestParser): bool {.inline.} =
   ## True once the request head is parsed and body bytes are pending.
   p.phase in {ppBody, ppChunkSize, ppChunkData, ppChunkCRLF, ppTrailers}
 
+proc headDone*(p: RequestParser): bool {.inline.} =
+  ## True once the whole request head is parsed, until the next reset.
+  p.phase notin {ppReqLine, ppHeaders, ppError}
+
 proc started*(p: RequestParser): bool {.inline.} =
   ## True if any bytes of the current request have been consumed.
   p.phase != ppReqLine or p.pos != p.reqStart

@@ -32,6 +32,7 @@ type
     wildChild: RouteNode      ## the single trailing-"*" child, or nil
     handlers: array[HttpMethod, RequestHandler]
     streaming: array[HttpMethod, bool]  ## route registered via `stream`
+    pattern: string           ## the path the first route here was added with
   RouteNode = ref RouteNodeObj
     ## The trie is built once, then shared read-only across loop threads for the
     ## process lifetime (GC-pinned in toHandler / streamPredicate). Serving-time
@@ -104,6 +105,7 @@ proc addRoute*(router: Router, meth: HttpMethod, path: string,
       "duplicate route: " & $meth & " " & path & " is already registered")
   node.handlers[meth] = handler
   node.streaming[meth] = streaming
+  if node.pattern.len == 0: node.pattern = path
 
 proc use*(r: Router, mw: Middleware) =
   ## Register a middleware. Middleware run in registration order (the first
@@ -222,6 +224,7 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   if node == nil:
     router.notFound(req, res)
     return
+  req.noteRoute(node.pattern)        # "" for a node without handlers
   var h {.cursor.} = node.handlers[node.slotFor(req.method)]
   if h == nil:
     # Path exists but not for this method. Build the Allow header (RFC 9110

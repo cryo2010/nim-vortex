@@ -11,6 +11,7 @@
 
 import std/[httpcore, strutils, uri, tables, json, options, typetraits, macros, times]
 import ./connection
+import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
 import ./multipart
 import ./clientcert
@@ -213,6 +214,13 @@ template reqState(req: Request): ptr RequestState =
 
 template reqState(res: Response): ptr RequestState =
   reqStateOf(res.core, res.fd, res.gen, res.stream, res.serial)
+
+proc noteRoute*(req: Request, pattern: string) =
+  ## Internal, for the router: the route `req` matched, for the request hooks
+  ## (#430). The pattern is copied, and only when a hook will read it.
+  if req.core.config.onComplete.prc == nil: return
+  let rs = reqState(req)
+  if rs != nil and rs.life != nil: rs.life.info.route = pattern
 
 var endingSink {.threadvar.}: bool          ## endSink is running, for the request
 var endingSinkKey {.threadvar.}: ReqKey     ## this names
@@ -1291,6 +1299,10 @@ proc applyResponse*(core: ptr LoopCore, c: ptr Connection, stream: uint32,
                      altSvc = core.altSvc, secHeaders = core.secHeaders)
       if not c.parser.keepAlive:
         c.closeAfterFlush = true
+      c.rs.noteStatus(code)
+      if c.parser.httpMethod != HttpHead and not bodilessStatus(code):
+        c.rs.noteSent(body.len)
+      endH1(core, c)
   let key = reqKey(c.fd, c.gen, stream, c.reqSerial)
   # Skip the tuple hash + table probe unless some response actually set headers
   # (the table is empty and drained otherwise); the common no-custom-header case
@@ -2346,6 +2358,8 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
                        altSvc = res.core.altSvc, contentLength = -1)
       if not ka or not chunked:
         c.closeAfterFlush = true      # the head said Connection: close
+      c.rs.noteStatus(int(code))
+      endH1(res.core, c)
       # The response is over: as applyResponse does, deliver a drain parked
       # before any head (#408) once `responded` and the head are in place.
       fireAnsweredDrain(res.core, c)
@@ -2366,6 +2380,7 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
       if lc != nil and not lc.closeAfterFlush: flushConn(res)
       kickConn(res)
       return
+    c.rs.noteStatus(int(code))
     if c.parser.httpMethod == HttpHead:
       # HEAD carries no body. The caller declared a length (file serving):
       # report it as the Content-Length a GET would return -- length-delimited
@@ -2481,6 +2496,7 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
       if c.rs.respComp != nil:
         let z = compChunk(c.rs.respComp, data, false)
         if z.len > 0:
+          c.rs.noteSent(z.len)
           if c.respFraming == rfChunked: appendChunk(c.wbuf, z)
           else:
             let oldLen = c.wbuf.len
@@ -2493,6 +2509,7 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
           c.respBackedUp = true
           return false
         return true
+    c.rs.noteSent(data.len)
     if c.respFraming == rfChunked:
       appendChunk(c.wbuf, data)
     elif data.len > 0:
@@ -2575,6 +2592,7 @@ proc finish*(res: Response) {.raises: [].} =
       if c.rs.respComp != nil:
         let z = compChunk(c.rs.respComp, "", true)   # trailer/finish
         if z.len > 0 and c.parser.httpMethod != HttpHead:
+          c.rs.noteSent(z.len)
           if framing == rfChunked: appendChunk(c.wbuf, z)
           else:
             let oldLen = c.wbuf.len
@@ -2589,9 +2607,12 @@ proc finish*(res: Response) {.raises: [].} =
     # missing bytes from the following response's head). Force close on a mismatch
     # rather than keep the connection alive with a wrong framing (#248). HEAD is
     # exempt (respContentLength stays -1; it writes no body by design).
-    if c.respContentLength >= 0 and c.respBodyWritten != c.respContentLength:
-      c.closeAfterFlush = true
+    let short = c.respContentLength >= 0 and
+                c.respBodyWritten != c.respContentLength
+    if short: c.closeAfterFlush = true
     c.respContentLength = -1
+    endH1(res.core, c, if short: RequestOutcome.Aborted   # as h2 and h3 reset it
+                       else: RequestOutcome.Completed)
     # Close-delimited (HTTP/1.0, neither chunked nor Content-Length) must close;
     # chunked and Content-Length bodies keep the connection alive.
     if not c.parser.keepAlive or c.peerHalfClosed or
@@ -2824,6 +2845,7 @@ proc abort*(res: Response) {.raises: [].} =
     # close-delimited HTTP/1.0 body there is no in-band signal; close is all we
     # have.)
     c.closeAfterFlush = true
+    endH1(res.core, c, RequestOutcome.Aborted)
     fireEndedDrain(res, drainCb)
     dropEndedFields(res)
     kickConn(res)

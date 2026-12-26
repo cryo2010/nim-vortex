@@ -56,4 +56,5 @@ proxy that sets `X-Forwarded-For`, recover the origin client from
 - [Compression](/guide/compression)
 - [TLS](/guide/tls)
 - [Request size limits](/guide/limits)
+- [Observability](/guide/observability): access logs and metrics
 - [Hardening guide](https://github.com/cryo2010/nim-vortex/blob/main/HARDENING.md): every security-relevant setting, with deployment recipes

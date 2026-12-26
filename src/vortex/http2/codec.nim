@@ -6,6 +6,7 @@
 import std/[tables, strutils, json, deques, sets]
 import ./frames, ./hpack
 import ../connection
+import ../lifecycle
 import ../fieldrules   # token delimiters + pseudo-header machine shared with
                        # the h1 parser and the h3 backend (no drift)
 import ../websocket/codec as wscodec
@@ -526,7 +527,8 @@ proc noteIfClientLeft(h2: H2Conn, c: ptr Connection, sid: uint32,
          (not st.rs.responded or st.respPhase == rpStreaming)):
     noteClientLeft(h2.core, reqKey(c.fd, c.gen, sid, 0))
 
-proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises: [].} =
+proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
+                    outcome = RequestOutcome.Aborted) {.gcsafe, raises: [].} =
   ## The single stream-removal primitive for every teardown path (normal
   ## completion, RST_STREAM in either direction, stream error, connection
   ## close). It reconciles outstanding flow-control credit and fires any parked
@@ -544,6 +546,9 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
   ## The stream is removed BEFORE the callbacks run, so a callback that responds
   ## (res.send/res.write) sees the stream already gone and cannot double-delete
   ## or double-decrement activeStreams.
+  ##
+  ## `outcome` is how the request ends unless its response went out in full
+  ## (completeStream, which has reported it by now) (#430).
   # withValue (not h2.streams[sid]) so this stays raises:[] -- the Table `[]`
   # accessor raises KeyError, which would flag the whole res.send path in the
   # strict-effect async build even behind the membership guard.
@@ -562,6 +567,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
       h2.bufferedBytes -= st.bufferedCounted
       st.bufferedCounted = 0
     noteIfClientLeft(h2, c, sid, st[])
+    endLife(h2.core, st.rs, outcome)
     w = detachWs(h2, st[])
     bodyCb = st.rs.onBodyCb
     st.rs.onBodyCb = nil
@@ -632,6 +638,7 @@ proc completeStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
   h2.streams.withValue(sid, st):
     rst = not st.endStreamSeen and st.ws == nil
     window = st.recvRemaining
+    endLifeAt(h2.core, c, st.rs)
   if rst:
     c.wbuf.addRstStream(sid, errNoError)
     h2.recordServerReset(sid, window)
@@ -933,6 +940,7 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   c.wbuf.setLen(oldLen + chunk)
   copyMem(addr c.wbuf[oldLen], addr st.pendingBody[st.pendingPos], chunk)
   h2.noteDataSent(c, st.ws != nil)
+  st.rs.noteSent(chunk)
   st.pendingPos += chunk
   st.sendWindow -= int32(chunk)
   h2.connSendWindow -= int32(chunk)
@@ -1143,6 +1151,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     # count is (#234, #335). A small-chunk producer flushing through this path
     # provokes one client WINDOW_UPDATE pair per frame, like any other.
     h2.noteDataSent(c, isWs = false)
+    st.rs.noteSent(off)
     h2.noteDataProgress(off, frames)
     h2.syncSendState(st)       # the send window moved (#339)
   off
@@ -1295,6 +1304,7 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
   if h2 == nil or sid notin h2.streams or h2.streams[sid].rs.responded: return
   template st: H2Stream = h2.streams[sid]
   st.rs.responded = true
+  st.rs.noteStatus(code)
   st.respPhase = if st.isHead: rpHeadSent else: rpStreaming
   st.respDeclaredLen = contentLength
   st.respBodyWritten = 0
@@ -1456,6 +1466,14 @@ proc h2WsTeardownAll*(c: ptr Connection) =
     let w = detachWs(h2, st)
     if w != nil: wsStreamClosed(h2.core, c, w)
 
+proc h2EndAll*(c: ptr Connection, outcome: RequestOutcome) =
+  ## The connection is going away under its open streams (#430). One closed
+  ## after a connection error is the server's doing, whoever caused it.
+  let how = if c.state == csClosing or c.closeAfterFlush: RequestOutcome.Aborted
+            else: outcome
+  let h2 = H2Conn(c.h2)
+  for st in h2.streams.mvalues: endLife(h2.core, st.rs, how)
+
 proc h2NotifyClosed*(c: ptr Connection) =
   ## Deliver a final onBody(last=true) AND fire any parked onRespDrain for every
   ## stream still open when the connection died, so a handler suspended in
@@ -1601,6 +1619,8 @@ proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
   if proto.len > 0: encodeHeader(hb, "sec-websocket-protocol", proto)
   if ext.len > 0: encodeHeader(hb, "sec-websocket-extensions", ext)
   emitHeaderBlock(h2, c, sid, hb)                        # never END_STREAM
+  st.rs.noteStatus(200)
+  endLifeAt(h2.core, c, st.rs)
   true
 
 proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
@@ -1612,6 +1632,7 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   if h2 == nil or sid notin h2.streams: return
   if h2.streams[sid].rs.responded: return
   h2.streams[sid].rs.responded = true
+  h2.streams[sid].rs.noteStatus(code)
   let skipBody = h2.streams[sid].isHead
   let bodiless = bodilessStatus(code)
   var hb = ""
@@ -1844,6 +1865,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     # byte validation (RFC 9113 8.2.1), the authority-or-Host rule
     # (RFC 9113 8.3.1), and RFC 8441 Extended CONNECT classification (the
     # stream stays open for WebSocket framing after dispatch).
+    st.rs.life.setHead(fields)
     var meth, path, scheme, authority, protocol: string
     let klass = classifyRequestHead(fields, meth, path, scheme, authority,
                                     protocol)
@@ -2221,6 +2243,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         sendWindow: h2.peerInitialWindow, contentLength: -1,
         recvRemaining: h2.streamRecvWindow, urgency: defaultUrgency,
         awaitsClient: true)
+      beginLife(h2.core, h2.streams[sid].rs, HttpProtocol.Http2, c.remoteAddr)
       inc h2.activeStreams
       inc h2.awaitingClientStreams   # no END_STREAM yet (#339); finishHeaders
                                      # clears it if this HEADERS carried one
@@ -2464,7 +2487,7 @@ proc handleRstStream(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
     # deliver onClose to a WebSocket, and fire onBodyCb(last=true) /
     # onRespDrain so a handler suspended in await req.read()/res.drained()
     # resumes instead of leaking a zombie coroutine (#232).
-    h2.teardownStream(c, fh.streamId)
+    h2.teardownStream(c, fh.streamId, RequestOutcome.ClientGone)
   # Rapid Reset (CVE-2023-44487): a peer that opens then immediately
   # resets streams costs handler work while never holding concurrency.
   # Cap cumulative resets per connection.

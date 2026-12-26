@@ -7,6 +7,7 @@
 
 import std/[tables, strutils, json, os, monotimes, atomics]
 import ../../connection
+import ../../lifecycle
 import ../../fieldrules   # pseudo-header machine shared with the h2 codec
 import ../../websocket/codec as wscodec
 
@@ -52,6 +53,7 @@ type
     on_stream_end: OnStream
     on_stream_close: OnStreamClose
     on_stream_writable: OnStream
+    on_stream_sent: OnStream
     on_conn_close: OnConnClose
     on_send: OnSend
 
@@ -121,6 +123,7 @@ proc vqStreamWrite(conn: ptr VqConn, sid: int64, data: ptr uint8, len: csize_t):
 proc vqSubmitTrailers(conn: ptr VqConn, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.importc: "vq_submit_trailers".}
 proc vqStreamFinish(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_finish".}
 proc vqStreamBacklog(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_backlog".}
+proc vqStreamUnsent(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unsent".}
 proc vqStreamUnacked(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unacked".}
 proc vqStreamTunnel(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_tunnel".}
 proc vqConnAcked(conn: ptr VqConn, tunnels: cint): uint64 {.importc: "vq_conn_acked".}
@@ -333,6 +336,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   if usid notin h3c.streams:
     h3c.streams[usid] = H3Stream(id: usid, contentLength: -1,
                                  respDeclaredLen: -1)
+    beginLife(h3c.core, h3c.streams[usid].rs, HttpProtocol.Http3, h3c.remoteAddr)
   template st: H3Stream = h3c.streams[usid]
   if st.headersDone:
     # A header block after the request head is the trailer section (RFC 9114
@@ -354,9 +358,11 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
           # would find nothing and its sink would never see an end (#434).
           # Reject it instead, as a content-length mismatch is (#237).
           st.rejected = true
+          endLife(h3c.core, st.rs, RequestOutcome.Aborted)
           st.body.setLen(0)
           if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)
           return
+        endLife(h3c.core, st.rs, RequestOutcome.Aborted)
         vqStreamReset(h3c.vq, sid, 0x0105); h3c.streams.del(usid); return
       st.trailers.add (name, val)
     return
@@ -364,8 +370,10 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   for i in 0 ..< int(n):
     st.headers.add (toStr(arr[i].name, arr[i].name_len),
                     toStr(arr[i].value, arr[i].value_len))
+  st.rs.life.setHead(st.headers)
   case classifyH3Headers(st.headers)
   of h3hInvalid:
+    endLife(h3c.core, st.rs, RequestOutcome.Aborted)
     vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
     h3c.streams.del(usid)
     return
@@ -382,6 +390,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
       case parseContentLength(val, st.contentLength, cl)
       of clOk: st.contentLength = cl
       else:
+        endLife(h3c.core, st.rs, RequestOutcome.Aborted)
         vqStreamReset(h3c.vq, sid, 0x0105); h3c.streams.del(usid); return
   st.headersDone = true
   if usid > h3c.lastStreamId: h3c.lastStreamId = usid
@@ -487,6 +496,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
       if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x010b)  # H3_REQUEST_REJECTED
       noteIfClientLeft(h3c, usid, st)      # its handler may be waiting (#433)
+      endLife(h3c.core, st.rs, RequestOutcome.Aborted)
       h3c.streams.del(usid)
       return
     if len > 0:
@@ -510,6 +520,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     # then STOP_SENDING+RESET the stream.
     if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
     h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)
+    endLife(h3c.core, st.rs, RequestOutcome.Aborted)
     if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
     h3c.streams.del(usid)
     return
@@ -540,6 +551,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       # the sink does not exist yet on that path, so the bytes would otherwise
       # sit in st.body until cbStreamClose.
       st.rejected = true
+      endLife(h3c.core, st.rs, RequestOutcome.Aborted)
       st.body.setLen(0)
       if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)  # H3_MESSAGE_ERROR
       return
@@ -562,6 +574,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     if gMaxBody > 0'u64 and
         h3c.bufferedBytes > max(int(gConnWindow), int(gMaxBody)):
       h3c.bufferedBytes -= st.bufferedCounted
+      endLife(h3c.core, st.rs, RequestOutcome.Aborted)
       vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
       h3c.streams.del(usid)
 
@@ -583,6 +596,7 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
     # arrive in one read batch), so flag the stream and let the dispatcher drop
     # the queued entry (#237).
     st.rejected = true
+    endLife(h3c.core, st.rs, RequestOutcome.Aborted)
     st.body.setLen(0)
     if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x0105)   # H3_MESSAGE_ERROR
   elif st.rs.reqStreaming:
@@ -612,8 +626,30 @@ proc creditRemainder(h3c: H3Conn, st: var H3Stream) =
     vqConnConsume(h3c.vq, csize_t(st.uncredited))
     st.uncredited = 0
 
-proc dropStream(h3c: H3Conn, usid: uint64) =
+proc endCut(h3c: H3Conn, sid: uint64, st: var H3Stream,
+            outcome: RequestOutcome) =
+  ## End a request whose response did not leave in full: the body bytes in no
+  ## packet yet were not sent (#430).
+  if st.rs.life == nil: return
+  if h3c.vq != nil: st.rs.noteSent(-int(vqStreamUnsent(h3c.vq, int64(sid))))
+  endLife(h3c.core, st.rs, outcome)
+
+proc h3EndAll*(h3c: H3Conn, outcome: RequestOutcome) =
+  ## The connection is going away under its open streams.
+  for sid, st in h3c.streams.mpairs: endCut(h3c, sid, st, outcome)
+
+proc cbStreamSent(user, connUd: pointer, sid: int64) {.cdecl.} =
+  ## The response's last byte and FIN were just put in a packet: what the socket
+  ## taking them is to HTTP/1 and HTTP/2 (#430). A no-op for a WebSocket, whose
+  ## request ended with the handshake.
+  let h3c = cast[H3Conn](connUd)
+  if h3c == nil: return
+  let st = h3StreamPtr(h3c, uint64(sid))
+  if st != nil: endLife(h3c.core, st.rs, RequestOutcome.Completed)
+
+proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
   ## A stream is over: take it out of the table and tell whoever waits on it.
+  ## `outcome` is for a request whose response did not leave in full.
   if usid notin h3c.streams: return
   template st: H3Stream = h3c.streams[usid]
   # Snapshot the WebSocket + parked callbacks and reconcile flow-control credit
@@ -626,6 +662,7 @@ proc dropStream(h3c: H3Conn, usid: uint64) =
   # just CatchableError) so an unannotated user callback cannot unwind across the
   # C++ boundary.
   noteIfClientLeft(h3c, usid, st)
+  endCut(h3c, usid, st, outcome)
   let w = if st.ws != nil: WsConn(st.ws) else: nil
   st.ws = nil
   let bodyCb = st.rs.onBodyCb
@@ -650,7 +687,7 @@ proc dropStream(h3c: H3Conn, usid: uint64) =
     except Exception: discard
 
 proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
-  dropStream(cast[H3Conn](connUd), uint64(sid))
+  dropStream(cast[H3Conn](connUd), uint64(sid), RequestOutcome.ClientGone)
 
 proc h3SweepStall*(conn: H3Conn, now, limit: int64): StallSweep =
   ## h3 twin of h2SweepStall: has the client left body bytes we owe it
@@ -697,7 +734,7 @@ proc h3SweepStall*(conn: H3Conn, now, limit: int64): StallSweep =
   conn.stall.since = 0
   for sid in stalled:
     vqStreamCut(conn.vq, int64(sid), 0x010c)         # H3_REQUEST_CANCELLED
-    dropStream(conn, sid)
+    dropStream(conn, sid, RequestOutcome.Aborted)
   ssReset
 
 proc h3CreditStall*(conn: H3Conn, gap: int64) =
@@ -742,6 +779,8 @@ proc cbConnClose(user, connUd: pointer) {.cdecl.} =
     # a freed VqConn (use-after-free otherwise), and the SSL handle borrowed
     # from it goes the same way (~Conn calls SSL_free), so a later
     # req.clientCertSubject reads nil instead of freed memory.
+    h3EndAll(h3c, if h3c.closing: RequestOutcome.Aborted
+                  else: RequestOutcome.ClientGone)
     h3c.vq = nil
     h3c.ssl = nil
     if h3c.slot >= 0 and h3c.slot < h3c.core.h3slots.len:
@@ -827,7 +866,8 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   cfg.user = core
   cfg.cb = VqCallbacks(on_accept: cbAccept, on_headers: cbHeaders, on_body: cbBody,
     on_stream_end: cbStreamEnd, on_stream_close: cbStreamClose,
-    on_stream_writable: cbStreamWritable, on_conn_close: cbConnClose, on_send: cbSend)
+    on_stream_writable: cbStreamWritable, on_stream_sent: cbStreamSent,
+    on_conn_close: cbConnClose, on_send: cbSend)
   # The shim reads these only during vqEngineNew below (synchronous), so the
   # views into these parameters stay valid for the call. A PKCS#12 bundle takes
   # precedence, then in-memory PEM, then the file paths; key_password decrypts an
@@ -1077,6 +1117,8 @@ proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
                               st.isHead, bodiless, secHeaders)
   var nv = toVq(hdrs)
   let sendBody = body.len > 0 and not st.isHead and not bodiless
+  st.rs.noteStatus(code)
+  if sendBody: st.rs.noteSent(body.len)
   vqSubmitResponse(conn.vq, int64(sid), cint(code), addr nv[0], csize_t(nv.len),
     (if sendBody: cast[ptr uint8](unsafeAddr body[0]) else: nil),
     (if sendBody: csize_t(body.len) else: 0), 1)
@@ -1092,6 +1134,7 @@ proc h3SendHead*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
   if conn.vq == nil or sid notin conn.streams or conn.streams[sid].rs.responded: return
   template st: H3Stream = conn.streams[sid]
   st.rs.responded = true
+  st.rs.noteStatus(code)
   st.rs.respStreaming = not st.isHead
   st.respDeclaredLen = contentLength
   st.respBodyWritten = 0
@@ -1107,6 +1150,7 @@ proc h3StreamWrite*(conn: H3Conn, sid: uint64, data: openArray[char]): int =
   if conn.vq == nil or sid notin conn.streams or not conn.streams[sid].rs.respStreaming: return 0
   if data.len > 0:
     conn.streams[sid].respBodyWritten += data.len   # reconciled at finish (#345)
+    conn.streams[sid].rs.noteSent(data.len)
     return int(vqStreamWrite(conn.vq, int64(sid),
                              cast[ptr uint8](unsafeAddr data[0]), csize_t(data.len)))
   int(vqStreamBacklog(conn.vq, int64(sid)))
@@ -1133,6 +1177,7 @@ proc h3StreamAbort*(conn: H3Conn, sid: uint64) =
   conn.streams[sid].rs.respStreaming = false
   let drainCb = conn.streams[sid].rs.onRespDrain
   conn.streams[sid].rs.onRespDrain = nil
+  endCut(conn, sid, conn.streams[sid], RequestOutcome.Aborted)
   vqStreamReset(conn.vq, int64(sid), 0x0102)   # H3_INTERNAL_ERROR
   conn.fireEndedDrain(sid, drainCb)
 
@@ -1258,6 +1303,7 @@ proc h3Free*(conn: H3Conn) =
   var wss: seq[WsConn]
   var bodyCbs: seq[BodyCb]
   var drainCbs: seq[(uint32, RespDrainCb)]
+  h3EndAll(conn, RequestOutcome.Aborted)      # the client's close ended them already
   for sid, st in conn.streams.mpairs:
     noteIfClientLeft(conn, sid, st)
     if st.ws != nil:
@@ -1382,6 +1428,8 @@ proc h3WsAccept*(core: ptr LoopCore, conn: H3Conn, sid: uint64, fd: int32,
   if ext.len > 0: hdrs.add ("sec-websocket-extensions", ext)
   var nv = toVq(hdrs)
   vqSubmitHead(conn.vq, int64(sid), cint(200), addr nv[0], csize_t(nv.len))
+  st.rs.noteStatus(200)
+  endLife(core, st.rs, RequestOutcome.Completed)
   true
 
 proc h3WsLookup(corep: pointer, fd: int32, gen: uint32,

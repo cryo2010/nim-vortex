@@ -64,6 +64,7 @@ export default defineConfig({
           { text: 'Compression', link: '/guide/compression' },
           { text: 'Request size limits', link: '/guide/limits' },
           { text: 'Security', link: '/guide/security' },
+          { text: 'Observability', link: '/guide/observability' },
         ],
       },
     ],
