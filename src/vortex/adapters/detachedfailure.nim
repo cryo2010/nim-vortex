@@ -20,6 +20,7 @@
 
 import std/[monotimes, strutils]
 from ../eventloop import opLog
+from ../request import RequestGoneError, clientLeftMsg, answeredMsg
 
 # One line per loop thread and kind at most every `logSec`, with the running
 # count, so a task that fails on every request cannot flood the operator log;
@@ -38,6 +39,7 @@ type Tally = object
 
 var detached {.threadvar.}: Tally
 var asyncDefects {.threadvar.}: Tally
+var droppedWork {.threadvar.}: Tally
 
 proc failureSummary*(e: ref Exception): string =
   ## The error on one line: its message up to the traceback the runtimes append
@@ -64,9 +66,39 @@ proc due(t: var Tally): bool =
   t.loggedAt = max(now, 1)
   true
 
-proc noteDetachedFailure*(e: ref Exception) {.gcsafe.} =
-  ## Report a detached task's failure the pump caught from a poll (#423).
+proc raisedWith(e: ref Exception, msg: string): bool =
+  ## `e` is a detached task's failure with exactly the RequestGoneError that
+  ## `req.blocking` raises with `msg` (#433). asyncCheck re-raises the task's own
+  ## error, with a traceback appended to its message. asyncSpawn raises a
+  ## FutureDefect that keeps neither the error nor its type, only text, so there
+  ## the error's name, its message and the text between them must all match.
+  ## An application's own type of that name, a subclass, a wrapped error, or a
+  ## chronos that words it differently does not match and is logged as any
+  ## failure is: a line too many rather than a hidden failure.
+  if e of RequestGoneError:
+    return $e.name == "RequestGoneError" and e.msg.startsWith(msg)
+  if $e.name != "FutureDefect": return false
+  let lines = e.msg.split('\n', 2)
+  lines.len >= 2 and
+    lines[0].endsWith("finished with an exception \"RequestGoneError\"!") and
+    lines[1] == "Message: " & msg
+
+proc noteDroppedWork*() {.gcsafe.} =
+  ## A handler's or a task's uncaught RequestGoneError on an ANSWERED request:
+  ## the app meant that work to run, and it did not (#433).
   {.gcsafe.}:
+    if not due(droppedWork): return
+    opLog("async adapter: a req.blocking body was dropped: " & answeredMsg &
+      " [" & $droppedWork.count & " on this loop thread so far]")
+
+proc noteDetachedFailure*(e: ref Exception) {.gcsafe.} =
+  ## Report a detached task's failure the pump caught from a poll (#423),
+  ## unless it only says that the client left (#433): traffic, not a fault.
+  {.gcsafe.}:
+    if e.raisedWith(clientLeftMsg): return
+    if e.raisedWith(answeredMsg):
+      noteDroppedWork()
+      return
     if not due(detached): return
     opLog("async adapter: a detached task failed (the loop carries on): " &
       failureSummary(e) & " [" & $detached.count & " on this loop thread so far]")

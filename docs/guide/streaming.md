@@ -19,7 +19,11 @@ body incrementally via `req.onBody`:
 proc upload(req: Request, res: Response) =
   req.onBody proc(chunk: openArray[char], last: bool) =
     sink(chunk)                     # write to disk, hash, proxy, ...
-    if last: res.send(Http200, "ok")
+    if last:
+      if req.bodyComplete:
+        commit()
+        res.send(Http200, "ok")
+      else: discardPartial()        # the client went away partway through
 
 var app = newVortex()
 app.post("/upload", upload, streaming = true)
@@ -28,7 +32,40 @@ app.serve(8080)                     # serve wires the streaming predicate for yo
 
 (If you build the server by hand instead of `app.serve`, pass
 `router.streamPredicate` to `newVortex` so the loop dispatches streaming routes
-early.)
+early. Without it the handler still works, but runs once the whole body has been
+buffered, and its sink gets the body in one call.) A streaming `get` route also
+serves `HEAD` as a streaming route.
+
+Register one sink per request. It may be registered late, after an `await` or
+from a timer: it is given what has already arrived at once. A second sink
+registered partway gets only the rest of the body, and one registered when the
+body has already been read, or after the request is gone or answered, gets a
+single empty `last` call; `req.bodyComplete` is false in both. Taking over from a
+sink that had not acknowledged everything (`req.read`, or `manualAck`) forgives
+that debt, so `req.onBody` with an empty body is how to discard the rest.
+
+A handler may answer before the whole body is in (a 403, a 413). The response is
+sent at once, the reader ends with `req.bodyComplete` false, and the rest of the
+upload is discarded: over HTTP/1.1 the connection then closes, over HTTP/2 and
+HTTP/3 only that stream is stopped. To keep an HTTP/1.1 connection alive, read
+the body to its end before answering.
+
+**Check `req.bodyComplete` before you store or acknowledge an upload.** The end
+of the body is always signalled (`last = true`, or `""` from `req.read()`), so
+that a waiting handler is released, and that includes a body that was cut short:
+the client disconnected or reset the stream, `bodyTimeout` expired, the framing
+was malformed or the declared length did not match, or the server shut down.
+`req.bodyComplete` is true only when the body really ended. The answer holds:
+
+- in a sync `onBody` / `req.stream` callback: in every call, the `last` one
+  included. Read it there; once the request is gone it reads false.
+- in an async handler: until the handler returns, also after the client has gone.
+  A body that arrived whole before the disconnect stays true, even while you are
+  still draining queued chunks.
+- inside `req.blocking:`: the value when the block was dispatched.
+- on a buffered route: true, except in a sink that was not given the body (above).
+
+When it cannot know (later than that, or on another thread) it reports false.
 
 The `req.stream` template is the inbound mirror of `res.stream`: its block runs
 per chunk. If the block raises, a streamed response already in progress is
@@ -38,18 +75,23 @@ errors in the block and send a status yourself:
 ```nim
 req.stream(chunk, last):        # sync: `last` marks the final chunk
   sink(chunk)
-  if last: res.send(Http200, "ok")
+  if last:
+    if req.bodyComplete: res.send(Http200, "ok")
+    else: discardPartial()
 ```
 
 With an async adapter the pull-loop form drops `last` and **auto-acks with an
 empty `200`** on a clean exit, unless the handler responded from inside the
 block (a `res.send(Http201, id)`/4xx *inside* wins), or the block raises (then
-`500`, never `200`):
+`500`, never `200`). A truncated body ends the loop without the `200` and without
+raising, since a client going away is not a server fault:
 
 ```nim
 proc upload(req: Request, res: Response) {.async.} =
   req.stream(chunk):
     await save(chunk)            # -> empty 200 on success
+  if not req.bodyComplete:       # cut short: no 200 was sent
+    await discardPartial()
 
 app.post("/upload", upload, streaming = true)
 ```
@@ -63,7 +105,7 @@ A plain sync handler does not need the router: `vortex/streaming` builds the sam
 then acknowledges the upload with an empty `200`.
 
 Streaming works on HTTP/1.1 (Content-Length and chunked), HTTP/2, and HTTP/3 (`last` is true on
-the final chunk). Ordinary routes are unchanged and still get `req.body`; the
+the final call, which comes once). Ordinary routes are unchanged and still get `req.body`; the
 `streamRoute` predicate is only consulted when set, so a server with no streaming
 routes keeps the buffered fast path at zero cost.
 

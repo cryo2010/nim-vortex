@@ -41,7 +41,7 @@ proc sendAll*(c: var H2TestConn, data: string) =
   ## get SO_NOSIGPIPE from the server, Linux has no such option, so pass
   ## MSG_NOSIGNAL there as std/net does. The suites do not depend on the
   ## server process having ignored SIGPIPE before the first send.
-  const noSig = when defined(linux): MSG_NOSIGNAL else: cint(0)
+  let noSig = when defined(linux): MSG_NOSIGNAL else: cint(0)
   var off = 0
   while off < data.len:
     let n = posix.send(c.sock.getFd, unsafeAddr data[off], data.len - off, noSig)

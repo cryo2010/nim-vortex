@@ -51,6 +51,7 @@ proc handler(req: Request, res: Response) =
 | Member | Type | Description |
 |--------|------|-------------|
 | `req.body` | `string` | request body (decompressed if `decompressRequest`) |
+| `req.bodyComplete` | `bool` | did the whole body really arrive? Check it before storing or acknowledging a streamed upload: false when the client left or the body was otherwise cut short, and whenever the answer is not known (see [Upload](/guide/streaming#upload)) |
 | `req.json` | `JsonNode` | body parsed as JSON, cached per request; empty body is `{}`; raises `JsonParsingError` on malformed input |
 | `req.form` | `FormFields` | form fields from an `application/x-www-form-urlencoded` body *or* the text parts of `multipart/form-data` (decoded, `+` is a space); indexed like `req.headers`; `[]` is the first value ("" if absent), `in` tests presence, iterate for all (first wins on a repeat). Empty for other content types; uploaded files are on `req.files` |
 | `req.files` | `UploadedFiles` | uploaded files of a `multipart/form-data` body, keyed by form field name; `req.files["avatar"]` is the first `UploadedFile` (`.filename` / `.contentType` / `.content`) and raises `KeyError` if absent (check `"avatar" in req.files` first), with `in` and iteration |
@@ -112,7 +113,7 @@ return their defaults rather than race the loop:
 | `req.header`, `req.path`, `req.body`, `req.param`, `req.clientCertSubject` | `""` |
 | `req.contentLength` | `0` |
 | `req.method` | `HttpGet` (so the method reads as GET there) |
-| `req.isSecure`, `req.isWebSocketUpgrade` | `false` |
+| `req.isSecure`, `req.isWebSocketUpgrade`, `req.bodyComplete` | `false` |
 | `req.url`, `req.query`, `req.params` | empty |
 | `req.json` | `{}` |
 | `res.responded` | `true` (inside the `blocking:` body, its own `res.responded` reads whether the body has answered yet) |

@@ -3,7 +3,7 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[locks, uri, tables, json]
+import std/[atomics, locks, uri, tables, json]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
@@ -117,12 +117,41 @@ type
     msgs*: seq[OutMsg]
     wakeRead*: cint   ## the loop watches this for Read; drainWake empties it
     wakeWrite*: cint  ## wakeLoopFd writes here (the same fd for an eventfd)
+    closed: bool      ## under `lock`: the loop is gone and push drops messages
+    waking: Atomic[int]
+                      ## pushes between appending and writing the wakeup, so the
+                      ## descriptor is not closed (and its number reused) under
+                      ## that write. Raised under `lock`
 
   ConnState* = enum
     csFree,      ## slot unused
     csActive,    ## reading/handling requests
     csClosing,   ## flush pending output, then close
     csDraining   ## half-closed; read and discard peer bytes, then close
+
+  StallClock* = object
+    ## How long a multiplexed (h2, h3) peer has kept us from sending what we owe
+    ## it (stallExpired). Only bytes the peer takes move it, never the frames it
+    ## sends: those cost it nothing.
+    since*: int64             ## the sweep it counts from, in coarse monotonic
+                              ## seconds; 0 = not held back
+    moved*: bool              ## since the last sweep an ordinary stream moved:
+                              ## response bytes were taken, or request body bytes
+                              ## came in
+    wsMoved*: bool            ## the same for WebSocket output
+    # The rest is h2 only: positions in the bytes written to the socket.
+    taken*: int64             ## how many the socket has accepted
+    respEnd*, wsEnd*: int64   ## where the last DATA of a response ends, and the
+                              ## last DATA of a WebSocket
+    respGone*, wsGone*: int64 ## how far of that the peer's kernel had
+                              ## acknowledged when last looked, see noteDelivered
+
+  StallSweep* = enum
+    ## What the timeout sweep found out about such a peer, and what is to be done
+    ## (h2SweepStall, h3SweepStall).
+    ssNone                    ## nothing overdue
+    ssReset                   ## its stalled responses were reset: send that
+    ssClose                   ## nothing else on the connection is alive: close it
 
   DeadlineKind* = enum
     dkNone, dkHeader, dkBody, dkIdle, dkDrain,
@@ -164,8 +193,8 @@ type
     ## ORC refcount (TSan-confirmed) -- the same reason the adapter hooks above
     ## are `nimcall` proc pointers, not closures. Storing the raw pair on the
     ## loop instead keeps all refcounting off the loop threads; the environment
-    ## stays alive for the server's lifetime via the traced copy in
-    ## LoopThreadArg, which is refcounted only on the main thread. A closure is
+    ## stays alive for the server's lifetime via the traced copy in the `Vortex`
+    ## object. A closure is
     ## exactly `tuple[prc, env]` at the ABI level, so `cast` reinterprets it
     ## without a refcount, and calling `prc` with `env` as the trailing
     ## argument is precisely how the compiler invokes a closure. `prc == nil`
@@ -179,6 +208,10 @@ type
     ## Only the exact intersection lives here; carrier-specific request state
     ## (h1 sent100/respFraming, h2/h3 isHead/trailers/...) stays on the carrier.
     responded*: bool          ## current request has been answered
+    fileAnswer*: bool         ## a worker is answering with a file (sendFile): the
+                              ## request is over for an awaited `req.blocking`,
+                              ## and stays answered if the client leaves before
+                              ## the file is out (#433)
     urlCached*: bool          ## lazy per-request caches (see request.url)
     queryCached*: bool
     jsonCached*: bool
@@ -197,7 +230,18 @@ type
                               ## registrations queues one kick, not one each
                               ## (cleared when runDrainKicks consumes it, #403)
     reqStreaming*: bool       ## dispatched early; body flows to onBody
-    onBodyCb*: BodyCb         ## inbound streaming sink (req.onBody)
+    onBodyCb*: BodyCb         ## inbound streaming sink (req.onBody). Cleared
+                              ## as its last=true call is made, so a sink sees
+                              ## exactly one end of body
+    bodyEnded*: bool          ## the request body arrived whole (req.bodyComplete,
+                              ## #434): the chunked terminator, the full
+                              ## Content-Length, END_STREAM or FIN, with any
+                              ## declared length matched. Set by the codec before
+                              ## it delivers that end or dispatches a handler;
+                              ## a teardown never sets it
+    bodyTaken*: bool          ## a sink was given body bytes, or the body's end
+    bodySplit*: bool          ## a second sink took over after that: no sink sees
+                              ## the whole body, so req.bodyComplete stays false
     bodyManualAck*: bool      ## defer flow-control credit to req.ackBody (the
                               ## async adapters set this; HTTP/1 then read-ahead-
                               ## bounds the socket, HTTP/2 the stream window)
@@ -237,11 +281,18 @@ type
     ws*: RootRef              ## websocket.codec.WsConn; nil = not upgraded
     deadline*: int64          ## coarse monotonic seconds; 0 = no timeout
     dlKind*: DeadlineKind
+    stall*: StallClock        ## h2: output held back by the peer's window
+    outMoves*: uint64         ## h2: counts the times DATA left for the socket or
+                              ## wbuf; a WebSocket frame still queued while this
+                              ## grows waits for its turn, not for the peer
     writeDeadline*: int64     ## coarse monotonic seconds; 0 = none. Independent
                               ## of `deadline`: set when output is pending but the
                               ## socket is unwritable, so a slow-reading client
                               ## that stalls the write is closed (writeTimeout)
                               ## without clobbering the request/idle deadline.
+    writeQueued*: int         ## the socket's send queue as the timeout sweep last
+                              ## saw it while writeDeadline ran, plus one; 0 = not
+                              ## looked since the socket last took bytes
     writeArmed*: bool         ## selector currently watching writability
     sslReadWantsWrite*: bool  ## TLS: the last SSL_read returned WANT_WRITE, so
                               ## OpenSSL owes the *same* call a retry once the
@@ -289,6 +340,19 @@ type
     tlsCloseNotified*: bool   ## TLS close_notify already handed to OpenSSL by the
                               ## lingering close, so closeConn must not run a
                               ## second SSL_shutdown over a half-closed socket
+    inStreamCall*: bool       ## HTTP/1: the loop is inside a streaming route's
+                              ## handler or body sink, called from processInput.
+                              ## A response completed there is wound up when the
+                              ## call returns, not from its own kick: the sink
+                              ## may be reading a slice of rbuf (loop thread only)
+    drained*: int             ## bytes read and thrown away since this HTTP/1
+                              ## connection stopped parsing (eventloop
+                              ## discardInput), against its cap
+    readQuiet*: bool          ## the selector reports this fd's EOF at most once
+                              ## (see eventloop.setInterest)
+    readParked*: bool         ## the recv loop left bytes in the kernel because a
+                              ## worker pin or a paused body reader holds it:
+                              ## reads are quiet until eventloop.unparkReads
     peerHalfClosed*: bool     ## peer sent FIN (half-close): no more requests,
                               ## but a buffered one still gets its response
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
@@ -368,6 +432,7 @@ type
                               ## type as Connection for one code path; the h3
                               ## shim is driven by h3Drive (no input pause), so
                               ## only totalPins is ever consulted here.
+    stallSkipped*: bool       ## the last stall sweep found the slot pinned
     closeReq*: bool           ## free deferred until unpinned
 
   ChunkPool* = object
@@ -383,8 +448,8 @@ type
   LoopConfig* = object
     ## Read-only per-loop policy, populated once from `settings` when the loop
     ## starts. Grouped out of LoopCore's mutable/per-tick fields so the static
-    ## knobs a Request consults live together. Loop-thread only (never mutated
-    ## after start).
+    ## knobs a Request consults live together. Read from any thread and at any
+    ## time (see LoopCore), so never mutated after start.
     maxWsMessage*: int        ## largest inbound WebSocket message (bytes)
     wsPingInterval*: int      ## WebSocket idle before a keepalive ping (0 disables)
     wsPongTimeout*: int       ## after a keepalive ping, seconds to wait for a reply
@@ -427,6 +492,12 @@ type
       ## Registered with ioFdHook: the loop's selector found the dispatcher's fd
       ## readable, so the pump at the end of this iteration must poll the
       ## dispatcher's I/O even though no timer or callback asks for it.
+    bodyCompleteHook*: proc (key: ReqKey): bool {.nimcall, gcsafe.}
+      ## Registered by an adapter alongside pumpHook: whether the streaming
+      ## body its reader for `key` was fed ended for real (#434). An async
+      ## handler resumes after a disconnect has freed the request's own state,
+      ## which is when `req.bodyComplete` matters most; the adapter's reader
+      ## outlives it, to the end of the handler. False for an unknown key.
     kick*: proc (loopPtr: pointer, fd: int32, gen: uint32,
                  stream: uint32, serial: uint32) {.nimcall, gcsafe.}
       ## Flush/resume after a deferred same-thread respond (async
@@ -450,6 +521,11 @@ type
       ## body: subtract `n` consumed bytes from the connection's read-ahead
       ## debt and, if reads were paused at the high-water, resume them. Set by
       ## the event loop; the HTTP/2/3 windows have their own ack paths.
+    feedBodyHook*: proc (loopPtr: pointer, fd: int32, gen: uint32)
+                         {.nimcall, gcsafe.}
+      ## HTTP/1: a sink was registered (req.onBody) with the body still arriving.
+      ## Give it what is already buffered, unless the dispatch now running does
+      ## so on its return. Set by the event loop.
     wsStreamLookup*: proc (c: pointer, stream: uint32): RootRef
                        {.nimcall, gcsafe.}
       ## Resolve an HTTP/2 (RFC 8441) WebSocket stream's WsConn from a
@@ -463,8 +539,29 @@ type
 
   LoopCore* = object
     ## The part of an event loop's state that `Request` handles must reach:
-    ## connection slots plus per-loop cached strings. Lives inside the Loop
-    ## object (stable address for the server's lifetime).
+    ## connection slots plus per-loop cached strings.
+    ##
+    ## Shared memory that is never freed. Every handle points here, and handles
+    ## are used on other threads: by a `blocking:` body, which may outlive its
+    ## loop (one that died, see eventloop.releaseOnAbort), and by the
+    ## application at any time, after `close()` too. The first fields are all
+    ## that such a thread may read:
+    ##  * `threadId`, by every call, to tell whether it is on the loop;
+    ##  * `outbox`, to post to (`ws.send`, `res.send`, a file chunk, ...);
+    ##  * `config`, by what works from a request snapshot: `req.clientIp`,
+    ##    `scheme`, `host`, `isSecure`, and `res.send` when it compresses.
+    ## They are set before the first handle exists and never change. retireCore
+    ## leaves them as they are when the loop exits, with the outbox closed so
+    ## that it drops what is posted, and releases everything else. A field that
+    ## an off-loop path comes to read belongs up here.
+    ##
+    ## What stays per loop and server start is this struct and its Outbox, under
+    ## 1 KB, plus the strings of `trustedProxies`.
+    threadId*: int            ## owning thread; respond() routes on this
+    outbox*: ptr Outbox
+    config*: LoopConfig       ## read-only per-loop policy derived from settings
+    nextRetired: ptr LoopCore ## retireCore's list
+    # The fields above outlive the loop; `conns` must stay the first of the rest.
     conns*: ConnTable
     h3slots*: seq[H3SlotEntry]
     altSvc*: string           ## advertised on h1/h2 responses when h3 is on
@@ -474,12 +571,9 @@ type
                                         ## when settings.securityHeaders is set
                                         ## (loop-thread only, precomputed once)
     nowSec*: int64            ## coarse monotonic seconds, updated per tick
-    config*: LoopConfig       ## read-only per-loop policy derived from settings
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
                               ## (WsConn upcast; h1 uses the connection deadline wheel)
-    threadId*: int            ## owning thread; respond() routes on this
     pool*: pointer            ## ptr WorkerPool (untyped to avoid a cycle)
-    outbox*: ptr Outbox
     chunkPool*: ChunkPool     ## recycled sendFile read buffers (loop-owned)
     respHeaders*: Table[ReqKey, ResponseHeaders]
       ## Pending `res.headers` per in-flight request, merged in at send and
@@ -512,6 +606,15 @@ type
       ## backend's fire sites (stream close, connection free, stream-writable
       ## drain, ended-response drain, h3 WebSocket onDrain, request-body
       ## delivery) count too, for the tail h3Drive. Loop-thread only.
+    clientLefts*: seq[ReqKey]
+      ## Requests whose client went away before the response was complete, the
+      ## last `clientLeftCap` of them (a ring; `clientLeftNext` is the next slot
+      ## to overwrite). Once a request's state is freed this is all that tells
+      ## that case from an answered request, whose dropped `req.blocking` work
+      ## must be reported (#433). Written only on such a teardown, so an
+      ## ordinary request never touches it. An entry pushed out reads as
+      ## answered: reported too often rather than not at all.
+    clientLeftNext*: int
     # Async-adapter integration (see adapters/). All loop-thread only.
     loopPtr*: pointer         ## the owning Loop, for kick
     hooks*: AdapterHooks      ## adapter/event-loop proc-pointer vtable (below)
@@ -664,12 +767,26 @@ proc newOutbox*(): ptr Outbox =
   result.wakeRead = r
   result.wakeWrite = w
 
-proc freeOutbox*(ob: ptr Outbox) =
-  ## Only after all loops and workers using it have stopped, and after the
-  ## server's shutdown record is unregistered (so no stop fan-out can still be
-  ## writing to the wakeup descriptor).
+proc closeOutbox*(ob: ptr Outbox) =
+  ## Drop what is queued and everything pushed from now on. Idempotent.
+  var left: seq[OutMsg]
+  acquire ob.lock
+  ob.closed = true
+  swap(left, ob.msgs)
+  release ob.lock
+
+proc closeOutboxFds*(ob: ptr Outbox) =
+  ## Close a closed outbox's wakeup descriptor. Only after the loop has exited and
+  ## the server's shutdown record is unregistered (so no stop fan-out can still
+  ## be writing to it). The Outbox itself stays: see LoopCore.
+  while ob.waking.load(moAcquire) > 0: cpuRelax()   # a push past its append
   discard posix.close(ob.wakeRead)
   if ob.wakeWrite != ob.wakeRead: discard posix.close(ob.wakeWrite)
+
+proc freeOutbox*(ob: ptr Outbox) =
+  ## Free an outbox no loop thread ever ran with (a failed start), so that no
+  ## handle can reach.
+  closeOutboxFds ob
   deinitLock ob.lock
   ob.msgs = @[]
   deallocShared ob
@@ -718,11 +835,47 @@ proc push*(ob: ptr Outbox, msg: sink OutMsg) =
   ##    never drop it: it always runs, and the next drain takes everything.
   ##  * The loop never sleeps holding messages: after `drain` the queue is empty,
   ##    so the next push is a transition and triggers.
+  ##
+  ## Safe at any time, after the server has closed as well: a closed outbox drops
+  ## the message (see LoopCore).
   acquire ob.lock
+  if ob.closed:
+    release ob.lock
+    return
   let wasEmpty = ob.msgs.len == 0
+  if wasEmpty: discard ob.waking.fetchAdd(1, moRelaxed)
   ob.msgs.add msg
   release ob.lock
-  if wasEmpty: wakeLoopFd(ob.wakeWrite)
+  if wasEmpty:
+    wakeLoopFd(ob.wakeWrite)
+    discard ob.waking.fetchSub(1, moRelease)
+
+var retiredCores: Atomic[ptr LoopCore]
+  ## Every retired LoopCore. Nothing reads the list; it keeps them reachable, so a
+  ## leak checker reports real leaks only.
+
+proc retireCore*(core: ptr LoopCore) =
+  ## The loop has exited: close its outbox and release what its LoopCore owns,
+  ## except for the part other threads read (see LoopCore), which is not even
+  ## written to. Workers may still be on tasks of the loop's. The loop thread
+  ## itself must call this, ahead of its last collection: the fields hold refs
+  ## that were made on it.
+  closeOutbox core.outbox
+  # Taken out rather than destroyed in place, so that the fields read as empty
+  # should the kernel hand this thread's id to a later one: that thread passes
+  # for the loop's, and finds no connection.
+  const kept = offsetOf(LoopCore, conns)
+  let owned = cast[pointer](cast[int](core) + kept)
+  var rest: LoopCore
+  copyMem(cast[pointer](cast[int](addr rest) + kept), owned,
+          sizeof(LoopCore) - kept)
+  zeroMem(owned, sizeof(LoopCore) - kept)
+  {.cast(gcsafe).}: `=destroy`(rest)
+  wasMoved(rest)
+  var head = retiredCores.load(moRelaxed)
+  while true:
+    core.nextRetired = head
+    if retiredCores.compareExchangeWeak(head, core, moRelease, moRelaxed): break
 
 proc drain*(ob: ptr Outbox, into: var seq[OutMsg]) =
   ## Swap out all pending messages; `into` should be empty. Must take ALL of them
@@ -817,6 +970,16 @@ proc onOwnLoopThread(core: ptr LoopCore): bool {.inline.} =
   ## Linux; caching matters on per-chunk paths).
   if pinThreadId == 0: pinThreadId = getThreadId()
   pinThreadId == core.threadId
+
+const clientLeftCap* = 1024               ## LoopCore.clientLefts: 16 KiB a loop
+
+proc noteClientLeft*(core: ptr LoopCore, key: ReqKey) =
+  ## The request `key` ends with its response incomplete (loop thread; called by
+  ## each codec's teardown before it frees the request's state).
+  if core.clientLefts.len < clientLeftCap: core.clientLefts.add key
+  else:
+    core.clientLefts[core.clientLeftNext] = key
+    core.clientLeftNext = (core.clientLeftNext + 1) mod clientLeftCap
 
 func reqKey*(fd: int32, gen: uint32, stream: uint32,
              serial: uint32): ReqKey {.inline.} =
@@ -950,6 +1113,50 @@ const respHighWater* = 64 * 1024
   ## per-connection wbuf and per-stream pendingBody backlog ~4x (streamdownload
   ## RSS). Well above one segment batch, so streaming throughput is unaffected.
 
+proc stallExpired*(s: var StallClock, now, limit: int64,
+                   owesResponse, owesWs: bool): bool =
+  ## Asked by the sweep, about once a second: has the peer held back what we owe
+  ## it for `limit` seconds? Counted between sweeps, from the first one after it
+  ## last moved, and `>` because the seconds are whole: it is never early, and up
+  ## to two seconds late. A stalled response is not excused by a busy WebSocket
+  ## beside it, only by an ordinary stream that moves; a stalled WebSocket by
+  ## either.
+  let moved = s.moved or (s.wsMoved and not owesResponse)
+  s.moved = false
+  s.wsMoved = false
+  if not (owesResponse or owesWs):
+    s.since = 0
+    return false
+  if s.since == 0 or moved: s.since = now
+  now - s.since > limit
+
+proc noteTaken*(s: var StallClock, n: int): bool {.inline.} =
+  ## The socket accepted `n` more bytes. While h2 DATA is among them the client is
+  ## reading, even if its window has been shut since: that is movement, and true.
+  let resp = s.respEnd > s.taken
+  let ws = s.wsEnd > s.taken
+  s.taken += n
+  if resp: s.moved = true
+  if ws: s.wsMoved = true
+  resp or ws
+
+proc noteDelivered*(s: var StallClock, queued: int) =
+  ## `queued` bytes of what the socket accepted are still in its send queue. A
+  ## slow client may read from there long after the last DATA left us, and returns
+  ## credit only for bytes that have reached it, so DATA leaving the queue is
+  ## movement too. Frames sent in answer to its own are not DATA and do not count.
+  let gone = s.taken - queued
+  if min(gone, s.respEnd) > s.respGone:
+    s.respGone = min(gone, s.respEnd)
+    s.moved = true
+  if min(gone, s.wsEnd) > s.wsGone:
+    s.wsGone = min(gone, s.wsEnd)
+    s.wsMoved = true
+
+proc credit*(s: var StallClock, gap: int64) =
+  ## The loop was away for `gap` seconds: not the peer's doing.
+  if s.since != 0: s.since += gap
+
 proc pendingOut*(c: ptr Connection): int {.inline.} =
   c.wbuf.len - c.wpos
 
@@ -964,6 +1171,17 @@ proc releaseFlushHold*(c: ptr Connection): bool {.inline.} =
   ## resumes a WebSocket read batch) collapse to one flush, by the outermost.
   if c.flushHold > 0: dec c.flushHold
   c.flushHold == 0
+
+func satAdd*(a, b: int): int {.inline.} =
+  ## a + b for non-negative operands, high(int) instead of an OverflowDefect: a
+  ## configured limit of high(int) is a valid "no limit".
+  if a > high(int) - b: high(int) else: a + b
+
+proc endedEarly*(c: ptr Connection): bool {.inline.} =
+  ## HTTP/1: the response is over while request body bytes are still to come. The
+  ## parser is somewhere inside that body, so the connection must never parse
+  ## another request: what follows is the peer's body data, not a request head.
+  c.rs.responded and not c.rs.respStreaming and not c.rs.bodyEnded
 
 proc closeInProgress*(c: ptr Connection): bool {.inline.} =
   ## closeConn is delivering this connection's teardown callbacks right now
@@ -1007,6 +1225,7 @@ proc resetRequest*(rs: var RequestState) =
   ## see request.lazyQuery); cachedJson is dropped so a large parsed body is
   ## released between keep-alive requests.
   rs.responded = false
+  rs.fileAnswer = false
   rs.urlCached = false
   rs.queryCached = false
   rs.jsonCached = false
@@ -1020,6 +1239,9 @@ proc resetRequest*(rs: var RequestState) =
                               # no callback; a new registration queues afresh
   rs.reqStreaming = false
   rs.onBodyCb = nil
+  rs.bodyEnded = false        # never carried into the next request (#434)
+  rs.bodyTaken = false
+  rs.bodySplit = false
   rs.bodyManualAck = false
   rs.fwdCached = false        # keep cachedForwarded storage; overwritten on next use
 
@@ -1092,7 +1314,11 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.closeAfterFlush = false
   c.lingerClose = false
   c.tlsCloseNotified = false
+  c.inStreamCall = false
+  c.drained = 0
   c.peerHalfClosed = false
+  c.readQuiet = false
+  c.readParked = false
   c.requestCount = 0
   c.resetRequestState()
   c.state = csActive

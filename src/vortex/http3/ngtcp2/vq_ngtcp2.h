@@ -249,6 +249,21 @@ void   vq_submit_trailers(VqConn *conn, int64_t stream_id,
                           const VqHeader *hdrs, size_t n);
 void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
+/* Body bytes written that the peer has not acknowledged yet (0 if gone). */
+size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
+/* vq_stream_reset for a response that still has body to send: frees that too. */
+void   vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error);
+/* What the peer's stream flow control still lets us send on this stream. */
+uint64_t vq_stream_window(VqConn *conn, int64_t stream_id);
+/* Mark a stream as an accepted WebSocket: it takes turns with the
+ * ordinary responses of its urgency. */
+void   vq_stream_tunnel(VqConn *conn, int64_t stream_id);
+/* Body bytes the peer has acknowledged on this connection so far, over every
+ * stream: of WebSocket streams if `tunnels`, of the others if not. */
+uint64_t vq_conn_acked(VqConn *conn, int tunnels);
+/* 1 once nothing more can reach the peer on this stream: it sent STOP_SENDING,
+ * or the stream was reset. on_stream_writable fires when a stop is learnt of. */
+int vq_stream_write_shut(VqConn *conn, int64_t stream_id);
 
 /* Abort a single stream with an HTTP/3 application error (RESET_STREAM). */
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error);

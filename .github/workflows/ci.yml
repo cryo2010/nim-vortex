@@ -172,10 +172,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Nim 2.2.10
+        # The nim-lang/nightlies build of the commit tagged v2.2.10, as in
+        # distro_smoke.sh: it does not depend on nim-lang.org being up.
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/nim.tar.xz" https://github.com/nim-lang/nightlies/releases/download/2026-04-24-version-2-2-bfeb3146d1638b39f69007a4ae5a23e23ae4e5ef/nim-2.2.10-macosx_arm64.tar.xz
+          echo "9a3b012d0680d11d6163dd2f145470b090c1045f5e634f42daf119bea1cb2b5e  $RUNNER_TEMP/nim.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/nim.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nim-2.2.10/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/nim-2.2.10/bin/nim" --version
 
       - name: Install system libraries
         # Exactly the README's macOS line: libngtcp2 brings the OpenSSL it is
@@ -407,10 +413,13 @@ jobs:
         # by nim-lang/nimble#1802. test_conn_table is the one suite that grows
         # the segmented connection table while a worker holds a slot (#343),
         # so the cross-thread half of that claim runs under TSan too.
+        # test_drain_blocking runs workers against loops that drain and exit (#435).
+        # test_shutdown_threads sends from an app thread while loops exit, and
+        # detaches one loop on purpose: hence report_thread_leaks=0.
         env:
-          TSAN_OPTIONS: halt_on_error=1:abort_on_error=1
+          TSAN_OPTIONS: halt_on_error=1:abort_on_error=1:report_thread_leaks=0
         run: |
-          for t in test_thread_race test_blocking_race test_blocking_args test_router_race test_conn_table; do
+          for t in test_thread_race test_blocking_race test_blocking_args test_router_race test_conn_table test_drain_blocking test_shutdown_threads; do
             nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc \
               --passC:-fsanitize=thread --passL:-fsanitize=thread \
               --debugger:native -p:src -o:tests/$t tests/$t.nim

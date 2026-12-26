@@ -162,6 +162,42 @@ suite "TLS write-path stalls":
       s.setRecvTimeout(3000)
       check s.sslDrain(bigLen) > 1024 * 1024
 
+# --- writeTimeout: part of a TLS record is progress --------------------------
+
+when defined(linux):
+  # Elsewhere the loopback socket buffers cannot be made smaller than a record.
+  const slowLen = 1024 * 1024
+
+  proc slowHandler(req: Request, res: Response) {.gcsafe.} =
+    var size = cint(4096)
+    discard setsockopt(SocketHandle(req.fd), SOL_SOCKET, SO_SNDBUF, addr size,
+                       SockLen(sizeof(size)))
+    res.send(Http200, repeat('x', slowLen))
+
+  suite "TLS write timeout":
+    test "a slow reader that takes a record in several writes is not cut off":
+      # OpenSSL reports nothing written until a 16 KiB record is out whole. At
+      # 10 KB/s that is several writable events, and most of the timeout apart.
+      let cfg = initVortexConfig(numThreads = 1, certFile = cert, keyFile = key,
+                                 writeTimeout = 2)
+      withServer(RequestHandler(slowHandler), cfg, srv):
+        let s = tinyRecvSocket(srv.port, 4096)
+        defer: s.close()
+        newContext(verifyMode = CVerifyNone).wrapConnectedSocket(
+          s, handshakeAsClient, "localhost")
+        s.send("GET /slow-reader HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.setRecvTimeout(10_000)
+        var buf = newString(64 * 1024)
+        var total = 0
+        for i in 0 ..< 1_000_000:          # slowly for 8 s, then flat out
+          let slow = i < 32
+          let n = recv(s.getFd, addr buf[0], if slow: 2500 else: buf.len, cint(0))
+          if n <= 0: break
+          total += n                       # ciphertext: a little over the body
+          if total > slowLen: break
+          if slow: sleep(250)
+        check total > slowLen
+
 # --- #366: decrypted plaintext left inside OpenSSL must still be consumed ----
 
 const

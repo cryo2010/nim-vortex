@@ -24,6 +24,14 @@ app.get("/", hello)
 app.serve(8080, config = config)
 ```
 
+## Stopping a server
+
+End a server you `start`ed with `close()`. Dropping the last reference to it does
+not stop it: it goes on serving and is never freed. If a process starts and
+closes servers over and over, build it with `-d:useMalloc`: Nim's default
+allocator does not return the heap of a thread that has ended, which is some MB
+for each start and close.
+
 ## Client address behind a proxy
 
 `req.remoteAddress` is the direct peer.

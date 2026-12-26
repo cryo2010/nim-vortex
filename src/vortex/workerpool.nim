@@ -29,6 +29,7 @@ type
     remoteAddr*: string
     secure*: bool
     clientSubject*: string             ## mTLS client-cert subject ("" if none)
+    bodyComplete*: bool                ## req.bodyComplete at dispatch (#434)
 
   WorkerTask* = object
     ## `fn` is a trampoline (see request.dispatchBlocking) that rebuilds
@@ -58,23 +59,34 @@ type
     stopping: bool
     maxQueue: int                 ## reject enqueue past this many waiting tasks
                                   ## (0 = unbounded); the load-shedding cap
-    alive: ptr Atomic[int]        ## shared live-thread counter (loops + workers);
-                                  ## each worker decrements it on exit so a timed
-                                  ## shutdown can detect stuck workers (nil = off)
+    running: seq[pointer]         ## the LoopCore of each running task, nil in a
+                                  ## free slot (one slot per worker). With the
+                                  ## queue it answers tasksFor (#435)
+    live: Atomic[int]             ## worker threads that have not exited yet, so a
+                                  ## timed shutdown can tell a stuck one
     threads: seq[Thread[ptr WorkerPool]]
 
 var workerSnapshot* {.threadvar.}: ptr ReqSnapshot
   ## The current task's snapshot on a worker thread (see ReqSnapshot).
 
 proc workerLoop(pool: ptr WorkerPool) {.thread.} =
+  var slot = -1                  # this worker's entry in pool.running
   while true:
     acquire pool.lock
+    if slot >= 0:
+      # Only now, with the previous task's body, trampoline and destructors
+      # behind it, does this thread hold nothing of the task's loop: from here
+      # that loop may exit (see tasksFor).
+      pool.running[slot] = nil
+      slot = -1
     while pool.tasks.len == 0 and not pool.stopping:
       wait(pool.cond, pool.lock)
     if pool.tasks.len == 0:
       release pool.lock
       break                        # stopping and drained
     var task = pool.tasks.popFirst()
+    slot = pool.running.find(nil)     # never -1: one slot per worker
+    pool.running[slot] = task.core
     release pool.lock
     workerSnapshot = addr task.snap   # the trampoline reads this (nil off-pool)
     {.gcsafe.}:
@@ -98,16 +110,16 @@ proc workerLoop(pool: ptr WorkerPool) {.thread.} =
   # Exited cleanly: mark this worker no longer alive so a timed shutdown knows.
   # A worker still running a never-returning body never reaches here -- which is
   # exactly what lets the timed shutdown detect it and detach instead of hang.
-  if pool.alive != nil: discard pool.alive[].fetchSub(1, moAcquireRelease)
+  discard pool.live.fetchSub(1, moAcquireRelease)
 
-proc start*(pool: ptr WorkerPool, n: int, maxQueue = 0,
-            alive: ptr Atomic[int] = nil) =
+proc start*(pool: ptr WorkerPool, n: int, maxQueue = 0) =
   initLock pool.lock
   initCond pool.cond
   pool.tasks = initDeque[WorkerTask]()
   pool.stopping = false
   pool.maxQueue = maxQueue
-  pool.alive = alive
+  pool.running = newSeq[pointer](n)
+  pool.live.store(n)
   pool.threads = newSeq[Thread[ptr WorkerPool]](n)
   for i in 0 ..< n:
     try:
@@ -116,6 +128,7 @@ proc start*(pool: ptr WorkerPool, n: int, maxQueue = 0,
       # Keep only the workers that exist, so the caller's unwind (shutdown)
       # joins those and never a Thread that was not created.
       pool.threads.setLen(i)
+      discard pool.live.fetchSub(n - i, moAcquireRelease)
       raise
 
 proc enqueue*(pool: ptr WorkerPool, task: WorkerTask) =
@@ -141,10 +154,38 @@ proc tryEnqueue*(pool: ptr WorkerPool, task: sink WorkerTask): bool =
   release pool.lock
   true
 
+proc tasksFor*(pool: ptr WorkerPool, core: pointer): int =
+  ## Tasks queued or running for the loop that owns `core`. A pin does not cover
+  ## all of a task: a sync body releases it with its first send and may run on
+  ## (or stream) after that, and an h2/h3 `ws.blocking` holds only its stream's.
+  ## Every task pushes to its loop's outbox through `core`, and a loop that has
+  ## exited drops what arrives there, so a draining loop waits for this to be 0
+  ## (#435). Takes the lock and scans the queue: for a draining loop, not for the
+  ## request path.
+  acquire pool.lock
+  for c in pool.running:
+    if c == core: inc result
+  for t in pool.tasks:
+    if t.core == core: inc result
+  release pool.lock
+
+proc busyWorkers*(pool: ptr WorkerPool): int =
+  ## Workers inside a task right now.
+  acquire pool.lock
+  for c in pool.running:
+    if c != nil: inc result
+  release pool.lock
+
+proc liveWorkers*(pool: ptr WorkerPool): int =
+  ## Worker threads that have not exited yet.
+  pool.live.load(moAcquire)
+
 proc signalStop*(pool: ptr WorkerPool) =
   ## Ask workers to finish the queue and exit, WITHOUT joining. Idle workers wake
   ## and drain; a worker inside a never-returning body stays running. Lets a
-  ## timed shutdown wake the pool, then decide (join vs detach) via `alive`.
+  ## timed shutdown wake the pool, then decide (join vs detach) via
+  ## `liveWorkers`. From here tryEnqueue refuses everything, so a graceful
+  ## shutdown calls it only once every loop has exited (#435).
   acquire pool.lock
   pool.stopping = true
   broadcast pool.cond          # under the lock (see enqueue)
@@ -163,5 +204,6 @@ proc shutdown*(pool: ptr WorkerPool) =
   # leak per served-then-closed server instance.
   reset(pool.threads)
   reset(pool.tasks)
+  reset(pool.running)
   deinitLock pool.lock
   deinitCond pool.cond

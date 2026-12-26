@@ -10,15 +10,59 @@
 ## path over h3 and not just a bare handler: `ws` registers the Extended CONNECT
 ## leg itself and screens it, which is what answers the version-less handshake
 ## the client checks with a 426 (#400).
+##
+## A "shutdown" message starts a graceful shutdown, for the drain case (#437), so
+## it is the client's last. "work" answers from a `ws.blocking:` body, "/late"
+## accepts its handshake after a pause and "/slow" is an ordinary request that
+## takes as long: each is in flight when the drain begins. The onClose of a
+## "/raise" WebSocket raises. "big bye" sends more than a small window holds and
+## closes, "flood" sends far more than a round trip carries, and "closes?" reports
+## how many onClose callbacks have run. A "/gone" handler starts a `req.blocking:`
+## half a second after its handshake, and "gone?" reports how the last one was
+## refused; "bye" has the server close.
+##
+## `maxResetStreams` is 1: the stalled responses the server cuts, two on one
+## connection, must not count toward it.
 
-import std/os
-import vortex
+import std/[os, strutils]
+import vortex/[settings, server, routing]
 import vortex/asyncdispatch
 
+var app: Vortex
+var closes {.threadvar.}: int                 # one loop thread
+var gone {.threadvar.}: string
+
+proc blockLate(req: Request) {.async.} =
+  await sleepAsync(500)
+  try:
+    gone = req.blocking(): "ran"
+  except RequestGoneError as e:
+    gone = if e.answered: "answered" else: "left"
+
+proc late(req: Request) {.async.} =
+  await sleepAsync(1500)
+
 proc handler(req: Request, res: Response) {.async.} =
+  if req.path == "/late": await late(req)
+  let path = req.path
   let ws = req.acceptWebSocket(["chat", "superchat"])
+  ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+    inc closes
+    if path == "/raise": raise newException(ValueError, "onClose raised")
   ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
     if data == "proto?": ws.send(ws.subprotocol)
+    elif data == "shutdown": {.gcsafe.}: app.requestShutdown()
+    elif data == "closes?": ws.send($closes)
+    elif data == "gone?": ws.send(gone)
+    elif data == "bye": ws.close(1000)
+    elif data == "flood": ws.send(repeat('f', 3_900_000))
+    elif data == "big bye":
+      ws.send(repeat('x', 200_000))
+      ws.close(1000)
+    elif data == "work":
+      ws.blocking(data):
+        sleep(1500)
+        ws.send("worked")
     elif data == "later":
       # The reply leaves from a timer continuation on the loop thread, long
       # after the packet that carried "later" was processed: nothing else is
@@ -27,13 +71,38 @@ proc handler(req: Request, res: Response) {.async.} =
         await sleepAsync(200)
         ws.send("later")
     else: ws.send(data, kind)                 # echo, preserving the kind
+  if path == "/gone": await blockLate(req)
+
+proc slow(req: Request, res: Response) {.async.} =
+  await sleepAsync(1500)
+  res.send(Http200, "slow done")
+
+proc idle(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200)                       # an event stream with no events yet
+  await sleepAsync(60_000)
+
+proc work(req: Request, res: Response) {.async.} =
+  req.blocking():                             # outlasts bodyTimeout
+    sleep(4500)
+  await sleepAsync(60_000)
+
+proc big(req: Request, res: Response) {.async.} =
+  res.send(Http200, repeat('b', if req.path == "/huge": 8_000_000 else: 200_000))
 
 when isMainModule:
   var rt = newRouter()
   rt.ws("/", handler)                         # h1 GET upgrade + Extended CONNECT
+  rt.ws("/late", handler)
+  rt.ws("/raise", handler)
+  rt.ws("/gone", handler)
+  rt.get("/slow", slow)
+  rt.get("/idle", idle)
+  rt.get("/work", work)
+  rt.get("/big", big)
+  rt.get("/huge", big)
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client
   # runs without verification). start() binds before returning, so the
   # "listening" log line is the readiness signal for run.sh.
-  var srv = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024)).start(4433)
-  echo "listening on ", int(srv.port)
-  while true: sleep(3600 * 1000)
+  app = newVortex(rt.toHandler, initVortexConfig(numThreads = 1, certFile = "/vortex/cert.pem", keyFile = "/vortex/key.pem", http3 = true, maxWsMessageSize = 4 * 1024 * 1024, bodyTimeout = 3, wsPongTimeout = 1, shutdownGrace = 60, maxResetStreams = 1)).start(4433)
+  echo "listening on ", int(app.port)
+  app.waitFor()

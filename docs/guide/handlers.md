@@ -43,6 +43,8 @@ endpoint cannot back up the whole server. Keep `blocking:` bodies bounded and
 give them their own timeouts: Nim cannot cancel a running thread, so a body
 that never returns holds its worker until shutdown, where `shutdownHardTimeout`
 (default `shutdownGrace + 5` seconds) detaches it rather than hanging `close`.
+The pool keeps taking work while the server drains, so a request in flight at a
+stop request can finish, blocking calls included, within `shutdownGrace`.
 
 ### What may cross to the worker
 
@@ -81,6 +83,50 @@ proc report(req: Request, res: Response) {.async.} =
 
 Returning a value is async-only: a pure sync handler can't suspend, so there
 `req.blocking` is terminal (the block sends the response itself).
+
+### When the request is already over
+
+If the request is over when the handler reaches this awaitable `req.blocking`,
+the block does not run and the line raises `RequestGoneError`. There are two
+ways to get there, and the error's `answered` field tells them apart:
+
+- **The client left** (`answered` is false): it disconnected, or its HTTP/2 or
+  HTTP/3 stream was reset. Uncaught, the error unwinds the handler, so each
+  `finally` runs, and sends and logs nothing.
+- **The response is already complete** (`answered` is true): `res.send`,
+  `res.finish`, `res.abort` or `res.sendFile` came first, or a `sendHead` for a
+  HEAD request. This holds whatever the response's size, however much of it is
+  still being written, and if the client leaves before the rest is out. A
+  `sendFile` counts from the call, whether it ends as the file, a `404` or a
+  `503` from a full worker pool. Uncaught, it is also logged (at most one line every few
+  seconds per loop thread), because work you meant to do was dropped. Do worker
+  work before answering, or run it on a thread of your own.
+
+A response that is still open (`sendHead`, then `req.blocking`, then `write`)
+may use it freely. Do not retry on `RequestGoneError`: a request that is over
+stays over, so every further call raises it again.
+
+```nim
+proc upload(req: Request, res: Response) {.async.} =
+  let tmp = openTemp()
+  try:
+    while true:
+      let chunk = await req.read()
+      if chunk.len == 0: break
+      tmp.write(chunk)
+    if not req.bodyComplete:           # "" also means the body was cut short
+      res.send(Http400, "incomplete upload")   # no-op if the client left
+      return
+    let path = tmp.path
+    let digest = req.blocking(path):   # RequestGoneError if the client left
+      sha256File(path)
+    res.send(Http200, digest)
+  finally:
+    tmp.remove()                       # runs either way
+```
+
+A request that goes away once the block was dispatched does not interrupt it:
+the block runs to its end and its result comes back as usual.
 
 ### Exceptions
 

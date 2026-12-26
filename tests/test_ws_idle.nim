@@ -24,18 +24,24 @@ suite "WebSocket idle sweep (h2/h3)":
     let w = mkWs(100)
     flushLog = ""
     core.nowSec = 104                        # idle 4s < 5: no ping
-    check not wsSweepIdle(addr core, nil, w)
+    check wsSweepIdle(addr core, nil, w) == wsKeep
     check flushLog.len == 0
     core.nowSec = 105                        # idle 5s: ping
-    check not wsSweepIdle(addr core, nil, w)
+    check wsSweepIdle(addr core, nil, w) == wsKeep
     check w.pingSent
     check flushLog.len == 2                  # a bare ping frame
     check (flushLog[0].ord and 0x0f) == 0x9  # opcode Ping
     core.nowSec = 107                        # 2s since ping < 3: still alive
-    check not wsSweepIdle(addr core, nil, w)
-    core.nowSec = 108                        # 3s since ping: peer gone
-    check wsSweepIdle(addr core, nil, w)     # true => stop tracking
-    check w.closeNotified
+    check wsSweepIdle(addr core, nil, w) == wsKeep
+    check not w.closeNotified
+    core.nowSec = 108                        # 3s by whole seconds: maybe not yet
+    check wsSweepIdle(addr core, nil, w) == wsKeep
+    check not w.closeNotified
+    core.nowSec = 109                        # more than 3s since ping: peer gone
+    check wsSweepIdle(addr core, nil, w) == wsKeep
+    check w.closeNotified                    # and its close has to leave yet
+    wsStreamClosed(addr core, nil, w)
+    check wsSweepIdle(addr core, nil, w) == wsGone
 
   test "a frame before the pong deadline keeps it alive":
     var core = LoopCore(config: LoopConfig(wsPingInterval: 5, wsPongTimeout: 3), nowSec: 100)
@@ -47,23 +53,70 @@ suite "WebSocket idle sweep (h2/h3)":
     w.lastRx = 106                           # inbound frame resets activity
     w.pingSent = false                       #   (as wsFeed does)
     core.nowSec = 110                        # past the old pong deadline
-    check not wsSweepIdle(addr core, nil, w) # not timed out
+    check wsSweepIdle(addr core, nil, w) == wsKeep   # not timed out
     check not w.closeNotified
     core.nowSec = 111                        # a full interval since 106: re-ping
-    check not wsSweepIdle(addr core, nil, w)
+    check wsSweepIdle(addr core, nil, w) == wsKeep
     check w.pingSent
 
-  test "already-closed ws is reaped":
+  test "a finished ws is dropped from tracking":
     var core = LoopCore(config: LoopConfig(wsPingInterval: 5, wsPongTimeout: 3), nowSec: 100)
     let w = mkWs(100)
-    w.closeNotified = true
-    check wsSweepIdle(addr core, nil, w)     # true => drop from tracking
+    wsStreamClosed(addr core, nil, w)
+    check wsSweepIdle(addr core, nil, w) == wsGone
+
+  test "a close the peer does not take is given up on, unless it is moving":
+    for ping in [5, 0]:                      # the keepalive has no part in it
+      var core = LoopCore(config: LoopConfig(wsPingInterval: ping, wsPongTimeout: 3), nowSec: 100)
+      let w = mkWs(100)
+      wsPeerClosed(addr core, nil, w)
+      check wsSweepIdle(addr core, nil, w) == wsKeep
+      core.nowSec = 102
+      check wsSweepIdle(addr core, nil, w) == wsKeep
+      wsOutputMoved(w, 1)                    # some of it left (as a flush notes)
+      for t in 104 .. 107:                   # counts from the sweep at 104
+        core.nowSec = t
+        check wsSweepIdle(addr core, nil, w) == wsKeep
+      core.nowSec = 108
+      check wsSweepIdle(addr core, nil, w) == wsCloseStalled
+
+  test "no clock runs while the frame waits behind other streams":
+    for closing in [false, true]:
+      var core = LoopCore(config: LoopConfig(wsPingInterval: 5, wsPongTimeout: 3), nowSec: 105)
+      let w = mkWs(100)
+      if closing: wsPeerClosed(addr core, nil, w)
+      check wsSweepIdle(addr core, nil, w) == wsKeep         # else: pings
+      for t in 106 .. 120:
+        core.nowSec = t
+        check wsSweepIdle(addr core, nil, w, held = true) == wsKeep
+        check w.isClosing == closing
+      for t in 121 .. 123:                   # counts from 120, the last held sweep
+        core.nowSec = t
+        check wsSweepIdle(addr core, nil, w) == wsKeep
+        check w.isClosing == closing
+      core.nowSec = 124
+      let last = wsSweepIdle(addr core, nil, w)
+      if closing: check last == wsCloseStalled
+      else: check w.isClosing                # 1011
+
+  test "a ws whose close frame is queued is not pinged behind it":
+    # The close can sit behind a shut send window for longer than the ping
+    # interval; a ping appended after it would break RFC 6455 5.5.1 (#437).
+    var core = LoopCore(config: LoopConfig(wsPingInterval: 5, wsPongTimeout: 3), nowSec: 100)
+    let w = mkWs(100)
+    flushLog = ""
+    wsPeerClosed(addr core, nil, w)          # queues the close frame
+    check (flushLog[0].ord and 0x0f) == 0x8
+    flushLog = ""
+    core.nowSec = 105
+    check wsSweepIdle(addr core, nil, w) == wsKeep
+    check flushLog.len == 0
 
   test "disabled when wsPingInterval is 0":
     var core = LoopCore(config: LoopConfig(wsPingInterval: 0, wsPongTimeout: 3), nowSec: 100)
     let w = mkWs(0)
     core.nowSec = 10_000
-    check not wsSweepIdle(addr core, nil, w)
+    check wsSweepIdle(addr core, nil, w) == wsKeep
     check not w.pingSent
 
 suite "WebSocket idle registration":

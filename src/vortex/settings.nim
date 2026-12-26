@@ -82,7 +82,9 @@ type
     compress*: bool           ## gzip/brotli eligible responses (needs -d:httpGzip/httpBrotli)
     decompressRequest*: bool  ## transparently decode a gzip/br/zstd request body
                               ## into req.body, bounded by maxBodySize (needs
-                              ## -d:httpGzip/httpBrotli/httpZstd); over the cap -> 413
+                              ## -d:httpGzip/httpBrotli/httpZstd); over the cap -> 413.
+                              ## Not on streaming routes: their handlers read
+                              ## the encoded bytes
 
     # DoS budgets (0 disables the check)
     maxConnections*: int          ## live connections per loop thread

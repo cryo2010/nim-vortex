@@ -46,6 +46,9 @@ proc teardownAdapter() {.nimcall, gcsafe.}
   ## LoopCore.hooks.teardownHook: the backend's teardown, then this file's own
   ## thread-local state (defined at the end, after the tables it clears).
 
+proc readerBodyComplete(key: ReqKey): bool {.nimcall, gcsafe.}
+  ## LoopCore.hooks.bodyCompleteHook (defined with the body readers, below).
+
 proc ensurePump*(core: ptr LoopCore) {.inline.} =
   ## Idempotent; called automatically by the entry points below, each of which
   ## is about to hand the dispatcher work: a watched future, or a handler that
@@ -57,6 +60,7 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
     core.hooks.pumpHook = pump
     core.hooks.teardownHook = teardownAdapter
     core.hooks.pendingHook = watchedPending
+    core.hooks.bodyCompleteHook = readerBodyComplete
     core.hooks.ioFdHook = ioFd          # the loop watches the dispatcher (#419)
     core.hooks.ioReadyHook = onIoReady
 
@@ -65,9 +69,20 @@ proc complete(req: Request, failed: bool) {.gcsafe.} =
   ## if the body already answered).
   if failed:
     response(req).send(Http500, "500 Internal Server Error")
+    # An HTTP/1 response left open by the failure is cut, as the kick below cuts
+    # one whose request has fully arrived. With the body still arriving that kick
+    # does nothing, and the connection would wait for a finish that never comes.
+    if req.fd >= 0 and req.stream == 0: response(req).abort()
   if req.core.hooks.kick != nil:
     req.core.hooks.kick(req.core.loopPtr, req.fd, req.gen, req.stream,
                         req.serial)
+
+proc noteIfDropped(fut: Future[void]) =
+  ## Say so when a watched body ended on worker work its answered request
+  ## dropped (#433): nothing else would, the answer being out already.
+  let e = fut.error
+  if e of RequestGoneError and (ref RequestGoneError)(e).answered:
+    noteDroppedWork()
 
 proc watch(req: Request, fut: Future[void]) =
   ## Attach completion handling to a running future: 500 on failure,
@@ -83,11 +98,14 @@ proc watch(req: Request, fut: Future[void]) =
     # send already ran inline during dispatch, so skip the callback
     # queue and the kick.
     if fut.failed:
+      noteIfDropped(fut)
       response(req).send(Http500, "500 Internal Server Error")
+      if req.fd >= 0 and req.stream == 0: response(req).abort()   # see complete
     return
   let watched = fut
   let target = req
   onCompleted(watched):
+    if watched.failed: noteIfDropped(watched)
     complete(target, watched.failed)
 
 template doAsync*(req: Request, body: untyped) =
@@ -101,12 +119,16 @@ proc watchWs(ws: WebSocket, fut: Future[void]) =
   ## HTTP response to answer with a 500).
   ensurePump(ws.core)                # before the fast path, as in watch
   if fut.finished:
-    if fut.failed and ws.isAlive: ws.close(1011)
+    if fut.failed:
+      noteIfDropped(fut)
+      if ws.isAlive: ws.close(1011)
     return
   let watched = fut
   let target = ws
   onCompleted(watched):
-    if watched.failed and target.isAlive: target.close(1011)
+    if watched.failed:
+      noteIfDropped(watched)
+      if target.isAlive: target.close(1011)
 
 template doAsync*(ws: WebSocket, body: untyped) =
   ## Run `body` asynchronously on the loop thread in response to a
@@ -230,6 +252,8 @@ type
     parked: bool                   ## `waiter` is counted in the backend's
                                    ## parked-op tally (see park / unpark)
     onConsume: proc (item: T) {.gcsafe, raises: [].}
+    whole: bool                    ## body reader: the body ended for real, not
+                                   ## at a teardown (req.bodyComplete, #434)
 
 proc park[T](r: AwaitableReader[T], fut: Future[T]) =
   ## Suspend a take() on this reader. Only a core callback running on the loop
@@ -304,6 +328,14 @@ var bodyReaders {.threadvar.}: Table[ReqKey, AwaitableReader[string]]
   ## handle kept past its request finds no reader instead of the next
   ## keep-alive request's (#407).
 
+proc readerBodyComplete(key: ReqKey): bool {.nimcall, gcsafe.} =
+  ## Answers `req.bodyComplete` once the core's own request state is gone (#434).
+  ## Bounded by the handlers in flight: a reader leaves the table when its
+  ## handler's future completes.
+  {.gcsafe.}:
+    let r = bodyReaders.getOrDefault(key)
+    r != nil and r.whole
+
 proc toStr(a: openArray[char]): string =
   result = newString(a.len)
   if a.len > 0: copyMem(addr result[0], unsafeAddr a[0], a.len)
@@ -322,6 +354,10 @@ proc read*(req: Request): Future[string] =
   ## Await the next request-body chunk in an async streaming handler; resolves
   ## to "" at end of body. Only meaningful on a route registered with the async
   ## `stream` below (or a `streamRoute` predicate); otherwise resolves to "".
+  ##
+  ## "" also comes when the client went away partway through, so check
+  ## `req.bodyComplete` after it before storing or acknowledging the upload; the
+  ## answer stays right until the handler returns.
   let r = bodyReaders.getOrDefault(reqKey(req.fd, req.gen, req.stream,
                                           req.serial))
   if r == nil:
@@ -338,14 +374,20 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
       let k = reqKey(req.fd, req.gen, req.stream, req.serial)
       bodyReaders[k] = r
       req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+        # Before the feed: it can resume the handler, which may ask at once.
+        if last: r.whole = req.bodyComplete
         if chunk.len > 0: r.feed(toStr(chunk))
         if last: r.markEof(""), manualAck = true)
       let fut = h(req, res)
       onCompleted(fut):
         # unpark before dropping: if the handler unwound while a read was still
         # parked, the tally would otherwise keep counting a reader nobody holds.
+        # A read parked by a task the handler detached ends too, with "" like
+        # every later read of this request, instead of never completing.
         let stale = bodyReaders.getOrDefault(k)
-        if stale != nil: stale.unpark()
+        if stale != nil:
+          stale.markEof("")
+          stale.unpark()
         bodyReaders.del(k)
       watch(req, fut)
 
@@ -486,22 +528,35 @@ template stream*(req: Request, chunk, body: untyped) =
   ## If `body` raises, the response is aborted and the exception propagates (a
   ## failed upload becomes a 500, never a 200). Use inside an async body.
   ##
+  ## A body cut short (the client disconnected or reset partway) ends the loop
+  ## too, but never sends the 200; it is an ordinary event, so nothing is raised
+  ## and the code after the block runs. Check `req.bodyComplete` there before
+  ## committing what the loop stored:
+  ##
   ##   proc upload(req: Request, res: Response) {.async.} =
   ##     req.stream(chunk):
   ##       await save(chunk)         # -> empty 200 on success
+  ##     if not req.bodyComplete: await discardPartial()
   block:
     let capturedReq = req
     var streamOk = false
-    try:
+    var truncated = false            # a `break` in body is the app's choice,
+    try:                             # only an end of input can be a cut (#434)
       while true:
         let chunk = await read(capturedReq)
-        if chunk.len == 0: break
+        if chunk.len == 0:
+          truncated = not capturedReq.bodyComplete
+          break
         body
       streamOk = true
     finally:
       let res = response(capturedReq)
       if streamOk:
-        if not res.responded: res.send(Http200)
+        if not res.responded:
+          # Truncated and still answerable is rare (a dead stream reads as
+          # responded): a route that is not streaming-registered, say.
+          if truncated: res.send(Http400, "incomplete request body")
+          else: res.send(Http200)
       else:
         res.abort()
 
@@ -626,17 +681,37 @@ template messages*(ws: WebSocket, msg, kind, body: untyped) =
 # facades re-export the core API `except blocking`, so async code sees only
 # this awaitable form.
 
+proc failBlocking[T](fut: Future[T], err: ref CatchableError) =
+  ## Fail an awaitable `req.blocking` future. A gone request's (#433) fails on a
+  ## later turn of the event loop, never inside the call: the call can come from
+  ## inside the connection's teardown (a body sink or an onClose that closeConn
+  ## is firing), so the handler unwinds from the pump instead, and a loop that
+  ## catches the error and tries again yields to the loop on each turn rather
+  ## than freezing its thread (the `drained()` rule, #408). onCompleted counts
+  ## the wait as watched, so a graceful shutdown stays for it even when the
+  ## caller is a detached task.
+  if not (err of RequestGoneError):
+    fut.fail(err)
+    return
+  let turn = newFuture[void]("req.blocking.gone")
+  onCompleted(turn):
+    if not fut.finished: fut.fail(err)
+  try: completeSoon(turn)
+  except CatchableError, Defect:
+    if not turn.finished: turn.complete()   # no dispatcher (fd exhaustion)
+
 proc blockingRun*[A, R](req: Request,
     body: proc (req: Request, res: Response, args: A): R {.nimcall, gcsafe.},
     args: sink A): Future[R] =
   ## Internal helper behind the async `req.blocking(...)` macro. Runs `body` on
   ## a worker with the moved-in `args`, resolving the Future with its result (or
-  ## failing it if the body raised).
+  ## failing it if the body raised, or never ran: RequestGoneError,
+  ## PoolSaturatedError).
   let fut = newFuture[R]("req.blocking")
   let box = BlockingResultBox[A, R](body: body, args: args)
   box.onDone = proc (self: BlockingResultBase) {.gcsafe.} =
     let b = BlockingResultBox[A, R](self)     # downcast; closure captures fut only
-    if b.err != nil: fut.fail(b.err)
+    if b.err != nil: failBlocking(fut, b.err)
     else: fut.complete(b.value)
   ensurePump(req.core)
   dispatchBlockingResult(req, box)
@@ -651,7 +726,7 @@ proc blockingRun*[A](req: Request,
   let box = BlockingResultBox[A, void](body: body, args: args)
   box.onDone = proc (self: BlockingResultBase) {.gcsafe.} =
     let b = BlockingResultBox[A, void](self)
-    if b.err != nil: fut.fail(b.err)
+    if b.err != nil: failBlocking(fut, b.err)
     else: fut.complete()
   ensurePump(req.core)
   dispatchBlockingResult(req, box)
@@ -672,6 +747,11 @@ macro blocking*(request: Request, args: varargs[untyped]): untyped =
   ## values cross the thread. Only value data may cross: a ref/ptr/closure (or a
   ## value with one nested) is rejected at compile time; move a uniquely-owned
   ## reference in with `isolate(...)` as a `var` (see the sync `blocking` docs).
+  ##
+  ## Raises `RequestGoneError` instead of running the block when the request is
+  ## over: the client disconnected or reset the stream, or the response is
+  ## complete (do worker work before answering). Never retry on it. Raises
+  ## `PoolSaturatedError` when the worker pool is at `maxBlockingQueue`.
   let body = args[^1]
   var names: seq[NimNode]
   for i in 0 ..< args.len - 1: names.add args[i]

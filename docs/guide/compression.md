@@ -15,7 +15,10 @@ on a tie the server prefers **br**, then **zstd**, then **gzip**. A `blocking:` 
 ## Requests
 
 The **inbound** direction is opt-in with `config.decompressRequest`: a request
-whose `Content-Encoding` is `gzip`, `br`, or `zstd` is transparently decoded into `req.body`. 
+whose `Content-Encoding` is `gzip`, `br`, or `zstd` is transparently decoded into `req.body`.
+Streaming routes (`streaming = true`) are not decoded: `req.onBody`, `req.stream` and
+`req.read` give the encoded bytes, with `Content-Encoding` still in the request headers,
+so the handler decodes them and bounds the decoded size itself.
 
 ```nim
 var config = initVortexConfig()

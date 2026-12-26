@@ -33,6 +33,7 @@ else:
 import ./settings
 import ./connection
 import ./request
+import ./workerpool
 import ./proxyprotocol
 import ./http1/parser as h1parser
 import ./http1/codec as h1codec
@@ -149,13 +150,13 @@ type
   Loop* = ref object
     selector: Selector[FdKind]
     listenFd: int
-    core*: LoopCore
+    corePtr: ptr LoopCore        # see `core` below, and LoopCore for its lifetime
     settings*: VortexConfig
     limits: ParserLimits
     handlerRaw: RawClosure       # the request handler as a raw (proc, env) pair
                                  # so it never refcounts across loop threads
-                                 # (see RawClosure); kept alive by the traced
-                                 # copy in LoopThreadArg.
+                                 # (see RawClosure); kept alive by the Vortex
+                                 # object, or by server.pinHandlers.
     stopFlag: ptr Atomic[bool]
     lastWallSec: int64
     pumpCap: int                 # adapter-suggested selector timeout cap
@@ -169,7 +170,7 @@ type
                                  # computed: do not sleep before the next pump
                                  # (#421)
     wakeFd: int                  # the outbox's wakeup read end, registered
-                                 # for Read (#418); -1 = no outbox
+                                 # for Read (#418)
     outboxScratch: seq[OutMsg]   # reused drain buffer
     pendingFlush: seq[(int32, uint32)]
                                  # connections holding a flush for the outbox
@@ -204,6 +205,7 @@ type
     drainDeadline: int64         # monotonic sec; force-close remaining after
     asyncDrainDeadline: int64    # monotonic sec; bound the wait for pending async
                                  # continuations once all connections are gone
+    drainOnWorkers: bool         # drainComplete found only worker tasks left
     warnedDrainStuck: bool       # one-time warning emitted when graceful
                                  # shutdown is blocked by a still-running worker
     acceptDropped: array[AcceptDropCause, int]
@@ -244,6 +246,8 @@ type
                                  # stall the drain (see the select below).
 
 # --- operator log -----------------------------------------------------------
+
+template core(loop: Loop): var LoopCore = loop.corePtr[]
 
 proc opLog*(msg: string) =
   ## The one sink for vortex's operator-facing messages. Internal: there is
@@ -393,14 +397,13 @@ proc refreshDate(loop: Loop) =
     loop.lastWallSec = wallSec
     loop.core.dateStr = httpDate(wallSec)
 
-proc newLoop*(settings: VortexConfig, handler: RequestHandler,
-              stopFlag: ptr Atomic[bool], listenFd: SocketHandle,
-              pool: pointer = nil, outbox: ptr Outbox = nil,
-              tls: pointer = nil,
-              udpFd: SocketHandle = osInvalidSocket,
-              streamRoute: StreamRouteCb = nil,
-              quicReload: pointer = nil): Loop =
+proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
+             stopFlag: ptr Atomic[bool], listenFd: SocketHandle,
+             pool: pointer, tls: pointer, udpFd: SocketHandle,
+             streamRoute: RawClosure, quicReload: pointer): Loop =
+  let outbox = core.outbox
   result = Loop(
+    corePtr: core,
     selector: newSelector[FdKind](),
     listenFd: int(listenFd),
     settings: settings,
@@ -408,12 +411,12 @@ proc newLoop*(settings: VortexConfig, handler: RequestHandler,
       maxHeaderSize: settings.maxHeaderSize,
       maxHeaderCount: settings.maxHeaderCount,
       maxBodySize: settings.maxBodySize),
-    handlerRaw: cast[RawClosure](handler),   # raw pair: no cross-thread refcount
+    handlerRaw: handler,
     stopFlag: stopFlag,
     tls: tls,
     udpFd: -1,
     adapterFd: -1)
-  result.core.streamRouteRaw = cast[RawClosure](streamRoute)
+  result.core.streamRouteRaw = streamRoute
   result.core.serverHeader = settings.serverHeader
   if settings.securityHeaders:
     # OWASP Secure Headers baseline auto-injected on every response (skipping any
@@ -437,7 +440,6 @@ proc newLoop*(settings: VortexConfig, handler: RequestHandler,
   result.core.config.maxDecompressedBody = settings.maxBodySize
   result.core.nowSec = monoSec()
   result.core.pool = pool
-  result.core.outbox = outbox
   result.core.loopPtr = cast[pointer](result)
   # The connection table starts at one block, which covers the common fd range
   # without ever growing. Growth past it appends another block and leaves the
@@ -454,9 +456,8 @@ proc newLoop*(settings: VortexConfig, handler: RequestHandler,
   # and emptied by run()'s wakeup branch: the stop fan-out writes to it too,
   # with the same bare write() a worker's push makes (#418).
   result.wakeFd = -1
-  if outbox != nil:
-    result.selector.registerHandle(int(outbox.wakeRead), {Event.Read}, fkWakeup)
-    result.wakeFd = int(outbox.wakeRead)
+  result.selector.registerHandle(int(outbox.wakeRead), {Event.Read}, fkWakeup)
+  result.wakeFd = int(outbox.wakeRead)
   when not defined(plainHttp):
     if udpFd != osInvalidSocket:
       # A valid udpFd means the server enabled h3 and validated the TLS cert.
@@ -510,7 +511,31 @@ proc setDeadline(c: ptr Connection, loop: Loop, kind: DeadlineKind) =
     of dkWsPing: loop.settings.wsPingInterval
     of dkWsPong: loop.settings.wsPongTimeout
     of dkNone: 0
-  c.deadline = if secs > 0: loop.core.nowSec + int64(secs) else: 0
+  c.deadline = if secs > 0: satAdd(int(loop.core.nowSec), secs) else: 0
+
+const
+  streamBodyHighWater = 1024 * 1024
+    ## HTTP/1 manualAck read-ahead ceiling (one streamRecvBufferCap worth): pause
+    ## the socket recv loop once this many delivered-but-unacked body bytes are
+    ## outstanding. An async pull-reader (await req.read) drains the delivered
+    ## chunks into its own queue and acks on consume; without this bound the loop
+    ## reads (and copies into that queue) the whole upload far faster than the
+    ## handler hashes it -- ~maxBodySize buffered per connection, gigabytes across
+    ## many concurrent uploads (OOM). The sync auto-ack path hashes inline and
+    ## never accrues debt, so it is unaffected.
+  streamBodyLowWater = streamBodyHighWater div 4
+    ## Resume reading once ackBody brings the debt back below this (hysteresis so
+    ## a resume isn't immediately re-paused after one small ack).
+
+func bodyBehind(c: ptr Connection): bool {.inline.} =
+  ## A manualAck body's consumer is a full read-ahead behind: nothing more is
+  ## read until it acks. The live debt, where bodyReadPaused is its state as of
+  ## the last read: an ack that brings it under the mark has to count at once.
+  c.rs.reqStreaming and c.rs.bodyManualAck and
+    c.bodyUnacked >= streamBodyHighWater
+
+proc unparkReads(loop: Loop, c: ptr Connection) {.gcsafe.}
+  ## Forward declaration; next to setInterest.
 
 proc clearBodyPause(loop: Loop, c: ptr Connection) {.inline.} =
   ## Single owner of "this connection is no longer read-paused": clear the flag AND
@@ -522,6 +547,7 @@ proc clearBodyPause(loop: Loop, c: ptr Connection) {.inline.} =
   if c.bodyReadPaused:
     c.bodyReadPaused = false
     if loop.bodyPausedConns > 0: dec loop.bodyPausedConns
+  loop.unparkReads(c)
 
 proc checkBodyPause(loop: Loop) =
   ## Debug-only audit of bodyPausedConns against a full scan of the connection
@@ -535,6 +561,17 @@ proc checkBodyPause(loop: Loop) =
         inc paused
     assert paused == loop.bodyPausedConns,
       "bodyPausedConns drift: " & $loop.bodyPausedConns & " vs " & $paused
+
+proc checkParked(loop: Loop) =
+  ## Debug-only audit, once a second: a connection whose reads are parked must
+  ## have something left to unpark it, a worker pin or an unpaid body debt.
+  ## Nothing else would: no readable event is reported and no deadline runs.
+  when not defined(release):
+    for c in loop.core.conns.slots:
+      if c.state == csActive and c.readParked:
+        assert c.totalPins > 0 or c.bodyBehind,
+          "reads parked with no pin and no body debt (unacked " &
+          $c.bodyUnacked & ")"
 
 proc queueSslReady(loop: Loop, c: ptr Connection) =
   ## Queue a connection for a re-drive on this loop pass: OpenSSL holds decrypted
@@ -555,7 +592,7 @@ proc noteSslPending(loop: Loop, c: ptr Connection) =
     if not tlsPending(c.ssl):
       c.sslPending = false
       return
-    if c.bodyReadPaused or c.totalPins > 0:
+    if c.bodyBehind or c.totalPins > 0:
       c.sslPending = true
     else:
       loop.queueSslReady(c)
@@ -566,13 +603,15 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## inside OpenSSL can be pulled now. The recv loop is deliberately NOT
   ## re-entered here -- resumeBodyImpl can run inside feedBody inside handleRead,
   ## where a second recv loop would corrupt rbuf mid-move -- the queue defers it
-  ## to the loop.
+  ## to the loop. The same paths let the selector report what waits in the kernel
+  ## again (unparkReads).
+  if c.totalPins > 0 or c.bodyBehind: return
+  loop.unparkReads(c)
   when not defined(plainHttp):
-    if c.sslPending and c.state == csActive and not c.bodyReadPaused and
-        c.totalPins == 0:
-      loop.queueSslReady(c)
+    if c.sslPending and c.state == csActive: loop.queueSslReady(c)
 
 proc closeConn(loop: Loop, c: ptr Connection) =
+  c.readParked = false           # nothing to unpark for
   loop.clearBodyPause(c)         # going away: give up its paused-conns slot
   if c.registered:
     loop.selector.unregister(int(c.fd))
@@ -580,6 +619,7 @@ proc closeConn(loop: Loop, c: ptr Connection) =
   c.deadline = 0
   c.dlKind = dkNone
   c.writeDeadline = 0
+  c.stall = default(StallClock)
   if c.totalPins > 0:
     # A worker still holds a Request handle into this slot: keep the fd
     # open (reserving the fd number and the slot) until it unpins.
@@ -596,18 +636,29 @@ proc closeConn(loop: Loop, c: ptr Connection) =
   # any such dispatch becomes a graceful no-op (the caller reclaims its buffer /
   # sends nowhere) instead of re-pinning a dead slot.
   c.closeRequested = true
+  if (if c.ws != nil: not WsConn(c.ws).appClosed
+      else: c.h2 == nil and (c.awaitingResponse or c.rs.reqStreaming) and
+            not c.rs.fileAnswer and
+            (not c.rs.responded or c.rs.respStreaming)):
+    # Gone before the response was complete (h2 notes it per stream) (#433).
+    noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
   if c.rs.onBodyCb != nil:
     # A streaming request's body sink is still open (the client disconnected
     # mid-upload). Deliver a final last=true so an async adapter suspended in
     # await req.read() resumes at end-of-body and its Future / reader-table
     # entry are released instead of leaking forever (the entry is keyed by the
     # about-to-be-bumped generation and would never be reused or deleted).
+    # Not a real end: feedBody detaches the sink when it delivers one, so a
+    # sink still here was never given the whole body. Clear bodyEnded too, for
+    # one registered after the body had already ended: req.bodyComplete must
+    # read false in this call (#434).
+    c.rs.bodyEnded = false
     let cb = c.rs.onBodyCb
     c.rs.onBodyCb = nil
     var empty: string
     noteDrainFire(addr loop.core)     # a teardown callback runs (#421)
     try: cb(toOpenArray(empty, 0, -1), true)
-    except CatchableError: discard
+    except Exception: discard         # a Defect too: this slot must be freed
   if c.h2 == nil and c.rs.onRespDrain != nil:
     # A streamed HTTP/1.1 response's producer is still parked on a drain (the
     # client disconnected mid-body). Fire it once so an async adapter suspended
@@ -669,59 +720,157 @@ proc closeConn(loop: Loop, c: ptr Connection) =
   c.closeRequested = false
   dec loop.connCount
 
+when defined(linux):
+  type
+    EpollData {.importc: "epoll_data_t", header: "<sys/epoll.h>", union.} = object
+      u64 {.importc: "u64".}: uint64
+    EpollEvent {.importc: "struct epoll_event", header: "<sys/epoll.h>".} = object
+      events {.importc: "events".}: uint32
+      data {.importc: "data".}: EpollData
+  var EPOLL_CTL_MOD {.importc, header: "<sys/epoll.h>".}: cint
+  var EPOLLIN {.importc, header: "<sys/epoll.h>".}: uint32
+  var EPOLLOUT {.importc, header: "<sys/epoll.h>".}: uint32
+  var EPOLLRDHUP {.importc, header: "<sys/epoll.h>".}: uint32
+  proc epoll_ctl(epfd, op, fd: cint, event: ptr EpollEvent): cint
+    {.importc, header: "<sys/epoll.h>".}
+
+  proc epollMask(loop: Loop, fd: int32, events: uint32) =
+    ## Narrow or restore what epoll reports for an fd std/selectors registered:
+    ## it adds EPOLLRDHUP to every registration, whatever was asked for.
+    var ev = EpollEvent(events: events)
+    ev.data.u64 = uint64(fd)
+    discard epoll_ctl(cint(loop.selector.getFd), EPOLL_CTL_MOD, fd, addr ev)
+elif defined(macosx) or defined(freebsd) or defined(openbsd) or
+    defined(netbsd) or defined(dragonfly):
+  from std/kqueue import KEvent, kevent, EVFILT_READ, EV_ADD, EV_DELETE, EV_CLEAR
+
+  proc rearmRead(loop: Loop, fd: int32, flags: cushort) =
+    ## Replace the read filter std/selectors registered for `fd`.
+    for f in [cushort(EV_DELETE), cushort(EV_ADD) or flags]:
+      var ev = KEvent(ident: uint(fd), filter: cshort(EVFILT_READ), flags: f)
+      discard kevent(cint(loop.selector.getFd), addr ev, 1, nil, 0, nil)
+
 proc setInterest(loop: Loop, c: ptr Connection, events: set[Event]) =
   ## Point the selector at exactly `events` for c's fd: register the fd if it was
-  ## unregistered (e.g. re-arming a connection parked half-closed for a deferred
-  ## response), else update it, keeping c.registered / c.writeArmed in sync. The
-  ## caller owns deadlines; dropping the fd entirely is disarmForResponse's job,
-  ## not an empty event set here.
+  ## unregistered, else update it, keeping c.registered / c.writeArmed in sync.
+  ## The caller owns deadlines.
+  ##
+  ## Once the peer has half-closed (peerHalfClosed) there is nothing left to read,
+  ## but the EOF stays readable, and a level-triggered selector would report it
+  ## on every pass for as long as the response takes: a core per connection.
+  ## Reads are quiet from then on. The loop is still woken for write interest and
+  ## for a reset, so a client that goes away is noticed (handleRead's
+  ## peerReset). csDraining is the exception: handleDrain is waiting for that
+  ## EOF and closes on it.
+  ##
+  ## The same goes for bytes the recv loop will not take yet (readParked), with
+  ## or without a FIN behind them.
+  ##
+  ## Leaving Event.Read out has to silence the EOF too, for a caller that stops
+  ## reading (discardInput): on epoll that takes the same narrowing.
+  let mute = (c.peerHalfClosed or c.readParked) and c.state != csDraining
+  let events = if mute: events + {Event.Read} else: events
   if not c.registered:
     loop.selector.registerHandle(int(c.fd), events, fkClient)
     c.registered = true
+    c.readQuiet = false
   else:
     loop.selector.updateHandle(int(c.fd), events)
   c.writeArmed = Event.Write in events
+  when declared(epollMask):
+    # EPOLLERR and EPOLLHUP, which a reset raises, are reported regardless.
+    let quiet = mute or Event.Read notin events
+    if quiet or c.readQuiet:
+      loop.epollMask(c.fd, (if c.writeArmed: EPOLLOUT else: 0'u32) or
+                           (if quiet: 0'u32 else: EPOLLIN or EPOLLRDHUP))
+      c.readQuiet = quiet
+  elif declared(rearmRead):
+    # Edge-triggered: the EOF is reported once and a reset is a new event.
+    if mute != c.readQuiet:
+      loop.rearmRead(c.fd, if mute: cushort(EV_CLEAR) else: 0)
+      c.readQuiet = mute
+  else:
+    # poll/select: no such mode. A reset then shows at the next write.
+    if mute:
+      if c.writeArmed:
+        loop.selector.updateHandle(int(c.fd), {Event.Write})
+      else:
+        loop.selector.unregister(int(c.fd))
+        c.registered = false
 
-proc armWriteDeadline(loop: Loop, c: ptr Connection) {.inline.} =
+proc refreshInterest(loop: Loop, c: ptr Connection) =
+  ## peerHalfClosed or readParked changed: apply it to what the fd is watched for.
+  loop.setInterest(c, if c.writeArmed: {Event.Read, Event.Write}
+                      else: {Event.Read})
+
+proc parkReads(loop: Loop, c: ptr Connection) =
+  ## Bytes are left in the kernel on purpose (TCP backpressure): stop the selector
+  ## from reporting them on every pass until unparkReads. No read deadline runs
+  ## meanwhile, since it is the server that is not reading.
+  if c.readParked: return
+  c.readParked = true
+  if c.dlKind in {dkBody, dkWsPing, dkWsPong}: c.deadline = 0
+  loop.refreshInterest(c)
+
+proc armWrite(loop: Loop, c: ptr Connection, progress = false) {.gcsafe.}
+
+proc unparkReads(loop: Loop, c: ptr Connection) =
+  if not c.readParked: return
+  c.readParked = false
+  if c.state == csActive:
+    if c.ws != nil: armWsPing(addr loop.core, c)
+    elif c.dlKind == dkBody: c.setDeadline(loop, dkBody)
+  loop.refreshInterest(c)
+  if c.sslReadWantsWrite: loop.armWrite(c)   # see flushOut
+
+proc peerReset(c: ptr Connection): bool =
+  ## Is a connection whose reads are quiet gone altogether? recv alone cannot
+  ## say: on Linux it goes on returning EOF after a reset.
+  var err: cint
+  var size = SockLen(sizeof(err))
+  if getsockopt(SocketHandle(c.fd), SOL_SOCKET, SO_ERROR, addr err,
+                addr size) != 0 or err != 0: return true
+  when defined(linux):
+    # The selector may have taken the pending error already; the hang-up stays.
+    var p = TPollfd(fd: cint(c.fd))
+    if posix.poll(addr p, 1, 0) > 0: return true
+  false
+
+proc armWriteDeadline(loop: Loop, c: ptr Connection, progress: bool) {.inline.} =
   # The socket could not take all pending output: arm a write-stall deadline so a
   # slow-reading client that never drains the response is closed (writeTimeout).
-  # Idle (re-armed each time we block on write), so a response that keeps making
-  # progress is never cut off; independent of c.deadline so it doesn't clobber a
-  # request/idle/response deadline. sweepTimeouts enforces it. (No-op if off.)
+  # It is an idle timeout, so only bytes the socket took (`progress`) push it
+  # back: a response that keeps moving is never cut off, while a flush that was
+  # merely tried again (every read tries one) leaves the clock running, or a
+  # client could hold the connection by sending a byte now and then. The sweep
+  # adds what the socket does not report: noteWriteDrain. Independent
+  # of c.deadline so it doesn't clobber a request/idle/response deadline.
+  # sweepTimeouts enforces it. (No-op if off.)
   # Separate from armWrite because a flush can stall on something other than
   # writability (an SSL_write that must consume TLS input first): that must not
   # watch the socket for writability, but it must still be reaped.
-  if loop.settings.writeTimeout > 0:
-    c.writeDeadline = loop.core.nowSec + int64(loop.settings.writeTimeout)
+  if loop.settings.writeTimeout > 0 and (progress or c.writeDeadline == 0):
+    c.writeDeadline = satAdd(int(loop.core.nowSec), loop.settings.writeTimeout)
+    c.writeQueued = 0
 
-proc armWrite(loop: Loop, c: ptr Connection) =
-  loop.armWriteDeadline(c)
+proc armWrite(loop: Loop, c: ptr Connection, progress = false) =
+  loop.armWriteDeadline(c, progress)
   if not c.registered:
-    # Re-arm a connection unregistered while it waited half-closed for a deferred
-    # response (see disarmForResponse): there is output to flush now. Read
-    # interest is added once the write drains (disarmWrite).
+    # Read interest is added once the write drains (disarmWrite).
     loop.setInterest(c, {Event.Write})
   elif not c.writeArmed:
     loop.setInterest(c, {Event.Read, Event.Write})
 
-proc disarmWrite(loop: Loop, c: ptr Connection) =
-  c.writeDeadline = 0            # output fully flushed: the write is not stalled
+proc dropWriteInterest(loop: Loop, c: ptr Connection) =
   if c.writeArmed:
     if c.registered:
       loop.setInterest(c, {Event.Read})
     else:
       c.writeArmed = false
 
-proc disarmForResponse(loop: Loop, c: ptr Connection) =
-  ## The peer half-closed and we are waiting for a deferred/worker response.
-  ## The selector always arms EPOLLRDHUP, so a half-closed fd is persistently
-  ## EOF-ready and leaving it registered busy-spins the loop for the whole wait.
-  ## Unregister it -- the response arrives via the outbox/kick, not this fd, and
-  ## armWrite re-registers it if the flush needs write interest.
-  if c.registered:
-    loop.selector.unregister(int(c.fd))
-    c.registered = false
-    c.writeArmed = false
+proc disarmWrite(loop: Loop, c: ptr Connection) =
+  c.writeDeadline = 0            # output fully flushed: the write is not stalled
+  loop.dropWriteInterest(c)
 
 proc beginLingerClose(loop: Loop, c: ptr Connection) =
   ## Half-close after flushing an error response, then drain the peer's
@@ -742,21 +891,37 @@ proc beginLingerClose(loop: Loop, c: ptr Connection) =
   discard shutdown(SocketHandle(c.fd), cint(SHUT_WR))
   c.state = csDraining
   # Ensure the fd watches Read so handleDrain observes the peer FIN and reaps
-  # promptly. It may be unregistered (disarmForResponse parked a deferred
-  # response before this close) or write-armed; without read interest the
-  # connection would strand in csDraining until the drain deadline (5s), holding
-  # an fd + connCount slot for every such close.
-  if not c.registered or c.writeArmed:
+  # promptly. It may be write-armed, or quiet because the peer half-closed;
+  # without read interest the connection would strand in csDraining until the
+  # drain deadline (5s), holding an fd + connCount slot for every such close.
+  if not c.registered or c.writeArmed or c.readQuiet:
     loop.setInterest(c, {Event.Read})
   c.setDeadline(loop, dkDrain)
 
+const
+  drainPassReads = 32          # reads per loop pass: a fast sender must not keep
+                               # the loop thread here past its other connections
+                               # (or past the tick that enforces the deadline)
+  drainMinCap = 64 * 1024 * 1024
+
+proc drainCap(loop: Loop): int =
+  ## Most input discarded for one closing HTTP/1 connection: what a client that
+  ## honours the limits can still have on its way, and never less than
+  ## drainMinCap, so a client told 413 can finish its write and read the answer.
+  max(drainMinCap,
+      satAdd(loop.settings.maxBodySize, loop.settings.maxHeaderSize))
+
 proc handleDrain(loop: Loop, c: ptr Connection) =
-  ## Read and discard peer bytes until EOF (clean close) or the drain
-  ## deadline; never processed as HTTP.
+  ## Read and discard peer bytes until EOF (clean close), the drain deadline or
+  ## drainCap; never processed as HTTP. At most drainPassReads reads per call:
+  ## the level-triggered selector reports the rest on the next pass.
   var scratch: array[8192, char]
-  while true:
+  for _ in 0 ..< drainPassReads:
+    if c.drained >= loop.drainCap:
+      loop.closeConn(c)
+      return
     let n = recv(SocketHandle(c.fd), addr scratch[0], scratch.len, cint(0))
-    if n > 0: continue
+    if n > 0: c.drained += n
     elif n == 0:
       loop.closeConn(c)          # peer FIN: recv buffer empty, no RST
       return
@@ -777,6 +942,10 @@ const h2MaxRefillRounds = 16
   ## ~1 MiB per loop iteration instead of the 64 KiB an arm/wait/disarm round
   ## trip per chunk used to allow.
 
+proc noteSocketTook(c: ptr Connection, n: int) {.inline.} =
+  ## `n` bytes of wbuf left for the socket.
+  if c.stall.noteTaken(n): inc c.outMoves
+
 proc flushOut(loop: Loop, c: ptr Connection) =
   ## Write as much pending output as the socket accepts; arm write
   ## interest only when the kernel buffer is full.
@@ -786,6 +955,12 @@ proc flushOut(loop: Loop, c: ptr Connection) =
   ## socket still takes bytes, up to h2MaxRefillRounds. Returning to the selector
   ## after every 64 KiB refill (the pre-#332 behaviour) capped an h2 download at
   ## loop-iterations x respHighWater.
+  ##
+  ## A no-op on a slot that is free or being torn down. Callers reach this after
+  ## running user code (a handler, a body sink), whose own writes can find the
+  ## client gone and close the connection; flushing then would shut down and
+  ## register a closed fd number.
+  if c.state == csFree or c.closeRequested: return
   template drainResume() =
     ## Refill from the write scheduler and resume producers parked on the buffer
     ## cap, with the flush held (#334): a resumed producer's res.write would
@@ -798,6 +973,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
     h2codec.h2DrainResume(c, addr loop.core)
     discard releaseFlushHold(c)
   var refills = 0
+  var progress = false           # the socket took bytes: see armWriteDeadline
   while true:
     while c.pendingOut > 0:
       when not defined(plainHttp):
@@ -806,10 +982,12 @@ proc flushOut(loop: Loop, c: ptr Connection) =
           case st
           of tlsOk:
             c.wpos += n
+            noteSocketTook(c, n)
+            progress = true
             continue
           of tlsWantWrite:
             if c.ws != nil: wsBackpressure(c)
-            loop.armWrite(c)
+            loop.armWrite(c, progress)
             if c.h2 != nil and c.pendingOut < respHighWater:
               drainResume()
             return
@@ -820,13 +998,12 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             # selector is level-triggered, so leaving it armed re-enters flushOut
             # on every pass and burns a core until the write deadline (#371).
             # Read interest remains and handleRead's tail re-enters flushOut once
-            # the peer's bytes arrive; the write-stall deadline is re-armed by
-            # hand because this flush *is* stalled, disarmWrite's "fully flushed"
-            # meaning does not apply. The parked producers are notified exactly as
+            # the peer's bytes arrive; the write-stall deadline stays armed, for
+            # this flush *is* stalled. The parked producers are notified exactly as
             # the WANT_WRITE arm does: to them this is the same stall.
             if c.ws != nil: wsBackpressure(c)
-            loop.disarmWrite(c)
-            loop.armWriteDeadline(c)
+            loop.dropWriteInterest(c)
+            loop.armWriteDeadline(c, progress)
             if c.h2 != nil and c.pendingOut < respHighWater:
               drainResume()
             return
@@ -837,12 +1014,14 @@ proc flushOut(loop: Loop, c: ptr Connection) =
                    c.pendingOut, sendFlags)
       if n > 0:
         c.wpos += n
+        noteSocketTook(c, n)
+        progress = true
       else:
         let err = cint(osLastError())
         if err == EINTR: continue
         if err == EAGAIN or err == EWOULDBLOCK:
           if c.ws != nil: wsBackpressure(c)
-          loop.armWrite(c)
+          loop.armWrite(c, progress)
           if c.h2 != nil and c.pendingOut < respHighWater:
             drainResume()
           return
@@ -850,11 +1029,12 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         return
     c.wbuf.setLen(0)
     c.wpos = 0
-    if not c.sslReadWantsWrite:
+    if not c.sslReadWantsWrite or c.readParked:
       # No-op once already disarmed, so looping is free. Held while the SSL
       # layer owes a write-driven SSL_read retry: that retry is what flushes
       # OpenSSL's own write buffer, and it only runs while the loop still
-      # watches writability (#372). Always false on a plaintext connection.
+      # watches writability (#372). Always false on a plaintext connection. A
+      # parked connection reads nothing, so there the retry waits for unparkReads.
       loop.disarmWrite(c)
     if c.closeAfterFlush:
       # Close gracefully after writing a response on an HTTP/1 connection: a bare
@@ -896,12 +1076,14 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       if refills >= h2MaxRefillRounds:
         # Yield: arm write so the fresh frames go out on the next writable and
         # the rest of the loop gets a turn.
-        loop.armWrite(c)
+        loop.armWrite(c, progress)
         return
       # else: the socket was still accepting bytes a moment ago, so write the
       # refill now instead of paying an arm / wait / disarm round trip for it.
 
 proc respondError(loop: Loop, c: ptr Connection, code: HttpCode) =
+  if c.state == csFree or c.closeRequested: return   # the handler's own write
+                                                     # found the client gone
   let msg = $code
   appendResponse(c.wbuf, code, loop.core.dateStr, loop.core.serverHeader,
                  "text/plain", msg, [], keepAlive = false, skipBody = false)
@@ -939,15 +1121,16 @@ proc h2Deadline(c: ptr Connection): DeadlineKind =
   ##    sweepTimeouts close a busy connection keepAliveTimeout after it opened
   ##    (e.g. a client streaming SSE batches, one stream at a time).
   ##  - dkBody: a stream still awaits the client's request head/body (a slowloris
-  ##    hold-open, bounded by bodyTimeout), OR every request has finished but the
-  ##    server still owes response bytes parked on an exhausted send window -- the
-  ##    client must send WINDOW_UPDATE, so its silence is a stall, not a legit
-  ##    silent SSE/download (#236). A stream the client finished while the server
+  ##    hold-open, bounded by bodyTimeout). A stream the client finished while the server
   ##    streams a long response back (endStreamSeen) is excluded by
   ##    h2AwaitingClient, so a legitimately-silent client is never wrongly reaped.
-  ##  - dkNone: nothing to time.
+  ##    So is an accepted WebSocket (#436): sweepWsIdle's ping/pong governs it,
+  ##    and with wsPingInterval = 0 nothing does, as on HTTP/1.1.
+  ##  - dkNone: nothing to time here. Response bytes parked on a send window the
+  ##    client keeps shut (#236) are not a deadline of this kind, since frames of
+  ##    any sort re-arm these: sweepTimeouts asks h2SweepStall.
   ##
-  ## All three questions are answered from counters maintained at the state
+  ## Both questions are answered from counters maintained at the state
   ## transitions (#339). This runs on every input event, and the two predicates
   ## used to walk the whole stream table with mpairs, so a 256-stream download
   ## scanned 256 entries twice for every inbound WINDOW_UPDATE batch. The
@@ -956,7 +1139,6 @@ proc h2Deadline(c: ptr Connection): DeadlineKind =
   when not defined(release): h2CheckCounters(c)
   if h2ActiveStreams(c) == 0: dkIdle
   elif h2AwaitingClient(c): dkBody
-  elif h2BlockedOnPeerWindow(c): dkBody
   else: dkNone
 
 proc h2Input(loop: Loop, c: ptr Connection) =
@@ -979,7 +1161,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     # task) never runs for an already-cancelled request.
     if not h2StreamAlive(c, sid): continue
     let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
-                      stream: sid)
+                      stream: sid, bodyWhole: h2BodyWhole(c, sid))
     try:
       {.gcsafe.}:
         loop.callHandler(req, response(req))
@@ -1004,8 +1186,15 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     if dk == dkNone:
       c.deadline = 0
       c.dlKind = dkNone
+    elif dk == dkBody and c.dlKind == dkBody and c.deadline != 0 and
+        h2AwaitingClient(c) and not h2Conn(c).requestInput:
+      # A request body is outstanding and this pass brought nothing of it, only
+      # frames of a WebSocket on the same connection: its deadline stands (#436).
+      # sweepTimeouts asks h2BodyStillMoving before it acts on it.
+      h2Conn(c).peerHeard = true
     else:
       c.setDeadline(loop, dk)
+      h2BodyDeadlineArmed(c)
 
 proc initH2(loop: Loop, c: ptr Connection) =
   c.h2 = newH2Conn(addr loop.core,
@@ -1016,33 +1205,28 @@ proc initH2(loop: Loop, c: ptr Connection) =
                    loop.settings.h2StreamWindow,
                    loop.settings.h2ConnWindow)
 
-const
-  streamBodyHighWater = 1024 * 1024
-    ## HTTP/1 manualAck read-ahead ceiling (one streamRecvBufferCap worth): pause
-    ## the socket recv loop once this many delivered-but-unacked body bytes are
-    ## outstanding. An async pull-reader (await req.read) drains the delivered
-    ## chunks into its own queue and acks on consume; without this bound the loop
-    ## reads (and copies into that queue) the whole upload far faster than the
-    ## handler hashes it -- ~maxBodySize buffered per connection, gigabytes across
-    ## many concurrent uploads (OOM). The sync auto-ack path hashes inline and
-    ## never accrues debt, so it is unaffected.
-  streamBodyLowWater = streamBodyHighWater div 4
-    ## Resume reading once ackBody brings the debt back below this (hysteresis so
-    ## a resume isn't immediately re-paused after one small ack).
-
 proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   ## Deliver newly-arrived request-body bytes to a streaming handler's onBody.
   ## `c.bodyFed` tracks how much has been delivered; `last` is set once the
   ## whole body is in so the final call carries the tail with last=true.
   if c.rs.onBodyCb == nil: return
   let cb = c.rs.onBodyCb
+  let gen = c.gen
+  template give(data: openArray[char], isLast: bool) =
+    c.rs.bodyTaken = true
+    cb(data, isLast)
+    if c.gen != gen: return      # a write in the sink closed the connection
+  if last: c.rs.onBodyCb = nil   # one end of body: closeConn must not fire a
+                                 # second, which would read as truncated (#434)
   if c.parser.chunked:
     # Decoded chunk bytes accumulate in c.chunkBody; end-of-body (the 0-chunk)
     # is only known when the parser reaches prComplete, i.e. `last`.
     let avail = c.chunkBody.len - c.bodyFed
     if avail > 0:
-      cb(toOpenArray(c.chunkBody, c.bodyFed, c.chunkBody.len - 1), last)
+      # Counted before the call: a consumer that takes the chunk at once acks it
+      # from inside, and an ack of bytes not yet counted would be lost.
       if c.rs.bodyManualAck: c.bodyUnacked += avail
+      give(toOpenArray(c.chunkBody, c.bodyFed, c.chunkBody.len - 1), last)
       # Drop the delivered bytes so a streaming chunked upload stays O(read
       # burst) in memory, matching the Content-Length path. The parser keeps
       # appending to the now-empty buffer; because it bounds chunkBody.len (not a
@@ -1053,7 +1237,7 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
       c.chunkBody.setLen(0)
       c.bodyFed = 0
     elif last:
-      cb(toOpenArray(c.chunkBody, 0, -1), true)   # empty final chunk
+      give(toOpenArray(c.chunkBody, 0, -1), true)   # empty final chunk
     if not last and c.parser.pos > c.parser.bodyStart:
       # Compact the *raw* receive buffer. The parser copied the consumed chunk
       # data into c.chunkBody (delivered above), but the raw chunk framing still
@@ -1082,17 +1266,97 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
     let avail = min(c.rlen - bodyStart, c.parser.bodyLen)
     if avail <= 0:
       if last and c.parser.bodyLen == 0:
-        cb(toOpenArray(c.rbuf, 0, -1), true)    # empty body
+        give(toOpenArray(c.rbuf, 0, -1), true)    # empty body
       return
-    cb(toOpenArray(c.rbuf, bodyStart, bodyStart + avail - 1),
-       avail == c.parser.bodyLen)
-    if c.rs.bodyManualAck: c.bodyUnacked += avail
+    if c.rs.bodyManualAck: c.bodyUnacked += avail   # before the call, as above
+    give(toOpenArray(c.rbuf, bodyStart, bodyStart + avail - 1),
+         avail == c.parser.bodyLen)
     let tailLen = c.rlen - (bodyStart + avail)
     if tailLen > 0:                              # a pipelined request follows
       moveMem(addr c.rbuf[bodyStart], addr c.rbuf[bodyStart + avail], tailLen)
     c.rlen = bodyStart + tailLen
     c.parser.bodyLen -= avail
     c.parser.pos = bodyStart                     # tail now begins here
+
+template streamCall(c: ptr Connection, body: untyped) =
+  ## Run a streaming route's handler or body sink (Connection.inStreamCall).
+  c.inStreamCall = true
+  try: body
+  finally: c.inStreamCall = false
+
+proc finishEarly(loop: Loop, c: ptr Connection): bool =
+  ## The HTTP/1 response on `c` is over but its request body is not
+  ## (Connection.endedEarly): this connection parses nothing more. The rest of
+  ## the body is thrown away, never read as a request and never given to the
+  ## handler; the caller flushes the response, and closeAfterFlush then drains
+  ## the peer before closing so a client still sending gets the response rather
+  ## than a RST. A sink still open is given its end now, as truncated
+  ## (req.bodyComplete false), so a handler parked in `req.read()` resumes.
+  ## Idempotent. A no-op on a connection already closing its slot.
+  ##
+  ## True when the caller is to flush. The sink runs user code: a send in it must
+  ## not wind the connection up a second time underneath the caller
+  ## (streamCall), and a write in it can close the connection.
+  if c.state notin {csActive, csClosing} or c.closeRequested: return false
+  c.state = csClosing
+  c.closeAfterFlush = true
+  c.deadline = 0                  # the body is no longer awaited; writeTimeout
+  c.dlKind = dkNone               # bounds the flush, dkDrain what follows it
+  loop.clearBodyPause(c)
+  let gen = c.gen
+  if c.rs.onBodyCb != nil:
+    let cb = c.rs.onBodyCb
+    c.rs.onBodyCb = nil
+    var empty: string
+    noteDrainFire(addr loop.core)
+    streamCall(c):
+      try: cb(toOpenArray(empty, 0, -1), true)
+      except Exception: discard
+  result = c.gen == gen and c.state != csFree and not c.closeRequested
+
+proc discardInput(loop: Loop, c: ptr Connection) =
+  ## Read side of an HTTP/1 connection that has stopped parsing (csClosing) with
+  ## output still to flush. The peer may write its whole body before it reads, so
+  ## keep taking the bytes, but into a scratch buffer: the receive buffer still
+  ## holds the head a running handler may read, and must not grow. Bounded like
+  ## handleDrain, except that at the cap it only stops reading, so the response
+  ## is not cut short; writeTimeout then bounds a peer that never reads it.
+  var scratch: array[8192, char]
+  template stopReading() =
+    # The flush is what finds the connection dead, after a reset woke us.
+    if c.pendingOut > 0: loop.setInterest(c, {Event.Write})
+    loop.flushOut(c)
+    return
+  for _ in 0 ..< drainPassReads:
+    if c.drained >= loop.drainCap: stopReading()
+    when not defined(plainHttp):
+      if c.ssl != nil:
+        c.sslReadWantsWrite = false
+        let (n, st) = tlsRead(c.ssl, addr scratch[0], scratch.len)
+        case st
+        of tlsOk:
+          c.drained += n
+          continue
+        of tlsWantRead: break
+        of tlsWantWrite:
+          c.sslReadWantsWrite = true
+          loop.armWrite(c)
+          break
+        of tlsClosed, tlsError:
+          loop.closeConn(c)
+          return
+    let n = recv(SocketHandle(c.fd), addr scratch[0], scratch.len, cint(0))
+    if n > 0: c.drained += n
+    elif n == 0:
+      c.peerHalfClosed = true    # it may still read the response
+      stopReading()
+    else:
+      let err = cint(osLastError())
+      if err == EINTR: continue
+      if err == EAGAIN or err == EWOULDBLOCK: break
+      loop.closeConn(c)
+      return
+  if c.pendingOut > 0 or c.closeAfterFlush: loop.flushOut(c)
 
 proc startStreamingDispatch(loop: Loop, c: ptr Connection) =
   ## Dispatch a streaming route's handler at headers-complete so it can
@@ -1107,10 +1371,14 @@ proc startStreamingDispatch(loop: Loop, c: ptr Connection) =
                     serial: c.reqSerial)
   try:
     {.gcsafe.}:
-      loop.callHandler(req, response(req))
+      streamCall(c): loop.callHandler(req, response(req))
   except CatchableError:
+    if c.state == csFree: return
     if not c.rs.responded:
       loop.respondError(c, Http500)
+    elif c.rs.respStreaming:
+      c.rs.respStreaming = false   # raised after sendHead: cut the response, as
+      c.closeAfterFlush = true     # processInput does for a buffered route
 
 proc processInput(loop: Loop, c: ptr Connection) =
   ## Parse and dispatch as many complete pipelined requests as the buffer
@@ -1152,8 +1420,9 @@ proc processInput(loop: Loop, c: ptr Connection) =
         (c.pendingOut > 0 or c.closeAfterFlush):
       loop.flushOut(c)
     return
-  if c.awaitingResponse or c.state == csClosing:
-    return
+  if c.awaitingResponse or c.state in {csClosing, csDraining}:
+    return                       # closing: buffered bytes are never parsed (a
+                                 # worker's unpin can arrive in this state)
   if not c.parser.started and c.rlen > 0 and c.rbuf[0] == 'P' and
       (c.ssl == nil or c.alpn == "h2"):
     # Possible h2 connection preface ("PRI * HTTP/2.0..."): prior
@@ -1190,8 +1459,13 @@ proc processInput(loop: Loop, c: ptr Connection) =
         if hasStreamRoute(addr loop.core) and not c.rs.reqStreaming and
             not c.rs.responded:
           loop.startStreamingDispatch(c)
+        if c.state == csFree: return
         if c.rs.reqStreaming:
-          loop.feedBody(c, last = false)
+          if not c.endedEarly:
+            streamCall(c): loop.feedBody(c, last = false)
+          if c.state != csFree and c.endedEarly:
+            discard loop.finishEarly(c)   # answered with the body still
+                                          # arriving; the caller flushes
         elif c.parser.expectContinue and not c.sent100 and not c.rs.responded:
           # Buffered route: the loop must receive the whole body to dispatch, so
           # prompt an Expect: 100-continue client to send it (buffering is the
@@ -1203,9 +1477,16 @@ proc processInput(loop: Loop, c: ptr Connection) =
         c.setDeadline(loop, dkHeader)
       return
     of prError:
-      loop.respondError(c, c.parser.errorStatus)
+      if c.rs.respStreaming:
+        # Malformed body under a response already on its way: an error head here
+        # would land inside that response's body. Cut it instead.
+        c.rs.respStreaming = false
+      else:
+        loop.respondError(c, c.parser.errorStatus)
+      discard loop.finishEarly(c)
       return
     of prComplete:
+      c.rs.bodyEnded = true      # the whole body is in (#434)
       c.deadline = 0
       c.dlKind = dkNone
       inc c.requestCount
@@ -1219,16 +1500,18 @@ proc processInput(loop: Loop, c: ptr Connection) =
       # evaluates the predicate and sets reqStreaming only for a stream route).
       if not c.rs.reqStreaming and hasStreamRoute(addr loop.core):
         loop.startStreamingDispatch(c)
+        if c.state == csFree: return
       if c.rs.reqStreaming:
         # Streaming handler already ran (early or just now): deliver the tail.
-        loop.feedBody(c, last = true)
+        streamCall(c): loop.feedBody(c, last = true)
       else:
         let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
-                          serial: c.reqSerial)
+                          serial: c.reqSerial, bodyWhole: true)
         try:
           {.gcsafe.}:
             loop.callHandler(req, response(req))
         except CatchableError:
+          if c.state == csFree: return
           if not c.rs.responded:
             loop.respondError(c, Http500)
             return
@@ -1238,6 +1521,11 @@ proc processInput(loop: Loop, c: ptr Connection) =
             # partial response rather than parking it forever (below).
             c.rs.respStreaming = false
             c.closeAfterFlush = true
+      # The handler's own flush freed the connection: it closed its WebSocket, or
+      # a write found the client gone. Going on would mark the free slot closing
+      # and close its fd number again, by now perhaps another connection's or the
+      # async dispatcher's own.
+      if c.state == csFree or c.closeRequested: return
       if not c.rs.responded:
         # Deferred response (worker pool / adapter); pause until respond.
         c.awaitingResponse = true
@@ -1300,6 +1588,15 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
       loop.processInput(c)       # resume input paused during pinning
       if c.state != csFree and c.pendingOut > 0 and not loop.pumpHold(c):
         loop.flushOut(c)
+  elif c.state == csDraining:
+    discard                      # already flushed and closing (a second answer,
+                                 # or the last file chunk after its own finish)
+  elif not c.rs.bodyEnded:
+    # Never reset here: the parser is inside the request body, and the reset
+    # would have it read the rest of that body as the next request. A streamed
+    # response still open (a failed worker behind a sendHead) is cut, as below.
+    c.rs.respStreaming = false
+    if loop.finishEarly(c): loop.flushOut(c)
   elif c.closeAfterFlush:
     c.state = csClosing
     loop.flushOut(c)
@@ -1311,6 +1608,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     # desync). Flush whatever is buffered and close instead of resetting.
     c.rs.respStreaming = false
     c.state = csClosing
+    c.closeAfterFlush = true
     loop.flushOut(c)
   else:
     # A response produced outside the dispatch call (worker outbox, async
@@ -1324,11 +1622,21 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     if c.state == csFree: return
     loop.processInput(c)         # pipelined requests may be buffered
     if c.state == csFree: return
-    if c.pendingOut > 0:
+    if c.pendingOut > 0 or c.closeAfterFlush:
       loop.flushOut(c)
     if c.state == csActive and c.rlen == 0 and not c.awaitingResponse:
       c.setDeadline(loop, dkIdle)
     loop.sslResumeCheck(c)       # the reset above may have lifted a read pause
+
+proc goingAway(loop: Loop, c: ptr Connection, ws: WebSocket) =
+  ## Graceful shutdown: send this WebSocket its 1001 close, unless it is closing
+  ## already. `c` is its connection, nil for h3.
+  ##
+  ## The peer may be sending right now. Closing the socket with its bytes unread
+  ## makes the kernel send RST and drop our send queue, the close frame in it, so
+  ## the connection half-closes and drains instead (at most drainTimeoutSec).
+  if c != nil: c.lingerClose = true
+  wscodec.close(ws, 1001, "going away")
 
 proc releasePin(loop: Loop, c: ptr Connection, k: PinKind): bool {.discardable.} =
   ## Release one typed pin after applying its outbox message, then run the
@@ -1353,8 +1661,20 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind): bool {.discardable.}
   if c.closeRequested:
     loop.closeConn(c)              # re-defers if other pins remain
     return false
+  if loop.draining and c.ws != nil and c.inputPausePins == 0:
+    # The ws.blocking body that held this WebSocket is done, and a shutdown
+    # starts none of the messages buffered behind it. Close now rather than from
+    # drainSweep: the frames of a busy peer would be dispatched first, each
+    # pinning the connection again, until the grace period ran out.
+    loop.goingAway(c, WebSocket(core: addr loop.core, fd: c.fd, gen: c.gen))
+    if c.state == csFree: return false
+    loop.sslResumeCheck(c)         # the peer's close frame is still to be read
+    return true
   if c.inputPausePins == 0 and c.rlen > 0:
     loop.processInput(c)
+    if c.state == csClosing and c.closeAfterFlush and c.pendingOut == 0:
+      loop.flushOut(c)           # ended with nothing left to write: no message
+                                 # handler would flush, so start the close here
     if c.state == csFree: return false
   loop.sslResumeCheck(c)   # TLS: the pin that stopped the recv loop is gone, and
                            # a pipelined request may be decrypted inside OpenSSL
@@ -1389,8 +1709,11 @@ proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
     # would flip the state back to csClosing and half-close a second time.
     if c == nil or c.closeRequested or c.state == csDraining: return
     if stream == 0 and c.reqSerial != serial: return   # stale h1 handle (#407)
-    if stream == 0 and not (c.awaitingResponse and c.rs.responded):
-      return                     # nothing deferred is pending
+    if stream == 0 and not (c.awaitingResponse and c.rs.responded) and
+        not (c.endedEarly and not c.inStreamCall):
+      return                     # nothing deferred is pending. A response that
+                                 # ended before its request body is; one made
+                                 # inside the dispatch is wound up on its return
     loop.resumeAfterRespond(c, stream)
 
 proc flushImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
@@ -1475,6 +1798,16 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # branch rather than after the read loop). Flush the pending output here before
   # unwinding. csFree means processInput already closed the slot: nothing to
   # flush -- just return.
+  if c.peerHalfClosed or c.readParked:
+    # The EOF was read already (plaintext HTTP/1, or a WebSocket accepted since:
+    # see below) or the bytes have to wait, so this wake is one of those again,
+    # which kqueue's edge-triggered filter allows, or a reset.
+    if peerReset(c): loop.closeConn(c)
+    return
+  if c.state == csClosing and c.h2 == nil and c.ws == nil and
+      not c.closeRequested:
+    loop.discardInput(c)         # nothing more is parsed: keep the peer moving
+    return
   template returnAfterStateChange() =
     if c.state != csFree and (c.pendingOut > 0 or c.closeAfterFlush):
       loop.flushOut(c)
@@ -1489,15 +1822,17 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     loop.processInput(c)
     if c.state != csActive: returnAfterStateChange()
     if c.rlen < c.rbuf.len: continue
+  var pinnedFull = false       # a worker pin stopped the recv loop, see parkReads
   while true:
-    if c.rs.bodyManualAck and c.bodyUnacked >= streamBodyHighWater:
+    if c.bodyBehind:
       # A manualAck streaming body (an async await-req.read consumer) has fallen
       # behind: >= high-water bytes are delivered-but-unacked (its queue is full).
       # Stop pulling more -- the unread tail waits in the kernel as TCP
-      # backpressure. The fd stays selector-armed; handleRead's tail flags the
-      # connection so the selector wait is capped short (bodyPausedConns), keeping
-      # the async pump cycling to drain the consumer without a busy-spin, and the
-      # recv loop resumes on the next readable event once ackBody drains the debt.
+      # backpressure. handleRead's tail flags the connection so the selector
+      # wait is capped short (bodyPausedConns), keeping the async pump cycling to
+      # drain the consumer, and parks reads so the tail does not make that a
+      # busy-spin. The recv loop resumes on the next readable event once ackBody
+      # drains the debt.
       # Under TLS part of the tail can be decrypted inside OpenSSL rather than
       # waiting in the kernel, and no readable event announces that: handleRead's
       # tail records it (noteSslPending) so the resume re-drives the connection
@@ -1535,6 +1870,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           # Under TLS that next request may already be decrypted inside OpenSSL
           # with the socket drained, so the unpin re-drives the connection rather
           # than waiting for a readable event (noteSslPending / releasePin, #366).
+          pinnedFull = true
           break
         if c.rs.reqStreaming and c.rs.onBodyCb != nil and
             c.rbuf.len >= streamRecvBufferCap:
@@ -1553,8 +1889,8 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           # limit before rejection (#246). Mirrors the streaming/h2 branches.
           compactThenRetry()
         let cap =
-          if c.ws != nil: loop.settings.maxWsMessageSize + 1024
-          else: loop.settings.maxHeaderSize + loop.settings.maxBodySize
+          if c.ws != nil: satAdd(loop.settings.maxWsMessageSize, 1024)
+          else: satAdd(loop.settings.maxHeaderSize, loop.settings.maxBodySize)
         if c.rlen > cap:
           loop.closeConn(c)
           return
@@ -1620,8 +1956,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # here. While paused, bodyPausedConns caps the selector wait so the async pump
   # keeps draining the consumer even though this fd has no new readable event; the
   # recv loop above stops pulling until ackBody's resume drains the debt.
-  let nowPaused = c.state == csActive and c.rs.reqStreaming and
-      c.rs.bodyManualAck and c.bodyUnacked >= streamBodyHighWater
+  let nowPaused = c.state == csActive and c.bodyBehind
   if nowPaused and not c.bodyReadPaused:
     c.bodyReadPaused = true
     inc loop.bodyPausedConns
@@ -1633,27 +1968,33 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # OpenSSL, with the socket already drained. Settle that debt here, on the live
   # pause/pin state after this read (#366).
   loop.noteSslPending(c)
-  if c.peerHalfClosed and c.state == csActive and not c.rs.respStreaming:
-    # The peer will send no more requests: close once any response has been
-    # written (the deferred/worker case sets closeAfterFlush and closes when
-    # the response arrives). A streaming response is exempt -- the client may
-    # half-close its write side and keep reading; finish() closes it.
-    if c.awaitingResponse or c.pendingOut > 0:
-      # flushOut linger-closes (plaintext h1) once the response is written, so the
-      # send buffer flushes with a clean FIN rather than a RST that truncates the
-      # tail for a slow-reading peer. The deferred/worker case still disarms the
-      # fd until the response arrives via the outbox/kick.
+  # A pinned connection has room again if its body was streamed out of rbuf just
+  # now: then the selector has to go on reporting what waits.
+  if c.state == csActive and (nowPaused or
+      (pinnedFull and c.totalPins > 0 and c.rlen == c.rbuf.len)):
+    loop.parkReads(c)
+    return
+  if c.peerHalfClosed and c.state == csActive:
+    # The peer will send no more requests: close once the last response is
+    # written. It may still be reading, and may take as long as it likes.
+    if c.awaitingResponse:
+      # The response is still owed (a deferred or worker one) or mid-stream (a
+      # sendFile between two chunks, an SSE stream). keepAlive = false makes its
+      # own end close the connection. Not closeAfterFlush, which means "the
+      # response is complete" and would close at the first empty write buffer.
+      c.parser.keepAlive = false
+    elif c.pendingOut > 0:
+      # Complete, or never to be: when the FIN cut the request body short, a
+      # handler answering while it reads (an echo) would wait forever for the
+      # rest (#434). flushOut linger-closes once this is written.
       c.closeAfterFlush = true
-      if c.awaitingResponse and c.pendingOut == 0:
-        # No output yet -- the deferred/worker response arrives via the outbox
-        # or kick, not this fd. Stop watching the fd so the persistent EOF
-        # (EPOLLRDHUP) does not busy-spin the loop until the response lands.
-        loop.disarmForResponse(c)
     else:
       # Response already handed to the kernel (pendingOut == 0) but not
       # necessarily transmitted; linger-close so the send buffer flushes with a
       # FIN instead of a possible RST that would truncate it.
       loop.beginLingerClose(c)
+      return
+    loop.refreshInterest(c)
 
 when not defined(plainHttp):
   proc driveHandshake(loop: Loop, c: ptr Connection) =
@@ -1684,22 +2025,44 @@ proc resumeBodyImpl(loopPtr: pointer, fd: int32, gen: uint32,
                     n: int) {.nimcall, gcsafe.} =
   ## LoopCore.hooks.resumeBodyHook: HTTP/1 req.ackBody credit. Repay `n` bytes of
   ## read-ahead debt and, once it falls below the low-water, clear the pause so the
-  ## recv loop pulls the kernel-buffered tail again. The fd stays selector-armed
-  ## throughout, so clearing the flag is enough -- the next readable event (kept
-  ## prompt by the bodyPausedConns wait cap) resumes the recv loop. Called on the
-  ## loop thread; may run re-entrantly (the consumer's onConsume fires from inside
-  ## feedBody's onBody callback, itself inside handleRead), so it must not re-enter
-  ## the recv loop -- doing so would corrupt the shared rbuf mid-move.
+  ## recv loop pulls the kernel-buffered tail again: clearing it also has the
+  ## selector report the fd again, and the next readable event resumes the recv
+  ## loop. Called on the loop thread; may run re-entrantly (the consumer's
+  ## onConsume fires from inside feedBody's onBody callback, itself inside
+  ## handleRead), so it must not re-enter the recv loop -- doing so would corrupt
+  ## the shared rbuf mid-move.
   {.gcsafe.}:
     let loop = cast[Loop](loopPtr)
     if fd < 0: return
     let c = conn(addr loop.core, fd, gen)
     if c == nil: return
-    c.bodyUnacked -= n
-    if c.bodyUnacked < 0: c.bodyUnacked = 0
-    if not c.bodyReadPaused or c.bodyUnacked >= streamBodyLowWater: return
-    loop.clearBodyPause(c)            # below the low-water: let the recv loop pull
-    loop.sslResumeCheck(c)            # TLS: plaintext may be waiting in OpenSSL
+    c.bodyUnacked = max(0, c.bodyUnacked - n)
+    if c.bodyUnacked < streamBodyLowWater: loop.clearBodyPause(c)
+    # Below the mark that paused it, handleRead reads on (and lifts the pause) as
+    # soon as the selector reports the fd: a consumer that acks in part and waits
+    # for more must get it. With a worker on the connection, its unpin does this.
+    loop.sslResumeCheck(c)
+
+proc feedBodyImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
+  ## LoopCore.hooks.feedBodyHook: a sink registered after an await gets the bytes
+  ## that came before it now, not with the client's next ones, which the client
+  ## may be holding back until it hears from the handler.
+  {.gcsafe.}:
+    let loop = cast[Loop](loopPtr)
+    let c = conn(addr loop.core, fd, gen)
+    if c == nil or c.closeRequested or c.state != csActive or
+        not c.rs.reqStreaming or c.rs.bodyEnded:
+      return
+    # A sink that took over from a manualAck one: nobody will ack what that one
+    # was given, so its debt goes with it, and the pause.
+    c.bodyUnacked = 0
+    loop.clearBodyPause(c)
+    loop.sslResumeCheck(c)
+    if c.inStreamCall: return          # the caller goes on with the new sink
+    if c.inputPausePins > 0: return    # the unpin re-runs processInput
+    streamCall(c): loop.feedBody(c, last = false)
+    if c.gen == gen and c.endedEarly and loop.finishEarly(c):
+      loop.flushOut(c)
 
 proc driveSslReady(loop: Loop) =
   ## Read the connections queueSslReady flagged: OpenSSL is holding decrypted
@@ -1712,7 +2075,7 @@ proc driveSslReady(loop: Loop) =
   for (fd, gen) in loop.sslReadyScratch:
     let c = conn(addr loop.core, fd, gen)   # nil once closed or recycled
     if c == nil or c.state != csActive or c.ssl == nil: continue
-    if c.bodyReadPaused or c.totalPins > 0:
+    if c.bodyBehind or c.totalPins > 0:
       c.sslPending = true
       continue
     try:
@@ -1927,6 +2290,9 @@ when not defined(plainHttp):
     if slot.totalPins > 0:
       slot.closeReq = true
       return
+    slot.closeReq = true         # before h3Free's teardown callbacks: a handler
+                                 # they resume must not pin this slot again (as
+                                 # closeRequested in closeConn)
     if slot.conn != nil:
       h3Free(H3Conn(slot.conn))
       slot.conn = nil
@@ -1963,7 +2329,8 @@ when not defined(plainHttp):
             h3StreamRejected(ready, sid):
           continue
         let req = Request(core: addr loop.core, fd: h3SlotFd(slot),
-                          gen: gen, stream: uint32(sid))
+                          gen: gen, stream: uint32(sid),
+                          bodyWhole: h3BodyWhole(ready, sid))
         try:
           {.gcsafe.}:
             loop.callHandler(req, response(req))
@@ -2042,13 +2409,25 @@ proc applyFileMessage(loop: Loop, m: OutMsg) =
   else:
     applyFileChunk(res, m.buf, int(m.code), m.aux, m.user, m.last)
 
+proc resumeWsStream(loop: Loop, c: ptr Connection, w: WsConn) =
+  ## A `ws.blocking:` worker is done with an h2/h3 WebSocket stream (`c` is nil
+  ## for h3). During a graceful shutdown the messages buffered behind it are not
+  ## started: it is closed at once, as over HTTP/1.1 (see releasePin, #437).
+  if loop.draining:
+    wsReleaseStreamPin(addr loop.core, w)
+    loop.goingAway(c, WebSocket(core: addr loop.core, fd: w.fd, gen: w.gen,
+                                stream: w.stream))
+  else: wsResume(addr loop.core, c, w)
+
 proc applyBlockingDone(loop: Loop, m: OutMsg, h3Touched: var bool) =
   ## An awaitable req.blocking worker finished. Release the boxed result and
   ## complete the future *regardless of connection state* -- on shutdown or after
   ## a client drop the connection may be gone, and a dead-conn skip would leak the
   ## box + future.
   let base = cast[BlockingResultBase](m.user)
-  if base.onDone != nil: base.onDone(base)   # complete/fail the future (loop)
+  if base.onDone != nil:
+    try: base.onDone(base)                   # complete/fail the future (loop)
+    except Exception: discard                # what follows must be settled
   GC_unref(base)                             # release the box
   if loop.core.pendingBlockingResults > 0:   # this task is no longer outstanding
     dec loop.core.pendingBlockingResults
@@ -2093,7 +2472,7 @@ when not defined(plainHttp):
           # release -- per-stream pinnedByWorker instead).
           doAssert m.release == prNone
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
-          if w != nil: wsResume(addr loop.core, nil, w)
+          if w != nil: loop.resumeWsStream(nil, w)
         else:
           let w = wsConnForH3(addr loop.core, m.fd, m.gen, m.stream)
           if w != nil: wsFlushRaw(addr loop.core, nil, w, m.data, m.kind == omWsClose)
@@ -2164,7 +2543,7 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
       doAssert m.release == prNone
       let w = wsConnForStream(addr loop.core, c, m.stream)
       if w != nil:
-        wsResume(addr loop.core, c, w)
+        loop.resumeWsStream(c, w)
     return
   # An HTTP/1 response or file message names the request it answers by serial.
   # One whose request has already finished (a late send through a kept handle,
@@ -2225,6 +2604,8 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
   applyResponse(addr loop.core, c, m.stream, int(m.code), loop.unpackCt,
                 loop.unpackHeaders,
                 m.data.toOpenArray(bodyStart, m.data.len - 1))
+  if staleConn(c, m.gen) or (m.stream == 0 and c.reqSerial != m.serial):
+    return                       # a drain callback it fired moved things on
   loop.resumeAfterRespond(c, m.stream)
 
 proc releaseBatchFlushes(loop: Loop): bool {.discardable.} =
@@ -2278,6 +2659,22 @@ proc releaseBatchFlushes(loop: Loop): bool {.discardable.} =
     loop.pendingFlush.setLen(0)
   raised or loop.core.drainFires != fires
 
+proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
+  ## Applying `m` raised. That is user code: a handler, body sink or message
+  ## callback run when the release of the message's pin resumed the connection's
+  ## input (so the pin itself is already settled). Close that connection, as
+  ## run() does for a read that raises.
+  try:
+    if m.fd < 0:
+      when not defined(plainHttp):
+        let h3c = h3ConnOf(addr loop.core, m.fd, m.gen)
+        if h3c != nil: h3GracefulClose(h3c)
+        h3Touched = true
+    else:
+      let c = conn(addr loop.core, m.fd, m.gen)
+      if c != nil: loop.closeConn(c)
+  except Exception: discard
+
 proc processOutbox(loop: Loop) =
   ## Apply worker-produced responses: unpin, write out, resume parsing. Each
   ## message is dispatched to a per-transport handler (see applyBlockingDone /
@@ -2288,15 +2685,18 @@ proc processOutbox(loop: Loop) =
   var h3Touched = false
   try:
     for m in loop.outboxScratch.mitems:
-      if m.kind == omBlockingDone:
-        loop.applyBlockingDone(m, h3Touched)
-      elif m.fd < 0:
-        when not defined(plainHttp):
-          loop.applyOutboxH3(m, h3Touched)
+      # One guard for every kind: the rest of the batch still has pins to
+      # release and responses to deliver.
+      try:
+        if m.kind == omBlockingDone:
+          loop.applyBlockingDone(m, h3Touched)
+        elif m.fd < 0:
+          when not defined(plainHttp):
+            loop.applyOutboxH3(m, h3Touched)
         else:
-          discard
-      else:
-        loop.applyOutboxConn(m)
+          loop.applyOutboxConn(m)
+      except Exception:
+        loop.dropFailed(m, h3Touched)
   finally:
     # A flush here that completes a Future needs no pumpOwed: processOutbox runs
     # from the selector's event branch, ahead of this iteration's pump, which
@@ -2359,6 +2759,13 @@ proc creditStall(loop: Loop, gap: int64) =
     if c.state == csFree: continue
     if c.deadline != 0: c.deadline += gap
     if c.writeDeadline != 0: c.writeDeadline += gap
+    c.stall.credit(gap)
+    h2CreditStall(c, gap)
+  when not defined(plainHttp):
+    for i in 0 ..< loop.core.h3slots.len:
+      let slot = addr loop.core.h3slots[i]
+      if slot.conn != nil and slot.totalPins == 0:
+        h3CreditStall(H3Conn(slot.conn), gap)
   for r in loop.core.wsIdle:
     wsCreditStall(WsConn(r), gap)   # h2/h3 ws keepalive stamps (h1 rides above)
   # ngtcp2's idle and loss timers are absolute stamps of the same kind, but they
@@ -2370,33 +2777,106 @@ proc creditStall(loop: Loop, gap: int64) =
   # keeps a stalled-on connection by widening the window and PINGing instead; see
   # ngNowNs in the ngtcp2 backend.
 
+when defined(linux):
+  var TIOCOUTQ {.importc, header: "<sys/ioctl.h>".}: culong
+elif defined(macosx):
+  var SO_NWRITE {.importc, header: "<sys/socket.h>".}: cint
+
+proc unsentInKernel(fd: int32): int =
+  ## Bytes in the socket's send queue the peer has not acknowledged; -1 if the
+  ## platform does not say.
+  var n: cint = 0
+  when defined(linux):
+    if ioctl(cint(fd), TIOCOUTQ, addr n) == 0: return int(n)
+  elif defined(macosx):
+    var size = SockLen(sizeof(n))
+    if getsockopt(SocketHandle(fd), SOL_SOCKET, SO_NWRITE, addr n,
+                  addr size) == 0: return int(n)
+  -1
+
+when not defined(plainHttp):
+  proc sweepH3Stalls(loop: Loop) =
+    ## The HTTP/3 side of h2SweepStall. QUIC's idle timeout does not end such a
+    ## connection: our own keep-alive PINGs, which the client's stack answers by
+    ## itself, hold it open.
+    let limit = loop.settings.bodyTimeout
+    if limit <= 0 or loop.udpFd < 0: return
+    var acted = false
+    for i in 0 ..< loop.core.h3slots.len:
+      let slot = addr loop.core.h3slots[i]
+      if slot.conn == nil: continue
+      if slot.totalPins > 0:
+        slot.stallSkipped = true               # conn is not ours to touch now
+        continue
+      if slot.stallSkipped:                    # nobody looked meanwhile: start over
+        slot.stallSkipped = false
+        H3Conn(slot.conn).stall.since = 0
+      case h3SweepStall(H3Conn(slot.conn), loop.core.nowSec, limit)
+      of ssNone: discard
+      of ssReset: acted = true
+      of ssClose:
+        loop.h3FreeSlot(i)
+        acted = true
+    if acted: loop.h3Drive()       # their CONNECTION_CLOSE or RESET_STREAM
+
+proc noteWriteDrain(loop: Loop, c: ptr Connection) =
+  ## The socket turns writable only once a good part of its send buffer (which
+  ## can be megabytes) has drained, so a slow client may read all through
+  ## writeTimeout without it taking another byte from us. What the client's
+  ## kernel has acknowledged tells the two apart: a send queue that shrinks is a
+  ## client that reads. One that does not read fills its receive buffer, and the
+  ## queue then stays as it is, whatever it sends us meanwhile.
+  let queued = unsentInKernel(c.fd)
+  if queued < 0: return                    # unknown: only the socket's word then
+  if c.writeQueued > queued + 1:
+    c.writeDeadline = satAdd(int(loop.core.nowSec), loop.settings.writeTimeout)
+  c.writeQueued = queued + 1
+
 proc sweepTimeouts(loop: Loop) =
   for c in loop.core.conns.slots:
     if c.state == csFree: continue
+    if c.writeDeadline != 0: loop.noteWriteDrain(c)
     if c.writeDeadline != 0 and c.writeDeadline <= loop.core.nowSec:
       # Output pending but the socket stayed unwritable past writeTimeout: a
       # slow/stalled reader. Close regardless of the request deadline (which is
       # 0 for a mid-stream or active-h2 connection).
       loop.closeConn(c)
       continue
-    if c.deadline == 0 and c.state == csActive and c.h2 != nil and
-        c.inputPausePins == 0 and h2BlockedOnPeerWindow(c):
-      # Nothing to time, yet a stream owes response bytes it cannot send because
-      # a peer send window is shut: the #236 stall, armed from the sweep because
-      # the stall can begin outside the input path. h2Input's deadline tail runs
-      # only on an inbound event, and a streamed sendFile parks its bytes from
-      # the outbox instead (a chunk read holds pkFileChunk, which deliberately
-      # does not pause input, and its release re-processes input only when bytes
-      # are buffered -- a silent client has none). So a download to a client that
-      # absorbed the initial window and went quiet reached this loop with
-      # deadline 0 and was pinned for the life of the process.
+    if c.h2 != nil and c.state == csActive and loop.settings.bodyTimeout > 0:
+      if c.inputPausePins > 0:
+        c.stall.since = 0          # a WINDOW_UPDATE may sit unread: start over
+      else:
+        # Does the client keep its window shut on a response (#236)? Asked from
+        # the sweep, as the stall can begin outside the input path: a streamed
+        # sendFile parks its bytes from the outbox.
+        if h2BlockedOnPeerWindow(c):
+          let queued = unsentInKernel(c.fd)
+          if queued >= 0: c.stall.noteDelivered(queued)
+        case h2SweepStall(c, loop.core.nowSec, loop.settings.bodyTimeout)
+        of ssNone: discard
+        of ssReset:
+          loop.flushOut(c)
+          if c.state != csActive: continue
+        of ssClose:
+          loop.closeWithGoaway(c, errNoError)
+          continue
+    if (c.deadline == 0 or c.dlKind == dkBody) and c.state == csActive and
+        c.h2 != nil and c.inputPausePins == 0:
+      # Re-derive the policy where the last inbound event may have left it stale.
+      # The last stream can end outside the input path, a WebSocket the
+      # application closed or the keepalive reaped being the usual one, and the
+      # connection must then become idle rather than untimed; and a body deadline
+      # can outlive the request it was armed for (answered early, from a worker
+      # or a continuation) and must not take the WebSockets left on the
+      # connection with it (#436).
       #
-      # Same predicate h2Deadline uses, so this can arm nothing that an inbound
+      # Same predicate h2Input uses, so this can arm nothing that an inbound
       # frame would not have armed; it just does not need one. The gate is
       # inputPausePins rather than totalPins, as h2Input's own is: a file-chunk
       # worker never touches the h2 stream table, so reading its counters here
       # cannot race one.
-      c.setDeadline(loop, dkBody)
+      let dk = h2Deadline(c)
+      if c.deadline == 0 or dk != c.dlKind: c.setDeadline(loop, dk)
     if c.deadline == 0 or c.deadline > loop.core.nowSec:
       continue
     if c.dlKind == dkWsPing:
@@ -2407,6 +2887,10 @@ proc sweepTimeouts(loop: Loop) =
       # dropped by the generation check on the (by then torn-down) connection.
       loop.respondError(c, Http503)
       loop.flushOut(c)
+    elif c.dlKind == dkBody and c.state == csActive and c.inputPausePins == 0 and
+        h2BodyStillMoving(c):
+      c.setDeadline(loop, dkBody)
+      h2BodyDeadlineArmed(c)
     else:
       # includes dkWsPong: no reply, peer is gone. An h2 connection gets a
       # GOAWAY(NO_ERROR) first so the client can tell this server-side timeout
@@ -2416,22 +2900,44 @@ proc sweepTimeouts(loop: Loop) =
 proc sweepWsIdle(loop: Loop) =
   ## Per-stream WebSocket keepalive for h2/h3 (h1 rides the deadline wheel
   ## above). Runs once a second over the tracked WsConns: ping an idle stream,
-  ## close an unresponsive one, and drop closed ones from tracking.
+  ## close an unresponsive one, reset one that will not take a close, and drop
+  ## finished ones from tracking.
+  ##
+  ## The list is taken off the core first: the callbacks run here may accept
+  ## another WebSocket, which adds to it.
   if loop.core.wsIdle.len == 0: return
+  let tracked = move loop.core.wsIdle
   var survivors: seq[RootRef]
   var h3Touched = false
-  for r in loop.core.wsIdle:
+  for r in tracked:
     let w = WsConn(r)
     # h2 ws (fd >= 0) needs its Connection to flush; h3 ws (fd < 0) reaches the
     # stream through the WsConn. A vanished h2 connection means the ws is gone.
     let c = if w.fd >= 0: conn(addr loop.core, w.fd, w.gen) else: nil
     if w.fd >= 0 and c == nil: continue
-    let done = wsSweepIdle(addr loop.core, c, w)
+    if c != nil and c.inputPausePins > 0:
+      # A blocking: worker holds this connection for another stream. Its input is
+      # paused, so a pong or a WINDOW_UPDATE would sit unread in rbuf and the peer
+      # be reaped for our own silence. Start over once it is released.
+      wsRestartIdle(addr loop.core, w)
+      survivors.add r
+      continue
     if w.fd < 0: h3Touched = true
-    elif c != nil and pendingOut(c) > 0:
-      loop.flushOut(c)             # push the ping / close DATA to the socket
-    if not done: survivors.add r
-  loop.core.wsIdle = survivors
+    var held = false
+    if c != nil: held = h2WsHeld(c, w)
+    else:
+      when not defined(plainHttp): held = h3WsHeld(w)
+    try:
+      if wsSweepIdle(addr loop.core, c, w, held) == wsCloseStalled:
+        if c != nil: h2WsAbort(c, w.stream)
+        else:
+          when not defined(plainHttp): h3WsAbort(w)
+      if c != nil and pendingOut(c) > 0:
+        loop.flushOut(c)           # push the ping / close DATA to the socket
+    except Exception:              # an onDrain raised: nothing guards the tick
+      if c != nil and c.state != csFree: loop.closeConn(c)
+    if not w.ended: survivors.add r
+  loop.core.wsIdle.add survivors
   when not defined(plainHttp):
     if h3Touched and loop.udpFd >= 0:
       loop.h3Drive()
@@ -2487,12 +2993,12 @@ proc tick(loop: Loop) =
     let gap = now - loop.core.nowSec
     loop.core.nowSec = now
     loop.refreshDate()
-    when not defined(release): loop.checkBodyPause()
     if gap >= stallCreditGapSec:
       # We did not run for `gap` seconds; only the last of them is time the
       # deadlines should be charged for (see creditStall).
       loop.creditStall(gap - 1)
     loop.sweepTimeouts()
+    when not defined(plainHttp): loop.sweepH3Stalls()
     loop.sweepWsIdle()
     loop.applyQuicReload()
     if loop.acceptSuspendedUntil != 0 and now >= loop.acceptSuspendedUntil and
@@ -2515,14 +3021,56 @@ proc activeH3Conns(loop: Loop): int =
     for i in 0 ..< loop.core.h3slots.len:
       if loop.core.h3slots[i].conn != nil: inc result
 
+proc h1InFlight(c: ptr Connection): bool {.inline.} =
+  ## An HTTP/1 request was handed to its handler and is not finished: the
+  ## response is owed or mid-stream, or the body is still streaming in.
+  c.awaitingResponse or c.rs.reqStreaming
+
+proc closeDrainingWs(loop: Loop, force = false) =
+  ## Graceful shutdown: send every open HTTP/2 and HTTP/3 WebSocket its 1001
+  ## (going away) close, as markDrain does for HTTP/1.1 (#437). beginDrain calls
+  ## this and drainSweep repeats it, for one that could not be closed yet or was
+  ## accepted since; a WebSocket already closing is skipped, so each is sent one
+  ## close frame. As on any close the server starts, the stream ends once that
+  ## frame has left: only a peer that will not take it (a shut window) lasts
+  ## until the grace period runs out.
+  ##
+  ## One held by a running `ws.blocking:` body waits for it, so the reply the
+  ## body is computing still goes out ahead of the close (resumeWsStream closes
+  ## it then). `force` (the grace period is over) stops waiting. A `blocking:`
+  ## request on the same connection holds nothing back: its worker reads a
+  ## snapshot, never the connection's state.
+  ##
+  ## The handles are collected first: a close can deliver onClose, whose code may
+  ## send on, close or accept other WebSockets, or drop the connection. close()
+  ## resolves its handle again, so one that went away meanwhile is a no-op.
+  var open: seq[WebSocket]
+  for r in loop.core.wsIdle:
+    let w = WsConn(r)
+    if not w.isClosing and (force or not w.pinnedByWorker):
+      open.add WebSocket(core: addr loop.core, fd: w.fd, gen: w.gen,
+                         stream: w.stream)
+  if open.len == 0: return
+  for ws in open:
+    if ws.fd >= 0:
+      let c = conn(addr loop.core, ws.fd, ws.gen)
+      if c == nil or c.state != csActive: continue
+      loop.deferBatchFlush(c)     # one send() for all its WebSockets
+      loop.goingAway(c, ws)
+    else: loop.goingAway(nil, ws)
+  loop.releaseBatchFlushes()
+
 proc markDrain(loop: Loop, c: ptr Connection) =
   ## Signal one TCP connection to finish its in-flight work and close.
   if c.state != csActive: return
-  if c.totalPins > 0: return
+  if c.totalPins > 0:
     # A blocking: worker holds this connection. Don't touch its h2 ref here
     # (h2Goaway materializes H2Conn(c.h2)) concurrently with the worker under
     # ORC's non-atomic refcounts. It stays counted (connCount > 0) so the loop
-    # will not exit, and forceCloseAll closes it once the worker unpins.
+    # will not exit; drainSweep marks it once the worker unpins. An HTTP/1
+    # response announces the close already (workers never read the parser).
+    if c.h2 == nil and c.ws == nil: c.parser.keepAlive = false
+    return
   if c.h2 != nil:
     # RFC 9113 6.8 two-step drain: send the GOAWAY(2^31-1) notice so streams
     # already on the wire (and any racing new ones) still complete. An idle
@@ -2536,11 +3084,16 @@ proc markDrain(loop: Loop, c: ptr Connection) =
     loop.flushOut(c)
   elif c.ws != nil:
     # HTTP/1 WebSocket: server-initiated 1001 (going away) close handshake.
-    wscodec.close(WebSocket(core: addr loop.core, fd: c.fd, gen: c.gen,
-                            stream: 0), 1001, "going away")
-  elif c.awaitingResponse or c.pendingOut > 0:
-    c.parser.keepAlive = false            # finish the in-flight response, then close
-    c.closeAfterFlush = true
+    loop.goingAway(c, WebSocket(core: addr loop.core, fd: c.fd, gen: c.gen))
+  elif c.h1InFlight:
+    # Finish the request, then close: keepAlive = false makes the response's own
+    # end do that. Not closeAfterFlush, which means "the response is complete":
+    # set here it closed the connection at the first empty write buffer, so a
+    # handler between two awaits lost its whole response and a download waiting
+    # on its next chunk was cut short (#435).
+    c.parser.keepAlive = false
+  elif c.pendingOut > 0:
+    c.closeAfterFlush = true              # a complete response still in the buffer
     loop.flushOut(c)
   else:
     loop.closeConn(c)                     # idle keep-alive / partial request
@@ -2554,6 +3107,9 @@ proc beginDrain(loop: Loop) =
     except CatchableError: discard
     discard posix.close(cint(loop.listenFd))   # free the port for a replacement
     loop.listenFd = -1
+  # Ahead of markDrain: a connection whose WebSockets were all it had is then
+  # already without streams, and markDrain closes it at once.
+  loop.closeDrainingWs()
   for c in loop.core.conns.slots:
     loop.markDrain(c)
   when not defined(plainHttp):
@@ -2564,10 +3120,11 @@ proc beginDrain(loop: Loop) =
       if slot.totalPins == 0 and slot.conn != nil:
         h3Goaway(H3Conn(slot.conn))   # RFC 9114 GOAWAY
   let grace = max(0, loop.settings.shutdownGrace)
-  loop.drainDeadline = loop.core.nowSec + int64(grace)
+  loop.drainDeadline = satAdd(int(loop.core.nowSec), int(grace))
 
 proc drainSweep(loop: Loop) =
   ## Close connections that finished their in-flight work this iteration.
+  loop.closeDrainingWs()
   for c in loop.core.conns.slots:
     if c.state != csActive: continue
     if c.totalPins > 0: continue
@@ -2576,16 +3133,36 @@ proc drainSweep(loop: Loop) =
       # avoids materializing its h2 ref here (H2Conn(c.h2)) concurrently with
       # the worker, which under ORC's non-atomic refcounts would corrupt the
       # count. forceCloseAll (deferred) closes it once the worker unpins.
-    if c.h2 != nil:
+    if c.ws != nil:
+      # One accepted since the drain began starts its 1001 close now; a no-op
+      # once that was sent.
+      loop.markDrain(c)
+    elif c.h2 != nil:
       # An h2 connection that has drained its in-flight streams: send the final
       # GOAWAY(lastStreamId) (the real cutoff, if only the notice went out) so a
       # client can retry any request above it, then close.
+      #
+      # Both GOAWAYs are flushed here. Neither has anything else to push it: with
+      # the last response already written, write interest is not armed, so the
+      # connection used to sit out the grace period with the final one in wbuf
+      # (#437). markDrain skipped a connection pinned at the time, so its notice
+      # may still be owed as well.
       let h2 = h2Conn(c)
-      if h2ActiveStreams(c) == 0 and (h2.drainNoticeSent or h2.goingAway):
-        if not h2.goingAway: h2Goaway(c)
-        if c.pendingOut > 0: c.closeAfterFlush = true
-        else: loop.closeConn(c)
-    elif c.ws == nil and not c.awaitingResponse and c.pendingOut == 0:
+      if not h2.drainNoticeSent and not h2.goingAway:
+        # Pinned by a blocking: worker when the drain began (markDrain skipped
+        # it): send the notice now, or the connection would outlive its last
+        # stream until the grace expired (#435). Linger, as below.
+        c.lingerClose = true
+        loop.markDrain(c)
+      elif h2ActiveStreams(c) == 0 and not c.closeAfterFlush:
+        h2Goaway(c)                       # a no-op when already sent
+        # Linger: the last response may still be in the kernel's send queue with
+        # the client's WINDOW_UPDATEs for it unread, and a bare close() then
+        # sends a RST that truncates it.
+        c.closeAfterFlush = true
+        c.lingerClose = true
+        loop.flushOut(c)                  # nothing else would send the GOAWAY
+    elif not c.h1InFlight and c.pendingOut == 0:
       loop.closeConn(c)                   # h1 became idle after its response
   when not defined(plainHttp):
     for i in 0 ..< loop.core.h3slots.len:
@@ -2600,13 +3177,17 @@ proc drainSweep(loop: Loop) =
         # iteration: completes the RFC 9114 5.2 two-step drain so the peer learns
         # the last-accepted stream id before the connection closes.
         h3Shutdown(h3c)
-        if h3c.h3StreamCount == 0:
+        if h3c.h3Drained:
           # No in-flight request streams left: close cleanly. The shim flushes
           # the queued final GOAWAY, then emits CONNECTION_CLOSE and reaps the
           # connection, which fires on_conn_close -> the slot is freed. (Freeing
           # the slot here instead would set c->closed immediately and the GOAWAY
           # /CONNECTION_CLOSE would never reach the wire -- the old bug.)
           h3GracefulClose(h3c)
+    if loop.h3FlushPending and loop.udpFd >= 0:
+      # Put the close frames on the wire now rather than after the next wait.
+      try: loop.h3Drive()
+      except Exception: discard
 
 proc forceCloseAll(loop: Loop) =
   ## Grace expired: drop whatever is still open. A connection still pinned by a
@@ -2616,23 +3197,36 @@ proc forceCloseAll(loop: Loop) =
   ## the protocol object we would free. The run loop keeps spinning (still
   ## processing the outbox) until those pins clear, so we never free a slot or
   ## the loop itself under a worker. Idempotent, so re-calling each tick is fine.
+  loop.closeDrainingWs(force = true)      # 1001 even with a ws.blocking: running
   for c in loop.core.conns.slots:
     if c.state != csFree:
+      if c.ws != nil and c.state == csActive:
+        # The same for an HTTP/1.1 one. Before closeConn, which takes the fd out
+        # of the selector and, under a worker's pin, only closes it later: the
+        # frame and the FIN leave now. The worker holds a pin and a handle, never
+        # the write buffer, so this races nothing.
+        loop.goingAway(c, WebSocket(core: addr loop.core, fd: c.fd, gen: c.gen))
       # h2: GOAWAY(NO_ERROR) before the drop, as on the timeout paths. Idempotent
       # (h2Goaway is a no-op once goingAway), so re-calling each tick is fine.
       loop.closeWithGoaway(c, errNoError)
   when not defined(plainHttp):
-    for i in 0 ..< loop.core.h3slots.len:
-      loop.h3FreeSlot(i)
+    if loop.udpFd >= 0 and loop.activeH3Conns > 0:
+      # The loop may exit right after this, so pump the close frames out first,
+      # then the CONNECTION_CLOSE each freed connection queues. Without the second
+      # the peer is left to its idle timeout.
+      ngPump()
+      for i in 0 ..< loop.core.h3slots.len:
+        loop.h3FreeSlot(i)
+      ngPump()
 
 proc drainDone(loop: Loop): bool {.inline.} =
   loop.connCount == 0 and loop.activeH3Conns == 0
 
-proc drainComplete(loop: Loop): bool =
-  ## Can the drain loop exit? All connections must be gone AND the async adapter
-  ## must have no pending operations. A `blocking:` worker's result is delivered
-  ## via the outbox, which completes the awaiting future and *then* frees the
-  ## connection; the future's own continuation is scheduled on the adapter's
+proc asyncDrained(loop: Loop): bool =
+  ## The async half of drainComplete, asked once every connection is gone: the
+  ## async adapter must have no pending operations. A `blocking:` worker's
+  ## result is delivered via the outbox, which completes the awaiting future and
+  ## *then* frees the connection; the future's own continuation is scheduled on the adapter's
   ## dispatcher and runs on a later pump. If we exited on connCount alone, that
   ## in-flight continuation (and the future + blocking box it holds) would be
   ## orphaned at teardown instead of released -- a shutdown-time leak. So keep
@@ -2653,7 +3247,6 @@ proc drainComplete(loop: Loop): bool =
   ## reach 0 while the completion is still in flight. Waiting for it guarantees
   ## the worker's `onDone` runs -- completing the awaiting future -- before exit,
   ## instead of orphaning the future and its suspended continuation.
-  if not loop.drainDone(): return false
   let watched = loop.core.hooks.pendingHook != nil and
                 loop.core.hooks.pendingHook()
   if not watched and loop.core.pendingBlockingResults == 0: return true
@@ -2661,6 +3254,23 @@ proc drainComplete(loop: Loop): bool =
     loop.asyncDrainDeadline = loop.core.nowSec + 3
     return false
   loop.core.nowSec >= loop.asyncDrainDeadline
+
+proc workerTasks(loop: Loop): int =
+  ## blocking: tasks queued or running that still refer to this loop's LoopCore.
+  if loop.core.pool == nil: 0
+  else: cast[ptr WorkerPool](loop.core.pool).tasksFor(addr loop.core)
+
+proc drainComplete(loop: Loop): bool =
+  ## Can the drain loop exit? All connections must be gone, the async adapter
+  ## drained, and no worker may be on a task of this loop's: a pin covers only
+  ## the part of a task up to its first send, and h2/h3 WebSocket tasks take none
+  ## on the connection, yet what each still sends is for this loop to deliver or
+  ## release (#435). Shutdown gains nothing by exiting earlier: it waits for the
+  ## workers as well, under the same hard timeout.
+  loop.drainOnWorkers = false
+  if not loop.drainDone() or not loop.asyncDrained(): return false
+  loop.drainOnWorkers = loop.workerTasks() > 0
+  not loop.drainOnWorkers
 
 proc registerAdapterFd(loop: Loop) =
   ## Register the async adapter's dispatcher selector fd (a kqueue or epoll fd)
@@ -2706,12 +3316,14 @@ proc releaseOnAbort(loop: Loop) =
   ## drain can resume continuations that write a response or re-arm a
   ## connection through it. Then every live connection's fd is closed, so its
   ## client sees a FIN (or a reset) instead of hanging on a socket no thread
-  ## serves; the Connection memory is left alone, since a blocking: worker may
-  ## still hold a pin on it and post to the outbox, which the server frees only
-  ## after it joins the workers. The listeners close here too, and are set to -1
-  ## like beginDrain does, so runLoopThread closes only the ones a loop never
-  ## took over (newLoop failed) and never a number this loop already closed and
-  ## another thread may have reused.
+  ## serves. A blocking: worker may still be on a task of this loop's. It is not
+  ## waited for: all it reads is its own snapshot of the request and the part of
+  ## the LoopCore that is never released, the config included, and what it sends
+  ## finds the outbox closed (see LoopCore). The same has to hold for a thread of
+  ## the application's, which nothing here could wait for. The listeners close
+  ## here too, and are set to -1 like beginDrain does, so runLoopThread closes
+  ## only the ones a loop never took over (newLoop failed) and never a number
+  ## this loop already closed and another thread may have reused.
   if loop.adapterFd >= 0:
     try: loop.selector.unregister(loop.adapterFd)
     except CatchableError, Defect: discard
@@ -2733,12 +3345,22 @@ proc releaseOnAbort(loop: Loop) =
     discard posix.close(cint(loop.udpFd))
     loop.udpFd = -1
 
+template contained(body: untyped) =
+  ## A sweep over all connections, run outside the event branch's
+  ## per-connection guard: a raise for one of them must not end the loop thread.
+  ## The sweep resumes on the next pass.
+  try: body
+  except Exception: discard
+
 proc run*(loop: Loop) =
+  when not defined(release):
+    var auditedSec = 0'i64
   loop.core.threadId = getThreadId()
   loop.core.hooks.kick = kickImpl
   loop.core.hooks.flushHook = flushImpl
   loop.core.hooks.flushNowHook = flushNowImpl
   loop.core.hooks.resumeBodyHook = resumeBodyImpl
+  loop.core.hooks.feedBodyHook = feedBodyImpl
   installWsHooks(addr loop.core)   # h2 WebSocket (RFC 8441) stream lookup
   when not defined(plainHttp):
     installH3WsHooks(addr loop.core)   # h3 WebSocket (RFC 9220) stream lookup
@@ -2755,13 +3377,15 @@ proc run*(loop: Loop) =
       loop.releaseOnAbort()
   while true:
     if loop.stopFlag[].load(moAcquire) and not loop.draining:
-      loop.tick()                     # refresh nowSec before arming the deadline
-      loop.beginDrain()
+      contained: loop.tick()          # refresh nowSec before arming the deadline
+      contained: loop.beginDrain()
     if loop.draining and loop.drainComplete():
       break
     var timeoutMs = 1000
     if loop.draining:
-      timeoutMs = 100                 # check the grace deadline promptly
+      # Check the grace deadline promptly. A worker's task ends without a wakeup
+      # when its last message was already applied, so poll for that.
+      timeoutMs = if loop.drainOnWorkers: 5 else: 100
     if loop.pumpCap >= 0:
       # An adapter has pending async operations: bound the wait so
       # timer/IO completions from its dispatcher aren't starved.
@@ -2848,10 +3472,10 @@ proc run*(loop: Loop) =
       let c = loop.core.conns.at(key.fd)
       if c.state == csFree:
         continue
-      if c.state == csDraining:
-        loop.handleDrain(c)      # read-discard until EOF/deadline, then close
-        continue
       try:
+        if c.state == csDraining:
+          loop.handleDrain(c)    # read-discard until EOF/deadline, then close
+          continue
         if c.awaitingProxy:
           loop.handleProxyHeader(c)   # read the PROXY header before TLS/HTTP
           continue
@@ -2865,6 +3489,11 @@ proc run*(loop: Loop) =
               loop.handleRead(c)     # retry the SSL_read that wanted the write
               if c.state == csFree:
                 continue
+            if c.ssl != nil:
+              # Room in the send buffer means the peer took data. The next
+              # SSL_write may use it up on the rest of a record without
+              # finishing one, which flushOut cannot tell from no progress.
+              c.writeDeadline = 0
           loop.flushOut(c)
           if c.state == csFree:
             continue
@@ -2921,7 +3550,12 @@ proc run*(loop: Loop) =
     let firesAfterPump = loop.core.drainFires
     if loop.adapterFd == -1 and loop.core.hooks.ioFdHook != nil:
       loop.registerAdapterFd()
-    loop.tick()
+    contained: loop.tick()
+    when not defined(release):
+      if loop.core.nowSec != auditedSec:   # not contained: a failure must show
+        auditedSec = loop.core.nowSec
+        loop.checkBodyPause()
+        loop.checkParked()
     when not defined(plainHttp):
       # Anything that ran after this iteration's h3Drive (a continuation the
       # async pump resumed, a timeout sweep) may have sent or closed on an h3
@@ -2936,29 +3570,29 @@ proc run*(loop: Loop) =
         loop.core.hooks.pumpHook != nil:
       loop.pumpOwed = true             # see firesAfterPump (#421)
     if loop.draining:
-      loop.drainSweep()               # close connections that just finished
+      contained: loop.drainSweep()    # close connections that just finished
       if loop.drainComplete():
         break
       if loop.core.nowSec >= loop.drainDeadline:
-        loop.forceCloseAll()          # grace expired: drop the rest
+        contained: loop.forceCloseAll() # grace expired: drop the rest
         if loop.drainComplete():
           break
-        # Everything else is a connection still pinned by a running blocking:
-        # worker; forceCloseAll deferred its teardown. Keep the loop alive and
+        # What is left waits on blocking: tasks (a pinned connection, whose
+        # teardown forceCloseAll deferred, or a task that outlived its own), or
+        # briefly on the async adapter. A handler cannot add to them:
+        # acquireDispatchPin refuses a closed connection. Keep the loop alive and
         # processing the outbox until the workers finish and unpin, rather than
         # freeing the loop's memory under them (use-after-free). Nim has no safe
         # way to cancel a running thread, so a `blocking:` handler that never
         # returns cannot be reclaimed -- surface it once instead of hanging
         # silently, so the operator can see why shutdown is stuck.
-        if not loop.warnedDrainStuck:
+        let stuck = if loop.warnedDrainStuck: 0 else: loop.workerTasks()
+        if stuck > 0:
           loop.warnedDrainStuck = true
-          var stuck = 0
-          for c in loop.core.conns.slots:
-            if c.state != csFree and c.totalPins > 0: inc stuck
           opLog("graceful shutdown is waiting on " & $stuck &
-            " connection(s) held by a still-running blocking: handler; the " &
-            "loop cannot exit until they return (a handler that never returns " &
-            "will block shutdown -- blocking: bodies must finish)")
+            " unfinished blocking: task(s); the loop cannot exit until they " &
+            "return (a handler that never returns will block shutdown -- " &
+            "blocking: bodies must finish)")
   tailRan = true
   when not defined(plainHttp):
     if loop.udpFd >= 0:
@@ -2985,18 +3619,24 @@ type LoopThreadArg* = tuple
   ## Plain-data bundle for starting a loop on its own thread; the Loop
   ## itself is constructed inside the thread (refs never cross threads).
   ## The outbox is created by the caller (see connection.newOutbox) and
-  ## freed by the caller after workers and loops have stopped.
+  ## released by the caller after workers and loops have stopped.
+  ##
+  ## No refs, the handlers included: the Thread holding this tuple is destroyed by
+  ## whichever thread closes the server. ORC keeps its cycle candidates in a
+  ## per-thread buffer and an object's place in it on the object, so a decref on
+  ## a thread that then ends leaves both pointing into freed memory, and one of
+  ## an object the starting thread had registered corrupts that thread's buffer.
   settings: VortexConfig
-  handler: RequestHandler
+  handler: RawClosure
   stopFlag: ptr Atomic[bool]
   listenFd: SocketHandle
   pool: pointer
   outbox: ptr Outbox
   tls: pointer
   udpFd: SocketHandle
-  streamRoute: StreamRouteCb
+  streamRoute: RawClosure
   quicReload: pointer
-  alive: ptr Atomic[int]     ## shared live-thread counter; decremented when this
+  alive: ptr Atomic[int]     ## shared live-loop counter; decremented when this
                              ## loop thread exits so a timed shutdown can detect a
                              ## loop wedged by a stuck worker (nil = not tracked)
 
@@ -3007,20 +3647,14 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   # loop failing degrades the server instead of killing it. Close this loop's
   # listeners so its share of connections isn't blackholed by a dead listener.
   var loopOwnsFds = false     # the Loop took over the listeners (see except)
+  let core = createShared(LoopCore)
+  core.outbox = arg.outbox
   try:
-    block:
-      let loop = newLoop(arg.settings, arg.handler, arg.stopFlag, arg.listenFd,
-                         arg.pool, arg.outbox, arg.tls, arg.udpFd,
-                         arg.streamRoute, arg.quicReload)
-      loopOwnsFds = true
-      loop.run()
-    # The Loop (and any async-dispatcher state) is now out of scope. Under ORC,
-    # a cyclic object decref'd here is only queued in this thread's cycle-root
-    # buffer; if the thread exits with it still queued, the process-exit
-    # collection on the main thread walks this (now-gone) thread's buffer and
-    # crashes. Force the collection here, on the owning thread, so nothing is
-    # left for teardown to trip over.
-    when defined(gcOrc): GC_fullCollect()
+    let loop = newLoop(core, arg.settings, arg.handler, arg.stopFlag,
+                       arg.listenFd, arg.pool, arg.tls, arg.udpFd,
+                       arg.streamRoute, arg.quicReload)
+    loopOwnsFds = true
+    loop.run()
   except CatchableError, Defect:
     opLog("event-loop thread exited on error: " & getCurrentExceptionMsg())
     # Once the Loop exists it owns the listeners: run's exit (releaseOnAbort,
@@ -3032,6 +3666,14 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
         discard posix.close(cint(arg.listenFd))
       if arg.udpFd != osInvalidSocket:
         discard posix.close(cint(arg.udpFd))
+  # The Loop and any async-dispatcher state are out of scope now, on both paths.
+  retireCore(core)
+  # Under ORC, a cyclic object decref'd here is only queued in this thread's
+  # cycle-root buffer; if the thread exits with it still queued, the process-exit
+  # collection on the main thread walks this (now-gone) thread's buffer and
+  # crashes. Force the collection here, on the owning thread, so nothing is left
+  # for teardown to trip over.
+  when defined(gcOrc): GC_fullCollect()
   # The WebSocket pump's reused frame buffer is a thread-local; free it here on
   # both paths, since nothing destroys a thread-local when the thread exits.
   wsReleasePumpBuffer()

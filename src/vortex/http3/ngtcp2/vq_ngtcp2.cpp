@@ -35,6 +35,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -130,6 +131,13 @@ struct Stream {
   bool everBlocked = false;   // nghttp3 stream currently blocked in ngtcp2
   bool stopSent = false;      // we sent STOP_SENDING(H3_NO_ERROR) after a
                               // complete response (#404): not a reset-class close
+  bool cut = false;           // we gave up on a response the client would not
+                              // take (vq_stream_cut): not the client's reset
+  bool writeShut = false;     // the peer sent STOP_SENDING (or we reset the
+                              // stream): nothing more is delivered on it
+  bool tunnel = false;        // an accepted WebSocket, see Conn::ackedTunnel
+  uint32_t urgency = 0;       // of a tunnel: what the client asked for
+  bool behind = false;        // in Conn::tunnelsBehind
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
   // request header accumulation (owned copies; borrowed to on_headers)
@@ -157,6 +165,11 @@ struct Conn {
   bool wantClose = false;             // emit CONNECTION_CLOSE(ccerr) then close
   bool wantGracefulClose = false;     // flush pending h3 frames (final GOAWAY)
                                       // first, THEN emit CONNECTION_CLOSE(ccerr)
+  uint64_t ackedBody = 0;             // response body bytes the peer has
+                                      // acknowledged, over all streams ever
+  uint64_t ackedTunnel = 0;           // the same for WebSocket streams
+  std::vector<int64_t> tunnelsBehind; // WebSocket streams that have had their
+                                      // turn, see takeTurn. Only open ones
   uint64_t reset_count = 0;           // client request streams closed via reset
                                       // (rapid-reset budget, #251)
   ngtcp2_ccerr ccerr{};               // application error for the close
@@ -363,6 +376,11 @@ int h3StreamClose(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code,
   if (cb.on_stream_close)
     cb.on_stream_close(c->engine->cfg.user, c->conn_ud, stream_id,
                        app_error_code);
+  if (Stream *s = c->stream(stream_id); s && s->behind) {
+    auto &behind = c->tunnelsBehind;
+    behind.erase(std::remove(behind.begin(), behind.end(), stream_id),
+                 behind.end());
+  }
   c->streams.erase(stream_id);
   return 0;
 }
@@ -382,6 +400,7 @@ int h3AckedStreamData(nghttp3_conn *, int64_t stream_id, uint64_t datalen,
   auto *c = static_cast<Conn *>(cud);
   if (Stream *s = c->stream(stream_id)) {
     s->acked += datalen;
+    (s->tunnel ? c->ackedTunnel : c->ackedBody) += datalen;
     s->body.ack(s->acked);
     auto &cb = c->engine->cfg.cb;
     if (cb.on_stream_writable)
@@ -476,6 +495,23 @@ int cbHandshakeCompleted(ngtcp2_conn *, void *user_data) {
   // connection (#362).
   if (c->wantClose || c->closed) return 0;
   if (!c->h3 && setupHttpConn(c) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  // The idle timeout in force is min(ours, the peer's) (RFC 9000 10.1), and the
+  // peer's is only known now. acceptConn armed the keep-alive from ours alone, so
+  // a keepAliveTimeout more than three times the peer's window let the connection
+  // expire between two PINGs, and an idle WebSocket with it, before its own ping
+  // was ever due (#436). The floor keeps a tiny advertised window from turning
+  // the keep-alive into a PING flood; a window that leaves no room for a PING a
+  // second is therefore not kept alive (HARDENING.md, wsPingInterval).
+  const ngtcp2_transport_params *peer =
+      ngtcp2_conn_get_remote_transport_params(c->conn);
+  const ngtcp2_transport_params *ours =
+      ngtcp2_conn_get_local_transport_params(c->conn);
+  if (peer && ours && peer->max_idle_timeout > 0 &&
+      peer->max_idle_timeout < ours->max_idle_timeout) {
+    ngtcp2_duration every = peer->max_idle_timeout / 3;
+    if (every < NGTCP2_SECONDS) every = NGTCP2_SECONDS;
+    ngtcp2_conn_set_keep_alive_timeout(c->conn, every);
+  }
   return 0;
 }
 
@@ -529,7 +565,7 @@ int cbStreamClose(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   auto *c = static_cast<Conn *>(user_data);
   // Read before nghttp3_conn_close_stream: its stream_close callback erases it.
   const Stream *cs = c->stream(stream_id);
-  const bool stopSent = cs && cs->stopSent;
+  const bool ours = cs && (cs->stopSent || cs->cut);
   if (c->h3) nghttp3_conn_close_stream(c->h3, stream_id, app_error_code);
   // Grant the client one more bidi stream to replace the finished request one,
   // via a MAX_STREAMS frame. Without this the peer is capped forever at the
@@ -543,9 +579,11 @@ int cbStreamClose(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   // stream did not complete cleanly -- on client bidi streams, and tear the
   // connection down with H3_EXCESSIVE_LOAD (0x0107) once they exceed the budget.
   // A stream we stopped ourselves after answering it in full (#404) carries an
-  // app error code too, but it is a completed request, not a reset.
+  // app error code too, but it is a completed request, not a reset. Nor is a
+  // stalled response we cut: that takes bodyTimeout each, so it is not rapid,
+  // and a page that pauses downloads would lose its connection in the end.
   if (c->engine->cfg.max_reset_streams > 0 && (stream_id & 0x03) == 0 &&
-      (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && !stopSent) {
+      (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && !ours) {
     if (++c->reset_count > c->engine->cfg.max_reset_streams &&
         !c->wantClose && !c->closed) {
       ngtcp2_ccerr_set_application_error(&c->ccerr, 0x0107 /*H3_EXCESSIVE_LOAD*/,
@@ -570,6 +608,28 @@ int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t, uint64_t,
   if (s && !s->stopSent) s->peerReset = true;
   return 0;
 }
+
+// The peer reads no more of this stream. ngtcp2 has reset our side, so what is
+// buffered or unacknowledged will never be acknowledged: say so once, so a
+// WebSocket waiting for its close frame to leave is not held by it.
+void noteWriteShut(Conn *c, int64_t stream_id) {
+  Stream *s = c->stream(stream_id);
+  if (!s || s->writeShut) return;
+  s->writeShut = true;
+  auto &cb = c->engine->cfg.cb;
+  if (cb.on_stream_writable)
+    cb.on_stream_writable(c->engine->cfg.user, c->conn_ud, stream_id);
+}
+
+#if NGTCP2_VERSION_NUM >= 0x011800
+// ngtcp2 >= 1.24. Without it writeConn still learns of the stop from
+// NGTCP2_ERR_STREAM_SHUT_WR, on the next write to the stream.
+int cbRecvStopSending(ngtcp2_conn *, int64_t stream_id, uint64_t,
+                      void *user_data, void *) {
+  noteWriteShut(static_cast<Conn *>(user_data), stream_id);
+  return 0;
+}
+#endif
 
 int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t,
                             uint64_t datalen, void *user_data, void *) {
@@ -865,6 +925,9 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   cbs.stream_open = cbStreamOpen;
   cbs.stream_close = cbStreamClose;
   cbs.stream_reset = cbStreamReset;
+#if NGTCP2_VERSION_NUM >= 0x011800
+  cbs.recv_stop_sending = cbRecvStopSending;
+#endif
   cbs.rand = cbRand;
   cbs.get_new_connection_id = cbGetNewCid;
   cbs.remove_connection_id = cbRemoveCid;
@@ -931,6 +994,38 @@ void sendConnClose(Conn *c, uint64_t now_ns) {
   c->closed = true;
 }
 
+void setUrgency(Conn *c, int64_t sid, uint32_t urgency) {
+  nghttp3_pri pri{};
+  pri.urgency = urgency;
+  pri.inc = 1;
+  nghttp3_conn_set_server_stream_priority(c->h3, sid, &pri);
+}
+
+// nghttp3 sends a non-incremental response (the default) to its end before it
+// turns to another stream of the same urgency, so a WebSocket beside a download
+// got neither its handshake answered nor a ping or a close out until that was
+// over. So WebSockets take turns with ordinary responses: one is served a level
+// ahead of its urgency, then a level behind it until an ordinary stream has sent
+// something. (At urgency 0 there is no level ahead: it waits among its equals.)
+// Called after each write on stream `sid`.
+void takeTurn(Conn *c, int64_t sid) {
+  if (sid & 3) return;                  // control and QPACK streams
+  Stream *s = c->stream(sid);
+  if (s && s->tunnel) {
+    if (s->behind) return;
+    s->behind = true;
+    c->tunnelsBehind.push_back(sid);
+    setUrgency(c, sid, std::min<uint32_t>(s->urgency + 1, NGHTTP3_URGENCY_LOW));
+  } else if (!c->tunnelsBehind.empty()) {
+    for (int64_t t : c->tunnelsBehind)
+      if (Stream *w = c->stream(t)) {
+        w->behind = false;
+        setUrgency(c, t, w->urgency > 0 ? w->urgency - 1 : 0);
+      }
+    c->tunnelsBehind.clear();
+  }
+}
+
 void writeConn(Conn *c, uint64_t now_ns) {
   if (!c->conn || c->closed) return;
   uint8_t buf[kMaxUdpPayload];
@@ -975,12 +1070,15 @@ void writeConn(Conn *c, uint64_t now_ns) {
     if (nw < 0) {
       switch (nw) {
       case NGTCP2_ERR_WRITE_MORE:
-        if (c->h3 && sid >= 0)
+        if (c->h3 && sid >= 0) {
           nghttp3_conn_add_write_offset(c->h3, sid, static_cast<size_t>(ndatalen));
+          if (ndatalen > 0) takeTurn(c, sid);
+        }
         continue;
       case NGTCP2_ERR_STREAM_DATA_BLOCKED:
       case NGTCP2_ERR_STREAM_SHUT_WR:
         if (c->h3 && sid >= 0) nghttp3_conn_block_stream(c->h3, sid);
+        if (nw == NGTCP2_ERR_STREAM_SHUT_WR) noteWriteShut(c, sid);
         continue;
       case NGTCP2_ERR_DRAINING:
         c->draining = true; return;
@@ -988,8 +1086,10 @@ void writeConn(Conn *c, uint64_t now_ns) {
         c->closed = true; return;
       }
     }
-    if (ndatalen >= 0 && c->h3 && sid >= 0)
+    if (ndatalen >= 0 && c->h3 && sid >= 0) {
       nghttp3_conn_add_write_offset(c->h3, sid, static_cast<size_t>(ndatalen));
+      if (ndatalen > 0) takeTurn(c, sid);
+    }
     if (nw == 0) {
       // Nothing left to send. For a graceful close (vq_conn_close): the queued
       // h3 control frames -- notably the final GOAWAY submitted by
@@ -2090,9 +2190,59 @@ size_t vq_stream_backlog(VqConn *conn, int64_t stream_id) {
   return s ? s->body.backlog() : 0;
 }
 
+size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  Stream *s = c->stream(stream_id);
+  return s ? static_cast<size_t>(s->body.end - s->acked) : 0;
+}
+
+void vq_stream_tunnel(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  Stream *s = c->stream(stream_id);
+  if (!s) return;
+  s->tunnel = true;
+  nghttp3_pri pri;
+  if (c->h3 && nghttp3_conn_get_stream_priority(c->h3, &pri, stream_id) == 0) {
+    s->urgency = pri.urgency;
+    setUrgency(c, stream_id, pri.urgency > 0 ? pri.urgency - 1 : 0);
+  }
+}
+
+uint64_t vq_stream_window(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  return c->conn ? ngtcp2_conn_get_max_stream_data_left(c->conn, stream_id) : 0;
+}
+
+uint64_t vq_conn_acked(VqConn *conn, int tunnels) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  return tunnels ? c->ackedTunnel : c->ackedBody;
+}
+
+int vq_stream_write_shut(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  Stream *s = c->stream(stream_id);
+  return s && s->writeShut ? 1 : 0;
+}
+
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
+  if (Stream *s = c->stream(stream_id)) s->writeShut = true;
   if (c->conn) ngtcp2_conn_shutdown_stream(c->conn, 0, stream_id, app_error);
+}
+
+void vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  vq_stream_reset(conn, stream_id, app_error);
+  if (c->h3) nghttp3_conn_shutdown_stream_write(c->h3, stream_id);
+  // The Stream stays until the client has acknowledged the reset, which it may
+  // never do, so the body goes now. Nothing reads it again: nghttp3 schedules
+  // the stream no more, and ngtcp2 does not retransmit data of a reset stream.
+  if (Stream *s = c->stream(stream_id)) {
+    s->cut = !s->peerReset;
+    s->body.q.clear();
+    s->body.base = s->body.handed = s->body.end;
+    s->body.fin = true;
+  }
 }
 
 int vq_stream_stop_sending(VqConn *conn, int64_t stream_id) {

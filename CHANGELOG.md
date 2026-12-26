@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `RequestGoneError` is new public API: the exported `CatchableError` an
+  awaitable `req.blocking(...)` raises when its body was not run because the
+  request is over. Its `answered` field tells a complete response (true) from a
+  client that left (false). Do not retry on it. (#433)
+- `req.bodyComplete` is new public API: true only once the whole request body
+  really arrived. Check it before storing or acknowledging a streamed upload; it
+  is false for a body that was cut short, and whenever the answer is not known.
+  See the README's Upload section for how long it holds. (#434)
 - Documentation site at <https://cryo2010.github.io/nim-vortex/>: a VitePress
   project in `docs/` with the README's content split into guide pages and local
   search. The new `Docs` workflow builds it on pull requests and deploys it to
@@ -251,6 +259,218 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A WebSocket no longer waits for the end of a download on the same connection.
+  A response keeps its turn among those of the same urgency until it is complete
+  (RFC 9218, unless it is incremental), and over HTTP/2 and HTTP/3 that held for
+  WebSocket messages, pings and closes too, over HTTP/3 even for the answer to
+  the handshake. They take turns now, and the order of ordinary responses is
+  unchanged. A healthy client was closed with 1011 for a ping it had never been
+  sent, or lost its close frame to a reset. Nor does `wsPongTimeout` run while a
+  frame still waits behind other streams. (#437)
+- `wsPongTimeout` over HTTP/2 and HTTP/3, and the bound on a client that takes no
+  response bytes, could fire up to a second early. They are now never early, and
+  up to about two seconds late. (#437)
+- Over HTTP/2, frames sent on a WebSocket the server had closed kept a stalled
+  upload beside another WebSocket alive past `bodyTimeout`. They no longer do, and
+  empty ones are charged to `maxControlFrames`. (#436)
+- Over HTTP/3, a `req.blocking:` begun after the client had closed the WebSocket
+  failed with `RequestGoneError.answered` set, as if the application had closed
+  it. It is false now, as on the other protocols. (#433)
+- A client that never opened its flow-control window could hold a connection and
+  the response parked on it for as long as it liked. Over HTTP/2 `bodyTimeout`
+  ended such a stall only if the client was silent: a PING, a SETTINGS, a window
+  update that freed nothing or a message on a WebSocket beside it started the
+  timeout again. Over HTTP/3 nothing ended it at all. Now only progress counts:
+  response bytes the client takes (acknowledges, over HTTP/3), or other requests
+  moving on the same connection. A slow reader is not cut off, not even one that
+  spends longer than the timeout on what the kernel had already buffered for it
+  (Linux and macOS), nor for the time a `blocking:` body held the connection, nor
+  for a response that waits behind busy WebSockets. The same bound covers
+  WebSocket output. If the connection also carries a live WebSocket, or an answer
+  the server has not finished, only the stalled responses are reset
+  (`CANCEL`, `H3_REQUEST_CANCELLED`) and it stays open, so a page may pause a
+  download and go on using its WebSocket. Otherwise it is closed.
+- HTTP/1.1 uploads read with `req.onBody(cb, manualAck = true)` or `req.read()`
+  could stall for good, with no timeout left running to end them: after a
+  partial `req.ackBody` made while a `blocking:` body held the connection, and
+  when another sink was registered with the first one's bytes unacknowledged
+  (`req.read()`, then `req.onBody` to discard the rest). HTTP/2 and HTTP/3
+  uploads stalled in the second case too. The new sink now takes over with the
+  old one's debt forgiven, and an acknowledgement never returns more flow-control
+  credit than is owed. (#434)
+- A handler, body sink or WebSocket callback that raised while the result of an
+  earlier `req.blocking` was being applied took every other worker result
+  waiting with it: those clients got no answer, and shutdown waited for them
+  until `shutdownHardTimeout`. Only the connection it ran for is closed now.
+- When a graceful shutdown finds a `ws.blocking:` body running, every protocol now
+  follows one rule: the body finishes and its reply is sent, no message buffered
+  behind it is started, and the client gets a single 1001. Over HTTP/1.1 the
+  buffered messages were started one after another, so a busy WebSocket used up
+  `shutdownGrace` and was then cut without a close frame. A body that outlasts
+  the grace period no longer costs an HTTP/1.1 client its 1001 either, nor does a
+  `blocking:` request that shares the WebSocket's HTTP/2 or HTTP/3 connection.
+  An HTTP/1.1 client still sending when the shutdown begins is no longer at risk
+  of a TCP reset that discards the 1001: the connection half-closes and drains
+  for up to 5 s. (#437)
+- An HTTP/2 or HTTP/3 WebSocket the application closed stayed open, and `onClose`
+  was not called, for as long as the client would not take the close frame (its
+  flow-control window shut). It is now given `wsPongTimeout`, counted from the
+  last byte the client took, and then reset; `onClose` reports 1006. Over HTTP/3,
+  a client that stops reading the stream (STOP_SENDING) no longer holds up the
+  close, or a graceful shutdown until its grace period ends. (#437)
+- An `onClose` callback that raises can no longer disturb the teardown it runs in
+  (over HTTP/2 the stream was ended twice; over HTTP/3 it was never ended, and
+  held a graceful shutdown for its whole grace period), and one that accepts
+  another WebSocket while the keepalive is reaping its own no longer kills the
+  event loop thread. (#437)
+- Over HTTP/2, frames a client had in flight when the server closed a WebSocket
+  were answered with one RST_STREAM each and charged to `maxControlFrames`, which
+  could end the connection, and its other requests, with
+  GOAWAY(ENHANCE_YOUR_CALM). They are ignored now, up to the flow-control window
+  the client held. (#437)
+- HTTP/1.1: two ways a client could end an event-loop thread. A body sink that
+  answers at the end of the body, on a connection whose client had reset it, let
+  the loop go on using the closed connection; and with `maxBodySize` near
+  `high(int)` the sum of the limits overflowed on a refused request. A handler
+  whose own write finds the client gone no longer has its connection touched
+  afterwards either, limits and timeouts now saturate on every protocol, and an
+  error in the drain, a response's delivery or a timeout sweep stays contained.
+- `req.onBody` over HTTP/1.1 on a request dispatched as buffered (a `streaming =
+  true` route on a server built without `router.streamPredicate`) was never
+  given the body, and then ended with `req.bodyComplete` true. It now gets the
+  whole body at once, as over HTTP/2 and HTTP/3. A sink registered after an
+  `await` gets what has already arrived at once, and a sink that cannot be given
+  the whole body (a second one, or one on a request that is over) is ended with
+  `req.bodyComplete` false. HTTP/2 and HTTP/3 also returned flow-control credit
+  twice for a body delivered that way. (#434)
+- `HEAD` on a streaming `router.get` route was dispatched as a buffered request.
+  `router.streamPredicate` now falls back to the GET route as dispatch does. (#434)
+- With `decompressRequest`, an upload to a streaming route that carried a
+  `Content-Encoding` got a 400 when its head arrived before its body. Streaming
+  routes are no longer decoded: their handlers read the encoded bytes.
+- Sending from a thread of your own while the server shut down, or after
+  `close()` had returned, read freed memory: `ws.send`, `ws.ping`, `ws.close`,
+  `res.send` and the rest of the calls that are safe from any thread, and
+  `req.clientIp`, `scheme`, `host` and `isSecure`, which read `trustedProxies`
+  (also from a `blocking:` body whose event loop has died). The sends now do
+  nothing once their event loop is gone, and the accessors go on answering. For
+  that, vortex keeps under 1 KB per event loop, plus its `trustedProxies`, for
+  every server started. That is not all a stopped server leaves behind: Nim's
+  default allocator does not return the heap of a thread that ends, some MB for
+  each start and close, as before. A process that starts servers over and over
+  should be built with `-d:useMalloc`. (#435)
+- Dropping the last reference to a started server without `close()`, or
+  starting it a second time, freed memory its event loops were using. Such a
+  server now goes on serving, and what it uses is never freed. `close()` is
+  still what stops it and frees it. (#435)
+- `close()` on a thread that then exits could corrupt memory: it dropped the
+  handler's references there, and ORC's cycle collector keeps its bookkeeping
+  per thread. It now touches no reference-counted object at all. Likewise after
+  a failed start. (#435)
+- A shutdown that gave up on a stuck `blocking:` body (`shutdownHardTimeout`)
+  freed the settings and handlers its event loop was still using. They are kept
+  now, as the rest of what a detached loop needs already was. (#435)
+- HTTP/1.1: a client that half-closed after its request (`shutdown(SHUT_WR)`,
+  as `nc -N` does) got a truncated `sendFile` or streamed response when that
+  began after its FIN, and the server used a full core for as long as any
+  response to it was streaming or stalled. The response is now complete, and
+  waiting costs nothing; a reset is still noticed at once, also while the
+  response is owed, where it was not before. The same busy loop is gone without
+  a half-close: a client sending more than the server would read while a
+  `blocking:` body held its request, or while an async handler was behind in
+  reading its upload. (#434)
+- `writeTimeout` never fired for a client that did not read its response but
+  kept sending (a body, pipelined bytes, HTTP/2 frames), or that had
+  half-closed: every attempt to write restarted it. Only bytes the client takes
+  restart it now. They count also while they come out of the socket's send
+  buffer (Linux and macOS), so a client that reads slowly and steadily is no
+  longer cut off because the socket had no room for more. (#434)
+- An awaitable `req.blocking(...)` called after the client had gone never
+  completed: the handler stayed suspended for good, its `finally` never ran,
+  and whatever it held leaked (typically an upload handler that hashes or
+  cleans up on a worker after `req.read()` returned `""` for a disconnect). It
+  now raises `RequestGoneError` without running the body, on both async
+  adapters and over HTTP/1.1, HTTP/2 and HTTP/3. Left uncaught the error sends
+  nothing and is not logged when the client left, in a detached task either. Any
+  other failure to dispatch the body now fails the await too. (#433)
+- An HTTP/1.1 async handler that closed its own WebSocket before returning had
+  the connection's file descriptor closed twice. The second close could hit
+  whatever had been given that number since: another connection, or the async
+  dispatcher's own selector, after which no suspended handler on that loop
+  thread was ever resumed. (#433)
+- A graceful drain no longer fails the requests it is draining (#435). The
+  worker pool stopped with the stop request, so a request in flight could not
+  use it for the rest of `shutdownGrace`: an awaitable `req.blocking` raised
+  `PoolSaturatedError` (a 500 if uncaught), a sync one answered 503, a
+  `sendFile` download was cut short at its next chunk, and a `ws.blocking` body
+  still in the queue never ran. The pool now takes work until every event loop has
+  exited, then stops; `shutdownHardTimeout` still bounds the two together, and
+  `maxBlockingQueue` still sheds. Also fixed in the drain: an HTTP/1.1 request
+  with no worker on it at the stop (between two awaits, a download waiting for
+  its next chunk, an upload still arriving) had its connection closed without
+  the rest of its response; an HTTP/2 connection with a worker on it at the stop
+  got no GOAWAY and was held for the whole grace, and one that finished later
+  kept its final GOAWAY unsent until then; a loop could exit, freeing the state
+  its workers use, under a body that had already responded or an HTTP/2 or
+  HTTP/3 `ws.blocking` body (use-after-free). An endless HTTP/1.1 stream (SSE)
+  now holds the drain until the grace ends, as it did on HTTP/2 and HTTP/3. An
+  idle server stops in about 2 ms instead of 12.
+- Graceful shutdown sent no close frame to WebSockets over HTTP/2 and HTTP/3:
+  they got a GOAWAY, waited out `shutdownGrace` and were cut, so the client saw
+  1006. Each now gets one 1001 (going away), as over HTTP/1.1, and the connection
+  closes once those have left and its other requests are done. A handshake
+  accepted during the drain gets one too; a running `ws.blocking:` body finishes
+  first, or up to the grace period, on HTTP/1.1 as well. Over HTTP/3, a close
+  the server starts now ends its stream, and `ws.onDrain` fires, on the client's
+  acknowledgement rather than on its next frame, and a connection still open
+  when the grace period ends gets a CONNECTION_CLOSE. (#437)
+- An idle WebSocket over HTTP/2 was closed by `bodyTimeout` (30 s by default),
+  with every other stream on its connection, before any keepalive ping was sent.
+  An accepted Extended CONNECT never ends its request side, so it was counted as
+  a body still arriving. `wsPingInterval` / `wsPongTimeout` govern it now, as on
+  HTTP/1.1, and with pings disabled nothing times it out. A CONNECT nobody has
+  accepted and a stalled upload are still cut off by `bodyTimeout`, and a
+  WebSocket's own frames (its pongs, say) no longer keep re-arming that timeout
+  for a stalled upload on the same connection; a response still being read under
+  an open request, and an upload the server is holding back, are not stalled. The connection becomes idle, and
+  subject to `keepAliveTimeout`, when a WebSocket the application closes or the
+  keepalive reaps was its last stream, and the keepalive no longer reaps a peer
+  whose pong could not be read because a `blocking:` body held the connection.
+  Over HTTP/3, a `keepAliveTimeout` more than three times the client's own QUIC
+  idle timeout let the connection expire between two keep-alive PINGs; their
+  interval now follows whichever of the two windows is shorter, but never below
+  1 s. (#436)
+- HTTP/1.1: a response that completes before its request body has arrived now
+  closes the connection. On a streaming route, an answer sent from a
+  `req.blocking` body (or a streamed file) while the client was still uploading
+  reset the connection for the next request in the middle of the body, so the
+  rest of the body was parsed as new requests: a request smuggling risk behind a
+  proxy that reuses connections. An early answer sent from an async handler did
+  not desync, but sat unsent until the upload ended, and a handler still in
+  `await req.read()` was left waiting. Now nothing after such a response is
+  parsed or given to the handler: it is sent at once, with `Connection: close`
+  when its head has not gone out yet, a pending read ends with
+  `req.bodyComplete` false, and the rest of the upload is discarded, bounded in
+  time and bytes, so the client reads the response rather than a reset. A
+  request whose body arrived whole keeps the connection. HTTP/2 and HTTP/3 were
+  not affected: they already ask the client to stop sending that stream.
+  Also, `req.isWebSocketUpgrade` is false while a request body is still
+  arriving, a malformed chunk no longer puts a second response head inside a
+  streamed response, and a body read still pending in a detached task when the
+  handler returns ends instead of never completing.
+- Streaming uploads: a truncated body can be told from a complete one. A
+  disconnect, a stream reset, a body timeout, a framing or length error and a
+  forced close at shutdown all end the body the way a complete upload does
+  (`onBody` gets `last = true`, `req.read()` returns `""`), so a handler stored
+  or acknowledged the partial upload as whole; `req.bodyComplete` now says which
+  it was, on HTTP/1.1, HTTP/2 and HTTP/3. The async `req.stream(chunk)` loop no
+  longer sends its automatic `200` for a body that did not arrive. `last = true`
+  is now delivered exactly once: on HTTP/1.1 and HTTP/2 a connection or stream
+  torn down after a complete body used to deliver it a second time. An HTTP/1.1
+  client that half-closed partway through its body while the response was already
+  streaming left the handler waiting for the rest indefinitely, and a malformed
+  HTTP/3 trailer section dropped the stream without ending the body at all; both
+  now end it as truncated. (#434)
 - `acceptDrops()` could trail the drop it reports: the connection-cap and TLS
   setup paths closed the accepted socket before counting it, so a client that
   had already seen the close could read a count one short (the sanitize job's
@@ -1829,6 +2049,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An awaitable `req.blocking(...)` called once the response is complete (after
+  `res.send`, `res.finish`, `res.abort` or `res.sendFile`) now always raises
+  `RequestGoneError`, with `answered` true even if the client leaves before the
+  rest is out, and its body never runs. Before, whether it ran depended on the
+  protocol, the response's size and timing, and over HTTP/2 and HTTP/3 it
+  could run against an empty request. Left uncaught this is logged, as the work
+  is dropped: do it before answering, or on a thread of your own. A response
+  still open (`sendHead`, `req.blocking`, `write`) is unaffected, and so is the
+  sync, terminal `req.blocking:`. (#433)
 - Intel macOS now has limited support. Apple dropped Intel x86_64 in macOS
   Golden Gate, and Homebrew's Intel formulae (OpenSSL, ngtcp2, nghttp3) build
   from source, which ran past the CI job budget, so CI tests macOS on Apple

@@ -14,21 +14,23 @@
 ##     has nothing left to time: the read-idle deadline does not apply (the
 ##     client owes nothing) and writeTimeout does not either (the owed bytes are
 ##     in pendingBody, not in the write buffer, so the socket is not stalled).
-##     "Response bytes owed but blocked on the peer's window" now arms the body
-##     deadline, so a client that absorbs the initial window and goes silent is
-##     cut off instead of pinning the fd, the connection slot and the parked
-##     buffers forever.
+##     The timeout sweep times "response bytes owed but blocked on the peer's
+##     window" (bodyTimeout), so a client that absorbs the initial window and
+##     takes no more is cut off instead of pinning the fd, the connection slot
+##     and the parked buffers forever, whatever else it sends meanwhile.
 ##
 ## The client here is frame level and flow-control aware: it tracks the credit
 ## the server grants (connection-level and per-stream WINDOW_UPDATEs) and never
 ## overruns it, so a refusal in these tests is always the memory cap talking and
 ## never a FLOW_CONTROL_ERROR.
 
-import std/[unittest, net, posix, os, times, tables, httpcore, strutils]
+import std/[atomics, unittest, net, posix, os, times, tables, httpcore, strutils]
 import vortex/[settings, request, server, staticfiles]
 import vortex/http2/frames
+from vortex/connection import StallClock, noteTaken, noteDelivered
 import ./helper
 import ./h2client
+import ./wsclient
 
 const
   maxBody = 512 * 1024        ## maxBodySize, and so the buffered aggregate cap:
@@ -259,11 +261,23 @@ let stallFile = getTempDir() / ("vortex_h2_stall_" & $getCurrentProcessId())
 block:
   writeFile(stallFile, 'f'.repeat(stallFileBytes))
 
+var released: Atomic[int]                   # producers whose onDrain has run
+
 proc stallRoutes(path: string): RequestHandler =
   ## Closure over the file path (as tests/test_http2_download.nim does): a gcsafe
   ## handler may not reach a GC'd global.
   proc (req: Request, res: Response) {.gcsafe.} =
     if req.path == "/file": res.sendFile(path)
+    elif req.path == "/small": res.send(Http200, "ok")
+    elif req.path == "/later": res.sendHead(Http200)   # and says nothing yet
+    elif req.path == "/parked":           # a producer waiting for its client
+      res.sendHead(Http200)
+      discard res.write('p'.repeat(stallBody))
+      res.onDrain(proc(r: Response) {.gcsafe.} = atomicInc released)
+    elif req.path == "/ws":
+      let ws = req.acceptWebSocket()
+      ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+        ws.send(if data == "big": 'w'.repeat(stallBody) else: data)
     else: res.send(Http200, 'b'.repeat(stallBody))
 
 # writeTimeout is off on purpose: the owed bytes never reach the write buffer, so
@@ -272,6 +286,7 @@ proc stallRoutes(path: string): RequestHandler =
 var stallSrv = newVortex(stallRoutes(stallFile),
                          initVortexConfig(numThreads = 1,
                                           bodyTimeout = stallTimeout,
+                                          wsPingInterval = 0,
                                           writeTimeout = 0)).start(0)
 
 proc get(path: string): seq[(string, string)] =
@@ -355,6 +370,299 @@ suite "HTTP/2 zero-window response stall (#236)":
     check epochTime() - started > float(stallTimeout)    # past the deadline
     check seen.goawayError() == -1                       # no false positive
     c.close()
+
+  proc stalled(path = "/big", ws = false): H2TestConn =
+    ## A connection with one response parked on a shut window: stream 3, or the
+    ## echo on WebSocket stream 3 for "/ws". With `ws`, stream 1 is a WebSocket.
+    result = newH2TestConn(stallSrv.port)
+    result.sendRaw(block:
+      var f = ""
+      f.addSettingFrame(setInitialWindowSize, uint32(peerWindow))
+      f)
+    if ws: check result.extendedConnect(1, "/ws") == "200"
+    if path == "/ws":
+      check result.extendedConnect(3, "/ws") == "200"
+      result.sendData(3, buildFrame(0x1, "big"))
+    else:
+      var f = ""
+      f.addRequest(3, get(path), endStream = true)
+      result.sendRaw(f)
+    # It has begun: what follows is a stall, not a refused request.
+    check result.readFrames(3000, until = proc(fr: seq[Frame]): bool =
+      fr.dataBytes >= peerWindow).dataBytes >= peerWindow
+
+  proc cutWhileSending(c: var H2TestConn, noise: proc(i: int): string): bool =
+    ## Sends `noise` every 100 ms: does the server still end the connection?
+    let limit = epochTime() + 15
+    var i = 0
+    while epochTime() < limit:
+      if not c.rawSend(noise(i)) or c.readFrames(100).goawayError() != -1:
+        return true
+      inc i
+
+  test "nothing a stalled client sends keeps it alive":
+    # Each of these used to re-arm the deadline, for ever.
+    let noises: seq[(string, proc(i: int): string)] = @[
+      ("PING", proc(i: int): string = result.addPing()),
+      ("SETTINGS", proc(i: int): string =
+        result.addSettingFrame(setInitialWindowSize, uint32(peerWindow))),
+      ("PRIORITY", proc(i: int): string =
+        result.addFrameHeader(5, ftPriority, 0, uint32(101 + 2 * i))
+        result.add "\0\0\0\0\x10"),
+      ("connection WINDOW_UPDATE", proc(i: int): string =
+        result.addWindowUpdate(0, 1)),
+      ("handshakes that wait for a body", proc(i: int): string =
+        if i mod 5 == 0:
+          result.addRequest(uint32(101 + 2 * i), get("/small"),
+                            endStream = false))]
+    for (name, noise) in noises:
+      checkpoint name
+      var c = stalled()
+      check c.cutWhileSending(noise)
+      c.close()
+
+  proc resetWhileSending(c: var H2TestConn, sid: uint32,
+                         noise: proc(i: int): string): seq[Frame] =
+    ## Sends `noise` until `sid` is reset. The connection must stay open.
+    let limit = epochTime() + 15
+    var i = 0
+    while epochTime() < limit and result.rstError(sid) == -1:
+      if not c.rawSend(noise(i)): break
+      result.add c.readFrames(100)
+      if result.goawayError() != -1: break
+      inc i
+    check result.rstError(sid) == int(errCancel)
+    check result.goawayError() == -1
+
+  test "beside a live WebSocket only the stalled response is reset":
+    # Again and again: what one leaves behind does not protect the next.
+    for busy in [false, true]:
+      checkpoint $busy
+      let noise = proc(i: int): string =
+        if busy: result.addData(1, buildFrame(0x1, "x"))
+        else: result.addPing()
+      var c = stalled(ws = true)
+      discard c.resetWhileSending(3, noise)
+      for (sid, path) in {5'u32: "/file", 7'u32: "/parked"}:
+        let before = released.load
+        c.sendAll(block:
+          var f = ""
+          f.addRequest(sid, get(path), endStream = true)
+          f.addWindowUpdate(0, peerWindow)
+          f)
+        discard c.resetWhileSending(sid, noise)
+        if path == "/parked":
+          for _ in 1 .. 100:
+            if released.load > before: break
+            sleep(20)
+          check released.load > before              # its producer was let go
+      c.sendAll(block:
+        var f = ""
+        f.addData(1, buildFrame(0x1, "still here"))
+        f)
+      check "still here" in c.readFrames(3000,
+        until = proc(fr: seq[Frame]): bool = "still here" in fr.bodyOf(1)).bodyOf(1)
+      c.close()
+
+  test "a WebSocket that is closing does not count as live":
+    # Its close frame cannot leave: the connection's window is shut as well.
+    var c = newH2TestConn(stallSrv.port)
+    check c.extendedConnect(1, "/ws") == "200"
+    c.sendAll(block:
+      var f = ""
+      f.addRequest(3, get("/big"), endStream = true)
+      f)
+    check c.readFrames(3000, until = proc(fr: seq[Frame]): bool =
+      fr.dataBytes >= 65535).dataBytes == 65535
+    c.sendData(1, buildFrame(0x8, "\x03\xe8"))
+    var seen: seq[Frame]
+    let limit = epochTime() + 15
+    while epochTime() < limit and seen.goawayError() == -1:
+      if not c.rawSend(block: (var f = ""; f.addPing(); f)): break
+      seen.add c.readFrames(100)
+    check seen.goawayError() == int(errNoError)
+    check seen.rstError(3) == -1              # not kept for its sake first
+    c.close()
+
+  test "beside an answer the server has yet to finish only the response is reset":
+    var c = stalled()
+    c.sendAll(block:
+      var f = ""
+      f.addRequest(5, get("/later"), endStream = true)
+      f)
+    discard c.resetWhileSending(3, proc(i: int): string = result.addPing())
+    c.sendAll(block:
+      var f = ""
+      f.addRequest(7, get("/small"), endStream = true)
+      f)
+    check c.readFrames(3000, until = proc(fr: seq[Frame]): bool =
+      fr.hasResponse(7)).hasResponse(7)
+    c.close()
+
+  test "a response is not charged for a stall that began before it":
+    # Its window is shut from the start, so it never moves. Stream 3, whose stall
+    # started the clock, is cancelled shortly before that runs out.
+    var c = stalled()
+    sleep(2300)
+    c.sendAll(block:
+      var f = ""
+      f.addSettingFrame(setInitialWindowSize, 0)
+      f.addRequest(5, get("/big"), endStream = true)
+      f)
+    check c.readFrames(1000, until = proc(fr: seq[Frame]): bool =
+      fr.hasResponse(5)).hasResponse(5)
+    c.sendRst(3)
+    var seen = c.readFrames(2700)
+    c.sendAll(block:
+      var f = ""
+      f.addWindowUpdate(0, stallBody)
+      f.addWindowUpdate(5, stallBody)
+      f)
+    seen.add c.readFrames(3000, until = proc(fr: seq[Frame]): bool =
+      fr.dataBytes >= stallBody)
+    check seen.goawayError() == -1
+    check seen.bodyOf(5).len == stallBody
+    c.close()
+
+  test "a response that waits for busy WebSockets is not its client's fault":
+    # They use up the connection's window as fast as the client opens it, and are
+    # more urgent. The response sends nothing for several timeouts.
+    var c = newH2TestConn(stallSrv.port)
+    c.sendAll(block:
+      var f = ""
+      f.addSettingFrame(setInitialWindowSize, 1 shl 30)
+      f)
+    check c.extendedConnect(1, "/ws") == "200"
+    c.sendData(1, buildFrame(0x1, "big"))
+    var headers = get("/big")
+    headers.add ("priority", "u=5")
+    var f = ""
+    f.addRequest(3, headers, endStream = true)
+    c.sendRaw(f)
+    var seen: seq[Frame]
+    let until = epochTime() + float(3 * stallTimeout + 3)
+    while epochTime() < until and seen.goawayError() == -1 and
+        seen.rstError(3) == -1:
+      let fr = c.readFrames(100)
+      seen.add fr
+      f = ""
+      f.addData(1, buildFrame(0x1, "big"))      # always more than the window
+      f.addWindowUpdate(0, 16 * 1024)
+      if not c.rawSend(f): break
+    check seen.goawayError() == -1
+    check seen.rstError(3) == -1
+    check seen.count(ftData) > 0
+    check seen.bodyOf(3).len < stallBody
+    c.close()
+
+  test "what counts as movement: DATA leaving the socket's send queue":
+    # The part of "drains what the kernel buffered" below that any platform can
+    # check. 100 bytes of a response, then 50 of a WebSocket, then 10 of neither.
+    var s = StallClock(respEnd: 100, wsEnd: 150)
+    check s.noteTaken(160)
+    check s.moved and s.wsMoved
+    check not s.noteTaken(5)                    # no DATA in those
+    proc after(s: var StallClock, queued: int): (bool, bool) =
+      s.moved = false
+      s.wsMoved = false
+      s.noteDelivered(queued)
+      (s.moved, s.wsMoved)
+    check s.after(165) == (false, false)        # all of it still queued
+    check s.after(155) == (true, true)
+    check s.after(155) == (false, false)        # a queue that stands still
+    check s.after(170) == (false, false)        # or grows
+    check s.after(40) == (true, true)           # the response has left entirely
+    check s.after(20) == (false, true)
+    check s.after(15) == (false, true)
+    check s.after(0) == (false, false)          # what is left was not DATA
+
+  test "a stalled sendFile and a stalled WebSocket are cut beside PINGs too":
+    for path in ["/file", "/ws"]:
+      checkpoint path
+      var c = stalled(path)
+      check c.cutWhileSending(proc(i: int): string = result.addPing())
+      c.close()
+
+  test "a stalled stream does not end a connection whose other streams move":
+    # Short requests keep being answered, or an upload keeps arriving.
+    for upload in [false, true]:
+      checkpoint $upload
+      var c = stalled()
+      if upload:
+        c.sendRaw(block:
+          var f = ""
+          f.addRequest(5, @[(":method", "POST"), (":scheme", "http"),
+            (":path", "/small"), (":authority", "localhost")], endStream = false)
+          f)
+      var cut = false
+      for i in 0 ..< (stallTimeout + 4) * 4:
+        var f = ""
+        if upload: f.addData(5, "chunk")
+        else: f.addRequest(uint32(5 + 2 * i), get("/small"), endStream = true)
+        if not c.rawSend(f) or c.readFrames(250).goawayError() != -1:
+          cut = true
+          break
+      check not cut
+      c.close()
+
+  test "a slow reader with a trickle of window is not cut":
+    # 256 bytes at a time, beside the PINGs a client may send for its own ends,
+    # or beside a busy WebSocket.
+    for ws in [false, true]:
+      checkpoint $ws
+      var c = stalled(ws = ws)
+      var seen: seq[Frame]
+      let until = epochTime() + float(stallTimeout + 4)
+      while epochTime() < until and seen.goawayError() == -1:
+        var f = ""
+        f.addPing()
+        if ws: f.addData(1, buildFrame(0x1, "x"))
+        f.addWindowUpdate(3, 256)
+        if not c.rawSend(f): break
+        seen.add c.readFrames(500)
+      check epochTime() >= until
+      check seen.goawayError() == -1
+      check seen.rstError(3) == -1
+      check seen.bodyOf(3).len >= 8 * 256
+      c.close()
+
+  test "a slow reader is not cut while it drains what the kernel buffered":
+    # The whole window leaves at once and then sits in the server's send queue:
+    # the client returns no credit until it has read it, for several timeouts.
+    # Linux only: macOS overrides a small SO_RCVBUF, so there the bytes leave
+    # the server's queue for the client's at once.
+    when defined(linux):
+      let s = newSocket()
+      var small: cint = 8 * 1024
+      check setsockopt(s.getFd, SOL_SOCKET, SO_RCVBUF, addr small,
+                       SockLen(sizeof(small))) == 0
+      s.connect("127.0.0.1", stallSrv.port)
+      var f = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+      f.addSettingFrame(setInitialWindowSize, uint32(stallBody - 1024))
+      f.addWindowUpdate(0, 1024 * 1024)
+      f.addRequest(1, get("/big"), endStream = true)
+      s.send(f)
+      s.setRecvTimeout(3000)
+      var buf = newString(4096)
+      var got = 0
+      let started = epochTime()
+      while got < stallBody - 1024:
+        let n = posix.recv(s.getFd, addr buf[0], buf.len, 0)
+        if n <= 0: break
+        got += n
+        sleep(200)
+      check epochTime() - started > float(2 * stallTimeout)
+      # The connection is still there: the last of the body follows its credit.
+      f = ""
+      f.addWindowUpdate(1, 1024)
+      check posix.send(s.getFd, cstring(f), f.len, 0) == f.len
+      while got < stallBody:
+        let n = posix.recv(s.getFd, addr buf[0], buf.len, 0)
+        if n <= 0: break
+        got += n
+      check got >= stallBody
+      s.close()
+    else: skip()
 
 stallSrv.close()
 removeFile(stallFile)
