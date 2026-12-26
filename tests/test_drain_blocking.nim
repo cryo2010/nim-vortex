@@ -285,6 +285,41 @@ suite "graceful drain: sendFile (#435)":
         curlDownload(srv, curl, @["-k", "--http3-only",
           "https://localhost:" & $srv.port & "/file"])
 
+    test "h3: downloads on several loops complete, each at its own pace (#432)":
+      # On Linux a loop that closed its UDP socket before the others were done
+      # had the kernel hand their connections' packets to the wrong loops.
+      let curl = findH3Curl()
+      if curl.len == 0:
+        echo "SKIP: no HTTP/3-capable curl found"
+        skip()
+      else:
+        let (cert, key) = makeCertPair("vortex_drain_h3_loops_")
+        defer: removeDir(cert.parentDir)
+        reset()
+        let srv = newVortex(handler(), initVortexConfig(
+          numThreads = 4, workerThreads = 4, shutdownGrace = 40,
+          shutdownHardTimeout = 80, certFile = cert, keyFile = key)).start(0)
+        var clients: seq[Process]
+        var dests: seq[string]
+        for i in 1 .. 12:
+          let dest = bigPath & "." & $i
+          dests.add dest
+          clients.add startProcess(curl, args = @["-k", "--http3-only", "-s", "-m", "60",
+            "--limit-rate", $i & "M", "-o", dest,
+            "https://localhost:" & $srv.port & "/file"], options = {poStdErrToStdOut})
+        for dest in dests:
+          check until(proc(): bool = fileExists(dest) and getFileSize(dest) > 0)
+        var k: Closer
+        k.beginClose(srv)
+        for i, p in clients:
+          checkpoint "client " & $(i + 1)
+          check p.waitForExit(70_000) == 0
+          p.close()
+          let intact = readFile(dests[i]) == bigBody
+          check intact
+          removeFile(dests[i])
+        check k.finishClose() < 30_000     # the grace is 40 s
+
 suite "graceful drain: an HTTP/2 connection ends with a FIN (#435)":
   # The end of the response is in the server's send queue when the connection
   # closes, and frames of the client's arrive after that. A plain close()
