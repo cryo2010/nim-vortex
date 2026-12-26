@@ -404,6 +404,8 @@ proc read*(req: Request): Future[string] =
   ## Over HTTP/1.1 a client that sent `Expect: 100-continue` gets its
   ## `100 Continue` from the first read that has to wait for it, so a handler that
   ## answers without reading refuses the upload before any of it is sent (#428).
+  ## `res.sendHead` sends it too, ahead of a 2xx status. Any other status refuses
+  ## the body: a read after it gets "" at once unless some had been sent anyway.
   let r = bodyReaders.getOrDefault(reqKey(req.fd, req.gen, req.stream,
                                           req.serial))
   if r == nil:
@@ -421,7 +423,9 @@ proc read*(req: Request): Future[string] =
     else: result.complete("")
   else:
     result = r.take()
-    if not result.finished: req.promptBody()   # it has to come from the client
+    if not result.finished:                    # it has to come from the client
+      req.promptBody()
+      req.endDeclinedBody()                    # which was told not to send it
 
 proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
   let h = inner

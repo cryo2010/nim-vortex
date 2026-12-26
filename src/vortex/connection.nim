@@ -1542,6 +1542,14 @@ proc owesPrompt*(c: ptr Connection): bool {.inline.} =
   c.parser.expectContinue and not c.sent100 and not c.rs.responded and
     not c.rs.bodyEnded
 
+proc declinedBody*(c: ptr Connection): bool {.inline.} =
+  ## HTTP/1: the client asked for a `100 Continue`, and a streamed response went
+  ## out instead. That tells it that the body is not wanted (RFC 9110 10.1.1), and
+  ## none of it is here.
+  c.parser.expectContinue and not c.sent100 and c.rs.respStreaming and
+    not c.rs.bodyEnded and not c.rs.bodyTaken and
+    c.rlen <= c.parser.bodyStart and c.chunkBody.len == 0
+
 proc closeInProgress*(c: ptr Connection): bool {.inline.} =
   ## closeConn is delivering this connection's teardown callbacks right now
   ## (closeRequested with no pin left; a close deferred while pinned has pins
