@@ -28,6 +28,8 @@ RUN for i in 1 2 3 4 5; do \
     pacman -Scc --noconfirm
 
 # vortex core dep: HMAC for signed cookies (pure Nim; needed even in plainHttp).
+COPY conformance/nimble_seed.sh /tmp/nimble_seed.sh
+RUN sh /tmp/nimble_seed.sh   # so nimble needs no index from another site
 RUN nimble install -y "nimcrypto@>= 0.6.0"
 
 # Keep these in lockstep with conformance/h3load/client.Dockerfile so the client

@@ -24,11 +24,8 @@ RUN for i in 1 2 3 4 5; do \
       echo "pacman failed (attempt $i/5); retrying in 15s"; sleep 15; \
     done && pacman -Scc --noconfirm
 
-# nimble's package index, from its repository: nimble downloads it only when there
-# is none, and from nim-lang.org, which is not always up.
-RUN mkdir -p /root/.nimble && curl -fsSL --retry 5 --retry-all-errors \
-      -o /root/.nimble/packages_official.json \
-      https://raw.githubusercontent.com/nim-lang/packages/master/packages.json
+COPY conformance/nimble_seed.sh /tmp/nimble_seed.sh
+RUN sh /tmp/nimble_seed.sh   # so nimble needs no index from another site
 
 # Pinned by SHA, never `navi` latest. A soak is a measurement, and an unpinned
 # client silently changes the thing being measured: the bench image installs
