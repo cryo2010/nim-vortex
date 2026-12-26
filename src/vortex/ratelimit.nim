@@ -13,7 +13,7 @@
 ## set of buckets for the whole process: the limit holds however many loops
 ## there are, at the cost of a lock (split over the keys) per call.
 
-import std/[tables, hashes, monotimes, locks, atomics, math]
+import std/[tables, hashes, monotimes, locks, atomics, math, sysrand]
 import nimcrypto/sha2
 
 type
@@ -138,6 +138,8 @@ type
     ratePerSec: float
     burst: int
     keysPerShard: int
+    seed: Hash                ## secret, so that nobody can tell which keys share
+                              ## a shard and fill one of them on purpose
     shardMask, slotMask: int  ## both counts are powers of two
     shards: ptr UncheckedArray[Shard]
 
@@ -197,6 +199,8 @@ proc newRateLimiter*(ratePerSec: float, burst: int,
   st.ratePerSec = ratePerSec
   st.burst = burst
   st.keysPerShard = max(1, maxKeys div shards)
+  let secret = urandom(sizeof(Hash))
+  copyMem(addr st.seed, unsafeAddr secret[0], sizeof(Hash))
   st.shardMask = shards - 1
   st.slotMask = nextPowerOfTwo(st.keysPerShard div 2 + 1) - 1
   st.shards = cast[ptr UncheckedArray[Shard]](
@@ -237,7 +241,7 @@ proc allow*(limiter: RateLimiter, key: string): bool =
   doAssert st != nil, "RateLimiter used without newRateLimiter"
   if disabled(st.ratePerSec, st.burst): return true
   let stored = storedKey(key)
-  let h = hash(stored)
+  let h = hash(hash(stored) xor st.seed)
   let sh = addr st.shards[(h shr 32) and st.shardMask]
   let slot = h and st.slotMask
   acquire(sh.lock)
