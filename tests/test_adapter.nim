@@ -19,6 +19,7 @@ import vortex/lifecycle
 import ./helper                              # macro would clash with the async
 import ./h2client
 import ./wsclient
+when defined(ssl): import ./tlsclient
 import vortex/http2/frames
 from vortex/connection import LoopCore, conn, totalPins, h3SlotOf, reqKey,
   noteClientLeft, clientLeftCap
@@ -1324,10 +1325,28 @@ block:
     maxBodySize = 1024 * 1024 * 1024),
     halfRouter.streamPredicate).start(0)
 
-  proc halfExchange(path: string, meth = "GET", extra = ""): string =
-    ## Request, wait for the handler, FIN, then everything up to the EOF.
+  when defined(ssl):
+    let (halfCert, halfKey) = makeCertPair("vortex_half_adapter_tls_")
+    let hsrvTls = newVortex(halfRouter.toHandler, initVortexConfig(
+      numThreads = 1, workerThreads = 2, shutdownGrace = 1,
+      certFile = halfCert, keyFile = halfKey),
+      halfRouter.streamPredicate).start(0)
+
+  proc halfExchange(path: string, meth = "GET", extra = "", tls = false): string =
+    ## Request, wait for the handler, FIN, then everything up to the EOF. With
+    ## `tls` a close_notify takes the place of the FIN (#432).
     halfGate.store(false)
     let seen = halfSeen.load
+    when defined(ssl):
+      if tls:
+        let c = connectTls(hsrvTls.port)
+        c.send(meth & " " & path & " HTTP/1.1\r\nHost: x\r\n" & extra & "\r\n")
+        discard until(proc(): bool = halfSeen.load > seen)
+        c.closeNotify()
+        halfGate.store(true)
+        result = c.recvUntilClose()
+        c.close()
+        return
     let s = connectTimeout(hsrv.port, 20_000)
     s.send(meth & " " & path & " HTTP/1.1\r\nHost: x\r\n" & extra & "\r\n")
     discard until(proc(): bool = halfSeen.load > seen)
@@ -1348,38 +1367,63 @@ block:
       result.add raw[le + 2 ..< le + 2 + n]
       at = le + 2 + n + 2
 
-  suite suiteName & " (half-closed HTTP/1.1 client)":
-    for path in ["/send", "/file", "/serve", "/length", "/stream"]:
-      test path & " answers in full after the client's FIN":
-        let raw = halfExchange(path)
-        check raw.startsWith("HTTP/1.1 200")
-        let body =
-          if path == "/stream": raw.dechunk
-          else: raw[raw.find("\r\n\r\n") + 4 .. ^1]
-        check body.len == halfLen
-        let same = body == halfBody
-        check same
+  for tls in (when defined(ssl): @[false, true] else: @[false]):
+    suite suiteName & " (half-closed HTTP/1.1 client" &
+        (if tls: " over TLS)" else: ")"):
+      for path in ["/send", "/file", "/serve", "/length", "/stream"]:
+        test path & " answers in full after the client's FIN":
+          let raw = halfExchange(path, tls = tls)
+          check raw.startsWith("HTTP/1.1 200")
+          let body =
+            if path == "/stream": raw.dechunk
+            else: raw[raw.find("\r\n\r\n") + 4 .. ^1]
+          check body.len == halfLen
+          let same = body == halfBody
+          check same
 
-    for path in ["/send", "/file", "/length", "/stream"]:
-      test "HEAD " & path & " answers after the client's FIN":
-        let raw = halfExchange(path, "HEAD")
-        check raw.startsWith("HTTP/1.1 200")
-        check raw.endsWith("\r\n\r\n")
+      for path in ["/send", "/file", "/length", "/stream"]:
+        test "HEAD " & path & " answers after the client's FIN":
+          let raw = halfExchange(path, "HEAD", tls = tls)
+          check raw.startsWith("HTTP/1.1 200")
+          check raw.endsWith("\r\n\r\n")
 
-    test "an event stream and an error answer after the client's FIN":
-      check halfExchange("/sse").dechunk.count("data: ") == 5
-      check halfExchange("/raise").startsWith("HTTP/1.1 500")
+      test "an event stream and an error answer after the client's FIN":
+        check halfExchange("/sse", tls = tls).dechunk.count("data: ") == 5
+        check halfExchange("/raise", tls = tls).startsWith("HTTP/1.1 500")
 
-    test "a WebSocket accepted after the client's FIN is closed":
-      let t0 = getMonoTime()
-      let raw = halfExchange("/ws", extra = "Upgrade: websocket\r\n" &
-        "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
-      check "101 Switching" in raw
-      check raw.endsWith("hello")
-      # recvUntilClose also gives up, after 20 s, on a socket left open.
-      check (getMonoTime() - t0).inMilliseconds < 15_000
+      test "a WebSocket accepted after the client's FIN is closed":
+        let t0 = getMonoTime()
+        let raw = halfExchange("/ws", extra = "Upgrade: websocket\r\n" &
+          "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", tls = tls)
+        check "101 Switching" in raw
+        check raw.endsWith("hello")
+        # recvUntilClose also gives up, after 20 s, on a socket left open.
+        check (getMonoTime() - t0).inMilliseconds < 15_000
 
+  when defined(ssl):
+    suite suiteName & " (uploads ended by a close_notify)":
+      test "a body is whole when all of it came, truncated when not (#432)":
+        for (length, whole) in [(5, 2), (6, 1)]:
+          for early in [false, true]:   # is the handler waiting for the rest?
+            halfRead.store(0)
+            halfWhole.store(0)
+            halfGate.store(early)
+            let seen = halfSeen.load
+            let c = connectTls(hsrvTls.port)
+            c.send("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: " &
+                   $length & "\r\n\r\nhel")
+            check until(proc(): bool = halfSeen.load > seen)
+            c.send("lo")
+            c.closeNotify()
+            sleep(50)
+            halfGate.store(true)
+            check c.recvUntilClose().endsWith("read") == (whole == 2)
+            check until(proc(): bool = halfWhole.load != 0)
+            check halfWhole.load == whole
+            c.close()
+
+  suite suiteName & " (half-closed HTTP/1.1 uploads)":
     test "an upload its handler is slow to read costs no CPU and arrives whole":
       # The rest of it, FIN included, waits in the kernel and stays readable.
       halfGate.store(false)
@@ -1439,6 +1483,9 @@ block:
       check bigUpload("/part-ack", 32_000_000).endsWith("32000000")
 
   hsrv.close()
+  when defined(ssl):
+    hsrvTls.close()
+    removeDir(halfCert.parentDir)
   removeFile(halfPath)
 
 # --- a paused upload, and a batch of awaitable results ---------------------
