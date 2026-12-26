@@ -2246,7 +2246,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `req.read()` that has to wait for the client, no longer as the handler starts.
   A handler can check a token over an `await` and refuse the upload before any of
   it is sent, as a sync handler already could. `bodyTimeout` does not run until the
-  client has been asked for the body. (#428)
+  client has been asked for the body. `res.sendHead` with a 2xx status asks for it
+  too. After any other status the client may not send it, so a read then ends at
+  once with `req.bodyComplete` false, unless some of it had been sent. (#428)
 - An exception that escapes application code is now one line on stderr when no
   `onError` hook is set. Most were dropped without a trace: only the 500 showed
   that something had failed. (#430)
