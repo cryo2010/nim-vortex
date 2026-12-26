@@ -156,9 +156,10 @@ suite "per-route maxBodySize (#429)":
             check ask("/str", raised) == "200 got " & $raised
 
       test "a streamed answer to a body over the limit is cut " & proto:
-        let (outp, rc) = execCmdEx(curlBin & " -sk -m 20 " & proto &
-          " -X POST -T - https://localhost:" & $srv.port & "/answering < " &
-          base & ".200000")
+        # The head first: a body over the limit that arrives with it gets a 413.
+        let (outp, rc) = execCmdEx("(printf x; sleep 1; cat " & base &
+          ".200000) | " & curlBin & " -sk -m 20 " & proto &
+          " -X POST -T . https://localhost:" & $srv.port & "/answering")
         check rc != 0                    # not a complete response
         check "ended" notin outp
 
