@@ -32,6 +32,9 @@ closes servers over and over, build it with `-d:useMalloc`: Nim's default
 allocator does not return the heap of a thread that has ended, which is some MB
 for each start and close.
 
+How a stop request drains the server, and how to give a load balancer notice of
+it, is in [Server lifecycle](/guide/lifecycle).
+
 ## Client address behind a proxy
 
 `req.remoteAddress` is the direct peer.

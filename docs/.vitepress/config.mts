@@ -60,6 +60,7 @@ export default defineConfig({
         text: 'Configuration',
         items: [
           { text: 'Server config', link: '/guide/configuration' },
+          { text: 'Server lifecycle', link: '/guide/lifecycle' },
           { text: 'TLS', link: '/guide/tls' },
           { text: 'Compression', link: '/guide/compression' },
           { text: 'Request size limits', link: '/guide/limits' },

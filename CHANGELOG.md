@@ -53,6 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its extension, for whole files, ranges and `HEAD`. The extension table gained
   the HLS types `.m3u8` (`application/vnd.apple.mpegurl`), `.ts` (`video/mp2t`)
   and `.m4s` (`video/iso.segment`). (#428)
+- `drainDelay` is a new setting: for that many seconds after a stop request the
+  server goes on serving, new connections included, before the listeners close
+  and `shutdownGrace` starts, so that a load balancer sees the readiness check
+  fail first. `isDraining` is new public API to answer that check from, on
+  `Request`, `Vortex` and `Server`: true from the stop request on, readable from
+  any thread at any time, after `close()` too. The default delay is 0, as before.
+  (#430)
 - `RequestGoneError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` raises when its body was not run because the
   request is over. Its `answered` field tells a complete response (true) from a

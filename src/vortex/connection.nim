@@ -571,6 +571,19 @@ type
       ## codec. h3 handles have `fd < 0` (an h3 slot, not a `ptr Connection`),
       ## so this takes the whole handle rather than a connection pointer.
 
+  ServerShared* = object
+    ## What a server's threads and the application's share, one per server start
+    ## and, like the LoopCores that point here, never freed: `isDraining` may be
+    ## asked from any thread at any time, after `close()` too.
+    stop*: Atomic[int]        ## the stop request, a StopLevel's ord. A plain
+                              ## integer: a signal handler stores it
+
+  StopLevel* = enum
+    slRun,                    ## serving
+    slStop,                   ## graceful shutdown asked for, drainDelay first
+    slStopNow                 ## the same without drainDelay: a start() that
+                              ## failed is taken back
+
   LoopCore* = object
     ## The part of an event loop's state that `Request` handles must reach:
     ## connection slots plus per-loop cached strings.
@@ -583,7 +596,8 @@ type
     ##  * `threadId`, by every call, to tell whether it is on the loop;
     ##  * `outbox`, to post to (`ws.send`, `res.send`, a file chunk, ...);
     ##  * `config`, by what works from a request snapshot: `req.clientIp`,
-    ##    `scheme`, `host`, `isSecure`, and `res.send` when it compresses.
+    ##    `scheme`, `host`, `isSecure`, and `res.send` when it compresses;
+    ##  * `shared`, by `isDraining`.
     ## They are set before the first handle exists and never change. retireCore
     ## leaves them as they are when the loop exits, with the outbox closed so
     ## that it drops what is posted, and releases everything else. A field that
@@ -594,6 +608,7 @@ type
     threadId*: int            ## owning thread; respond() routes on this
     outbox*: ptr Outbox
     config*: LoopConfig       ## read-only per-loop policy derived from settings
+    shared*: ptr ServerShared ## the server's own, never freed
     nextRetired: ptr LoopCore ## retireCore's list
     # The fields above outlive the loop; `conns` must stay the first of the rest.
     conns*: ConnTable
@@ -759,6 +774,10 @@ proc callStreamRoute*(core: ptr LoopCore, fd: int32, gen: uint32,
   cast[proc (core: ptr LoopCore, fd: int32, gen: uint32, stream: uint32,
              env: pointer): bool {.nimcall, gcsafe.}](
     core.streamRouteRaw.prc)(core, fd, gen, stream, core.streamRouteRaw.env)
+
+proc isDraining*(shared: ptr ServerShared): bool {.inline.} =
+  ## Any thread. False for a server that was never started.
+  shared != nil and shared.stop.load(moAcquire) != ord(slRun)
 
 template noteDrainFire*(core: ptr LoopCore) =
   ## A user drain or teardown callback is about to run (LoopCore.drainFires,
