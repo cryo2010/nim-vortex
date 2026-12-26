@@ -412,21 +412,26 @@ suite "bytesSent over HTTP/2 when the connection goes away":
       if part.len == 0: break
       raw.add part
     var data: Table[uint32, int64]
+    var whole = 0                        # responses that arrived to their end
     var pos = 0
     while pos + frameHeaderLen <= raw.len:
       let fh = parseFrameHeader(raw, pos)
       pos += frameHeaderLen
       if fh.typ == uint8(ftData):
         data.mgetOrPut(fh.streamId, 0) += int64(min(fh.length, raw.len - pos))
+        if (fh.flags and flagEndStream) != 0 and pos + fh.length <= raw.len:
+          inc whole
       pos += fh.length
     check got.len == streams.len
-    for i in got: check i.outcome == RequestOutcome.Aborted
+    # The last write may find room for the rest, and then that one is complete.
+    check got.countIt(it.outcome == RequestOutcome.Completed) == whole
+    check got.countIt(it.outcome == RequestOutcome.Aborted) == streams.len - whole
     var sent = toSeq(data.values)
     while sent.len < streams.len: sent.add 0      # one that never had its turn
     check sorted(got.mapIt(it.bytesSent)) == sorted(sent)
 
   test "a response still being written":
-    settled(["/big"])
+    settled(["/big"])                    # never whole: more than a socket holds
 
   test "several, whose frames share the write buffer":
     settled(["/big", "/bigger", "/big"])
