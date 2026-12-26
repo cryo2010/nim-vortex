@@ -324,7 +324,7 @@ proc notifyClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     try:
       w.onClose(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
                 code, reason)
-    except Exception: discard
+    except Exception as e: reportWsError(core, w.fd, w.stream, e)
 
 proc failClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                code: uint16) =

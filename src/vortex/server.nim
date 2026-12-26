@@ -12,7 +12,7 @@ when defined(nimdoc):
   const osInvalidSocket = SocketHandle(-1)
 else:
   import std/[posix, nativesockets, net]
-import ./settings, ./lifecycle, ./request, ./eventloop, ./connection, ./workerpool
+import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool
 when not defined(plainHttp):
   import ./transport/tls
   # CertReload lives in transport/tls; the per-loop ngtcp2 engine is built in
@@ -131,7 +131,7 @@ type
   Server* = object
     threads: seq[Thread[LoopThreadArg]]
     startedLoops: int           ## loop threads created, the first of `threads`
-    handler, streamRoute, onComplete: RawClosure
+    handler, streamRoute, onComplete, onError: RawClosure
                                 ## what the loops call, owned by the Vortex
                                 ## object (see abandon)
     outboxes: seq[ptr Outbox]
@@ -317,6 +317,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   result.handler = cast[RawClosure](handler)     # `handler` outlives the loops:
   result.streamRoute = cast[RawClosure](streamRoute)   # see abandon
   result.onComplete = cast[RawClosure](settings.onComplete)
+  result.onError = cast[RawClosure](settings.onError)
   result.stopFlag = createShared(Atomic[bool])   # zero-init == false
   var numLoops =
     if settings.numThreads > 0: settings.numThreads
@@ -382,6 +383,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
     result.port = boundPort(fds[0])
     var cfg = settings
     cfg.port = result.port     # extra listeners bind the resolved port
+    cfg.onError = nil
     cfg.onComplete = nil       # no refs to the loop threads, see LoopThreadArg
     for i in 1 ..< numLoops:
       fds[i] = newListenSocket(cfg)
@@ -409,7 +411,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
                     outbox: result.outboxes[i], tls: result.tls,
                     udpFd: udpFds[i],
                     streamRoute: result.streamRoute, quicReload: result.quicReload,
-                    onComplete: result.onComplete,
+                    onComplete: result.onComplete, onError: result.onError,
                     alive: result.loopsAlive))
       inc result.startedLoops
   except CatchableError:
@@ -437,10 +439,11 @@ proc abandon(server: var Server) =
   let threads = createShared(seq[Thread[LoopThreadArg]])
   threads[] = move server.threads
   let pin = createShared(tuple[handler: RequestHandler, route: StreamRouteCb,
-                               onComplete: CompleteHook])
+                               onComplete: CompleteHook, onError: ErrorHook])
   pin.handler = cast[ptr RequestHandler](addr server.handler)[]
   pin.route = cast[ptr StreamRouteCb](addr server.streamRoute)[]
   pin.onComplete = cast[ptr CompleteHook](addr server.onComplete)[]
+  pin.onError = cast[ptr ErrorHook](addr server.onError)[]
 
 proc waitFor*(server: var Server) =
   ## Block until the loops and workers exit, then tear down. Bounded: Nim cannot
@@ -635,7 +638,7 @@ type
     handler: RequestHandler
     streamRoute: StreamRouteCb
     onComplete: CompleteHook  ## the running server's, whatever becomes of
-                              ## `config`'s
+    onError: ErrorHook        ## `config`'s
     config*: VortexConfig     ## Mutable until `serve`/`start`, which copy it
                               ## into the loop threads; changing it after has no
                               ## effect (set everything before serving).
@@ -659,6 +662,7 @@ proc `=destroy`(v: var VortexObj) =     # var: refc takes no other signature
   `=destroy`(v.handler)
   `=destroy`(v.streamRoute)
   `=destroy`(v.onComplete)
+  `=destroy`(v.onError)
   `=destroy`(v.config)
   `=destroy`(v.server)
 
@@ -671,6 +675,7 @@ proc `=trace`(v: var VortexObj, env: pointer) =
   `=trace`(v.handler, env)
   `=trace`(v.streamRoute, env)
   `=trace`(v.onComplete, env)
+  `=trace`(v.onError, env)
   `=trace`(v.config, env)
 
 proc newVortex*(handler: RequestHandler, config = initVortexConfig(),
@@ -690,6 +695,7 @@ proc start*(v: Vortex, port = -1, address = ""): Vortex {.discardable.} =
   var server = startServer(v.handler, v.config, v.streamRoute)
   abandon(v.server)          # started before and not closed: it goes on running
   v.server = move server     # not a copy: the loops read from its `threads`
+  v.onError = v.config.onError
   v.onComplete = v.config.onComplete     # after abandon, which reads the old one
   v.started = true
   v

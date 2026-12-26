@@ -43,3 +43,40 @@ saw. A request that ends without a response has `status` 0.
   `REFUSED_STREAM`, which the client may retry.
 - Requests still open when the shutdown grace ends are reported before `close`
   returns.
+
+## Exceptions: `onError`
+
+Every exception application code lets escape is written to stderr as one line,
+and the client gets a plain `500 Internal Server Error` (or a cut response, if
+one had begun) that says nothing of the cause:
+
+```
+vortex: GET /users/42 failed: ValueError: no such user
+```
+
+Set `onError` to receive it instead:
+
+```nim
+let config = initVortexConfig(
+  onError = proc (info: RequestInfo, error: ref Exception) {.gcsafe.} =
+    log.error info.httpMethod, " ", info.route, " ", info.header("traceparent"),
+      " ", error.name, ": ", error.msg
+)
+```
+
+- It covers sync handlers, `blocking:` bodies, async handlers and `doAsync:`
+  blocks on both adapters, body sinks, `res.onDrain`, and WebSocket callbacks.
+- `info` is what is known of the request: method, path, query, route, protocol,
+  peer address and headers. Most of it is empty for a WebSocket callback, and
+  for a request that was already over. The status, duration and outcome are for
+  `onComplete` to tell.
+- The hook runs where the exception was caught: on a loop thread, or on a worker
+  thread for a `blocking:` body. Guard what the threads share, and do not block a
+  loop thread.
+- Copy what you need of `error`. The object must not be kept, or given to another
+  thread.
+- An exception from the hook is logged and dropped.
+- An error the application catches itself is not reported, and neither is a
+  `RequestGoneError` because the client left.
+- chronos never hands a Defect raised after an `await` to the future that awaits
+  it. That one is only logged, without its request.

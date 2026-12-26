@@ -33,6 +33,7 @@ else:
 import ./settings
 import ./connection
 import ./lifecycle
+import ./oplog
 import ./request
 import ./workerpool
 import ./proxyprotocol
@@ -246,28 +247,7 @@ type
                                  # dispatcher would only wake on the 1s tick and
                                  # stall the drain (see the select below).
 
-# --- operator log -----------------------------------------------------------
-
 template core(loop: Loop): var LoopCore = loop.corePtr[]
-
-proc opLog*(msg: string) =
-  ## The one sink for vortex's operator-facing messages. Internal: there is
-  ## deliberately no logging API and no pluggable hook, and this is not exported
-  ## from `vortex.nim`. It carries the handful of lines the server emits about
-  ## its own health (accept-path drops, fd exhaustion, a shutdown blocked by a
-  ## worker, a loop thread that died) to stderr with a `vortex:` prefix. Having
-  ## one sink is the point: the bare `stderr.writeLine` calls scattered through
-  ## the loop were impossible to find and impossible to keep consistent, which
-  ## is how the accept-path drops stayed invisible in a soak log (#388, #387).
-  ##
-  ## The line is built first and written with a single `stderr.write`.
-  ## `writeLine` is two `fwrite` calls (payload, then newline), and every loop
-  ## thread writes here, so a concurrent line could land between the two and
-  ## split a message across the log.
-  ##
-  ## Never raises: a server must not die because stderr is closed or full.
-  try: stderr.write("vortex: " & msg & "\n")
-  except IOError, OSError: discard
 
 # --- accept-path drop counters ----------------------------------------------
 
@@ -326,8 +306,19 @@ proc callHandler(loop: Loop, req: Request, res: Response) {.inline.} =
     # bomb/corrupt body is rejected (413/400) without running the handler. No-op
     # for streaming routes (their body isn't buffered here).
     if not decodeRequestBody(req, res): return
-  cast[proc (req: Request, res: Response, env: pointer) {.nimcall, gcsafe.}](
-    loop.handlerRaw.prc)(req, res, loop.handlerRaw.env)
+  forgetReported()
+  try:
+    cast[proc (req: Request, res: Response, env: pointer) {.nimcall, gcsafe.}](
+      loop.handlerRaw.prc)(req, res, loop.handlerRaw.env)
+  except Exception as e:
+    req.reportError(e)               # while the request is still there (#430);
+    raise                            # the caller answers or cuts
+
+proc reportCaught(loop: Loop, c: ptr Connection, e: ref Exception) =
+  ## A raise that reached the loop. A handler, body sink or drain callback has
+  ## reported its own by now, so what is left came from a WebSocket callback.
+  if c != nil: reportWsError(addr loop.core, c.fd, uint32(c.h2 != nil), e)
+  else: reportWsError(addr loop.core, -1, 0, e)
 
 proc openBoundSocket(host: string, port: Port, sockType: SockType,
                      proto: Protocol, reusePort: bool): SocketHandle =
@@ -2102,8 +2093,9 @@ proc driveSslReady(loop: Loop) =
       continue
     try:
       loop.handleRead(c)
-    except Exception:
+    except Exception as e:
       # A per-connection bug must never take down the loop thread (as in run()).
+      loop.reportCaught(c, e)
       if c.state != csFree: loop.closeConn(c, RequestOutcome.Aborted)
   loop.sslReadyScratch.setLen(0)
 
@@ -2672,8 +2664,9 @@ proc releaseBatchFlushes(loop: Loop): bool {.discardable.} =
         if releaseFlushHold(c) and c.state != csDraining and
             not c.closeRequested and (c.pendingOut > 0 or c.closeAfterFlush):
           loop.flushOut(c)
-      except Exception:
+      except Exception as e:
         # A per-connection bug must never take down the loop thread.
+        loop.reportCaught(c, e)
         raised = true
         if c.state != csFree:
           loop.closeConn(c, RequestOutcome.Aborted)
@@ -2959,7 +2952,8 @@ proc sweepWsIdle(loop: Loop) =
           when not defined(plainHttp): h3WsAbort(w)
       if c != nil and pendingOut(c) > 0:
         loop.flushOut(c)           # push the ping / close DATA to the socket
-    except Exception:              # an onDrain raised: nothing guards the tick
+    except Exception as e:         # an onDrain raised: nothing guards the tick
+      loop.reportCaught(c, e)
       if c != nil and c.state != csFree:
         loop.closeConn(c, RequestOutcome.Aborted)
     if not w.ended: survivors.add r
@@ -3551,8 +3545,9 @@ proc run*(loop: Loop) =
         # would discard a response the peer half-closed to wait for.
         if Event.Read in key.events or Event.Error in key.events:
           loop.handleRead(c)
-      except Exception:
+      except Exception as e:
         # A per-connection bug must never take down the loop thread.
+        loop.reportCaught(c, e)
         if c.state != csFree:
           loop.closeConn(c, RequestOutcome.Aborted)
     # Connections whose plaintext sits inside OpenSSL rather than in the kernel:
@@ -3570,7 +3565,7 @@ proc run*(loop: Loop) =
       if loop.udpFd >= 0:
         discard quicWork
         try: loop.h3Drive()
-        except Exception: discard
+        except Exception as e: loop.reportCaught(nil, e)
     if loop.adapterFd == -2:
       loop.core.hooks.ioReadyHook()   # unwatchable dispatcher: poll it anyway
     if loop.core.hooks.pumpHook != nil:
@@ -3613,7 +3608,7 @@ proc run*(loop: Loop) =
       # or timer wakes us (#262).
       if loop.h3FlushPending and loop.udpFd >= 0:
         try: loop.h3Drive()
-        except Exception: discard
+        except Exception as e: loop.reportCaught(nil, e)
     loop.runEvents()
     if loop.core.drainFires != firesAfterPump and
         loop.core.hooks.pumpHook != nil:
@@ -3686,7 +3681,7 @@ type LoopThreadArg* = tuple
   udpFd: SocketHandle
   streamRoute: RawClosure
   quicReload: pointer
-  onComplete: RawClosure     ## config.onComplete; `settings` has it nil
+  onComplete, onError: RawClosure   ## config's hooks; `settings` has them nil
   alive: ptr Atomic[int]     ## shared live-loop counter; decremented when this
                              ## loop thread exits so a timed shutdown can detect a
                              ## loop wedged by a stuck worker (nil = not tracked)
@@ -3701,6 +3696,8 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   let core = createShared(LoopCore)
   core.outbox = arg.outbox
   core.config.onComplete = arg.onComplete
+  core.config.onError = arg.onError
+  core.config.tracksRequests = arg.onComplete.prc != nil or arg.onError.prc != nil
   try:
     let loop = newLoop(core, arg.settings, arg.handler, arg.stopFlag,
                        arg.listenFd, arg.pool, arg.tls, arg.udpFd,
@@ -3719,6 +3716,7 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
       if arg.udpFd != osInvalidSocket:
         discard posix.close(cint(arg.udpFd))
   # The Loop and any async-dispatcher state are out of scope now, on both paths.
+  forgetReported()
   retireCore(core)
   # Under ORC, a cyclic object decref'd here is only queued in this thread's
   # cycle-root buffer; if the thread exits with it still queued, the process-exit

@@ -1,5 +1,5 @@
 ## What the server tells an application about its requests (#430): the
-## `config.onComplete` hook and the record it is given.
+## `config.onComplete` and `config.onError` hooks and the record they are given.
 ##
 ## A leaf module: settings and the protocol codecs both import it, so it knows
 ## neither a `Request` nor a connection.
@@ -51,6 +51,8 @@ type
 
   CompleteHook* = proc (info: RequestInfo) {.gcsafe.}
     ## `config.onComplete`; see there.
+  ErrorHook* = proc (info: RequestInfo, error: ref Exception) {.gcsafe.}
+    ## `config.onError`; see there.
 
   RequestLife* = ref object
     ## Internal: what is tracked of a request while it is open. It exists only

@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and request headers. It covers responses vortex generates itself (parser
   errors, 404, 405, shed 503s, timeouts) and requests that end without one.
   (#430)
+- `config.onError` receives every exception application code lets escape, with
+  the request it came from: sync handlers, `blocking:` bodies, async handlers on
+  both adapters, body sinks, and drain and WebSocket callbacks. (#430)
 - `RequestGoneError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` raises when its body was not run because the
   request is over. Its `answered` field tells a complete response (true) from a
@@ -2122,6 +2125,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A handler can check a token over an `await` and refuse the upload before any of
   it is sent, as a sync handler already could. `bodyTimeout` does not run until the
   client has been asked for the body. (#428)
+- An exception that escapes application code is now one line on stderr when no
+  `onError` hook is set. Most were dropped without a trace: only the 500 showed
+  that something had failed. (#430)
 - An awaitable `req.blocking(...)` called once the response is complete (after
   `res.send`, `res.finish`, `res.abort` or `res.sendFile`) now always raises
   `RequestGoneError`, with `answered` true even if the client leaves before the

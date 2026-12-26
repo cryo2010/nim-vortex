@@ -1012,7 +1012,7 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
       if w.onDrain != nil:
         noteDrainFire(h2.core)          # #421
         try: w.onDrain(WebSocket(core: h2.core, fd: c.fd, gen: c.gen, stream: sid))
-        except Exception: discard
+        except Exception as e: reportWsError(h2.core, c.fd, sid, e)
   else:
     w.backedUp = true
     # Do NOT RST_STREAM(CANCEL) a close just because a send window is exhausted.

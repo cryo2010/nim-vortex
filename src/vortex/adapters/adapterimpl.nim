@@ -81,12 +81,22 @@ proc complete(req: Request, failed: bool) {.gcsafe.} =
     req.core.hooks.kick(req.core.loopPtr, req.fd, req.gen, req.stream,
                         req.serial)
 
-proc noteIfDropped(fut: Future[void]) =
-  ## Say so when a watched body ended on worker work its answered request
-  ## dropped (#433): nothing else would, the answer being out already.
-  let e = fut.error
-  if e of RequestGoneError and (ref RequestGoneError)(e).answered:
-    noteDroppedWork()
+proc ordinaryFailure(core: ptr LoopCore, e: ref Exception): bool =
+  ## Whether a watched body's error is the application's to hear of (#430).
+  ## Worker work dropped because the client left is traffic, not a fault. Dropped
+  ## by a request answered already it is one (#433), with a line of its own when
+  ## there is no hook.
+  if not (e of RequestGoneError): return true
+  if not (ref RequestGoneError)(e).answered: return false
+  if core.config.onError.prc != nil: return true
+  noteDroppedWork()
+
+proc reportFailure(req: Request, fut: Future[void]) =
+  if req.core.ordinaryFailure(fut.error): req.reportError(fut.error)
+
+proc reportFailure(ws: WebSocket, fut: Future[void]) =
+  if ws.core.ordinaryFailure(fut.error):
+    reportWsError(ws.core, ws.fd, ws.stream, fut.error)
 
 proc watch(req: Request, fut: Future[void]) =
   ## Attach completion handling to a running future: 500 on failure,
@@ -102,14 +112,16 @@ proc watch(req: Request, fut: Future[void]) =
     # send already ran inline during dispatch, so skip the callback
     # queue and the kick.
     if fut.failed:
-      noteIfDropped(fut)
+      req.reportFailure(fut)
       response(req).send(Http500, "500 Internal Server Error")
       if req.fd >= 0 and req.stream == 0: response(req).abort()   # see complete
     return
   let watched = fut
   let target = req
   onCompleted(watched):
-    if watched.failed: noteIfDropped(watched)
+    if watched.failed:
+      forgetReported()
+      target.reportFailure(watched)
     complete(target, watched.failed)
 
 template doAsync*(req: Request, body: untyped) =
@@ -124,14 +136,15 @@ proc watchWs(ws: WebSocket, fut: Future[void]) =
   ensurePump(ws.core)                # before the fast path, as in watch
   if fut.finished:
     if fut.failed:
-      noteIfDropped(fut)
+      ws.reportFailure(fut)
       if ws.isAlive: ws.close(1011)
     return
   let watched = fut
   let target = ws
   onCompleted(watched):
     if watched.failed:
-      noteIfDropped(watched)
+      forgetReported()
+      target.reportFailure(watched)
       if target.isAlive: target.close(1011)
 
 template doAsync*(ws: WebSocket, body: untyped) =

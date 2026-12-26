@@ -35,7 +35,7 @@ export request except dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
                       clientLeftMsg, answeredMsg,  # internal; use req.blocking
                       isStreamed, bodyUnclaimed, noteBodyDropped,  # internal
-                      failSink, attachSink, promptBody, BodySink, noteRoute
+                      failSink, attachSink, promptBody, BodySink, noteRoute, reportError
 export server
 export routing
 export cors

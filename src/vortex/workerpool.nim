@@ -9,6 +9,7 @@
 ## closure on a foreign thread corrupts it.
 
 import std/[locks, deques, httpcore, atomics]
+import ./lifecycle
 
 type
   ReqSnapshot* = object
@@ -31,6 +32,8 @@ type
     clientCertDer*: string             ## mTLS client certificate ("" if none),
                                        ## parsed only if the body asks for it
     bodyComplete*: bool                ## req.bodyComplete at dispatch (#434)
+    route*: string                     ## for config.onError, and empty without a
+    protocol*: HttpProtocol            ## hook: the matched route pattern
 
   WorkerTask* = object
     ## `fn` is a trampoline (see request.dispatchBlocking) that rebuilds

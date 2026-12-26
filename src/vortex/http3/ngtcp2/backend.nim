@@ -756,7 +756,7 @@ proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
       # across the C++ boundary.
       let w = WsConn(st.ws)
       try: w.flush(h3c.core, nil, w)
-      except Exception: discard
+      except Exception as e: reportWsError(h3c.core, w.fd, w.stream, e)
       if usid notin h3c.streams: return
     if st.rs.onRespDrain != nil and vqStreamBacklog(h3c.vq, sid) == 0:
       # One-shot: clear the callback before firing. nghttp3's acked_stream_data

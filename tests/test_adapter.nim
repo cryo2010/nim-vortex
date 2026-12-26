@@ -14,6 +14,8 @@ import vortex/[settings, server, routing]   # not `request`: its (sync) blocking
 from vortex/request as syncreq import nil
 import vortex/staticfiles                    # res.sendFile (fresh-server suite)
 import ./drainhelper
+import ./hooklog
+import vortex/lifecycle
 import ./helper                              # macro would clash with the async
 import ./h2client
 import ./wsclient
@@ -1582,6 +1584,130 @@ proc hOwnPins(req: Request, res: Response) {.async.} =
   # Loop thread: this connection's pin count once the defect request is done.
   let c = conn(req.core, req.fd, req.gen)
   res.send(Http200, if c == nil: "gone" else: $c.totalPins)
+
+proc hErrNow(req: Request, res: Response) {.async.} =
+  raise newException(ValueError, "secret at once")
+
+proc hErrLater(req: Request, res: Response) {.async.} =
+  await sleepMs(1)
+  raise newException(ValueError, "secret after an await")
+
+proc hErrDoAsync(req: Request, res: Response) {.gcsafe.} =
+  req.doAsync:
+    await sleepMs(1)
+    raise newException(ValueError, "secret in doAsync")
+
+proc hErrBlocking(req: Request, res: Response) {.async.} =
+  req.blocking: raise newException(ValueError, "secret on a worker")
+
+proc hErrCaught(req: Request, res: Response) {.async.} =
+  try:
+    req.blocking: raise newException(ValueError, "handled")
+  except CatchableError: discard
+  res.send(Http200, "caught")
+
+proc hErrGone(req: Request, res: Response) {.async.} =
+  await sleepMs(300)                      # the client leaves meanwhile
+  req.blocking: discard                   # RequestGoneError
+
+proc hErrWs(req: Request, res: Response) {.gcsafe.} =
+  let ws = req.acceptWebSocket()
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    ws.doAsync:
+      await sleepMs(1)
+      raise newException(ValueError, "secret in ws.doAsync")
+
+block:
+  let errRouter = newRouter()
+  errRouter.get("/now/:id", hErrNow)
+  errRouter.get("/later/:id", hErrLater)
+  errRouter.get("/doasync/:id", hErrDoAsync)
+  errRouter.get("/blocking/:id", hErrBlocking)
+  errRouter.get("/caught", hErrCaught)
+  errRouter.get("/gone", hErrGone)
+  errRouter.get("/ws", hErrWs)
+
+  template withErr(hook: ErrorHook, srv, body: untyped) =
+    var srv = newVortex(errRouter.toHandler, initVortexConfig(numThreads = 1,
+      workerThreads = 1, onError = hook, onComplete = record)).start(0)
+    try: body
+    finally: srv.close()
+
+  proc errGet(port: Port, path: string): HttpResp =
+    let s = connectTimeout(port, 3000)
+    defer: s.close()
+    s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+    s.readHttpResponse(3000)
+
+  suite suiteName & " (onError, #430)":
+    test "an async handler's exception reaches onError once, on every path (#430)":
+      withErr(recordError, srv):
+        for (path, msg) in [("/now", "secret at once"),
+                            ("/later", "secret after an await"),
+                            ("/doasync", "secret in doAsync"),
+                            ("/blocking", "secret on a worker")]:
+          let r = errGet(srv.port, path & "/7")
+          check r.head.startsWith("HTTP/1.1 500")
+          check r.body == "500 Internal Server Error"
+          let got = takeErrors(1)
+          check got.len == 1
+          if got.len == 1:
+            check got[0].name == "ValueError" and got[0].msg.startsWith(msg)
+            check got[0].info.path == path & "/7"
+            check got[0].info.route == path & "/:id"
+          check take1().line == "GET " & path & "/7 " & path &
+            "/:id 500 25 HTTP/1.1 completed"
+        let (o, _) = h2curl("http://127.0.0.1:" & $srv.port & "/later/8")
+        check o == "500 Internal Server Error"
+        let got = takeErrors(1)
+        check got.len == 1 and got[0].info.path == "/later/8" and
+              got[0].info.protocol == HttpProtocol.Http2
+        discard take1()
+
+    test "a WebSocket's async body reaches onError (#430)":
+      withErr(recordError, srv):
+        let (s, _) = openWs(srv.port, "/ws")
+        s.sendText("x")
+        let got = takeErrors(1)
+        check got.len == 1 and got[0].msg.startsWith("secret in ws.doAsync")
+        s.close()
+        check take1().status == 101
+
+    test "neither a caught error nor a departed client is reported (#430)":
+      withErr(recordError, srv):
+        check errGet(srv.port, "/caught").body == "caught"
+        check take1().status == 200
+        let s = connectTimeout(srv.port)
+        s.send("GET /gone HTTP/1.1\r\nHost: x\r\n\r\n")
+        sleep(50)
+        var hard = TLinger(l_onoff: 1, l_linger: 0)      # a reset: a FIN alone
+        discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER,   # may be a client
+                           addr hard, SockLen(sizeof(hard))) # that still reads
+        s.close()
+        check take1().line == "GET /gone /gone 0 0 HTTP/1.1 client gone"
+        sleep(500)
+        check takeErrors(0).len == 0
+
+    test "without a hook each is one line on stderr (#430)":
+      withErr(nil, srv):
+        let log = stderrOf:
+          for path in ["/now/1", "/later/1", "/doasync/1", "/blocking/1"]:
+            discard errGet(srv.port, path)
+          sleep(50)
+        check log == "vortex: GET /now/1 failed: ValueError: secret at once\n" &
+          "vortex: GET /later/1 failed: ValueError: secret after an await\n" &
+          "vortex: GET /doasync/1 failed: ValueError: secret in doAsync\n" &
+          "vortex: GET /blocking/1 failed: ValueError: secret on a worker\n"
+        check take(4).len == 4
+
+    test "a hook that raises leaves the 500 and the loop alone (#430)":
+      let hook: ErrorHook = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
+        raiseAssert "hook"
+      withErr(hook, srv):
+        for path in ["/now/1", "/later/1", "/blocking/1"]:
+          check errGet(srv.port, path).head.startsWith("HTTP/1.1 500")
+        check errGet(srv.port, "/caught").body == "caught"
+        check take(4).len == 4
 
 block:
   let defRouter = newRouter()

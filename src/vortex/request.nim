@@ -218,9 +218,13 @@ template reqState(res: Response): ptr RequestState =
 proc noteRoute*(req: Request, pattern: string) =
   ## Internal, for the router: the route `req` matched, for the request hooks
   ## (#430). The pattern is copied, and only when a hook will read it.
-  if req.core.config.onComplete.prc == nil: return
+  if not req.core.config.tracksRequests: return
   let rs = reqState(req)
   if rs != nil and rs.life != nil: rs.life.info.route = pattern
+
+proc knownRoute(req: Request): string =
+  let rs = reqState(req)
+  if rs != nil and rs.life != nil: result = rs.life.info.route
 
 var endingSink {.threadvar.}: bool          ## endSink is running, for the request
 var endingSinkKey {.threadvar.}: ReqKey     ## this names
@@ -1165,6 +1169,52 @@ proc httpVersion*(req: Request): int =
   elif req.stream != 0: 2
   else: 1
 
+proc protocol(req: Request): HttpProtocol =
+  case req.httpVersion
+  of 3: HttpProtocol.Http3
+  of 2: HttpProtocol.Http2
+  else:
+    let c = liveConn(req)
+    if c != nil and c.parser.headDone and c.parser.minor == 0: HttpProtocol.Http10
+    else: HttpProtocol.Http11
+
+proc allHeaders(req: Request): seq[(string, string)] =
+  ## Every request header, pseudo-headers kept (so `header(":authority")` works
+  ## on the copy). Loop thread.
+  if req.fd < 0:
+    when not defined(plainHttp):
+      withH3(req, st):
+        for (n, v) in st.headers: result.add (n, v)
+  else:
+    withConn(req, c):
+      if req.stream != 0:
+        let st = h2Stream(c, req.stream)
+        if st != nil:
+          for (n, v) in st.headers: result.add (n, v)
+      else:
+        for (n, v) in req.headers: result.add (n, v)  # h1: no pseudo
+
+proc reportError*(req: Request, e: ref Exception) {.raises: [].} =
+  ## Internal: application code let `e` escape while serving `req` (#430). On
+  ## the loop thread, or the worker running the body.
+  var info: RequestInfo
+  try:
+    let target = req.path
+    if target.len > 0:                 # "": the request is over
+      info.httpMethod = $req.method
+      info.setTarget(target)
+      info.remoteAddress = req.remoteAddress
+    if req.snap != nil:
+      info.route = req.snap.route
+      info.protocol = req.snap.protocol
+      info.headers = req.snap.headers
+    elif currentThreadId() == req.core.threadId:
+      info.route = req.knownRoute
+      info.protocol = req.protocol
+      if req.core.config.onError.prc != nil: info.headers = req.allHeaders
+  except Exception: discard            # the error matters more than its request
+  req.core.reportError(info, e)
+
 # --- responding -------------------------------------------------------------
 
 proc withSecHeaders*(core: ptr LoopCore,
@@ -2049,6 +2099,13 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
   ## unanswered until `promptBody`. The adapters attach their reader ahead of the
   ## handler, which may refuse the upload without reading it (#428).
   if currentThreadId() != req.core.threadId: return
+  let sink = cb
+  let cb: BodyCb = proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+    forgetReported()
+    try: sink(chunk, last)
+    except Exception as e:
+      req.reportError(e)             # whoever called may only contain it (#430)
+      raise
   var rs = reqState(req)
   let hook = req.core.hooks.takeUnreadHook
   var unread = ""
@@ -2679,7 +2736,12 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   if ended(res): return
   rs.onRespDrain = proc(core: ptr LoopCore, fd: int32, gen: uint32,
                         stream: uint32) {.gcsafe.} =
-    captured(held)
+    forgetReported()
+    try: captured(held)
+    except Exception as e:
+      Request(core: held.core, fd: held.fd, gen: held.gen, stream: held.stream,
+              serial: held.serial).reportError(e)     # as in onBody
+      raise
   # Arm it (#403). The drain paths deliver a callback only to a response they
   # know is waiting: h2ResumeProducers visits marked streams and h1's flushOut
   # fires only with c.respBackedUp set, and until now only a false verdict from
@@ -2926,8 +2988,9 @@ template stream*(req: Request, chunk, last, body: untyped) =
       if failed: return
       try:
         body
-      except CatchableError:
+      except CatchableError as e:
         failed = true
+        reportError(capturedReq, e)
         failSink(capturedReq)
       except Defect:
         failed = true        # the loop closes the connection, as for a handler
@@ -3182,19 +3245,10 @@ proc snapshotRequest(req: Request): ReqSnapshot =
   when not defined(plainHttp):
     result.clientCertDer = tlscodec.peerCertDer(req.clientSsl)
   result.bodyComplete = req.bodyComplete
-  # All headers, pseudo-headers kept (so header(":authority") etc. still work).
-  if req.fd < 0:
-    when not defined(plainHttp):
-      withH3(req, st):
-        for (n, v) in st.headers: result.headers.add (n, v)
-  else:
-    withConn(req, c):
-      if req.stream != 0:
-        let st = h2Stream(c, req.stream)
-        if st != nil:
-          for (n, v) in st.headers: result.headers.add (n, v)
-      else:
-        for (n, v) in req.headers: result.headers.add (n, v)  # h1: no pseudo
+  result.headers = req.allHeaders
+  if req.core.config.tracksRequests:
+    result.route = req.knownRoute
+    result.protocol = req.protocol
   # Trailers, if any arrived before dispatch (buffered requests have them all).
   for (n, v) in req.trailers: result.trailers.add (n, v)
 
@@ -3289,7 +3343,8 @@ proc workerResponse(req: Request, rel: PinRelease): Response =
   Response(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream,
            serial: req.serial, relKind: rel)
 
-template runWorkerBody(lc: ptr LoopCore, res: Response, body: untyped) =
+template runWorkerBody(lc: ptr LoopCore, req: Request, res: Response,
+                       body: untyped) =
   ## The shared invariant of the synchronous worker trampolines: on the pool path
   ## (a worker thread holding the connection pin) latch the task's own handle,
   ## run `body`, turn any exception into a 500 rather than let the worker abort,
@@ -3307,7 +3362,8 @@ template runWorkerBody(lc: ptr LoopCore, res: Response, body: untyped) =
   try:
     try:
       body
-    except Exception:
+    except Exception as e:
+      req.reportError(e)
       res.send(Http500, "500 Internal Server Error")
     if onWorker and not workerTaskAnswered:
       res.send(Http500, "500 Internal Server Error")
@@ -3324,7 +3380,7 @@ proc blockingTrampoline(user, core: pointer, fd: int32, gen: uint32,
   let lc = cast[ptr LoopCore](core)
   let req = workerReq(lc, fd, gen, stream, serial)
   let res = workerResponse(req, prBlocking)   # sync task: first send releases
-  runWorkerBody(lc, res):
+  runWorkerBody(lc, req, res):
     fn(req, res)
 
 proc acquireDispatchPin(req: Request, kind: PinKind): bool =
@@ -3401,7 +3457,7 @@ proc blockingDataImpl(user, core: pointer, fd: int32, gen: uint32,
   let lc = cast[ptr LoopCore](core)
   let req = workerReq(lc, fd, gen, stream, serial)
   let res = workerResponse(req, rel)
-  runWorkerBody(lc, res):
+  runWorkerBody(lc, req, res):
     fn(req, res, data)
 
 proc blockingDataTrampoline(user, core: pointer, fd: int32, gen: uint32,
@@ -3495,7 +3551,7 @@ proc blockingArgsTrampoline[T](user, core: pointer, fd: int32, gen: uint32,
   let lc = cast[ptr LoopCore](core)
   let req = workerReq(lc, fd, gen, stream, serial)
   let res = workerResponse(req, prBlocking)   # sync task: first send releases
-  runWorkerBody(lc, res):
+  runWorkerBody(lc, req, res):
     box.body(req, res, box.data)
   GC_unref(box)
 
@@ -4120,9 +4176,8 @@ proc wsRunBody(lc: ptr LoopCore, fn: WsBlockingProc, fd: int32, gen: uint32,
   let ws = WebSocket(core: lc, fd: fd, gen: gen, stream: stream)
   try:
     fn(ws, data)
-  except Exception:
-    discard                    # a WebSocket has no "500"; contain a Defect too
-                               # so the worker survives and still unpins below
+  except Exception as e:       # a WebSocket has no "500"; contain a Defect too
+    reportWsError(lc, fd, stream, e)     # so the worker still unpins below
 
 proc wsBlockingTrampoline(user, core: pointer, fd: int32, gen: uint32,
                           stream: uint32, serial: uint32,

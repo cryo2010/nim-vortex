@@ -8,6 +8,7 @@ from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
 import ./lifecycle
+import ./oplog
 
 type
   PathParams* = seq[(string, string)]
@@ -476,7 +477,9 @@ type
     trustedProxies*: seq[string]  ## CIDR/IP allowlist; forwarded headers
                                   ## (X-Forwarded-*, RFC 7239) are honored only
                                   ## from a peer in this list (empty = none)
-    onComplete*: RawClosure       ## config.onComplete, see RawClosure (#430)
+    onComplete*, onError*: RawClosure   ## config.onComplete and onError, see
+                                  ## RawClosure (#430)
+    tracksRequests*: bool         ## either is set: requests have a `life`
 
   AdapterHooks* = object
     ## The proc-pointer vtable an async adapter / the event loop registers on a
@@ -1191,6 +1194,48 @@ proc noteTaken*(s: var StallClock, n: int): bool {.inline.} =
   if ws: s.wsMoved = true
   resp or ws
 
+# --- application errors (#430) -------------------------------------------------
+
+var lastReported {.threadvar.}: ref Exception
+  ## The exception a loop thread reported last: one that is re-raised after its
+  ## report (a handler's, on its way to becoming a 500) is met again further out.
+
+proc forgetReported*() {.inline.} =
+  ## Application code is about to run on its own account: the same exception
+  ## object raised by it again is news.
+  lastReported = nil
+
+proc reportError*(core: ptr LoopCore, info: RequestInfo, e: ref Exception,
+                  what = "") {.gcsafe, raises: [].} =
+  ## Give an exception of the application's to `config.onError`, or else to the
+  ## log, once. Any thread that runs application code. `what` names the code for
+  ## the log when no request does.
+  if getThreadId() == core.threadId:
+    if e == lastReported: return
+    lastReported = e
+  try:
+    if core.config.onError.prc != nil:
+      {.gcsafe.}:
+        cast[proc (info: RequestInfo, e: ref Exception, env: pointer) {.nimcall.}](
+          core.config.onError.prc)(info, e, core.config.onError.env)
+    else:
+      # No query: it may carry what does not belong in a log.
+      let subject = if info.httpMethod.len > 0: info.httpMethod & " " & info.path
+                    elif what.len > 0: what
+                    else: "a request that is over by now"
+      opLog(printable(subject & " failed: " & $e.name & ": " & failureSummary(e)))
+  except Exception as raised:
+    opLog(printable("onError raised " & $raised.name & ": " & raised.msg))
+
+proc reportWsError*(core: ptr LoopCore, fd: int32, stream: uint32,
+                    e: ref Exception) {.gcsafe, raises: [].} =
+  ## The same for a WebSocket's callbacks, whose request is long over.
+  var info: RequestInfo
+  info.protocol = if fd < 0: HttpProtocol.Http3
+                  elif stream != 0: HttpProtocol.Http2
+                  else: HttpProtocol.Http11
+  reportError(core, info, e, "a WebSocket callback")
+
 proc noteDelivered*(s: var StallClock, queued: int) =
   ## `queued` bytes of what the socket accepted are still in its send queue. A
   ## slow client may read from there long after the last DATA left us, and returns
@@ -1220,7 +1265,7 @@ proc pendingOut*(c: ptr Connection): int {.inline.} =
 
 proc beginLife*(core: ptr LoopCore, rs: var RequestState,
                 protocol: HttpProtocol, remoteAddr: string) {.inline.} =
-  if core.config.onComplete.prc != nil:
+  if core.config.tracksRequests:
     rs.life = newRequestLife()
     rs.life.info.protocol = protocol
     rs.life.info.remoteAddress = remoteAddr
@@ -1236,14 +1281,17 @@ proc endLife*(core: ptr LoopCore, rs: var RequestState,
               outcome: RequestOutcome) {.raises: [].} =
   ## The request is over, now. (HTTP/1 goes through endH1.)
   if rs.life == nil: return
-  rs.life.conclude(outcome)
-  core.events.add move rs.life
+  let life = move rs.life
+  if core.config.onComplete.prc == nil: return
+  life.conclude(outcome)
+  core.events.add life
 
 proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
                 rs: var RequestState) {.raises: [].} =
   ## The whole response is in c.wbuf: over once the last of it has left.
   if rs.life == nil: return
-  if c.pendingOut == 0: endLife(core, rs, RequestOutcome.Completed)
+  if c.pendingOut == 0 or core.config.onComplete.prc == nil:
+    endLife(core, rs, RequestOutcome.Completed)
   else:
     rs.life.endPos = c.stall.taken + c.pendingOut
     c.ending.add move rs.life
@@ -1276,7 +1324,7 @@ proc endH1*(core: ptr LoopCore, c: ptr Connection,
   ## The HTTP/1 request on `c` is over: its whole response is in wbuf, or it is
   ## cut short here.
   if c.rs.life == nil: return
-  fillH1(c)
+  if core.config.onComplete.prc != nil: fillH1(c)
   if outcome == RequestOutcome.Completed: endLifeAt(core, c, c.rs)
   else: endLife(core, c.rs, outcome)
 
