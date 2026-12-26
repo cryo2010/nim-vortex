@@ -43,6 +43,11 @@ proc app(): Router =
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       if data == "worker":
         ws.blocking(data): raise newException(ValueError, "secret in ws.blocking")
+      elif data == "work":
+        ws.blocking(data): sleep(300)
+      elif data == "pause":
+        ws.pauseReading()
+        ws.loop.post(ws, proc (ws: WebSocket) {.nimcall, gcsafe.} = ws.resumeReading())
       else: raise newException(ValueError, "secret in onMessage")
     ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
       raise newException(ValueError, "secret in onClose"))
@@ -130,6 +135,17 @@ suite "onError over HTTP/1.1":
       check got.len == 2
       check got[0].msg == "secret in onMessage"
       check got[1].msg == "secret in onClose"
+      s.close()
+
+  test "a WebSocket callback run later: after a ws.blocking, after resumeReading":
+    for first in ["work", "pause"]:
+      let (s, _) = openWs(srv.port, "/ws")
+      s.send(buildFrame(0x1, first) & buildFrame(0x1, "x"))
+      let got = takeErrors(2)
+      check got.len == 2
+      if got.len == 2:
+        check got[0].msg == "secret in onMessage"
+        check got[1].msg == "secret in onClose"
       s.close()
 
 suite "onError: the rest":

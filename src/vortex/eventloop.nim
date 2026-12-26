@@ -2814,8 +2814,10 @@ proc driveWsDue(loop: Loop) =
         else:
           if c.inputPausePins == 0: loop.processInput(c)
           if c.state == csActive: loop.sslResumeCheck(c)
-    except Exception:            # a callback raised: as in run()
-      if c != nil and c.state != csFree: loop.closeConn(c)
+    except Exception as e:       # a callback raised: as in run()
+      reportWsError(addr loop.core, w.fd, w.stream, e)
+      if c != nil and c.state != csFree:
+        loop.closeConn(c, RequestOutcome.Aborted)
   loop.releaseBatchFlushes()
 
 proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
@@ -2898,7 +2900,8 @@ proc processOutbox(loop: Loop) =
             loop.applyOutboxH3(m, h3Touched)
         else:
           loop.applyOutboxConn(m)
-      except Exception:
+      except Exception as e:
+        reportWsError(addr loop.core, m.fd, m.stream, e)   # see reportCaught
         loop.dropFailed(m, h3Touched)
   finally:
     # A flush here that completes a Future needs no pumpOwed: processOutbox runs
@@ -3712,7 +3715,7 @@ proc run*(loop: Loop) =
         # worker response or accepting a connection must never take down the
         # whole loop thread (R11).
         try: loop.processOutbox()
-        except Exception: discard
+        except Exception as e: loop.reportCaught(nil, e)
         continue
       if key.fd == loop.listenFd:
         try: loop.handleAccept()
