@@ -284,11 +284,13 @@ type
                               ## and its onDisconnect callbacks (#431); nil
                               ## without either, and once it is over (#430)
 
-  H2Held* = object
-    ## The request bodies held for an HTTP/2 connection's `blocking:` tasks. Each
-    ## task has its own copy, for as long as it is queued or running, whatever
-    ## becomes of its stream: a reset frees the stream and its place under
-    ## maxConcurrentStreams, but not this. See inputPausePins.
+  HeldWork* = object
+    ## What an HTTP/2 or HTTP/3 connection's `blocking:` tasks hold: request bodies,
+    ## bounded with the number of tasks. Each task has its own copy, for as long as
+    ## it is queued or running, whatever becomes of its stream: a reset frees the
+    ## stream and its place under maxConcurrentStreams, but not this. At the bound
+    ## HTTP/2 stops processing input (inputPausePins), and HTTP/3 stops giving the
+    ## client credit for data and streams (h3SyncHold).
     bodies*: seq[(uint32, int)]     ## (stream, bytes), one entry per task with a body
     bytes*: int                     ## their sum
     maxBytes*, maxTasks*: int       ## input pauses at either; maxTasks 0 = no limit
@@ -359,7 +361,7 @@ type
                               ## streamed response's own WINDOW_UPDATEs flowing
                               ## while it is mid-stream, instead of starving
                               ## them until the read unpins. Loop-thread only.
-    h2Held*: H2Held           ## what the workers of an HTTP/2 connection hold
+    h2Held*: HeldWork         ## what the workers of an HTTP/2 connection hold
     flushHold*: int32         ## > 0 while a batch of loop-thread output is being
                               ## produced on this connection (a WebSocket read
                               ## batch, an outbox drain). Producers still append
@@ -476,9 +478,9 @@ type
     gen*: uint32
     pins*: PinSet
                               ## outstanding worker tasks by pin kind. Same
-                              ## type as Connection for one code path; the h3
-                              ## shim is driven by h3Drive (no input pause), so
-                              ## only totalPins is ever consulted here.
+                              ## type as Connection for one code path
+    held*: HeldWork           ## what the workers of the connection hold
+    holding*: bool            ## at that bound: the client gets no more credit
     stallSkipped*: bool       ## the last stall sweep found the slot pinned
     closeReq*: bool           ## free deferred until unpinned
 
@@ -1214,6 +1216,13 @@ func totalPins*(s: H3SlotEntry): int32 {.inline.} = s.pins.total
 
 func totalPins*(s: ptr H3SlotEntry): int32 {.inline.} = totalPins(s[])
 
+func taskPins*(c: Connection | H3SlotEntry | ptr H3SlotEntry): int32 =
+  ## Pins of `blocking:` work.
+  c.pins[pkBlocking] + c.pins[pkAwait] + c.pins[pkWsBlocking]
+
+func full*(h: HeldWork, tasks: int32): bool =
+  h.bytes >= h.maxBytes or (h.maxTasks > 0 and tasks >= h.maxTasks)
+
 func inputPausePins*(c: Connection): int32 =
   ## Pins that pause input processing, 0 while input may run. Never pkFileChunk:
   ## those workers only read a file.
@@ -1222,12 +1231,10 @@ func inputPausePins*(c: Connection): int32 =
   ## has to wait for its response anyway. An HTTP/2 worker reads the snapshot
   ## taken for it, never the stream table or rbuf, so the other streams go on
   ## (#430). There the pause is only the bound on what one client can have the
-  ## server hold for it (H2Held): bodies waiting for a worker, and, since a client
+  ## server hold for it (HeldWork): bodies waiting for a worker, and, since a client
   ## can reset a stream and open another, tasks.
-  result = c.pins[pkBlocking] + c.pins[pkAwait] + c.pins[pkWsBlocking]
-  if c.h2 != nil and c.h2Held.bytes < c.h2Held.maxBytes and
-      (c.h2Held.maxTasks <= 0 or result < c.h2Held.maxTasks):
-    result = 0
+  result = c.taskPins
+  if c.h2 != nil and not c.h2Held.full(result): result = 0
 
 func inputPausePins*(c: ptr Connection): int32 {.inline.} = inputPausePins(c[])
 
@@ -1235,12 +1242,12 @@ func readsHeld*(c: ptr Connection): bool {.inline.} =
   ## A full receive buffer cannot be drained now, because of a worker.
   if c.h2 != nil: c.inputPausePins > 0 else: c.totalPins > 0
 
-proc hold*(h: var H2Held, stream: uint32, bytes: int) =
+proc hold*(h: var HeldWork, stream: uint32, bytes: int) =
   if bytes > 0:
     h.bodies.add (stream, bytes)
     h.bytes += bytes
 
-proc drop*(h: var H2Held, stream: uint32) =
+proc drop*(h: var HeldWork, stream: uint32) =
   for i, (sid, bytes) in h.bodies:
     if sid == stream:
       h.bytes -= bytes
@@ -1679,7 +1686,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.awaitingProxy = false
   c.alpn = ""
   c.h2 = nil
-  c.h2Held = default(H2Held)
+  c.h2Held = default(HeldWork)
   c.ws = nil
   c.deadline = 0
   c.dlKind = dkNone

@@ -324,6 +324,11 @@ const char *vq_conn_peer_ip(VqConn *conn);
  * (client) certificate through it for req.clientCertSubject over h3 (#351). */
 void *vq_conn_ssl(VqConn *conn);
 
+/* Withhold (1) or give back (0) the credit that lets the client send more of its
+ * requests: MAX_DATA for what is consumed meanwhile and MAX_STREAMS for streams
+ * that close. Everything else on the connection goes on. */
+void vq_conn_hold(VqConn *conn, int on);
+
 /* The max_udp_payload_size this shim advertises to peers (RFC 9000 18.2), i.e.
  * the largest datagram a client may send us. The caller owns the receive socket
  * and must size its buffer to at least this, or oversize datagrams are silently

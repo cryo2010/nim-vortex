@@ -176,6 +176,8 @@ struct Conn {
   std::unordered_map<int64_t, std::unique_ptr<Stream>> streams;
   bool closed = false;                // scheduled for reaping
   bool draining = false;
+  bool held = false;                  // vq_conn_hold: credit is owed, not given
+  uint64_t owedData = 0, owedStreams = 0;
   bool wantClose = false;             // emit CONNECTION_CLOSE(ccerr) then close
   bool wantGracefulClose = false;     // flush pending h3 frames (final GOAWAY)
                                       // first, THEN emit CONNECTION_CLOSE(ccerr)
@@ -585,7 +587,8 @@ int cbStreamClose(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   // via a MAX_STREAMS frame. Without this the peer is capped forever at the
   // initial budget (each request is a fresh bidi stream) and stalls after it.
   if ((stream_id & 0x03) == 0)
-    ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+    c->held ? void(++c->owedStreams)
+            : ngtcp2_conn_extend_max_streams_bidi(conn, 1);
   // Rapid-reset budget (CVE-2023-44487, #251). Because the concurrency credit is
   // replenished above on every close, a client can open a request stream (making
   // us QPACK-decode HEADERS + dispatch), then RESET_STREAM it, churning work at
@@ -2369,8 +2372,18 @@ void vq_stream_consume(VqConn *conn, int64_t stream_id, size_t n) {
     // is being reset): there is no stream window worth replenishing.
     if (stream_id >= 0)
       ngtcp2_conn_extend_max_stream_offset(c->conn, stream_id, n);
-    ngtcp2_conn_extend_max_offset(c->conn, n);
+    if (c->held) c->owedData += n;
+    else ngtcp2_conn_extend_max_offset(c->conn, n);
   }
+}
+
+void vq_conn_hold(VqConn *conn, int on) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  c->held = on != 0;
+  if (c->held || !c->conn) return;
+  if (c->owedData) ngtcp2_conn_extend_max_offset(c->conn, c->owedData);
+  if (c->owedStreams) ngtcp2_conn_extend_max_streams_bidi(c->conn, c->owedStreams);
+  c->owedData = c->owedStreams = 0;
 }
 
 void vq_stream_extend(VqConn *conn, int64_t stream_id, size_t n) {
