@@ -3,11 +3,15 @@
 ## stopping, has stopped or has died does. The async adapters' half is in
 ## test_adapter_loops.nim. Also run under TSan by `nimble testrace`.
 
-import std/[unittest, net, os, strutils, atomics, httpcore, monotimes]
+import std/[unittest, net, os, strutils, sequtils, atomics, httpcore, monotimes,
+            locks]
+from std/posix import RLimit, RLIMIT_NOFILE, F_GETFD, getrlimit, setrlimit, fcntl
 from std/times import inMilliseconds
-import vortex/[settings, request, server]
+import vortex/[settings, request, server, lifecycle]
+import vortex/http2/frames
 import ./helper
 import ./drainhelper
+import ./h2client
 
 const maxLoops = 4
 type
@@ -28,12 +32,23 @@ var
   gate: Atomic[bool]
   entered: Atomic[int]
   serverPort: Atomic[int]
+  logLock: Lock
+  logged {.guard: logLock.}: seq[string]   # see event
+initLock logLock
+
+proc event(s: string) {.gcsafe.} =
+  {.gcsafe.}:
+    withLock logLock: logged.add s
+
+proc events(): seq[string] =
+  withLock logLock: result = logged
 
 proc reset() =
   for a in [addr starts, addr drains, addr stops, addr ran, addr wrongLoop,
             addr early, addr raised, addr drainState, addr entered]: a[].store(0)
   badLoop.store(-1)
   gate.store(false)
+  withLock logLock: logged.setLen(0)
 
 proc onStart(loop: LoopHandle) {.gcsafe.} =
   if loop.id == badLoop.load: raise newException(IOError, "no broker")
@@ -313,3 +328,43 @@ suite "posts to a loop that is stopping (#431)":
     check until(proc(): bool = not loop.post(0, count))
     srv.close()
     check ran.load == 1
+
+  test "what a failing start hook had posted runs, exactly once":
+    reset()
+    let cfg = initVortexConfig(numThreads = 1, onLoopStart = proc (loop: LoopHandle)
+        {.nimcall, gcsafe.} =
+      if loop.post(proc () {.nimcall, gcsafe.} = discard ran.fetchAdd(1)):
+        discard entered.fetchAdd(1)
+      raise newException(IOError, "no broker"))
+    expect CatchableError: newVortex(RequestHandler(handler), cfg).start(0)
+    check entered.load == 1
+    check ran.load == 1
+
+  test "a loop that could not be created refuses":
+    # Few enough descriptors for the start to work and a loop's own to fail.
+    var saved: RLimit
+    doAssert getrlimit(RLIMIT_NOFILE, saved) == 0
+    var top = 0
+    for fd in 0 .. 1000:
+      if fcntl(cint(fd), F_GETFD) >= 0: top = fd
+    var lost = 0
+    for room in 1 .. 24:
+      reset()
+      var lim = saved
+      lim.rlim_cur = top + 1 + room
+      let v = newVortex(RequestHandler(handler), initVortexConfig(numThreads = 1,
+        workerThreads = 1, shutdownGrace = 1))
+      doAssert setrlimit(RLIMIT_NOFILE, lim) == 0
+      let up = try: (v.start(0); true)
+               except CatchableError: false
+      var accepted = 0
+      if up:
+        for i in 0 ..< 200:
+          for loop in v.loops:
+            if loop.post(proc () {.nimcall, gcsafe.} = discard ran.fetchAdd(1)):
+              inc accepted
+            else: inc lost
+      doAssert setrlimit(RLIMIT_NOFILE, saved) == 0
+      if up: v.close()
+      check ran.load == accepted
+    check lost > 0                          # there was such a loop
