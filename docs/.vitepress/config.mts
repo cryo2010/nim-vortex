@@ -22,6 +22,7 @@ export default defineConfig({
   themeConfig: {
     nav: [
       { text: 'Guide', link: '/guide/introduction', activeMatch: '/guide/' },
+      { text: 'Examples', link: `${repo}/tree/main/examples` },
       { text: 'Benchmarks', link: `${repo}/blob/main/BENCHMARKS.md` },
       { text: 'Changelog', link: `${repo}/blob/main/CHANGELOG.md` },
     ],

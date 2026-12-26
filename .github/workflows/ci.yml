@@ -771,3 +771,33 @@ jobs:
             echo "::endgroup::"
           done
           [ -z "$fails" ] || { echo "FAILED scenarios:$fails"; exit 1; }
+
+  examples:
+    # The projects under examples/, each with its own servers, clients and network
+    # in Docker. run.sh is called directly: nimble can hide a task's exit code.
+    name: example / ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [hls, registry, orders, relay, gateway]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the suite
+        env:
+          LOGS: ${{ github.workspace }}/example-logs
+          NAME: ${{ matrix.name }}
+        # Each run.sh writes its containers' logs to $<NAME>_LOGS.
+        run: |
+          mkdir -p "$LOGS"
+          export "${NAME^^}_LOGS=$LOGS"
+          set -o pipefail
+          "examples/$NAME/run.sh" test 2>&1 | tee "$LOGS/run.log"
+      - name: Upload the container logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: example-${{ matrix.name }}-logs
+          path: example-logs
+          if-no-files-found: ignore

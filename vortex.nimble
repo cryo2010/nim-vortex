@@ -6,7 +6,6 @@ description   = "A fast HTTP/1.1-3 server with TLS, streaming, SSE and WebSocket
 license       = "MIT"
 srcDir        = "src"
 
-
 # Dependencies
 
 import std/strutils
@@ -411,3 +410,14 @@ task testssl, "TLS configuration scan via testssl.sh (Docker)":
   # it over a private docker network, checking protocols/ciphers/vulnerabilities;
   # it fails on any HIGH/CRITICAL finding.
   exec "sh conformance/testssl/run.sh"
+
+# The projects under examples/. CI calls their run.sh directly, because nimble can
+# hide a task's exit code (nim-lang/nimble#1802).
+
+task exampleHls, "Live HLS origin with a demo publisher, until Ctrl-C (Docker)":
+  # Prints the player, playlist and metrics URLs. See examples/hls/README.md.
+  exec "sh examples/hls/run.sh up"
+
+task exampleHlsTest, "End-to-end suite of the HLS origin: ffmpeg, navi, chaos (Docker)":
+  # Knobs: HLS_PROFILE=full (200 viewers for 60 s), HLS_VIEWERS, HLS_LOAD_SECONDS.
+  exec "sh examples/hls/run.sh test"
