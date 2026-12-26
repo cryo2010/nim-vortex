@@ -329,6 +329,37 @@ suite "posts to a loop that is stopping (#431)":
     srv.close()
     check ran.load == 1
 
+  test "a loop that dies reports its requests before its stop hook runs":
+    reset()
+    var cfg = initVortexConfig(numThreads = 1, workerThreads = 1, shutdownGrace = 3)
+    cfg.onLoopStop = proc (loop: LoopHandle) {.nimcall, gcsafe.} = event "stop"
+    cfg.onComplete = proc (info: RequestInfo) {.gcsafe.} =
+      event "complete " & $info.outcome
+    let srv = newVortex(RequestHandler(proc (req: Request, res: Response) {.gcsafe.} =
+      req.onDisconnect(proc (req: Request) {.gcsafe.} = event "gone")
+      discard entered.fetchAdd(1)), cfg).start(0)     # and never answers
+    let s = connectTimeout(srv.port, 5000)
+    s.send(get("/"))
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, {":method": "GET", ":scheme": "http", ":authority": "x",
+                     ":path": "/"})
+    c.sendRaw(f)
+    check until(proc(): bool = entered.load == 2)
+    check srv.loops[0].post(proc () {.nimcall, gcsafe.} =
+      currentLoop().core.hooks.pumpHook = proc (): int {.nimcall, gcsafe.} =
+        discard currentLoop().post(proc () {.nimcall, gcsafe.} = event "task")
+        raise newException(ValueError, "pump failed"))
+    check until(proc(): bool = "stop" in events())
+    srv.close()
+    s.close()
+    c.close()
+    check events().len == 6
+    check events()[^1] == "stop"
+    check events().count("gone") == 2
+    check events().count("complete " & $RequestOutcome.Aborted) == 2
+    check events().count("task") == 1
+
   test "what a failing start hook had posted runs, exactly once":
     reset()
     let cfg = initVortexConfig(numThreads = 1, onLoopStart = proc (loop: LoopHandle)

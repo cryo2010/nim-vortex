@@ -2877,13 +2877,29 @@ proc startLoop(loop: Loop) =
   loop.gate = nil
   if err != nil: raise newException(CatchableError, hookError("onLoopStart", err))
 
-proc stopLoop(loop: Loop) =
+proc runEvents(loop: Loop) {.gcsafe.}
+
+proc endRequests(loop: Loop) =
+  ## The loop dies: every request it still has is over.
+  for c in loop.core.conns.slots:
+    if c.state != csFree and c.fd >= 0:
+      endAllH1(addr loop.core, c, RequestOutcome.Aborted)
+      if c.h2 != nil: h2EndAll(c, RequestOutcome.Aborted)
+  when not defined(plainHttp):
+    for slot in loop.core.h3slots:
+      if slot.conn != nil: h3EndAll(H3Conn(slot.conn), RequestOutcome.Aborted)
+
+proc stopLoop(loop: Loop, dying = false) =
   ## The end of the application's work on this loop: from here `post` refuses, what
-  ## it had accepted runs, and then onLoopStop (not after an onLoopStart that
-  ## failed). Both of run's exits come here, with
+  ## it had accepted runs, its last requests are reported, and then onLoopStop runs
+  ## (not after an onLoopStart that failed). Both of run's exits come here, with
   ## the selector and the async dispatcher still in place.
   for m in sealOutbox(loop.core.outbox):
     if m.kind == omTask: loop.runTask(m)
+  if dying:
+    try: loop.endRequests()
+    except Exception: discard            # the hook is still due
+  loop.runEvents()
   if not loop.started: return
   loop.started = false
   loop.runHook(loop.settings.onLoopStop, "onLoopStop")
@@ -3574,7 +3590,7 @@ proc registerAdapterFd(loop: Loop) =
     # wakes every 5 ms instead of sleeping its full wait.
     loop.adapterFd = -2
 
-proc runEvents(loop: Loop) =
+proc runEvents(loop: Loop) {.gcsafe.} =
   ## Report the requests that ended (LoopCore.events). What a hook adds waits
   ## for the next pass.
   if loop.core.events.len == 0: return
@@ -3605,7 +3621,9 @@ proc releaseOnAbort(loop: Loop) =
   ## would have, each step contained so the exception in flight is the one
   ## runLoopThread reports.
   ##
-  ## The adapter's teardown runs first, while the selector is still open: its
+  ## The application's part comes first (stopLoop), its requests included.
+  ##
+  ## Then the adapter's teardown, while the selector is still open: its
   ## drain can resume continuations that write a response or re-arm a
   ## connection through it. Then every live connection's fd is closed, so its
   ## client sees a FIN (or a reset) instead of hanging on a socket no thread
@@ -3617,7 +3635,7 @@ proc releaseOnAbort(loop: Loop) =
   ## here too, and are set to -1 like beginDrain does, so runLoopThread closes
   ## only the ones a loop never took over (newLoop failed) and never a number
   ## this loop already closed and another thread may have reused.
-  contained: loop.stopLoop()
+  contained: loop.stopLoop(dying = true)
   if loop.adapterFd >= 0:
     try: loop.selector.unregister(loop.adapterFd)
     except CatchableError, Defect: discard
@@ -3628,13 +3646,7 @@ proc releaseOnAbort(loop: Loop) =
   try:
     for c in loop.core.conns.slots:
       if c.state != csFree and c.fd >= 0:
-        endAllH1(addr loop.core, c, RequestOutcome.Aborted)
-        if c.h2 != nil: h2EndAll(c, RequestOutcome.Aborted)
         discard posix.close(cint(c.fd))
-    when not defined(plainHttp):
-      for slot in loop.core.h3slots:
-        if slot.conn != nil: h3EndAll(H3Conn(slot.conn), RequestOutcome.Aborted)
-    loop.runEvents()
   except CatchableError, Defect: discard
   try: loop.selector.close()
   except CatchableError, Defect: discard
