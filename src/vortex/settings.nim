@@ -130,6 +130,11 @@ type
     wsPingInterval*: int      ## WebSocket idle before a keepalive ping (0 disables)
     wsPongTimeout*: int       ## close a WebSocket if no frame arrives this long after a ping
     shutdownGrace*: int       ## drain window on graceful shutdown
+    drainDelay*: int          ## seconds to go on serving after a stop request,
+                              ## with `isDraining` already true, before the
+                              ## listeners close and `shutdownGrace` starts: time
+                              ## for a load balancer to see the readiness check
+                              ## fail and stop sending (0 = drain at once)
 
     serverHeader*: string     ## "" disables the Server header
 
@@ -281,6 +286,7 @@ proc initVortexConfig*(
     wsPingInterval = 30,
     wsPongTimeout = 10,
     shutdownGrace = 10,
+    drainDelay = 0,
     serverHeader = "vortex",
     certFile = "",
     keyFile = "",

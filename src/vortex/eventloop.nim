@@ -160,7 +160,7 @@ type
                                  # so it never refcounts across loop threads
                                  # (see RawClosure); kept alive by the Vortex
                                  # object, or by server.pinHandlers.
-    stopFlag: ptr Atomic[bool]
+    shared: ptr ServerShared     # the server's stop flag
     lastWallSec: int64
     pumpCap: int                 # adapter-suggested selector timeout cap
     adapterFd: int               # the async adapter's dispatcher selector fd,
@@ -205,6 +205,8 @@ type
     quicReloadSeen: int          # last reload generation this loop applied
     connCount: int               # live TCP connections (maxConnections cap)
     draining: bool               # graceful shutdown in progress
+    drainAt: int64               # monotonic ms at which the drain begins, set when
+                                 # the stop request is seen; 0 = none seen
     drainDeadline: int64         # monotonic sec; force-close remaining after
     asyncDrainDeadline: int64    # monotonic sec; bound the wait for pending async
                                  # continuations once all connections are gone
@@ -391,7 +393,7 @@ proc refreshDate(loop: Loop) =
     loop.core.dateStr = httpDate(wallSec)
 
 proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
-             stopFlag: ptr Atomic[bool], listenFd: SocketHandle,
+             shared: ptr ServerShared, listenFd: SocketHandle,
              pool: pointer, tls: pointer, udpFd: SocketHandle,
              streamRoute: RawClosure, quicReload: pointer): Loop =
   let outbox = core.outbox
@@ -405,7 +407,7 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
       maxHeaderCount: settings.maxHeaderCount,
       maxBodySize: settings.maxBodySize),
     handlerRaw: handler,
-    stopFlag: stopFlag,
+    shared: shared,
     tls: tls,
     udpFd: -1,
     adapterFd: -1)
@@ -3202,6 +3204,15 @@ proc beginDrain(loop: Loop) =
   let grace = max(0, loop.settings.shutdownGrace)
   loop.drainDeadline = satAdd(int(loop.core.nowSec), int(grace))
 
+proc monoMs(): int64 = getMonoTime().ticks div 1_000_000
+
+proc drainDue(loop: Loop): bool =
+  ## A stop was requested: has `drainDelay` passed since this loop saw it? Until
+  ## then nothing changes for clients, new ones included; only `isDraining` tells.
+  if loop.drainAt == 0:
+    loop.drainAt = monoMs() + 1000 * int64(min(loop.settings.drainDelay, 1_000_000_000))
+  loop.shared.stop.load(moAcquire) == ord(slStopNow) or monoMs() >= loop.drainAt
+
 proc drainSweep(loop: Loop) =
   ## Close connections that finished their in-flight work this iteration.
   loop.closeDrainingWs()
@@ -3478,7 +3489,7 @@ proc run*(loop: Loop) =
       # socket nothing serves (#423).
       loop.releaseOnAbort()
   while true:
-    if loop.stopFlag[].load(moAcquire) and not loop.draining:
+    if not loop.draining and loop.shared.isDraining and loop.drainDue():
       contained: loop.tick()          # refresh nowSec before arming the deadline
       contained: loop.beginDrain()
     if loop.draining and loop.drainComplete():
@@ -3488,6 +3499,8 @@ proc run*(loop: Loop) =
       # Check the grace deadline promptly. A worker's task ends without a wakeup
       # when its last message was already applied, so poll for that.
       timeoutMs = if loop.drainOnWorkers: 5 else: 100
+    elif loop.drainAt != 0:             # serving out drainDelay
+      timeoutMs = int(clamp(loop.drainAt - monoMs(), 1'i64, 1000'i64))
     if loop.pumpCap >= 0:
       # An adapter has pending async operations: bound the wait so
       # timer/IO completions from its dispatcher aren't starved.
@@ -3734,7 +3747,7 @@ type LoopThreadArg* = tuple
   ## an object the starting thread had registered corrupts that thread's buffer.
   settings: VortexConfig
   handler: RawClosure
-  stopFlag: ptr Atomic[bool]
+  shared: ptr ServerShared   ## see LoopCore: never freed
   listenFd: SocketHandle
   pool: pointer
   outbox: ptr Outbox
@@ -3759,8 +3772,9 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   core.config.onComplete = arg.onComplete
   core.config.onError = arg.onError
   core.config.tracksRequests = arg.onComplete.prc != nil or arg.onError.prc != nil
+  core.shared = arg.shared
   try:
-    let loop = newLoop(core, arg.settings, arg.handler, arg.stopFlag,
+    let loop = newLoop(core, arg.settings, arg.handler, arg.shared,
                        arg.listenFd, arg.pool, arg.tls, arg.udpFd,
                        arg.streamRoute, arg.quicReload)
     loopOwnsFds = true

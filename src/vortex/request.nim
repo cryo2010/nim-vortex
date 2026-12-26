@@ -163,6 +163,17 @@ proc liveConn(core: ptr LoopCore, fd: int32, gen: uint32, stream: uint32,
 template liveConn(h: Request | Response): ptr Connection =
   liveConn(h.core, h.fd, h.gen, h.stream, h.serial)
 
+proc isDraining*(req: Request): bool {.inline.} =
+  ## The server handling this request has been asked to stop. For a readiness
+  ## endpoint, so a load balancer stops sending while the server still accepts
+  ## connections (`drainDelay`), and for a handler that streams or waits, which
+  ## should wind up. Any thread, any time.
+  ##
+  ##   app.get("/readyz", proc (req: Request, res: Response) =
+  ##     if req.isDraining: res.send(Http503, "draining")
+  ##     else: res.send(Http200, "ok"))
+  req.core.shared.isDraining
+
 proc isAlive*(req: Request): bool =
   ## True while the client is still connected (this request's stream is open).
   ## Loop-thread only: false from any other thread, since the connection table

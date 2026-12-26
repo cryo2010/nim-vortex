@@ -44,7 +44,7 @@ when not defined(plainHttp):
 # (or reused) descriptor.
 type
   ShutdownRecord = object
-    flag: ptr Atomic[bool]
+    shared: ptr ServerShared            ## holds the stop flag
     gen: uint                           ## registration tag (ABA guard)
     nWake: int                          ## loops; fixed at allocation
     wake: UncheckedArray[Atomic[cint]]  ## per loop, -1 until its outbox exists
@@ -66,21 +66,22 @@ var registrations: Atomic[uint]
   ## Source of ShutdownRecord.gen. Starts the first tag at 1, so a Server that
   ## was never started (gen 0) never matches a live record.
 
-proc newShutdownRecord(flag: ptr Atomic[bool], loops: int): ptr ShutdownRecord =
+proc newShutdownRecord(shared: ptr ServerShared, loops: int): ptr ShutdownRecord =
   result = cast[ptr ShutdownRecord](allocShared0(
     sizeof(ShutdownRecord) + loops * sizeof(Atomic[cint])))
-  result.flag = flag
+  result.shared = shared
   result.gen = registrations.fetchAdd(1) + 1
   result.nWake = loops
   for i in 0 ..< loops: result.wake[i].store(-1)
 
-proc fire(rec: ptr ShutdownRecord) {.raises: [], gcsafe.} =
+proc fire(rec: ptr ShutdownRecord, level = slStop) {.raises: [], gcsafe.} =
   ## Store the stop flag, then wake each loop so it reads it now instead of at
   ## the end of its selector wait. Async-signal-safe: atomics and write() only.
   ## The loop's wakeup branch drains an empty outbox (harmless) and the flag is
   ## read, with acquire, at the top of its next iteration. The caller must hold
   ## a reader count that covers `rec` (or own it, as startServer's unwind does).
-  rec.flag[].store(true, moRelease)
+  var running = ord(slRun)              # never lowers an earlier slStopNow
+  discard rec.shared.stop.compareExchange(running, ord(level))
   for i in 0 ..< rec.nWake:
     wakeLoopFd(rec.wake[i].load(moAcquire))
 
@@ -136,7 +137,10 @@ type
                                 ## object (see abandon)
     outboxes: seq[ptr Outbox]
     pool: ptr WorkerPool
-    stopFlag: ptr Atomic[bool]  ## this server's own stop signal (shared memory)
+    shared: ptr ServerShared    ## this server's own stop signal; never freed, and
+                                ## kept here after teardown for isDraining
+    stopped: bool               ## torn down, or detached: nothing left to wait for
+    drainDelay: int             ## settings.drainDelay, on top of hardShutdownSec
     shutdown: ptr ShutdownRecord  ## the flag plus each loop's wake fd (#418);
                                   ## read atomically by the overflow path
     shutdownSlot: int           ## registry slot of `shutdown`, -1 = none (full
@@ -188,6 +192,16 @@ proc requestShutdown*(server: var Server) =
     if p != nil:
       fire(p)
     discard overflowUsers.fetchSub(1)
+
+proc isDraining*(server: Server): bool =
+  ## True from the moment this server is asked to stop, by `requestShutdown`,
+  ## `close` or a signal, and from then on, after it has closed as well. False for
+  ## one never started. Any thread, any time.
+  ##
+  ## This is what a readiness check answers from. Set `drainDelay` so that a load
+  ## balancer gets to see it fail while the server still accepts connections. In a
+  ## handler, `req.isDraining` says the same.
+  server.shared.isDraining
 
 proc retireShutdownRecord(server: var Server) =
   ## Unpublish and free this server's ShutdownRecord. Once this returns no stop
@@ -262,6 +276,7 @@ proc validateConfig(s: VortexConfig) =
       ("maxWsMessageSize", s.maxWsMessageSize), ("headerTimeout", s.headerTimeout),
       ("bodyTimeout", s.bodyTimeout), ("keepAliveTimeout", s.keepAliveTimeout),
       ("responseTimeout", s.responseTimeout), ("shutdownGrace", s.shutdownGrace),
+      ("drainDelay", s.drainDelay),
       ("maxConnections", s.maxConnections), ("numThreads", s.numThreads),
       ("workerThreads", s.workerThreads)]:
     if val < 0:
@@ -302,9 +317,7 @@ proc teardownResources(server: var Server) =
       deinitCertReload(cast[ptr CertReload](server.quicReload))
       deallocShared server.quicReload
       server.quicReload = nil
-  if server.stopFlag != nil:
-    deallocShared server.stopFlag
-    server.stopFlag = nil
+  server.stopped = true
 
 proc startServer(handler: RequestHandler, settings: VortexConfig,
                  streamRoute: StreamRouteCb = nil): Server =
@@ -318,13 +331,14 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   result.streamRoute = cast[RawClosure](streamRoute)   # see abandon
   result.onComplete = cast[RawClosure](settings.onComplete)
   result.onError = cast[RawClosure](settings.onError)
-  result.stopFlag = createShared(Atomic[bool])   # zero-init == false
+  result.shared = createShared(ServerShared)     # never freed, see its type
+  result.drainDelay = settings.drainDelay
   var numLoops =
     if settings.numThreads > 0: settings.numThreads
     else: max(1, countProcessors())
   if not settings.reusePort:
     numLoops = 1               # per-thread listeners require SO_REUSEPORT
-  result.shutdown = newShutdownRecord(result.stopFlag, numLoops)
+  result.shutdown = newShutdownRecord(result.shared, numLoops)
   result.shutdownSlot = registerServer(result.shutdown)
   result.shutdownGen = result.shutdown.gen
   let numWorkers =
@@ -406,7 +420,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
       result.shutdown.wake[i].store(result.outboxes[i].wakeWrite, moRelease)
       createThread(result.threads[i], runLoopThread,
                    (settings: cfg, handler: result.handler,
-                    stopFlag: result.stopFlag, listenFd: fds[i],
+                    shared: result.shared, listenFd: fds[i],
                     pool: cast[pointer](result.pool),
                     outbox: result.outboxes[i], tls: result.tls,
                     udpFd: udpFds[i],
@@ -417,12 +431,13 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   except CatchableError:
     # Stop and join any loops already started (they own their listen/udp fds and
     # close them on exit), then free everything else and re-raise.
-    fire(result.shutdown)      # wake the started loops, do not wait out their idle wait
+    fire(result.shutdown, slStopNow)   # wakes the started loops
     for i in 0 ..< result.startedLoops: joinThread result.threads[i]
     for i in result.startedLoops ..< numLoops:   # fds of loops that never started
       if fds[i] != osInvalidSocket: discard posix.close(cint(fds[i]))
       if udpFds[i] != osInvalidSocket: discard posix.close(cint(udpFds[i]))
     teardownResources(result)
+    if result.startedLoops == 0: deallocShared result.shared   # no handle to it
     raise
 
 proc abandon(server: var Server) =
@@ -455,13 +470,14 @@ proc waitFor*(server: var Server) =
   ## `Runtime::shutdown_timeout` abandoning blocking threads: the leaked threads
   ## keep running against still-valid shared state until the process exits.
   # Block until this server is actually asked to stop. waitFor doubles as the
-  # blocking body of serve(): until a signal / requestShutdown sets stopFlag the
+  # blocking body of serve(): until a signal / requestShutdown asks it to, the
   # loops keep serving, so we must NOT touch the pool yet -- signalStop here would
   # set pool.stopping and make every subsequent `blocking:` dispatch shed a 503.
   # The same holds while the loops drain (below, #435).
   # Poll the stop flag (10ms granularity), never timing out: a healthy server may
   # serve for days before its first stop request.
-  while server.stopFlag != nil and not server.stopFlag[].load(moAcquire):
+  if server.shared == nil or server.stopped: return   # never started, or done
+  while not server.shared.isDraining:
     sleep(10)
   # One deadline for both phases. First the loops: a request in flight may still
   # dispatch blocking work (the second req.blocking of a handler, the next chunk
@@ -469,8 +485,11 @@ proc waitFor*(server: var Server) =
   # Stopping it with the loops still draining failed those requests with a 500 or
   # 503 (#435). A loop exits only when no worker is left on a task of its own
   # (drainComplete), so the second phase finds an idle pool.
+  #
+  # The loops go on serving for drainDelay first, so that comes on top.
   let start = getMonoTime()
-  let deadline = start + initDuration(seconds = max(1, server.hardShutdownSec))
+  let deadline = start + initDuration(seconds =
+    min(satAdd(server.drainDelay, max(1, server.hardShutdownSec)), 2_000_000_000))
   template awaitZero(count: untyped) =
     while count > 0:
       let now = getMonoTime()
@@ -488,14 +507,15 @@ proc waitFor*(server: var Server) =
   if liveLoops() > 0 or liveWorkers() > 0:
     # Stuck thread(s) inside a never-returning body: detach and leak. Do NOT join
     # (it would hang) and do NOT free anything they still reference (pool,
-    # outboxes, stopFlag, tls, quicReload, loopsAlive). Drop our handles so a
+    # outboxes, tls, quicReload, loopsAlive). Drop our handles so a
     # second close/waitFor is a no-op.
     #
     # Past the deadline the idle workers were only just told to stop, so count
     # the busy ones rather than every worker still alive.
     let busy = if server.pool != nil: server.pool.busyWorkers() else: 0
     opLog($liveLoops() & " event-loop and " & $busy & " worker thread(s) " &
-      "still running after " & $server.hardShutdownSec & "s; detaching and " &
+      "still running after " & $satAdd(server.drainDelay, server.hardShutdownSec) &
+      "s; detaching and " &
       "leaking their resources so shutdown returns (a blocking: handler has " &
       "not returned, or shutdownHardTimeout is shorter than the drain)")
     #
@@ -514,7 +534,7 @@ proc waitFor*(server: var Server) =
     server.abandon()
     server.outboxes.setLen(0)
     server.pool = nil
-    server.stopFlag = nil
+    server.stopped = true
     server.loopsAlive = nil
     server.tls = nil
     server.quicReload = nil
@@ -715,6 +735,11 @@ proc port*(v: Vortex): Port =
 proc requestShutdown*(v: Vortex) =
   ## Ask this server's loops to stop after their current tick (non-blocking).
   v.server.requestShutdown()
+
+proc isDraining*(v: Vortex): bool =
+  ## True once this server has been asked to stop (see the `Server` overload).
+  ## Any thread, any time.
+  v.server.isDraining
 
 proc acceptDrops*(v: Vortex): AcceptDrops =
   ## Accept-path drops per cause (see the `Server` overload for what each one
