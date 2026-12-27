@@ -155,6 +155,7 @@ suite "a loop or worker that outlives close()":
     GC_fullCollect()
     # Read once stream 1 is done, so the detached loop calls the handler for it.
     c.h2get(3, "/")
+    c.waitArrived()
     gate.store(true)
     check c.streamData(1, proc(acc: string): bool = acc == "gated") == "gated"
     check c.streamData(3, proc(acc: string): bool = acc == "detached") ==
