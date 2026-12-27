@@ -835,7 +835,9 @@ when not defined(plainHttp):
           check waitFor(opened, 1)
           go.store(1)
           check waitFor(cutEnds, 1)
-          s.send(upload)
+          # No SafeDisconn: with it std/net retries a TLS write to a reset
+          # connection forever.
+          s.send(upload, flags = {})
           var raw = ""
           var buf = newString(65536)
           while true:
