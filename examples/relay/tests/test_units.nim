@@ -1,6 +1,6 @@
 ## Unit tests of the parts that need no server.
 
-import std/[json, net, strutils, unittest]
+import std/[json, monotimes, net, strutils, times, unittest]
 import ../src/[eventlog, hub, payload, resp, tokens]
 import ../verify/chain
 
@@ -100,6 +100,19 @@ suite "wire formats":
                   "*1\r\n".repeat(100_000)]:
         expect RedisError: discard answer(bad, piecewise and bad.len < 100)
     listener.close()
+
+  test "a name server that does not answer holds a connection up briefly":
+    # This is the one that run.sh gives the container. Docker asks it for names that are
+    # not on the network, such as that of a stopped container.
+    var silent = newSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    silent.bindAddr(Port(53), "127.0.0.53")
+    var r: Redis
+    let began = getMonoTime()
+    expect RedisError: r.connect("nowhere", 6379, "")
+    let ms = (getMonoTime() - began).inMilliseconds
+    silent.close()
+    check ms >= 900                       # or it was not asked, and nothing is shown
+    check ms < 3500                       # two questions, a second each
 
 suite "payloads":
   proc of1(text: string): string = payload(parseJson(text))

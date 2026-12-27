@@ -4,6 +4,9 @@
 # --build-arg BASE=archlinux:latest.
 ARG BASE=menci/archlinuxarm:latest
 FROM ${BASE} AS toolchain
+# Ask again after a second when a name server does not answer. The default is 5 s, in
+# which Redis can be back without a thread that looks it up noticing.
+ENV RES_OPTIONS=timeout:1
 RUN for i in 1 2 3 4 5; do \
       pacman -Syu --noconfirm --needed --disable-sandbox \
         nim gcc git curl openssl zlib brotli zstd libngtcp2 libnghttp3 pkgconf && break; \

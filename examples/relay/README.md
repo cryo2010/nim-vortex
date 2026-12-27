@@ -89,7 +89,12 @@ crashed replica go away. The relay itself keeps nothing.
 4. The tail and presence threads stop, and the process exits with 0.
 
 **When Redis is away** publishing answers 503, and subscribers stay connected and get
-what they missed when it is back.
+what they missed when it is back. Each attempt to connect is short, so that none outlasts
+the outage by much. That goes for looking up its name too, when the name server does not
+answer: the image sets `RES_OPTIONS=timeout:1`, so the resolver asks again every second,
+not every 5. After two questions it goes on to the name in each search domain of
+`/etc/resolv.conf`, and does not notice meanwhile that the plain name is back. Run the
+relay without search domains (`--dns-search .`), or end `REDIS_HOST` in a dot.
 
 `Dockerfile` runs the relay as `nobody`, with a health check. It refuses to start
 without a certificate and a secret of at least 32 characters. `src/config.nim` has

@@ -133,10 +133,11 @@ build server "$server_img"
 
 # --- the stack ----------------------------------------------------------------
 
+# Without the search domains of this host: see "When Redis is away" in the README.
 start_relay() { # name [docker arguments]
   name=$1; shift
   docker run -d --label "$label" --name "$net-$name" --network "$net" \
-    --network-alias "$name" -v "$certs:/certs:ro" --stop-timeout 20 \
+    --dns-search . --network-alias "$name" -v "$certs:/certs:ro" --stop-timeout 20 \
     -e RELAY_NAME="$name" -e RELAY_CERT=/certs/cert.pem -e RELAY_KEY=/certs/key.pem \
     -e RELAY_SECRET_FILE=/certs/secret -e REDIS_HOST=redis \
     -e REDIS_PASSWORD_FILE=/certs/redis -e RELAY_ORIGINS="$origins" \
@@ -303,7 +304,8 @@ wants() { case " $checks " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 if wants units; then
   begin "unit tests"
-  verify_now units --rm --entrypoint units "$verify_img"
+  # The name server is a socket of the tests.
+  verify_now units --rm --dns 127.0.0.53 --dns-search . --entrypoint units "$verify_img"
   # An event that no subscriber could take without being evicted.
   code=0
   docker run --rm --label "$label" -v "$certs:/certs:ro" -e RELAY_CERT=/certs/cert.pem \

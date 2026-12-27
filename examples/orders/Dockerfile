@@ -4,6 +4,10 @@
 ARG BASE=menci/archlinuxarm:latest
 
 FROM ${BASE} AS runtime
+# Ask again after a second when a name server does not answer. The default is 5 s, in
+# which Postgres can be back without a worker that looks it up noticing:
+# libpq's connect_timeout does not cover the lookup.
+ENV RES_OPTIONS=timeout:1
 RUN for i in 1 2 3 4 5; do \
       pacman -Syu --noconfirm --needed --disable-sandbox \
         openssl libngtcp2 libnghttp3 postgresql-libs && break; \

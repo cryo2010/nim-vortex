@@ -24,6 +24,7 @@ type
 
 const
   ioTimeoutMs = 3000
+  connectTimeoutMs = 1500      ## short: Redis may be back at another address by then
   maxBulk = 512 * 1024 * 1024  ## Redis's own limit
   maxDepth = 16
 
@@ -138,10 +139,12 @@ proc callFor*(r: var Redis, timeoutMs: int, args: varargs[string]): Resp =
 
 proc connect*(r: var Redis, host: string, port: int, password: string)
     {.raises: [RedisError].} =
+  ## Looking `host` up is not covered by the timeout. `RES_OPTIONS` in the Dockerfile
+  ## bounds it.
   r.close()
   try:
     r.sock = newSocket(buffered = false)
-    r.sock.connect(host, Port(port), ioTimeoutMs)
+    r.sock.connect(host, Port(port), connectTimeoutMs)
     r.sock.setSockOpt(OptNoDelay, true, level = IPPROTO_TCP.cint)
     if password.len > 0: discard r.call("AUTH", password)
     discard r.call("PING")                 # an error while Redis loads its log

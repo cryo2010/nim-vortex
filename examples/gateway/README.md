@@ -181,7 +181,9 @@ the latest after `shutdown.grace` seconds.
 ## Limits
 
 - navi resolves host names with a blocking call on the event loop. Use names that resolve
-  quickly, or addresses.
+  quickly, or addresses. The image sets `RES_OPTIONS=timeout:1`, so that a name server
+  that does not answer is asked again after 1 s, not 5, and given up on after 2. Each
+  search domain in `/etc/resolv.conf` adds 2 more: run it with `--dns-search .`.
 - An HTTP/1.1 client that ends its sending side after a request counts as gone, and gets a
   400 if there is no response yet. One that has really left looks the same until something
   is sent to it, and its request would go on at the origin for as long.

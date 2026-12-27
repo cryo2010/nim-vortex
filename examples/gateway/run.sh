@@ -176,6 +176,7 @@ start_gateway() { # [docker arguments]
   for n in $names; do aliases="$aliases --network-alias $n"; done
   # shellcheck disable=SC2086
   docker run -d --label "$label" --name "$net-gateway" --network "$net" $aliases \
+    --dns-search . \
     -v "$tmp/certs:/certs:ro" -v "$tmp/etc:/etc/gateway:ro" --stop-timeout 30 \
     "$@" "$prefix:gateway" >/dev/null
   healthy gateway
