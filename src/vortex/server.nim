@@ -418,25 +418,23 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
         raise newException(CatchableError,
           "TLS requested but built with -d:plainHttp")
 
-    fds[0] = newListenSocket(settings)
-    result.port = boundPort(fds[0])
+    var quic = false
+    when not defined(plainHttp):
+      quic = result.tls != nil and settings.http3
+    result.port = openListeners(settings, quic, fds, udpFds)
     var cfg = settings
-    cfg.port = result.port     # extra listeners bind the resolved port
+    cfg.port = result.port
     cfg.onError = nil
     cfg.onComplete = nil       # no refs to the loop threads, see LoopThreadArg
-    for i in 1 ..< numLoops:
-      fds[i] = newListenSocket(cfg)
 
     when not defined(plainHttp):
-      if result.tls != nil and settings.http3:
+      if quic:
         # The TCP TLS config above already validated the same cert/key, so no
         # separate QUIC probe is needed: each loop builds its own ngtcp2 engine
         # (which loads the cert) in newLoop, and a valid udpFd is the loops'
         # "h3 enabled" signal.
         result.quicReload = createShared(CertReload)
         initCertReload(cast[ptr CertReload](result.quicReload))
-        for i in 0 ..< numLoops:
-          udpFds[i] = newUdpSocket(cfg)
 
     result.threads = newSeq[Thread[LoopThreadArg]](numLoops)
     result.outboxes = newSeq[ptr Outbox](numLoops)

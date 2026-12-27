@@ -334,7 +334,8 @@ proc reportCaught(loop: Loop, c: ptr Connection, e: ref Exception) =
   else: reportWsError(addr loop.core, -1, 0, e)
 
 proc openBoundSocket(host: string, port: Port, sockType: SockType,
-                     proto: Protocol, reusePort: bool): SocketHandle =
+                     proto: Protocol, reusePort: bool,
+                     reuseAddr = true): SocketHandle =
   ## Resolve `host`, create a socket of the resolved address family, and bind
   ## it. An IPv6 wildcard ("::") is made dual-stack (IPV6_V6ONLY off) so it
   ## also accepts IPv4-mapped connections. Raises OSError on failure.
@@ -344,8 +345,9 @@ proc openBoundSocket(host: string, port: Port, sockType: SockType,
     freeAddrInfo(ai)
     raiseOSError(osLastError())
   var one = cint(1)
-  discard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
-                     addr one, SockLen(sizeof(one)))
+  if reuseAddr:
+    discard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
+                       addr one, SockLen(sizeof(one)))
   if reusePort:
     discard setsockopt(fd, SOL_SOCKET, SO_REUSEPORT,
                        addr one, SockLen(sizeof(one)))
@@ -369,10 +371,17 @@ when defined(macosx):
     ## Bind "::" to a port that is free for IPv4 too. Asked for any port on "::",
     ## macOS also hands out one that another socket holds on 127.0.0.1, and that
     ## socket then gets the IPv4 loopback connections. So an IPv4 socket picks
-    ## the port, and holds it until "::" is bound.
+    ## the port, and holds it until "::" is bound. "::" also shares a port held on
+    ## "::1", so bind that one too first.
     let pick = openBoundSocket("127.0.0.1", Port(0), sockType, proto,
                                reusePort = false)
-    try: openBoundSocket("::", boundPort(pick), sockType, proto, reusePort)
+    try:
+      try:
+        openBoundSocket("::1", boundPort(pick), sockType, proto,
+                        reusePort = false).close()
+      except OSError as e:
+        if e.errorCode == EADDRINUSE: raise    # else: this host has no "::1"
+      openBoundSocket("::", boundPort(pick), sockType, proto, reusePort)
     finally: pick.close()
 
 proc bindListener(settings: VortexConfig, sockType: SockType,
@@ -382,9 +391,10 @@ proc bindListener(settings: VortexConfig, sockType: SockType,
   let host = if settings.address.len > 0: settings.address else: "::"
   when defined(macosx):
     if settings.port == Port(0) and host == "::":
-      for _ in 0 ..< 8:                # a pick can lose to an IPv6 listener
+      for _ in 0 ..< 1000:             # picks come in sequence, maybe all taken
         try: return bindFreePort(sockType, proto, settings.reusePort)
-        except OSError: discard
+        except OSError as e:
+          if e.errorCode != EADDRINUSE: break
   try:
     result = openBoundSocket(host, settings.port, sockType, proto,
                              settings.reusePort)
@@ -414,6 +424,60 @@ proc boundPort*(fd: SocketHandle): Port =
   if getsockname(fd, cast[ptr SockAddr](addr sa), addr saLen) < 0:
     raiseOSError(osLastError())
   Port(nativesockets.ntohs(cast[ptr Sockaddr_in](addr sa).sin_port))
+
+proc boundFamily(fd: SocketHandle): cint =
+  var sa: Sockaddr_storage
+  var saLen = SockLen(sizeof(sa))
+  if getsockname(fd, cast[ptr SockAddr](addr sa), addr saLen) < 0:
+    raiseOSError(osLastError())
+  cint(sa.ss_family)
+
+proc bindTwin(settings: VortexConfig, tcp: SocketHandle): SocketHandle =
+  ## The UDP socket on the port that `tcp` was given for port 0. Raises OSError
+  ## when another socket has that port on any address this one would cover, and
+  ## does not fall back to IPv4 beside a dual-stack TCP listener.
+  var cfg = settings
+  cfg.port = boundPort(tcp)
+  if cfg.address.len == 0:
+    cfg.address = if boundFamily(tcp) == posix.AF_INET6: "::" else: "0.0.0.0"
+  # With SO_REUSEADDR the bind can share the port with its holder, who then gets
+  # the datagrams. So bind without it first. macOS needs both wildcards for that:
+  # "::" alone misses a holder on an IPv4 address.
+  for host in (if cfg.address == "::": @["0.0.0.0", "::"] else: @[cfg.address]):
+    openBoundSocket(host, cfg.port, SockType.SOCK_DGRAM, Protocol.IPPROTO_UDP,
+                    reusePort = false, reuseAddr = false).close()
+  newUdpSocket(cfg)
+
+proc closeAll(fds: var openArray[SocketHandle]) =
+  for fd in fds.mitems:
+    if fd != osInvalidSocket: fd.close()
+    fd = osInvalidSocket
+
+proc openListeners*(settings: VortexConfig, quic: bool,
+                    tcp, udp: var openArray[SocketHandle]): Port =
+  ## Fill `tcp`, and with `quic` also `udp`, with one listener per loop, all on
+  ## one port, and return it. For port 0 the system picks a port that is free for
+  ## TCP, but HTTP/3 needs the same one for UDP: when that is taken, pick again.
+  ## On failure every socket is closed and both arrays hold osInvalidSocket.
+  const maxPicks = 1000      # macOS picks in sequence, so a taken range costs one each
+  var picks = 0
+  while true:
+    inc picks
+    tcp[0] = newListenSocket(settings)   # EADDRINUSE here: no port is left
+    try:
+      var cfg = settings
+      cfg.port = boundPort(tcp[0])
+      for i in 1 ..< tcp.len: tcp[i] = newListenSocket(cfg)
+      if quic:
+        for i in 0 ..< udp.len:
+          udp[i] = if i == 0 and settings.port == Port(0): bindTwin(settings, tcp[0])
+                   else: newUdpSocket(cfg)
+      return cfg.port
+    except OSError as e:
+      closeAll(tcp)
+      closeAll(udp)
+      if settings.port != Port(0) or e.errorCode != EADDRINUSE or picks == maxPicks:
+        raise
 
 proc refreshDate(loop: Loop) =
   let wallSec = getTime().toUnix
