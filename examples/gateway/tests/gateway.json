@@ -1,0 +1,32 @@
+{
+  "name": "gateway",
+  "listen": {"port": 8443, "adminPort": 9090, "threads": 4},
+  "tls": {
+    "cert": "/certs/gateway.pem",
+    "key": "/certs/gateway.key",
+    "clientCa": "/certs/client-ca.pem",
+    "sni": [{"host": "api.test", "cert": "/certs/api.pem", "key": "/certs/api.key"}],
+    "watchSeconds": 0.2
+  },
+  "timeouts": {"connect": 3, "response": 10},
+  "health": {"path": "/healthz", "interval": 0.5, "timeout": 2, "failures": 3, "ejectSeconds": 2},
+  "shutdown": {"delay": 0, "grace": 20},
+  "origins": {
+    "a": {"url": "https://origin-a:9443", "http": "h2", "ca": "/certs/ca.pem"},
+    "b": {"url": "https://origin-b:9443", "http": "h1", "ca": "/certs/ca.pem",
+          "cert": "/certs/gateway-client.pem", "key": "/certs/gateway-client.key"},
+    "raw": {"url": "https://origin-raw:9443", "http": "h1", "ca": "/certs/ca.pem"},
+    "dead": {"url": "https://origin-a:1", "ca": "/certs/ca.pem"}
+  },
+  "routes": [
+    {"host": "a.test", "origins": ["a"], "maxBody": 4294967296},
+    {"host": "a.test", "prefix": "/guarded", "origins": ["a"], "maxBody": 10},
+    {"host": "b.test", "origins": ["b"], "maxBody": 4294967296},
+    {"host": "both.test", "origins": ["a", "b"]},
+    {"host": "api.test", "origins": ["a", "b"]},
+    {"host": "limited.test", "origins": ["a", "b"], "rate": {"perSecond": 200, "burst": 20}},
+    {"host": "small.test", "origins": ["a"], "maxBody": 150000},
+    {"host": "raw.test", "origins": ["raw"]},
+    {"host": "dead.test", "origins": ["dead"]}
+  ]
+}
