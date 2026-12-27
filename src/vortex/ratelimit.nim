@@ -13,7 +13,19 @@
 ## set of buckets for the whole process: the limit holds however many loops
 ## there are, at the cost of a lock (split over the keys) per call.
 
-import std/[tables, hashes, monotimes, locks, atomics, math, sysrand]
+import std/[tables, hashes, monotimes, locks, atomics, math]
+when defined(macosx):
+  # std/sysrand links Security.framework, and with it Apple's own libssl gets
+  # loaded into every program that uses vortex.
+  import std/oserrors
+  proc getentropy(buf: pointer, len: csize_t): cint
+    {.importc, header: "<sys/random.h>".}
+  proc urandom(size: Natural): seq[byte] =
+    result = newSeq[byte](size)
+    if size > 0 and getentropy(addr result[0], csize_t(size)) != 0:
+      raiseOSError(osLastError())
+else:
+  import std/sysrand
 import nimcrypto/sha2
 
 type
