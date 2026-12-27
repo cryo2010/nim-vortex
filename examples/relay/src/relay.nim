@@ -99,7 +99,7 @@ proc publishEvent(req: Request, res: Response) {.async.} =
           # An idle connection may have died with an earlier Redis. Only with a
           # key is it safe to go on.
           if not reused or key.len == 0:
-            stderr.writeLine "relay: publish: ", e.msg
+            logLine "publish: ", e.msg
             break
       r
   except PoolSaturatedError: discard

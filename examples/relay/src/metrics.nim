@@ -1,4 +1,4 @@
-## Process-wide counters, written by any thread.
+## Process-wide counters, and the log. Any thread writes them.
 
 import std/[atomics, strutils]
 
@@ -28,6 +28,11 @@ proc raiseTo*(m: Metric, n: int) =
   var seen = values[m].load(moRelaxed)
   while n > seen and not values[m].compareExchange(seen, n, moRelaxed): discard
 proc get*(m: Metric): int = values[m].load(moRelaxed)
+
+proc logLine*(parts: varargs[string, `$`]) =
+  ## One write per line, so that threads do not mix theirs.
+  let line = "relay: " & parts.join("") & "\n"
+  discard stderr.writeBuffer(unsafeAddr line[0], line.len)
 
 proc residentBytes*(): int =
   try: parseInt(readFile("/proc/self/statm").split(' ')[1]) * 4096
