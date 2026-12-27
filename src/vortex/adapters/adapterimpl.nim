@@ -49,6 +49,9 @@ proc teardownAdapter() {.nimcall, gcsafe.}
 proc readerBodyComplete(key: ReqKey): bool {.nimcall, gcsafe.}
   ## LoopCore.hooks.bodyCompleteHook (defined with the body readers, below).
 
+proc takeUnread(key: ReqKey, data: var string): bool {.nimcall, gcsafe.}
+  ## LoopCore.hooks.takeUnreadHook (likewise).
+
 proc ensurePump*(core: ptr LoopCore) {.inline.} =
   ## Idempotent; called automatically by the entry points below, each of which
   ## is about to hand the dispatcher work: a watched future, or a handler that
@@ -61,8 +64,13 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
     core.hooks.teardownHook = teardownAdapter
     core.hooks.pendingHook = watchedPending
     core.hooks.bodyCompleteHook = readerBodyComplete
+    core.hooks.takeUnreadHook = takeUnread
     core.hooks.ioFdHook = ioFd          # the loop watches the dispatcher (#419)
     core.hooks.ioReadyHook = onIoReady
+
+installAsync = proc (core: ptr LoopCore) {.nimcall, gcsafe.} = ensurePump(core)
+  # For what the application runs on a loop outside any request: the loop hooks
+  # and the tasks posted to it.
 
 proc complete(req: Request, failed: bool) {.gcsafe.} =
   ## 500 on failure, then flush/resume the connection (send is a no-op
@@ -77,12 +85,22 @@ proc complete(req: Request, failed: bool) {.gcsafe.} =
     req.core.hooks.kick(req.core.loopPtr, req.fd, req.gen, req.stream,
                         req.serial)
 
-proc noteIfDropped(fut: Future[void]) =
-  ## Say so when a watched body ended on worker work its answered request
-  ## dropped (#433): nothing else would, the answer being out already.
-  let e = fut.error
-  if e of RequestGoneError and (ref RequestGoneError)(e).answered:
-    noteDroppedWork()
+proc ordinaryFailure(core: ptr LoopCore, e: ref Exception): bool =
+  ## Whether a watched body's error is the application's to hear of (#430).
+  ## Worker work dropped because the client left is traffic, not a fault. Dropped
+  ## by a request answered already it is one (#433), with a line of its own when
+  ## there is no hook.
+  if not (e of RequestGoneError): return true
+  if not (ref RequestGoneError)(e).answered: return false
+  if core.config.onError.prc != nil: return true
+  noteDroppedWork()
+
+proc reportFailure(req: Request, fut: Future[void]) =
+  if req.core.ordinaryFailure(fut.error): req.reportError(fut.error)
+
+proc reportFailure(ws: WebSocket, fut: Future[void]) =
+  if ws.core.ordinaryFailure(fut.error):
+    reportWsError(ws.core, ws.fd, ws.stream, fut.error)
 
 proc watch(req: Request, fut: Future[void]) =
   ## Attach completion handling to a running future: 500 on failure,
@@ -98,14 +116,16 @@ proc watch(req: Request, fut: Future[void]) =
     # send already ran inline during dispatch, so skip the callback
     # queue and the kick.
     if fut.failed:
-      noteIfDropped(fut)
+      req.reportFailure(fut)
       response(req).send(Http500, "500 Internal Server Error")
       if req.fd >= 0 and req.stream == 0: response(req).abort()   # see complete
     return
   let watched = fut
   let target = req
   onCompleted(watched):
-    if watched.failed: noteIfDropped(watched)
+    if watched.failed:
+      forgetReported()
+      target.reportFailure(watched)
     complete(target, watched.failed)
 
 template doAsync*(req: Request, body: untyped) =
@@ -120,14 +140,15 @@ proc watchWs(ws: WebSocket, fut: Future[void]) =
   ensurePump(ws.core)                # before the fast path, as in watch
   if fut.finished:
     if fut.failed:
-      noteIfDropped(fut)
+      ws.reportFailure(fut)
       if ws.isAlive: ws.close(1011)
     return
   let watched = fut
   let target = ws
   onCompleted(watched):
     if watched.failed:
-      noteIfDropped(watched)
+      forgetReported()
+      target.reportFailure(watched)
       if target.isAlive: target.close(1011)
 
 template doAsync*(ws: WebSocket, body: untyped) =
@@ -230,9 +251,10 @@ proc write*(res: Response, data: string) {.async.} =
 # --- pull-based request-body reading (await req.read) -----------------------
 #
 # The core delivers the body push-style via req.onBody; this wraps that into an
-# awaitable read(). A streaming route (the `stream` registrations below) sets up
-# a per-request reader and feeds it from onBody; the handler pulls chunks with
-# `await req.read()`, getting "" at end of body.
+# awaitable read(). A streamed request (a `streaming = true` route, or one the
+# server's `streamRoute` predicate picked) gets a per-request reader, fed from
+# onBody; the handler pulls chunks with `await req.read()`, getting "" at end of
+# body.
 
 # --- generic single-consumer awaitable reader ------------------------------
 # A queue with at most one parked waiter, shared by the request-body reader
@@ -254,6 +276,7 @@ type
     onConsume: proc (item: T) {.gcsafe, raises: [].}
     whole: bool                    ## body reader: the body ended for real, not
                                    ## at a teardown (req.bodyComplete, #434)
+    touched: bool                  ## take() was called
 
 proc park[T](r: AwaitableReader[T], fut: Future[T]) =
   ## Suspend a take() on this reader. Only a core callback running on the loop
@@ -312,6 +335,7 @@ proc take[T](r: AwaitableReader[T]): Future[T] =
   ## single waiter (a concurrent second reader is rejected -- it would leak the
   ## first future). raises-safe under chronos's strict async effect tracking.
   result = newFuture[T]("AwaitableReader.take")
+  r.touched = true
   if r.queue.len > 0:
     result.complete(r.dequeue())
   elif r.closed:
@@ -336,6 +360,19 @@ proc readerBodyComplete(key: ReqKey): bool {.nimcall, gcsafe.} =
     let r = bodyReaders.getOrDefault(key)
     r != nil and r.whole
 
+proc takeUnread(key: ReqKey, data: var string): bool {.nimcall, gcsafe.} =
+  ## The handler registers a sink of its own (#439): hand over what the reader
+  ## queued, unless the body was already being read through it.
+  {.gcsafe.}:
+    let r = bodyReaders.getOrDefault(key)
+    if r == nil: return false
+    if r.touched:
+      r.markEof("")            # nothing feeds it now: release a parked read
+      return false
+    for chunk in r.queue: data.add chunk
+    bodyReaders.del(key)
+    true
+
 proc toStr(a: openArray[char]): string =
   result = newString(a.len)
   if a.len > 0: copyMem(addr result[0], unsafeAddr a[0], a.len)
@@ -352,19 +389,43 @@ proc newBodyReader(req: Request): AwaitableReader[string] =
 
 proc read*(req: Request): Future[string] =
   ## Await the next request-body chunk in an async streaming handler; resolves
-  ## to "" at end of body. Only meaningful on a route registered with the async
-  ## `stream` below (or a `streamRoute` predicate); otherwise resolves to "".
+  ## to "" at end of body. For a request whose body streams: a router route with
+  ## `streaming = true`, or one the server's `streamRoute` predicate picked
+  ## (`newVortex(handler, streamRoute = streamPaths("/upload"))`).
+  ##
+  ## Anywhere else nothing feeds it, and it fails with a `ValueError` rather than
+  ## pass for an empty body (#439): on a buffered route (use `req.body`), in a
+  ## `doAsync` block of a sync handler (use `req.onBody`), or off the loop thread.
   ##
   ## "" also comes when the client went away partway through, so check
   ## `req.bodyComplete` after it before storing or acknowledging the upload; the
   ## answer stays right until the handler returns.
+  ##
+  ## Over HTTP/1.1 a client that sent `Expect: 100-continue` gets its
+  ## `100 Continue` from the first read that has to wait for it, so a handler that
+  ## answers without reading refuses the upload before any of it is sent (#428).
+  ## `res.sendHead` sends it too, ahead of a 2xx status. Any other status refuses
+  ## the body: a read after it gets "" at once unless some had been sent anyway.
   let r = bodyReaders.getOrDefault(reqKey(req.fd, req.gen, req.stream,
                                           req.serial))
   if r == nil:
     result = newFuture[string]("request.read")
-    result.complete("")
+    # A task the handler detached finds no reader either, once the handler has
+    # returned: that is an end, whole or cut short as req.bodyComplete says.
+    if req.core.threadId != getThreadId():
+      result.fail(newException(ValueError,
+        "req.read() belongs on the request's own loop thread"))
+    elif req.bodyUnclaimed:
+      result.fail(newException(ValueError,
+        "req.read() has no body stream to read: the route is not streaming " &
+        "(register it with streaming = true, pass newVortex a streamRoute, or " &
+        "use req.body)"))
+    else: result.complete("")
   else:
     result = r.take()
+    if not result.finished:                    # it has to come from the client
+      req.promptBody()
+      req.endDeclinedBody()                    # which was told not to send it
 
 proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
   let h = inner
@@ -372,12 +433,13 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
     {.gcsafe.}:
       let r = newBodyReader(req)
       let k = reqKey(req.fd, req.gen, req.stream, req.serial)
-      bodyReaders[k] = r
-      req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      # No 100 Continue yet: the handler may refuse the upload first (#428).
+      req.attachSink(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
         # Before the feed: it can resume the handler, which may ask at once.
         if last: r.whole = req.bodyComplete
         if chunk.len > 0: r.feed(toStr(chunk))
-        if last: r.markEof(""), manualAck = true)
+        if last: r.markEof(""), manualAck = true, prompt = false)
+      bodyReaders[k] = r       # after onBody, which takes over from a reader here
       let fut = h(req, res)
       onCompleted(fut):
         # unpark before dropping: if the handler unwound while a read was still
@@ -386,6 +448,7 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
         # every later read of this request, instead of never completing.
         let stale = bodyReaders.getOrDefault(k)
         if stale != nil:
+          if not stale.drained: req.noteBodyDropped()
           stale.markEof("")
           stale.unpark()
         bodyReaders.del(k)
@@ -480,40 +543,54 @@ proc ws*(r: Router, path: string, h: AsyncRequestHandler) =
 proc toHandler*(h: AsyncRequestHandler): RequestHandler =
   ## Adapt an async handler to the core handler type (route parameters
   ## arrive via req.params either way).
+  ##
+  ## A request the server's `streamRoute` predicate picks is served as by a
+  ## `streaming = true` route: the handler runs at once and `await req.read()`
+  ## pulls the body. Any other request is buffered, with the body in `req.body`.
   let inner = h
+  let streamed = streamToHandler(h)
   proc (req: Request, res: Response) {.gcsafe.} =
     {.gcsafe.}:
-      watch(req, inner(req, res))
+      if req.isStreamed: streamed(req, res)
+      else: watch(req, inner(req, res))
 
 proc newVortex*(h: AsyncRequestHandler, config = initVortexConfig(),
                 streamRoute: StreamRouteCb = nil): Vortex =
   ## Build a server directly from an async handler (wraps it with `toHandler`),
-  ## so `newVortex(handler)` works without the explicit wrap.
+  ## so `newVortex(handler)` works without the explicit wrap. `streamRoute`
+  ## decides per request which bodies stream to `req.read()` (see `toHandler`).
   newVortex(toHandler(h), config, streamRoute)
 
 proc route(r: Router, meth: HttpMethod, path: string,
-           h: AsyncRequestHandler, streaming: bool) =
+           h: AsyncRequestHandler, streaming: bool, maxBodySize: int) =
   # A streaming route is dispatched at headers-complete and pulls the body with
   # `await req.read()`, so it wraps with streamToHandler; a buffered route uses
   # the plain adapter. Pass `router.streamPredicate` to `start` so the loop
   # dispatches streaming routes early.
-  if streaming: r.addRoute(meth, path, streamToHandler(h), streaming = true)
-  else: r.addRoute(meth, path, toHandler(h))
+  let handler = if streaming: streamToHandler(h) else: toHandler(h)
+  r.addRoute(meth, path, handler, streaming, maxBodySize)
 
-proc get*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpGet, path, h, streaming)
-proc post*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpPost, path, h, streaming)
-proc put*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpPut, path, h, streaming)
-proc delete*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpDelete, path, h, streaming)
-proc patch*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpPatch, path, h, streaming)
-proc head*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpHead, path, h, streaming)
-proc options*(r: Router, path: string, h: AsyncRequestHandler, streaming = false) =
-  r.route(HttpOptions, path, h, streaming)
+proc get*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpGet, path, h, streaming, maxBodySize)
+proc post*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpPost, path, h, streaming, maxBodySize)
+proc put*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpPut, path, h, streaming, maxBodySize)
+proc delete*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpDelete, path, h, streaming, maxBodySize)
+proc patch*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpPatch, path, h, streaming, maxBodySize)
+proc head*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpHead, path, h, streaming, maxBodySize)
+proc options*(r: Router, path: string, h: AsyncRequestHandler, streaming = false,
+           maxBodySize = -1) =
+  r.route(HttpOptions, path, h, streaming, maxBodySize)
 
 # --- pull-loop sugar + SSE backpressure -------------------------------------
 
@@ -583,7 +660,13 @@ type
     code*: uint16
     reason*: string
 
+func queueCost(m: WsMessage): int = m.data.len + sizeof(WsMessage)
+  ## What a queued message counts for: empty ones take memory too.
+
 var wsReaders {.threadvar.}: Table[(int32, uint32, uint32), AwaitableReader[WsMessage]]
+var unclaimed {.threadvar.}: Deque[(int32, uint32, uint32)]
+  ## Readers whose close nobody was waiting for, oldest first.
+const maxUnclaimed = 1024
 
 proc installWsReader*(ws: WebSocket) {.raises: [].} =
   ## Install ws.onMessage/onClose feeding a per-handle reader, so `receive` can
@@ -594,16 +677,35 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
     if wsReaders.hasKey(key): return
     let r = AwaitableReader[WsMessage](queue: initDeque[WsMessage]())
     wsReaders[key] = r
+    # Reading pauses while the queue is over the limit. That cannot lock up: only
+    # taking a message lifts the pause, a handler that takes none has no use for
+    # more, and one that ends the loop or closes the WebSocket lifts it as well.
+    let limit = ws.core.config.maxWsReceiveQueue
+    let queued = new int
+    r.onConsume = proc(m: WsMessage) {.gcsafe, raises: [].} =
+      queued[] -= m.queueCost
+      if limit > 0 and queued[] <= limit div 2:
+        ws.resumeReading()               # does nothing unless it is paused
     ws.onMessage = proc(s: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
-      r.feed(WsMessage(data: data, kind: kind))
+      let m = WsMessage(data: data, kind: kind)
+      queued[] += m.queueCost
+      r.feed(m)
+      if limit > 0 and queued[] >= limit: s.pauseReading()
     ws.onClose = proc(s: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      let told = r.waiter != nil and not r.waiter.finished
       r.markEof(WsMessage(closed: true, code: code, reason: reason))
-      # Nothing left to hand out (no parked receive and no queued messages): drop
-      # the reader now so its per-handle entry can't leak (R12). A non-empty queue
-      # is left for receive() to drain, which reaps the entry once it hits eof.
-      if r.drained:
-        r.unpark()               # markEof already answered a live waiter; this
-        wsReaders.del(key)       # only clears a cancelled one from the tally
+      r.unpark()                 # markEof already answered a live waiter; this
+                                 # only clears a cancelled one from the tally
+      # A handler busy with something else has yet to be told, code and reason
+      # included: receive() reaps the entry when it hands them out. One that never
+      # asks again must not leak it (R12), so only the last so many are kept.
+      if told: wsReaders.del(key)
+      else:
+        unclaimed.addLast key
+        if unclaimed.len > maxUnclaimed:
+          let oldest = unclaimed.popFirst()
+          let left = wsReaders.getOrDefault(oldest)
+          if left != nil and left.drained: wsReaders.del(oldest)
   except Exception:
     discard
 
@@ -616,6 +718,7 @@ proc clearWsReader*(ws: WebSocket) {.raises: [].} =
     wsReaders.del(key)
     ws.onMessage = nil
     ws.onClose = nil
+    ws.resumeReading()          # the client's close is still to be read
   except Exception:
     discard
 
@@ -757,13 +860,15 @@ macro blocking*(request: Request, args: varargs[untyped]): untyped =
   for i in 0 ..< args.len - 1: names.add args[i]
   let payload = genSym(nskParam, "payload")
   # prepArg statically rejects ref/ptr/closure args and extracts an isolate(...);
-  # prepare into locals first, then build the tuple from them.
+  # prepare into locals first, then build the tuple from them. The locals are
+  # fields of the coroutine's environment, which the compiler copies from unless
+  # told to move: the environment then shared an isolated ref with the worker.
   var prelude = newStmtList()
   var tup = nnkTupleConstr.newTree()
   for n in names:
-    let a = genSym(nskLet, "barg")
-    prelude.add newLetStmt(a, newCall(bindSym"prepArg", n))
-    tup.add a
+    let a = genSym(nskVar, "barg")
+    prelude.add newVarStmt(a, newCall(bindSym"prepArg", n))
+    tup.add newCall(bindSym"move", a)
   var inner = newStmtList()
   for i, n in names:
     inner.add newLetStmt(n, nnkBracketExpr.newTree(payload, newLit(i)))
@@ -773,11 +878,11 @@ macro blocking*(request: Request, args: varargs[untyped]): untyped =
   result = newCall(ident"await", quote do:
     (block:
       `prelude`
-      let moved = `tup`
+      var moved = `tup`
       blockingRun(`request`, proc (req {.inject.}: Request,
           res {.inject.}: Response, `payload`: typeof(moved)): auto
           {.nimcall, gcsafe.} =
-        `inner`, moved)))
+        `inner`, move moved)))
 
 template blocking*(socket: WebSocket, message: string, body: untyped) =
   ## Re-provided for async programs (the facade hides the core `blocking`); same
@@ -797,3 +902,4 @@ proc teardownAdapter() {.nimcall, gcsafe.} =
     # connection that is gone.
     reset(bodyReaders)
     reset(wsReaders)
+    reset(unclaimed)

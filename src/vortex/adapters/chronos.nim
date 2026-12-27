@@ -70,6 +70,7 @@ import pkg/chronos/selectors2 as chronosSelectors   # close(Selector) for teardo
 import pkg/chronos/config as chronosConfig          # chronosStrictReentrancy
 import std/[httpcore, tables, deques, macros, heapqueue]
 import ../connection
+import ../loops
 import ../request
 import ../routing
 import ../server
@@ -209,13 +210,13 @@ proc ioRegistered(): bool =
         "whether it watches an fd".}
 
 proc idleCap(): int =
-  ## The loop's wait once the pump has polled: come straight back (1) while
+  ## The loop's wait once the pump has polled: come straight back (0) while
   ## chronos holds ready work, else its next timer (-1, the loop's full wait,
   ## with none). I/O needs no cap: it wakes the loop through the dispatcher's
   ## fd. Without such an fd (the poll engine) registered I/O caps the wait at
   ## 5 ms instead.
   if not dispatcherLive: return -1
-  if unwatchedReady(): return 1
+  if unwatchedReady(): return 0
   let d = getThreadDispatcher()
   if d.timers.len == 0:
     result = -1

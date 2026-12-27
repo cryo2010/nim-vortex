@@ -3,6 +3,7 @@
 
 import std/[unittest, net, os, strutils, osproc]
 import vortex/[settings, request, server, routing, staticfiles]
+from ./helper import rawExchange
 
 let dir = getTempDir() / "vortex_static_" & $getCurrentProcessId()
 removeDir(dir)
@@ -22,15 +23,23 @@ writeFile(secret, "TOPSECRET")
 createDir(dir / "trap")
 createSymlink(secret, dir / "trap" / "index.html")
 
-proc oneFile(path: string): RequestHandler =
+proc oneFile(path: string, opts = staticOptions()): RequestHandler =
   proc (req: Request, res: Response) {.gcsafe.} =
-    res.sendFile(path)      # res.sendFile: a specific trusted file
+    res.sendFile(path, opts)      # res.sendFile: a specific trusted file
 
 let r = newRouter()
 let sh = staticHandler(dir)
 r.get("/assets", sh)         # /assets and /assets/ -> directory index
 r.get("/assets/*", sh)       # /assets/<path>
 r.get("/one", oneFile(dir / "hello.txt"))   # res.sendFile
+r.post("/one", oneFile(dir / "hello.txt"))
+writeFile(dir / "..dots", "dotted")
+createSymlink(secret, dir / "link")
+let startDir = getCurrentDir()
+setCurrentDir(dir)
+r.get("/cwd/*", staticHandler(""))
+setCurrentDir(startDir)
+r.get("/cached", oneFile(dir / "data.bin", staticOptions(cacheControl = "max-age=60")))
 var srv = newVortex(r.toHandler(), initVortexConfig(numThreads = 1, workerThreads = 2)).start(0)
 
 proc raw(path: string, extra = ""): string =
@@ -110,6 +119,20 @@ suite "static file serving":
     check "404" in resp.status
     check "TOPSECRET" notin resp
 
+  test "a symlink out of the root is refused, for the root \"\" too":
+    for path in ["/assets/link", "/cwd/link"]:
+      check "404" in raw(path).status
+    check raw("/cwd/hello.txt").bodyOf == "hello static world"
+
+  test "a file whose name starts with two dots is in the root":
+    check raw("/assets/..dots").bodyOf == "dotted"
+
+  test "Range counts for GET and HEAD only":
+    let resp = rawExchange(srv.port, "POST /one HTTP/1.1\r\nHost: h\r\n" &
+      "Content-Length: 0\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n")
+    check "200" in resp.status
+    check resp.bodyOf == "hello static world"
+
   test "conditional GET returns 304 for a matching ETag":
     let etag = raw("/assets/hello.txt").headerVal("ETag")
     let resp = raw("/assets/hello.txt", "If-None-Match: " & etag & "\r\n")
@@ -146,6 +169,17 @@ suite "static file serving":
     let resp = raw("/assets/data.bin", "Range: bytes=50-60\r\n")
     check "416" in resp.status
     check resp.headerVal("Content-Range") == "bytes */10"
+
+  test "Cache-Control goes with the file, not with a 412 or 416":
+    let etag = raw("/cached").headerVal("ETag")
+    for (extra, code, cached) in [("", "200", true), ("Range: bytes=2-5\r\n", "206", true),
+        ("If-None-Match: " & etag & "\r\n", "304", true),
+        ("If-Match: \"nope\"\r\n", "412", false),
+        ("Range: bytes=100-200\r\n", "416", false)]:
+      checkpoint code
+      let resp = raw("/cached", extra)
+      check code in resp.status
+      check resp.headerVal("Cache-Control") == (if cached: "max-age=60" else: "")
 
   test "HEAD has the length but no body":
     let resp = rawHead("/assets/hello.txt")

@@ -1,0 +1,27 @@
+{
+  "name": "gateway",
+  "accessLog": true,
+  "listen": {"port": 8443, "adminPort": 9090, "threads": 0},
+  "tls": {
+    "cert": "/certs/gateway.pem",
+    "key": "/certs/gateway.key",
+    "clientCa": "/certs/client-ca.pem",
+    "sni": [
+      {"host": "api.localhost", "cert": "/certs/api.pem", "key": "/certs/api.key"}
+    ],
+    "watchSeconds": 2
+  },
+  "timeouts": {"connect": 3, "response": 30},
+  "health": {"path": "/healthz", "interval": 2, "timeout": 2, "failures": 3, "ejectSeconds": 10},
+  "shutdown": {"delay": 0, "grace": 20},
+  "origins": {
+    "a": {"url": "https://origin-a:9443", "http": "h2", "ca": "/certs/ca.pem"},
+    "b": {"url": "https://origin-b:9443", "http": "h1", "ca": "/certs/ca.pem",
+          "cert": "/certs/gateway-client.pem", "key": "/certs/gateway-client.key"}
+  },
+  "routes": [
+    {"host": "*", "prefix": "/", "origins": ["a", "b"]},
+    {"host": "*", "prefix": "/events", "origins": ["a", "b"], "idleTimeout": 0},
+    {"host": "api.localhost", "prefix": "/", "origins": ["b"], "rate": {"perSecond": 50, "burst": 50}}
+  ]
+}

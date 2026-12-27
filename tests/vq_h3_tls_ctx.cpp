@@ -156,7 +156,8 @@ int vq_test_reload_with_sni(VqEngine *eng, const char *cert_file,
     sc[n].key_pem = pk2;
     ++n;
   }
-  return vq_engine_reload_cert(eng, cert_file, key_file, n ? sc : nullptr, n);
+  return vq_engine_reload_cert(eng, cert_file, key_file, n ? sc : nullptr, n,
+                               nullptr);
 }
 
 // How many per-host contexts the engine holds.
@@ -341,7 +342,7 @@ static SSL_CTX *ticketClientCtx(void) {
 // the handshake, and nothing reaches captureSessionCb until the client reads.
 // Returns 1 when both ends finished, with *reused set from SSL_session_reused.
 static int ticketHandshake(SSL_CTX *sctx, SSL_CTX *cctx, SSL_SESSION *resume,
-                           int *reused) {
+                           int *reused, const char *sni = nullptr) {
   *reused = 0;
   BIO *cb = nullptr, *sb = nullptr;
   if (BIO_new_bio_pair(&cb, 0, &sb, 0) != 1) return 0;
@@ -354,6 +355,7 @@ static int ticketHandshake(SSL_CTX *sctx, SSL_CTX *cctx, SSL_SESSION *resume,
     SSL_set_connect_state(c);
     SSL_set_accept_state(s);
     if (resume) (void)SSL_set_session(c, resume);
+    if (sni && sni[0]) (void)SSL_set_tlsext_host_name(c, sni);
     for (int i = 0; i < 64; i++) {
       const int cr = SSL_do_handshake(c);
       const int sr = SSL_do_handshake(s);
@@ -431,6 +433,56 @@ int vq_test_ticket_handshake(VqEngine *ea, VqEngine *eb) {
   SSL_CTX_free(cc);
   ERR_clear_error();
   return result;
+}
+
+// --- #432: a session does not outlive the client CA that vouched for it ----
+
+// An engine that verifies clients against `ca_pem` (verify_client as in
+// VqConfig), with an optional per-host certificate.
+VqEngine *vq_test_engine_new_mtls(const char *cert_pem, const char *key_pem,
+                                  int verify_client, const char *ca_file,
+                                  const char *ca_pem, const char *host,
+                                  const char *host_cert_file,
+                                  const char *host_key_file) {
+  VqConfig cfg{};
+  cfg.cert_pem = cert_pem;
+  cfg.key_pem = key_pem;
+  cfg.verify_client = verify_client;
+  cfg.client_ca_file = ca_file;
+  cfg.client_ca_pem = ca_pem;
+  VqSniCert sc{};
+  if (host && host[0]) {
+    sc.host = host;
+    sc.cert_file = host_cert_file;
+    sc.key_file = host_key_file;
+    cfg.sni = &sc;
+    cfg.sni_len = 1;
+  }
+  return vq_engine_new(&cfg);
+}
+
+// A client that presents a certificate connects and keeps the session it gets.
+// 1 = the handshake completed and there is a session, 0 = not. `resume` offers
+// the kept session; *reused says whether the server took it.
+int vq_test_mtls_connect(VqEngine *eng, const char *cert_pem,
+                         const char *key_pem, const char *sni, int resume,
+                         int *reused) {
+  auto *e = reinterpret_cast<Engine *>(eng);
+  SSL_CTX *cc = ticketClientCtx();
+  if (!cc) return -1;
+  if (cert_pem && cert_pem[0] &&
+      !(loadCertChain(cc, cert_pem) && loadKey(cc, key_pem, nullptr, nullptr))) {
+    SSL_CTX_free(cc);
+    return -1;
+  }
+  SSL_SESSION *offered = gSavedSession;   // kept when the attempt yields none
+  gSavedSession = nullptr;
+  const int ok = ticketHandshake(e->ssl_ctx.get(), cc,
+                                 resume ? offered : nullptr, reused, sni);
+  if (gSavedSession) SSL_SESSION_free(offered);
+  else gSavedSession = offered;
+  SSL_CTX_free(cc);
+  return ok;
 }
 
 }  // extern "C"

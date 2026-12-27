@@ -6,7 +6,7 @@
 import std/httpcore
 from std/strutils import cmpIgnoreCase
 from ../connection import bodilessStatus
-from ../fieldrules import eqIgnoreAsciiCase, isForbiddenResponseField,
+from ../fieldrules import eqIgnoreAsciiCase, hasField, isForbiddenResponseField,
   forbiddenResponseTrailerField
 
 proc addField*(wbuf: var string, s: string) =
@@ -110,13 +110,15 @@ proc appendResponse*(wbuf: var string, code: HttpCode,
     wbuf.add "HTTP/1.1 "
     wbuf.addInt codeInt
     wbuf.add "\r\n"
-  if serverHeader.len > 0:
+  # The handler's own Server and Date win: a proxy passes the origin's on.
+  if serverHeader.len > 0 and not hasField(extraHeaders, "server"):
     wbuf.add "Server: "
     wbuf.add serverHeader
     wbuf.add "\r\n"
-  wbuf.add "Date: "
-  wbuf.add dateStr
-  wbuf.add "\r\n"
+  if not hasField(extraHeaders, "date"):
+    wbuf.add "Date: "
+    wbuf.add dateStr
+    wbuf.add "\r\n"
   if contentType.len > 0 and not bodiless:
     wbuf.add "Content-Type: "
     wbuf.addField contentType
@@ -195,13 +197,15 @@ proc appendStreamHead*(wbuf: var string, code: HttpCode,
     wbuf.add "HTTP/1.1 "
     wbuf.addInt codeInt
     wbuf.add "\r\n"
-  if serverHeader.len > 0:
+  # The handler's own Server and Date win: a proxy passes the origin's on.
+  if serverHeader.len > 0 and not hasField(extraHeaders, "server"):
     wbuf.add "Server: "
     wbuf.add serverHeader
     wbuf.add "\r\n"
-  wbuf.add "Date: "
-  wbuf.add dateStr
-  wbuf.add "\r\n"
+  if not hasField(extraHeaders, "date"):
+    wbuf.add "Date: "
+    wbuf.add dateStr
+    wbuf.add "\r\n"
   if contentType.len > 0:
     wbuf.add "Content-Type: "
     wbuf.addField contentType

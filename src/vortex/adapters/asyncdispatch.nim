@@ -49,6 +49,7 @@
 import std/[asyncdispatch, httpcore, tables, deques, macros, selectors,
           heapqueue, monotimes, times]
 import ../connection
+import ../loops
 import ../request
 import ../routing
 import ../server
@@ -178,7 +179,7 @@ proc pump(): int {.nimcall, gcsafe.} =
     while spins < 8 and (readyNow(d) or (pollIo and spins == 0)):
       pollContained()
       inc spins
-    if readyNow(d): return 1     # more ready work: come straight back
+    if readyNow(d): return 0     # more ready work: come straight back
     result = nextTimerCap(d)
     when not nestedSelector:
       if not getIoHandler(d).isEmpty:

@@ -1,4 +1,6 @@
 import std/[net, macros]
+import ./lifecycle
+from ./connection import LoopHandle
 
 macro fieldPassthrough(procDef: untyped): untyped =
   ## Fill a constructor proc's body with `ReturnType(p: p, ...)` derived from its
@@ -49,6 +51,31 @@ type
     pkcs12File*, pkcs12*: string
     keyPassword*: string
 
+  WorkerHook* = proc (worker: int) {.nimcall, gcsafe.}
+    ## `worker` tells the server's workers apart: 0 ..< workerThreads. A plain
+    ## proc, not a closure, as it runs on many threads; keep what it opens in a
+    ## `{.threadvar.}`, which the `blocking:` bodies of that worker then find:
+    ##
+    ##   var db {.threadvar.}: DbConn
+    ##   proc openDb(worker: int) {.gcsafe.} = db = open(...)
+    ##   proc closeDb(worker: int) {.gcsafe.} = db.close()
+    ##
+    ## An `onWorkerStart` that raises fails the start: `start` / `serve` raises
+    ## with its message, having stopped the workers that did start (each of those
+    ## runs `onWorkerStop`, the one that raised does not). So a server never
+    ## serves with a worker whose hook did not complete. To start without the
+    ## resource, catch the error in the hook. An `onWorkerStop` that raises is
+    ## logged to stderr.
+    ##
+    ## `onWorkerStop` runs once every event loop has finished, within
+    ## `shutdownHardTimeout`. A worker still inside a body then, which is
+    ## detached, never runs it.
+
+  LoopHook* = proc (loop: LoopHandle) {.nimcall, gcsafe.}
+    ## A hook run on an event loop's own thread, each loop's on its own. A plain
+    ## proc, not a closure; keep per-loop state in a `{.threadvar.}`. With an async
+    ## adapter it may start coroutines (`asyncCheck` / `asyncSpawn`).
+
   VortexConfig* = object
     port*: Port
     address*: string          ## bind address; "" = all interfaces, dual-stack
@@ -60,6 +87,27 @@ type
                               ## with 503 once this many tasks are queued waiting
                               ## for a free worker (0 = unbounded). Bounds a slow/
                               ## stuck blocking endpoint from queuing without limit.
+    onWorkerStart*: WorkerHook ## run by each worker before its first
+                              ## `blocking:` body, on the worker's own thread, to
+                              ## open what the bodies use: `start` returns only
+                              ## once every worker has run it, and raises if one
+                              ## of them raised (see WorkerHook)
+    onWorkerStop*: WorkerHook ## run by each worker after its last body, on the
+                              ## same thread, to close it again
+    onLoopStart*: LoopHook    ## run by each event loop before it serves its first
+                              ## connection. `start` returns only once every loop
+                              ## has run it, and raises if one of them raised, as
+                              ## for onWorkerStart
+    onLoopDrain*: LoopHook    ## run by each loop as its graceful shutdown begins,
+                              ## after `drainDelay`, with the listener closed and
+                              ## every connection still open: the place to end
+                              ## long-lived streams (`sse.close()`), which would
+                              ## otherwise be cut off when `shutdownGrace` is up.
+                              ## One that raises is logged
+    onLoopStop*: LoopHook     ## run by each loop that ran onLoopStart, as the last
+                              ## thing on it: its connections are gone, and the
+                              ## tasks posted to it are done. One that raises is
+                              ## logged
     shutdownHardTimeout*: int ## seconds close()/waitFor waits for loops+workers to
                               ## finish before detaching them and returning; bounds
                               ## a `blocking:` handler that never returns from
@@ -78,6 +126,15 @@ type
     maxBodySize*: int         ## 413 when exceeded
     initialBufferSize*: int   ## per-connection read/write buffer starting size
     maxWsMessageSize*: int    ## largest inbound WebSocket message (close 1009 over it)
+    maxWsSendBacklog*: int    ## most unsent bytes one WebSocket may have. A client
+                              ## that reads too slowly for what it is sent is
+                              ## dropped there (onClose 1006, for a close frame
+                              ## could not get past the backlog). Set it above the
+                              ## largest message or burst you send. 0 = no limit
+    maxWsReceiveQueue*: int   ## bytes of messages `ws.messages` / `ws.receive`
+                              ## (async) hold for a slow handler; then the server
+                              ## stops reading that WebSocket until half of them
+                              ## are taken. 0 = no limit
     wsCompression*: bool      ## negotiate permessage-deflate (only with -d:wsDeflate)
     compress*: bool           ## gzip/brotli eligible responses (needs -d:httpGzip/httpBrotli)
     decompressRequest*: bool  ## transparently decode a gzip/br/zstd request body
@@ -129,6 +186,11 @@ type
     wsPingInterval*: int      ## WebSocket idle before a keepalive ping (0 disables)
     wsPongTimeout*: int       ## close a WebSocket if no frame arrives this long after a ping
     shutdownGrace*: int       ## drain window on graceful shutdown
+    drainDelay*: int          ## seconds to go on serving after a stop request,
+                              ## with `isDraining` already true, before the
+                              ## listeners close and `shutdownGrace` starts: time
+                              ## for a load balancer to see the readiness check
+                              ## fail and stop sending (0 = drain at once)
 
     serverHeader*: string     ## "" disables the Server header
 
@@ -193,12 +255,67 @@ type
                               ## setting only that one leaves HTTP/3 with the
                               ## courtesy while TCP enforces strict order
 
+    onComplete*: CompleteHook ## called once for every request, when it is over:
+                              ## an access log line, a metric (#430). Requests
+                              ## vortex answers itself count too: a parser 4xx,
+                              ## a 413, a 404 or 405, a shed 503, a timeout. So
+                              ## do those that end without a response, as
+                              ## `status` 0. An accepted WebSocket is complete
+                              ## with its handshake (101, or 200 on HTTP/2 and
+                              ## HTTP/3).
+                              ##
+                              ## It runs on the request's loop thread, soon after
+                              ## the end rather than inside it, and several loop
+                              ## threads call it at once: do not block, and guard
+                              ## what they share. A raise is logged and dropped.
+                              ##
+                              ## Not called for: a connection closed before a
+                              ## whole request head arrived, unless vortex
+                              ## answered it, and an HTTP/2 stream refused with
+                              ## REFUSED_STREAM before it was opened (too many
+                              ## streams, or shutting down), which the client
+                              ## retries
+
+    onError*: ErrorHook       ## called with every exception that application
+                              ## code lets escape: from a handler, a `blocking:`
+                              ## body, an async handler or `doAsync:` block, a
+                              ## body sink, `res.onDrain` or WebSocket callback
+                              ## (#430). nil writes one line to stderr instead.
+                              ## The client learns nothing of the cause: it gets
+                              ## a plain 500, or a cut response if one had begun.
+                              ##
+                              ## `info` is the request as far as it is known:
+                              ## `httpMethod`, `path`, `query`, `route`,
+                              ## `protocol`, `remoteAddress` and `headers`. Most
+                              ## are empty for a WebSocket callback, and for a
+                              ## request that was over by then. How the request
+                              ## ended is `onComplete`'s to tell.
+                              ##
+                              ## It runs where the exception was caught: on a
+                              ## loop thread, or on a worker thread for a
+                              ## `blocking:` body. As with `onComplete`, do not
+                              ## block a loop thread, guard what the threads
+                              ## share, and a raise is logged and dropped. Copy
+                              ## what is needed of `error`: the object must not
+                              ## be kept or given to another thread.
+                              ##
+                              ## Not called for a `RequestGoneError` that says
+                              ## the client left: that is traffic, not a fault.
+                              ## chronos never reports a Defect raised after an
+                              ## `await` to the future that awaits it, so that
+                              ## one is only a line on stderr
+
 proc initVortexConfig*(
     port = Port(8080),
     address = "",
     numThreads = 0,
     workerThreads = 0,
     maxBlockingQueue = 0,
+    onWorkerStart: WorkerHook = nil,
+    onWorkerStop: WorkerHook = nil,
+    onLoopStart: LoopHook = nil,
+    onLoopDrain: LoopHook = nil,
+    onLoopStop: LoopHook = nil,
     shutdownHardTimeout = 0,
     listenBacklog = 1024,
     reusePort = true,
@@ -209,6 +326,8 @@ proc initVortexConfig*(
     maxBodySize = 8 * 1024 * 1024,
     initialBufferSize = 8 * 1024,
     maxWsMessageSize = 1024 * 1024,
+    maxWsSendBacklog = 64 * 1024 * 1024,
+    maxWsReceiveQueue = 1024 * 1024,
     wsCompression = true,
     compress = false,
     decompressRequest = false,
@@ -230,6 +349,7 @@ proc initVortexConfig*(
     wsPingInterval = 30,
     wsPongTimeout = 10,
     shutdownGrace = 10,
+    drainDelay = 0,
     serverHeader = "vortex",
     certFile = "",
     keyFile = "",
@@ -248,7 +368,9 @@ proc initVortexConfig*(
     http3 = true,
     minTlsVersion = TlsVersion.V12,
     tlsCipherList = "",
-    tlsCipherSuites = ""
+    tlsCipherSuites = "",
+    onComplete: CompleteHook = nil,
+    onError: ErrorHook = nil
 ): VortexConfig {.fieldPassthrough.} =
   ## Body generated by {.fieldPassthrough.}: constructs a VortexConfig mapping
   ## each parameter above to its like-named field. Keep every parameter name

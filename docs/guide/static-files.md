@@ -21,7 +21,9 @@ blocks, so it never stalls the event loop), and the same code path serves over
 HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
 
 - **Content-Type** from a built-in extension → MIME table (text types carry
-  `charset=utf-8`); unknown extensions get `application/octet-stream`.
+  `charset=utf-8`; HLS `.m3u8`, `.ts` and `.m4s` are included); unknown
+  extensions get `application/octet-stream`. Set `contentType` in the options to
+  name the type yourself.
 - **Conditional requests**: `ETag` + `Last-Modified`, answering `304 Not Modified` to `If-None-Match` / `If-Modified-Since` without resending the body,
   and `412 Precondition Failed` to a non-matching `If-Match` / `If-Unmodified-Since` (RFC 9110 13.2.2). (For a dynamic in-memory body, `req.serveContent`
   applies the same rules.)
@@ -36,7 +38,7 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
 ## Options
 
 Tune it with `staticOptions` (index file, `Cache-Control`, ETag/Last-Modified
-toggles):
+toggles, a fixed `contentType`):
 
 ```nim
 let assets = staticHandler("public",
@@ -44,6 +46,8 @@ let assets = staticHandler("public",
                                          cacheControl = "public, max-age=3600"))
 app.get("/assets/*", assets)
 ```
+
+`Cache-Control` is sent with the file and with a `304`, not with a `412` or `416`.
 
 ## A single file
 
@@ -55,6 +59,30 @@ app.get("/favicon.ico", proc(req: Request, res: Response) =
   res.sendFile("public/favicon.ico"))
 ```
 
+It takes the same options. `contentType` serves a file whose name does not say
+what it is: `res.sendFile(blobPath, staticOptions(contentType = "video/mp4"))`.
+
+`entityTag` names the content, for a file stored under its digest:
+
+```nim
+res.sendFile(blobPath, staticOptions(entityTag = "sha256:" & digest))
+```
+
+It is sent as the `ETag` (quoted for you) and is what `If-None-Match`, `If-Match`
+and `If-Range` are compared with. Without it the tag is made from the file's size
+and its modification time, to the nanosecond where the file system records that.
+
+It can be called from a `blocking:` body, so a handler can look the file up and
+send it in one go. It answers the request like a `send` there: once, with the
+body running on until it returns.
+
+```nim
+app.get("/blobs/:digest", proc(req: Request, res: Response) =
+  let digest = req.param("digest")
+  req.blocking(digest):
+    res.sendFile(db.blobPath(digest), staticOptions(entityTag = digest)))
+```
+
 ## Large files
 
 Large `GET` responses, whole files and ranges over 512 KiB alike, are
@@ -62,3 +90,10 @@ Large `GET` responses, whole files and ranges over 512 KiB alike, are
 preserved (length-delimited, keep-alive intact). Smaller ones
 are read in one shot, and `HEAD` never reads the file. `sendfile(2)` is intentionally not used: it composes with
 neither TLS nor the readiness event loop.
+
+Each response reads one open file, so a file replaced by renaming a new one over it
+(the way to publish: write a temporary file, then rename) reaches clients that are
+already downloading it as it was. A streamed download therefore holds one file
+descriptor besides its connection's until it ends: allow for both in the process's
+descriptor limit. A file rewritten or truncated in place cannot be protected that
+way; if it gets shorter mid-download the response is cut.

@@ -78,6 +78,10 @@ typedef struct {
    * (mirrors the current onDrain). */
   void (*on_stream_writable)(void *user, void *conn_ud, int64_t stream_id);
 
+  /* The end of a response (its last byte and the FIN) was put in a packet. Runs
+   * inside vq_engine_pump: it must not call back into the engine. */
+  void (*on_stream_sent)(void *user, void *conn_ud, int64_t stream_id);
+
   /* The QUIC connection is gone; vortex must free its slot and stop using
    * conn_ud / the VqConn after this returns. */
   void (*on_conn_close)(void *user, void *conn_ud);
@@ -199,6 +203,12 @@ void      vq_engine_free(VqEngine *e);
  * empty set rebuilds the configured per-host material instead; there is no
  * spelling for "drop every host", matching the TCP path.
  *
+ * `client_ca_pem`, when non-empty, replaces the client CA bundle of the default
+ * and every per-host context (#432); NULL/empty rebuilds from the configured one,
+ * re-reading a client_ca_file. A ticket issued under another CA is not accepted
+ * afterwards (see bindTicketsToTrust), so a client it no longer trusts cannot get
+ * in by resuming. Ignored when verify_client is 0.
+ *
  * In-flight connections keep the certificate they handshook with: SSL_new
  * up-refs the SSL_CTX, so releasing the engine's reference here is a decrement
  * and the old context lives as long as the sessions created on it. The same
@@ -206,7 +216,7 @@ void      vq_engine_free(VqEngine *e);
  * SSL_set_SSL_CTX up-ref'd for it. */
 int vq_engine_reload_cert(VqEngine *e, const char *cert_file,
                           const char *key_file, const VqSniCert *sni,
-                          size_t sni_len);
+                          size_t sni_len, const char *client_ca_pem);
 
 /* Why the last vq_engine_reload_cert on `e` failed (empty if it succeeded), or,
  * with e == NULL, why the last vq_engine_new on THIS thread failed. The string
@@ -249,6 +259,9 @@ void   vq_submit_trailers(VqConn *conn, int64_t stream_id,
                           const VqHeader *hdrs, size_t n);
 void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
+/* Body bytes not yet put in a packet. The backlog above excludes what nghttp3
+ * was already handed, which is a whole chunk at a time. */
+size_t vq_stream_unsent(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
 /* vq_stream_reset for a response that still has body to send: frees that too. */
@@ -283,6 +296,9 @@ int vq_stream_stop_sending(VqConn *conn, int64_t stream_id);
  * buffered-body bytes with no stream to replenish (e.g. an over-limit request
  * whose stream is being reset). */
 void vq_stream_consume(VqConn *conn, int64_t stream_id, size_t n);
+/* The other half: extend the stream's window only, for bytes whose connection
+ * credit was returned when they arrived. */
+void vq_stream_extend(VqConn *conn, int64_t stream_id, size_t n);
 
 /* Connection-level graceful shutdown (RFC 9114 5.2, two-step GOAWAY):
  *   vq_conn_goaway   -- initial GOAWAY notice (max stream id: "shutting down").
@@ -294,6 +310,9 @@ void vq_conn_close(VqConn *conn, uint64_t app_error);
 /* Clean close: flush the final GOAWAY, then emit CONNECTION_CLOSE(app_error)
  * and reap (fires on_conn_close). Keeps conn_ud valid; shim-driven teardown. */
 void vq_conn_close_graceful(VqConn *conn, uint64_t app_error);
+/* Non-zero if this side closed the connection (a protocol error of the peer's,
+ * too many resets), rather than the peer or the idle timeout. */
+int vq_conn_failed(VqConn *conn);
 
 /* Peer IP (numeric, no port) of a connection; empty string if unavailable.
  * Returned pointer is owned by the shim and valid until the conn closes. */
@@ -304,6 +323,22 @@ const char *vq_conn_peer_ip(VqConn *conn);
  * Owned by the shim and valid until on_conn_close fires. vortex reads the peer
  * (client) certificate through it for req.clientCertSubject over h3 (#351). */
 void *vq_conn_ssl(VqConn *conn);
+
+/* Withhold (1) or give back (0) the credit that lets the client send more of its
+ * requests: MAX_DATA for what is consumed meanwhile and MAX_STREAMS for streams
+ * that close. Everything else on the connection goes on. */
+void vq_conn_hold(VqConn *conn, int on);
+
+/* headerTimeout: reset the request streams whose header section is not complete
+ * `limit` seconds after a sweep first saw them (H3_REQUEST_REJECTED: no request
+ * was ever seen). `held`: the client may be out of the credit it needs, so the
+ * time starts over. Returns VQ_HEADS_CUT if any was reset, or'ed with
+ * VQ_HEADS_PENDING if others are still within their time. */
+#define VQ_HEADS_CUT 1
+#define VQ_HEADS_PENDING 2
+int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held);
+/* Credit those streams `gap` seconds in which the server did not run. */
+void vq_conn_credit_heads(VqConn *conn, int64_t gap);
 
 /* The max_udp_payload_size this shim advertises to peers (RFC 9000 18.2), i.e.
  * the largest datagram a client may send us. The caller owns the receive socket

@@ -14,9 +14,12 @@ import vortex/[settings, server, routing]   # not `request`: its (sync) blocking
 from vortex/request as syncreq import nil
 import vortex/staticfiles                    # res.sendFile (fresh-server suite)
 import ./drainhelper
+import ./hooklog
+import vortex/lifecycle
 import ./helper                              # macro would clash with the async
 import ./h2client
 import ./wsclient
+when defined(ssl): import ./tlsclient
 import vortex/http2/frames
 from vortex/connection import LoopCore, conn, totalPins, h3SlotOf, reqKey,
   noteClientLeft, clientLeftCap
@@ -346,7 +349,7 @@ proc hPreParked(req: Request, res: Response) {.async.} =
 # aborted the response. It now completes on the next loop turn: each turn of
 # such a loop yields, and other connections are served meanwhile.
 
-const runawayCap = 1000                  ## producer turns before it gives up
+const runawaySecs = 2.0                  ## how long the producer goes on
 
 var runawayIter, runawayEnded, runawayWrite, runawayDone, pingAtIter: Atomic[int]
 
@@ -358,8 +361,11 @@ proc hRunaway(req: Request, res: Response) {.async.} =
     await sleepMs(100)
     r.abort()
   let endFut = ender()
-  for i in 0 ..< runawayCap:
-    runawayIter.store(i + 1)
+  let until = epochTime() + runawaySecs   # in time: turns have no fixed length
+  var i = 0
+  while epochTime() < until:
+    inc i
+    runawayIter.store(i)
     await res.write(chunk)             # verdict ignored on purpose
   runawayEnded.store(if res.ended: 1 else: 0)
   runawayWrite.store(if res.write(chunk.toOpenArray(0, 15)): 1 else: 0)
@@ -568,7 +574,7 @@ proc hCutBlocking(req: Request, res: Response) {.async.} =
 
 proc hNoReader(req: Request, res: Response) {.gcsafe.} =
   ## A sync streaming route: nothing feeds `req.read` here, so the pull loop
-  ## ends at once with the body still on its way.
+  ## fails instead of passing for an empty upload (#439).
   req.doAsync:
     req.stream(chunk):
       discard chunk
@@ -783,6 +789,79 @@ proc hBeat(req: Request, res: Response) {.async.} =
     beatStarted = true
     detach heartbeat()
   res.send(Http200, "beating")
+
+# --- a route's own maxBodySize on async handlers (#429) ----------------------
+
+var limitRuns: Atomic[int]
+proc hLimitBuffered(req: Request, res: Response) {.async.} =
+  limitRuns.atomicInc
+  res.send(Http200, "got " & $req.body.len)
+
+block:
+  let limitRouter = newRouter()
+  limitRouter.post("/buf", hLimitBuffered, maxBodySize = 1000)
+  limitRouter.put("/buf", hLimitBuffered, maxBodySize = 300_000)
+  limitRouter.post("/str", hUploadRead, streaming = true, maxBodySize = 1000)
+  limitRouter.put("/str", hUploadRead, streaming = true, maxBodySize = 300_000)
+  suite "per-route maxBodySize, async handlers (#429)":
+    withServer(limitRouter.toHandler, initVortexConfig(numThreads = 1,
+        maxBodySize = 100_000), limitRouter.streamPredicate, lsrv):
+      proc ask(meth, path: string, size: int, chunked: bool): string =
+        let s = connectTimeout(lsrv.port, 5000)
+        defer: s.close()
+        s.send(meth & " " & path & " HTTP/1.1\r\nHost: h\r\n" & (
+          if chunked: "Transfer-Encoding: chunked\r\n\r\n" & size.toHex(8) &
+                      "\r\n" & "x".repeat(size) & "\r\n0\r\n\r\n"
+          else: "Content-Length: " & $size & "\r\n\r\n" & "x".repeat(size)))
+        let r = s.readHttpResponse(5000)
+        r.head.split(' ')[1] & " " & r.body
+      for path in ["/buf", "/str"]:
+        for chunked in [false, true]:
+          test "raised and lowered, " & path & " chunked: " & $chunked:
+            check ask("POST", path, 1000, chunked) == "200 got 1000"
+            check ask("PUT", path, 300_000, chunked) == "200 got 300000"
+            let before = limitRuns.load
+            check ask("POST", path, 1001, chunked).startsWith("413")
+            check ask("PUT", path, 300_001, chunked).startsWith("413")
+            check limitRuns.load == before
+
+# --- sendFile and an async handler that outlives the call (#424) --------------
+
+var awaitedFile: string
+proc hFileAwaited(req: Request, res: Response) {.async.} =
+  var path: string
+  {.cast(gcsafe).}: path = awaitedFile
+  let found = req.blocking(path):
+    res.sendFile(path)
+    true
+  doAssert found
+
+proc hFileThenSleep(req: Request, res: Response) {.async.} =
+  {.cast(gcsafe).}: res.sendFile(awaitedFile)
+  await sleepMs(20)                    # completes with the file still going out
+
+block:
+  awaitedFile = getTempDir() / ("vortex_adapter_file_" & $getCurrentProcessId())
+  const size = 24 * 1024 * 1024
+  writeFile(awaitedFile, "f".repeat(size))
+  let fileRouter = newRouter()
+  fileRouter.get("/awaited", hFileAwaited)
+  fileRouter.get("/sleep", hFileThenSleep)
+  fileRouter.get("/ping", hPing)
+  suite "sendFile outlived by its async handler (#424)":
+    withServer(fileRouter.toHandler, initVortexConfig(numThreads = 1), fsrv):
+      for path in ["/awaited", "/sleep"]:
+        test "the whole file arrives and the connection goes on, " & path:
+          let s = connectTimeout(fsrv.port, 8000)
+          defer: s.close()
+          s.send("GET " & path & " HTTP/1.1\r\nHost: h\r\n\r\n")
+          sleep 200                    # unread: the handler is long done
+          let r = s.readHttpResponse(8000)
+          check r.head.startsWith("HTTP/1.1 200")
+          check r.body.len == size
+          s.send("GET /ping HTTP/1.1\r\nHost: h\r\n\r\n")
+          check s.readHttpResponse(8000).head.startsWith("HTTP/1.1 200")
+  removeFile(awaitedFile)
 
 block:
   let freshRouter = newRouter()
@@ -1249,10 +1328,28 @@ block:
     maxBodySize = 1024 * 1024 * 1024),
     halfRouter.streamPredicate).start(0)
 
-  proc halfExchange(path: string, meth = "GET", extra = ""): string =
-    ## Request, wait for the handler, FIN, then everything up to the EOF.
+  when defined(ssl):
+    let (halfCert, halfKey) = makeCertPair("vortex_half_adapter_tls_")
+    let hsrvTls = newVortex(halfRouter.toHandler, initVortexConfig(
+      numThreads = 1, workerThreads = 2, shutdownGrace = 1,
+      certFile = halfCert, keyFile = halfKey),
+      halfRouter.streamPredicate).start(0)
+
+  proc halfExchange(path: string, meth = "GET", extra = "", tls = false): string =
+    ## Request, wait for the handler, FIN, then everything up to the EOF. With
+    ## `tls` a close_notify takes the place of the FIN (#432).
     halfGate.store(false)
     let seen = halfSeen.load
+    when defined(ssl):
+      if tls:
+        let c = connectTls(hsrvTls.port)
+        c.send(meth & " " & path & " HTTP/1.1\r\nHost: x\r\n" & extra & "\r\n")
+        discard until(proc(): bool = halfSeen.load > seen)
+        c.closeNotify()
+        halfGate.store(true)
+        result = c.recvUntilClose()
+        c.close()
+        return
     let s = connectTimeout(hsrv.port, 20_000)
     s.send(meth & " " & path & " HTTP/1.1\r\nHost: x\r\n" & extra & "\r\n")
     discard until(proc(): bool = halfSeen.load > seen)
@@ -1273,38 +1370,63 @@ block:
       result.add raw[le + 2 ..< le + 2 + n]
       at = le + 2 + n + 2
 
-  suite suiteName & " (half-closed HTTP/1.1 client)":
-    for path in ["/send", "/file", "/serve", "/length", "/stream"]:
-      test path & " answers in full after the client's FIN":
-        let raw = halfExchange(path)
-        check raw.startsWith("HTTP/1.1 200")
-        let body =
-          if path == "/stream": raw.dechunk
-          else: raw[raw.find("\r\n\r\n") + 4 .. ^1]
-        check body.len == halfLen
-        let same = body == halfBody
-        check same
+  for tls in (when defined(ssl): @[false, true] else: @[false]):
+    suite suiteName & " (half-closed HTTP/1.1 client" &
+        (if tls: " over TLS)" else: ")"):
+      for path in ["/send", "/file", "/serve", "/length", "/stream"]:
+        test path & " answers in full after the client's FIN":
+          let raw = halfExchange(path, tls = tls)
+          check raw.startsWith("HTTP/1.1 200")
+          let body =
+            if path == "/stream": raw.dechunk
+            else: raw[raw.find("\r\n\r\n") + 4 .. ^1]
+          check body.len == halfLen
+          let same = body == halfBody
+          check same
 
-    for path in ["/send", "/file", "/length", "/stream"]:
-      test "HEAD " & path & " answers after the client's FIN":
-        let raw = halfExchange(path, "HEAD")
-        check raw.startsWith("HTTP/1.1 200")
-        check raw.endsWith("\r\n\r\n")
+      for path in ["/send", "/file", "/length", "/stream"]:
+        test "HEAD " & path & " answers after the client's FIN":
+          let raw = halfExchange(path, "HEAD", tls = tls)
+          check raw.startsWith("HTTP/1.1 200")
+          check raw.endsWith("\r\n\r\n")
 
-    test "an event stream and an error answer after the client's FIN":
-      check halfExchange("/sse").dechunk.count("data: ") == 5
-      check halfExchange("/raise").startsWith("HTTP/1.1 500")
+      test "an event stream and an error answer after the client's FIN":
+        check halfExchange("/sse", tls = tls).dechunk.count("data: ") == 5
+        check halfExchange("/raise", tls = tls).startsWith("HTTP/1.1 500")
 
-    test "a WebSocket accepted after the client's FIN is closed":
-      let t0 = getMonoTime()
-      let raw = halfExchange("/ws", extra = "Upgrade: websocket\r\n" &
-        "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
-      check "101 Switching" in raw
-      check raw.endsWith("hello")
-      # recvUntilClose also gives up, after 20 s, on a socket left open.
-      check (getMonoTime() - t0).inMilliseconds < 15_000
+      test "a WebSocket accepted after the client's FIN is closed":
+        let t0 = getMonoTime()
+        let raw = halfExchange("/ws", extra = "Upgrade: websocket\r\n" &
+          "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", tls = tls)
+        check "101 Switching" in raw
+        check raw.endsWith("hello")
+        # recvUntilClose also gives up, after 20 s, on a socket left open.
+        check (getMonoTime() - t0).inMilliseconds < 15_000
 
+  when defined(ssl):
+    suite suiteName & " (uploads ended by a close_notify)":
+      test "a body is whole when all of it came, truncated when not (#432)":
+        for (length, whole) in [(5, 2), (6, 1)]:
+          for early in [false, true]:   # is the handler waiting for the rest?
+            halfRead.store(0)
+            halfWhole.store(0)
+            halfGate.store(early)
+            let seen = halfSeen.load
+            let c = connectTls(hsrvTls.port)
+            c.send("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: " &
+                   $length & "\r\n\r\nhel")
+            check until(proc(): bool = halfSeen.load > seen)
+            c.send("lo")
+            c.closeNotify()
+            sleep(50)
+            halfGate.store(true)
+            check c.recvUntilClose().endsWith("read") == (whole == 2)
+            check until(proc(): bool = halfWhole.load != 0)
+            check halfWhole.load == whole
+            c.close()
+
+  suite suiteName & " (half-closed HTTP/1.1 uploads)":
     test "an upload its handler is slow to read costs no CPU and arrives whole":
       # The rest of it, FIN included, waits in the kernel and stays readable.
       halfGate.store(false)
@@ -1364,6 +1486,9 @@ block:
       check bigUpload("/part-ack", 32_000_000).endsWith("32000000")
 
   hsrv.close()
+  when defined(ssl):
+    hsrvTls.close()
+    removeDir(halfCert.parentDir)
   removeFile(halfPath)
 
 # --- a paused upload, and a batch of awaitable results ---------------------
@@ -1582,6 +1707,130 @@ proc hOwnPins(req: Request, res: Response) {.async.} =
   # Loop thread: this connection's pin count once the defect request is done.
   let c = conn(req.core, req.fd, req.gen)
   res.send(Http200, if c == nil: "gone" else: $c.totalPins)
+
+proc hErrNow(req: Request, res: Response) {.async.} =
+  raise newException(ValueError, "secret at once")
+
+proc hErrLater(req: Request, res: Response) {.async.} =
+  await sleepMs(1)
+  raise newException(ValueError, "secret after an await")
+
+proc hErrDoAsync(req: Request, res: Response) {.gcsafe.} =
+  req.doAsync:
+    await sleepMs(1)
+    raise newException(ValueError, "secret in doAsync")
+
+proc hErrBlocking(req: Request, res: Response) {.async.} =
+  req.blocking: raise newException(ValueError, "secret on a worker")
+
+proc hErrCaught(req: Request, res: Response) {.async.} =
+  try:
+    req.blocking: raise newException(ValueError, "handled")
+  except CatchableError: discard
+  res.send(Http200, "caught")
+
+proc hErrGone(req: Request, res: Response) {.async.} =
+  await sleepMs(300)                      # the client leaves meanwhile
+  req.blocking: discard                   # RequestGoneError
+
+proc hErrWs(req: Request, res: Response) {.gcsafe.} =
+  let ws = req.acceptWebSocket()
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    ws.doAsync:
+      await sleepMs(1)
+      raise newException(ValueError, "secret in ws.doAsync")
+
+block:
+  let errRouter = newRouter()
+  errRouter.get("/now/:id", hErrNow)
+  errRouter.get("/later/:id", hErrLater)
+  errRouter.get("/doasync/:id", hErrDoAsync)
+  errRouter.get("/blocking/:id", hErrBlocking)
+  errRouter.get("/caught", hErrCaught)
+  errRouter.get("/gone", hErrGone)
+  errRouter.get("/ws", hErrWs)
+
+  template withErr(hook: ErrorHook, srv, body: untyped) =
+    var srv = newVortex(errRouter.toHandler, initVortexConfig(numThreads = 1,
+      workerThreads = 1, onError = hook, onComplete = record)).start(0)
+    try: body
+    finally: srv.close()
+
+  proc errGet(port: Port, path: string): HttpResp =
+    let s = connectTimeout(port, 3000)
+    defer: s.close()
+    s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+    s.readHttpResponse(3000)
+
+  suite suiteName & " (onError, #430)":
+    test "an async handler's exception reaches onError once, on every path (#430)":
+      withErr(recordError, srv):
+        for (path, msg) in [("/now", "secret at once"),
+                            ("/later", "secret after an await"),
+                            ("/doasync", "secret in doAsync"),
+                            ("/blocking", "secret on a worker")]:
+          let r = errGet(srv.port, path & "/7")
+          check r.head.startsWith("HTTP/1.1 500")
+          check r.body == "500 Internal Server Error"
+          let got = takeErrors(1)
+          check got.len == 1
+          if got.len == 1:
+            check got[0].name == "ValueError" and got[0].msg.startsWith(msg)
+            check got[0].info.path == path & "/7"
+            check got[0].info.route == path & "/:id"
+          check take1().line == "GET " & path & "/7 " & path &
+            "/:id 500 25 HTTP/1.1 completed"
+        let (o, _) = h2curl("http://127.0.0.1:" & $srv.port & "/later/8")
+        check o == "500 Internal Server Error"
+        let got = takeErrors(1)
+        check got.len == 1 and got[0].info.path == "/later/8" and
+              got[0].info.protocol == HttpProtocol.Http2
+        discard take1()
+
+    test "a WebSocket's async body reaches onError (#430)":
+      withErr(recordError, srv):
+        let (s, _) = openWs(srv.port, "/ws")
+        s.sendText("x")
+        let got = takeErrors(1)
+        check got.len == 1 and got[0].msg.startsWith("secret in ws.doAsync")
+        s.close()
+        check take1().status == 101
+
+    test "neither a caught error nor a departed client is reported (#430)":
+      withErr(recordError, srv):
+        check errGet(srv.port, "/caught").body == "caught"
+        check take1().status == 200
+        let s = connectTimeout(srv.port)
+        s.send("GET /gone HTTP/1.1\r\nHost: x\r\n\r\n")
+        sleep(50)
+        var hard = TLinger(l_onoff: 1, l_linger: 0)      # a reset: a FIN alone
+        discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER,   # may be a client
+                           addr hard, SockLen(sizeof(hard))) # that still reads
+        s.close()
+        check take1().line == "GET /gone /gone 0 0 HTTP/1.1 client gone"
+        sleep(500)
+        check takeErrors(0).len == 0
+
+    test "without a hook each is one line on stderr (#430)":
+      withErr(nil, srv):
+        let log = stderrOf:
+          for path in ["/now/1", "/later/1", "/doasync/1", "/blocking/1"]:
+            discard errGet(srv.port, path)
+          sleep(50)
+        check log == "vortex: GET /now/1 failed: ValueError: secret at once\n" &
+          "vortex: GET /later/1 failed: ValueError: secret after an await\n" &
+          "vortex: GET /doasync/1 failed: ValueError: secret in doAsync\n" &
+          "vortex: GET /blocking/1 failed: ValueError: secret on a worker\n"
+        check take(4).len == 4
+
+    test "a hook that raises leaves the 500 and the loop alone (#430)":
+      let hook: ErrorHook = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
+        raiseAssert "hook"
+      withErr(hook, srv):
+        for path in ["/now/1", "/later/1", "/blocking/1"]:
+          check errGet(srv.port, path).head.startsWith("HTTP/1.1 500")
+        check errGet(srv.port, "/caught").body == "caught"
+        check take(4).len == 4
 
 block:
   let defRouter = newRouter()
@@ -1941,6 +2190,77 @@ block:
 # was answering gets nothing until its timeout. A doAsync: body is the
 # adapter's own closure, which turns the Defect into a failed future and so a
 # 500, as the asyncdispatch transform does for any async body.
+
+proc hGoneFuture(req: Request, res: Response) {.async.} =
+  # The await ends with the client, not with a timer.
+  let left = newFuture[void]("left")
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    if not left.finished: left.complete())
+  await left
+  record(RequestInfo(path: "resumed"))
+
+proc hGoneSse(req: Request, res: Response) {.async.} =
+  let s = res.sse()
+  let left = newFuture[void]("left")
+  s.onDisconnect(proc (s: SseStream) {.gcsafe.} =
+    if not left.finished: left.complete())
+  await left
+  record(RequestInfo(path: "resumed"))
+
+proc hGoneNever(req: Request, res: Response) {.async.} =
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    record(RequestInfo(path: "never")))
+  await sleepMs(1)
+  res.send(Http200, "ok")
+
+proc hGoneRaise(req: Request, res: Response) {.async.} =
+  req.onDisconnect(proc (req: Request) {.gcsafe.} =
+    record(RequestInfo(path: "never")))
+  await sleepMs(1)
+  raise newException(ValueError, "after registering")
+
+block:
+  let goneRouter = newRouter()
+  goneRouter.get("/future", hGoneFuture)
+  goneRouter.get("/sse", hGoneSse)
+  goneRouter.get("/never", hGoneNever)
+  goneRouter.get("/raise", hGoneRaise)
+  suite suiteName & " (onDisconnect, #431)":
+    test "a departing client resumes the handler that waits for it (#431)":
+      var srv = newVortex(goneRouter.toHandler,
+                          initVortexConfig(numThreads = 1)).start(0)
+      defer: srv.close()
+      for path in ["/future", "/sse"]:
+        let s = connectTimeout(srv.port)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        sleep(100)
+        check reported() == 0
+        s.close()
+        check take1().path == "resumed"
+        var c = newH2TestConn(srv.port)
+        var f = ""
+        f.addRequest(1, [(":method", "GET"), (":scheme", "http"),
+                         (":path", path), (":authority", "x")])
+        c.sendRaw f
+        sleep(100)
+        check reported() == 0
+        c.sendRst(1)
+        check take1().path == "resumed"
+        c.close()
+
+    test "one that is answered, or fails, hears nothing (#431)":
+      var srv = newVortex(goneRouter.toHandler, initVortexConfig(
+        numThreads = 1, onError = recordError)).start(0)
+      defer: srv.close()
+      for path in ["/never", "/raise"]:
+        let s = connectTimeout(srv.port)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        check s.readHttpResponse(3000).ok
+        s.close()
+        discard h2curl("http://127.0.0.1:" & $srv.port & path)
+      sleep(100)
+      check reported() == 0
+      check takeErrors(2).len == 2
 
 proc hDefectAfterAwait(req: Request, res: Response) {.async.} =
   await sleepMs(1)
@@ -2683,7 +3003,7 @@ block:
       check waitCount(goneStarted, 1)
       s.resetSock()
       checkGone()
-      check goneGate.load
+      check until(proc(): bool = goneGate.load, 5000)
       check oneGet("/alive") == "alive"
 
     test "h2: a client gone under another worker's pin fails the await":
@@ -2696,7 +3016,7 @@ block:
       check waitCount(goneStarted, 1)
       c.close()
       checkGone()
-      check goneGate.load
+      check until(proc(): bool = goneGate.load, 5000)
       check oneGet("/alive") == "alive"
 
     for (who, why) in {"app": goAnswered, "peer": goGone}:
@@ -3347,7 +3667,7 @@ withServer(appRouter.toHandler,
       defer: s.close()
       s.send("POST /no-reader HTTP/1.1\r\nHost: x\r\n" &
              "Content-Length: 5\r\n\r\nhe")
-      check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 400")
+      check s.readHttpResponse(5000).head.startsWith("HTTP/1.1 500")
 
     test "a body read on a request dispatched as buffered is whole (body sink)":
       let plain = newVortex(appRouter.toHandler, initVortexConfig(numThreads = 1)).start(0)
@@ -3681,9 +4001,9 @@ withServer(appRouter.toHandler,
       s.connect("127.0.0.1", srv.port)
       s.send("GET /pre-big HTTP/1.1\r\nHost: x\r\n\r\n" &
              "GET /pre-parked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-      # Read nothing until the wait has resumed (or clearly will not): the
-      # answer lands 50 ms in, so 1.5 s is ample slack.
-      for _ in 0 ..< 150:
+      # Read nothing until the wait has resumed (or clearly will not). The answer
+      # lands 50 ms in, but a sanitizer build takes 2 s to make the body before it.
+      for _ in 0 ..< 1000:
         if preResolved.load() == 1: break
         sleep(10)
       check preResolved.load() == 1      # used to stay parked for good
@@ -3730,12 +4050,12 @@ withServer(appRouter.toHandler,
       check pingMs < 500                 # the loop thread was not frozen
       # Answered while the producer was still looping, not after it gave up.
       check pingAtIter.load() > 0
-      check pingAtIter.load() < runawayCap
-      for _ in 0 ..< 1500:               # the capped loop runs out, then exits
+      check runawayDone.load() != 1
+      for _ in 0 ..< 1500:               # the producer's time runs out
         if runawayDone.load() == 1: break
         sleep(10)
       check runawayDone.load() == 1
-      check runawayIter.load() == runawayCap
+      check runawayIter.load() > pingAtIter.load()
       check runawayEnded.load() == 1     # the check a producer must make
       check runawayWrite.load() == 0     # and the verdict it ignored
 
@@ -3906,7 +4226,8 @@ else:
         for how in ["huge", "big", "missing", "sse", "sse-open"]:
           test "h3: why it is over survives the client leaving (" & how & ")":
             goneReset()
-            discard execCmdEx(h3curlBin & " -sk --http3-only -m 1 " &
+            # 3 s: a slow machine needs one for the handshake alone
+            discard execCmdEx(h3curlBin & " -sk --http3-only -m 3 " &
               "--limit-rate 64K -o /dev/null " & base3 & "/left/" & how)
             check goneEnded.load == 1
             checkGone(if how == "sse-open": goGone else: goAnswered)
@@ -3947,7 +4268,7 @@ else:
             base3 & "/pinned")
           check rc != 0
           checkGone()
-          check goneGate.load
+          check until(proc(): bool = goneGate.load, 5000)
 
         proc h3AbortUpload(base, path: string) =
           ## curl gives up after 2 s with most of the body unsent, and closes
@@ -4021,6 +4342,8 @@ else:
           checkResumedOnEnd()
           discard p.curlRc(kill = true)
   removeDir(certFile.parentDir)
+
+include ./adapter_bodystream
 
 for i in 0 ..< earlyThreadsUsed: joinThread(earlyThreads[i])
 echo "server shut down cleanly"

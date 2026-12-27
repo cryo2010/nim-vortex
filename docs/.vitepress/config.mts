@@ -22,6 +22,7 @@ export default defineConfig({
   themeConfig: {
     nav: [
       { text: 'Guide', link: '/guide/introduction', activeMatch: '/guide/' },
+      { text: 'Examples', link: `${repo}/tree/main/examples` },
       { text: 'Benchmarks', link: `${repo}/blob/main/BENCHMARKS.md` },
       { text: 'Changelog', link: `${repo}/blob/main/CHANGELOG.md` },
     ],
@@ -60,10 +61,12 @@ export default defineConfig({
         text: 'Configuration',
         items: [
           { text: 'Server config', link: '/guide/configuration' },
+          { text: 'Server lifecycle', link: '/guide/lifecycle' },
           { text: 'TLS', link: '/guide/tls' },
           { text: 'Compression', link: '/guide/compression' },
           { text: 'Request size limits', link: '/guide/limits' },
           { text: 'Security', link: '/guide/security' },
+          { text: 'Observability', link: '/guide/observability' },
         ],
       },
     ],

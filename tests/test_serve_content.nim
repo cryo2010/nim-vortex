@@ -68,9 +68,11 @@ suite "serveContent end-to-end":
     check r.headers["content-type"] == "application/x-test"
 
   test "If-None-Match hit -> 304, no body":
-    let r = req(@[("If-None-Match", etag)])
+    # httpclient reads a 304 up to the end of the connection.
+    let r = req(@[("If-None-Match", etag), ("Connection", "close")])
     check r.status.startsWith("304")
     check r.body.len == 0
+    check r.headers["cache-control"] == "max-age=60"
 
   test "If-Match miss -> 412":
     check req(@[("If-Match", "\"other\"")]).status.startsWith("412")
@@ -100,6 +102,14 @@ suite "serveContent end-to-end":
     let r = req(@[("Range", "bytes=100-200")])
     check r.status.startsWith("416")
     check r.headers["content-range"] == "bytes */16"
+
+  test "Cache-Control goes with the content, not with a 412 or 416":
+    for (header, code, cached) in [(("Range", "bytes=0-3"), "206", true),
+        (("If-Match", "\"nope\""), "412", false),
+        (("Range", "bytes=100-200"), "416", false)]:
+      let r = req(@[header])
+      check r.status.startsWith(code)
+      check r.headers.hasKey("cache-control") == cached
 
   test "If-Range with a stale validator ignores Range -> full 200":
     let r = req(@[("Range", "bytes=0-3"), ("If-Range", "\"stale\"")])

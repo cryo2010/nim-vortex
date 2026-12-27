@@ -144,6 +144,14 @@ withServer(RequestHandler(handler),
       check msgs[0].payload == "chat"
       c.close()
 
+    test "subprotocols offered in several fields count as one list (#432)":
+      var c = newH2TestConn(port)
+      check c.openWs(1, [("sec-websocket-protocol", "mqtt"),
+                         ("sec-websocket-protocol", "json")]) == "200"
+      c.sendRaw(block: (var f = ""; f.addData(1, wsClient(opText, "proto?")); f))
+      check c.recvWs(1, 1)[0].payload == "json"
+      c.close()
+
     test "ping is answered with a pong":
       var c = newH2TestConn(port)
       check c.openWs(1) == "200"

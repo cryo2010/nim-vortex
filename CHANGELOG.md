@@ -9,6 +9,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ws.abort()` is new public API: it ends a WebSocket without waiting for a client
+  that is behind, by dropping what is queued, before or after `ws.close`. `onClose`
+  gets code 1006. (#431)
+- `examples/orders`: a multi-tenant JSON API on Postgres, deployed behind HAProxy
+  without failing a request, with a test that rolls it under load and reconciles the
+  client's record with the logs, the metrics and the database. (#430)
+- `examples/`: complete services built on vortex, each with an end-to-end suite
+  that CI runs. The first is `examples/hls`, a live HLS origin with DVR that ffmpeg
+  publishes to and plays from (`nimble exampleHls`). (#428)
+- `req.clientCert` is new public API: the verified client certificate of an mTLS
+  connection on HTTP/1.1, HTTP/2 and HTTP/3, with its `subject` and `issuer` (RFC
+  4514), `serial`, SHA-256 `fingerprint` and `san` entries (`SanEntry`,
+  `SanKind`); `present` is false when there is none. A name that is malformed for
+  its kind, such as one with a NUL byte, is reported as `SanKind.Other`. (#432)
+- `reloadTls` takes `clientCaFile` / `clientCaPem`: the CA that client
+  certificates are verified against (`verifyClient`) rotates without a restart, on
+  HTTP/1.1, HTTP/2 and HTTP/3 and for every SNI host. The bundle replaces the
+  trusted one; with neither argument a configured `clientCaFile` is re-read and an
+  in-memory CA is kept, as before. A bundle that does not load, or one for a
+  server that does not verify clients, rejects the reload. (#432)
+- `newRateLimiter(ratePerSec, burst, maxKeys = 100_000)` is new public API: a
+  rate limiter with its own policy that holds for the whole process, where
+  `rateLimit` allows its rate once per event loop. `limiter.allow(key)` consumes a
+  token and may be called from any thread, a `req.blocking:` body included;
+  `limiter.trackedKeys` reads how many keys it holds, at most `maxKeys`. (#432)
+- `config.onComplete` is called once for every request when it is over, with a
+  `RequestInfo`: method, path, matched route pattern, status, body bytes sent,
+  duration, protocol, outcome (completed, aborted, client gone), peer address
+  and request headers. It covers responses vortex generates itself (parser
+  errors, 404, 405, shed 503s, timeouts) and requests that end without one.
+  (#430)
+- `config.onError` receives every exception application code lets escape, with
+  the request it came from: sync handlers, `blocking:` bodies, async handlers on
+  both adapters, body sinks, and drain and WebSocket callbacks. (#430)
+- `req.onDisconnect` and `SseStream.onDisconnect` run a callback once, on the loop
+  thread, when a request is over before the application answered it: the client
+  left, or the server gave up on it. Until now `isAlive` had to be polled. (#431)
+- `StaticOptions.entityTag` gives `res.sendFile` the `ETag` to send, such as the
+  digest a blob is stored under. (#429)
+- Routes take their own `maxBodySize`, larger or smaller than the server's:
+  `app.put("/up", h, streaming = true, maxBodySize = 1 shl 30)`. Over it a request
+  is answered 413 over HTTP/1.1, HTTP/2 and HTTP/3, declared or chunked, and on a
+  streaming route it bounds the whole body. (#429)
+- Routes can capture several path segments under a name, anywhere in the
+  pattern: `/v2/*name/blobs/:digest` (or `{*name}`) matches
+  `/v2/team/app/blobs/x` with `name` set to `team/app`. A literal segment beats a
+  `:name` one, which beats a multi-segment one, and matching takes time
+  proportional to the path's length whatever the patterns. (#429)
+- `StaticOptions.contentType` (also a `staticOptions` argument) sets the
+  `Content-Type` of a file served by `res.sendFile` or `staticHandler`, whatever
+  its extension, for whole files, ranges and `HEAD`. The extension table gained
+  the HLS types `.m3u8` (`application/vnd.apple.mpegurl`), `.ts` (`video/mp2t`)
+  and `.m4s` (`video/iso.segment`). (#428)
+- `maxWsSendBacklog` is a new setting, 64 MiB by default: a WebSocket client that is
+  further behind with reading is dropped, `onClose` getting 1006 and a reason that
+  names the setting. The backlog had no limit before, for sends from other threads
+  either, so an application that queues more than that at once must raise it (0 = no
+  limit). (#431)
+- `ws.bufferedAmount` may be read from any thread and counts what other threads have
+  sent as soon as `ws.send` returns. (#431)
+- `ws.messages` and `ws.receive` stop reading a WebSocket whose handler is
+  `maxWsReceiveQueue` bytes behind (new, 1 MiB by default, 0 = no limit), on
+  HTTP/1.1, 2 and 3, instead of queueing without limit. `ws.pauseReading` and
+  `ws.resumeReading` do the same for an application with a queue of its own. (#431)
+- `loop.post(data, task)` is new public API: run a task on an event loop from any
+  thread, the only thread that may write to that loop's `SseStream`s and streamed
+  responses. It returns true when the task will run, exactly once, and false once
+  the loop has ended; a draining loop runs all it accepted. Only values cross, checked
+  at compile time. A `LoopHandle` comes from `server.loops`, `req.loop`, `ws.loop`,
+  `s.loop` or `currentLoop()`, has a stable `id`, and stays safe to use after the
+  server has closed. (#431)
+- `onLoopStart`, `onLoopDrain` and `onLoopStop` are new settings: hooks run on each
+  event loop's own thread before it serves, as its graceful shutdown begins, and
+  after its last connection and task. `start` waits for the start hooks and
+  raises if one of them did. With an async adapter hooks and tasks may start
+  coroutines. (#431)
+- Open SSE streams can be ended cleanly at a graceful shutdown, from `onLoopDrain`,
+  or by an async handler that checks `req.isDraining`: clients get a proper end of
+  stream on HTTP/1.1, 2 and 3 instead of a cut when `shutdownGrace` is up. (#431)
+- A `WebSocket`, `Response` or `LoopHandle` may be passed to `req.blocking(...)`,
+  whose compile-time check used to reject it for the pointer it holds. (#431)
+- `onWorkerStart` and `onWorkerStop` are new settings: hooks run once on each
+  worker thread, before its first `blocking:` body and after its last, to open and
+  close a per-worker resource such as a database connection. `start` waits for
+  the start hooks and raises if one of them did, after stopping the workers that
+  had started. `workerStats` is new public API on `Request`, `Vortex` and
+  `Server`: busy workers, bodies waiting for one, and bodies refused at
+  `maxBlockingQueue`, readable from any thread. (#430)
+- `drainDelay` is a new setting: for that many seconds after a stop request the
+  server goes on serving, new connections included, before the listeners close
+  and `shutdownGrace` starts, so that a load balancer sees the readiness check
+  fail first. `isDraining` is new public API to answer that check from, on
+  `Request`, `Vortex` and `Server`: true from the stop request on, readable from
+  any thread at any time, after `close()` too. The default delay is 0, as before.
+  (#430)
 - `RequestGoneError` is new public API: the exported `CatchableError` an
   awaitable `req.blocking(...)` raises when its body was not run because the
   request is over. Its `answered` field tells a complete response (true) from a
@@ -259,6 +354,193 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On macOS, a server started on port 0 no longer gets a port that another program
+  already uses on `127.0.0.1`, which then received the IPv4 loopback connections
+  meant for the server. (#432)
+- A coroutine that is ready again each time it yields no longer waits 1 ms after every
+  eighth turn, on asyncdispatch and chronos. That limited, for example, a proxied
+  download from one HTTP/2 origin to about 50 MB/s. (#432)
+- `req.acceptWebSocket` sees every subprotocol a client offers when it sends more than
+  one `Sec-WebSocket-Protocol` field, on all protocols, and likewise extensions. All
+  but the first field were ignored. (#432)
+- An HTTP/1.1 client over TLS that ends its sending side with a `close_notify`
+  gets its answer, as one that half-closes a plaintext connection does. The
+  requests that arrived together with it were dropped unread, along with the last
+  bytes of a streamed upload, and an answer still owed or being sent was cut off.
+  For `req.onDisconnect` such a client counts as gone, on both. An event stream
+  therefore stays open after it until the application ends it or a write fails, so
+  one without heartbeats should end it from `onDisconnect`. A request pipelined
+  behind one that is answered later is still dropped, on both. (#432)
+- `res.abort` ends a `res.sendFile` whose head has not left yet, on every protocol.
+  Until then it had no effect, and the client got the whole file. (#431)
+- `res.abort` and `s.abort` over HTTP/1.1 drop what a slow client has not taken, as
+  over HTTP/2 and HTTP/3. The connection stayed open until the client had read it all,
+  which took as long as the client liked. (#431)
+- Over HTTP/1.1, a pipelined request whose handler raises a `Defect` closes its
+  connection also when it was started by the response to the request before it. The
+  connection stayed open, and the client's next bytes ran the handler again. (#430)
+- HTTP/3: an upload reset for a malformed trailer section no longer counts against
+  what its connection may hold in unfinished request bodies. Uploads that followed on
+  the connection could be refused. (#439)
+- `req.remoteAddress` is always the connection's own IPv4 address. With several loops
+  on macOS or on Linux with musl it could be that of a connection another loop accepted
+  at the same time, and with it the key of `rateLimit` and the address in access logs.
+- HTTP/3: a malformed request is reset with `H3_MESSAGE_ERROR` (it was
+  `H3_FRAME_UNEXPECTED`), and one refused for the connection's limit on buffered bodies
+  with `H3_REQUEST_REJECTED`, which a client may retry.
+- The last messages and the close frame of a WebSocket arrive when the client closes
+  the connection right behind them: under TLS what came with the end was dropped, and
+  the close was reported as 1006. The last frames of an HTTP/2 connection likewise.
+  `ws.receive` reports the code and reason of a close that came in while the handler
+  was busy, where it reported 0. (#432)
+- `acceptWebSocket` after an `await` answers the handshake at once. On HTTP/1.1 the
+  101 stayed in the write buffer until the first keepalive ping, 30 s by default.
+  (#432)
+- `req.remoteAddress` of an IPv4 client on HTTP/3 is its IPv4 address, as on
+  HTTP/1.1 and HTTP/2, and not `::ffff:192.0.2.1`: a rate limiter keyed by it gave
+  the same client a second allowance. (#432)
+- A WebSocket close without a status code is reported to `onClose` and
+  `ws.receive` as 1005 (RFC 6455 7.1.5) and answered with a close without one; it
+  was reported and answered as 1000. `ws.close(1005)` sends such a close, where it
+  used to put the reserved code on the wire. The registered codes 1012 to 1014 are
+  accepted from clients. (#432)
+- `sendHead` with a 204 or 304 sends the head alone and ends the response, on
+  HTTP/1.1, 2 and 3. It used to announce a chunked body on HTTP/1.1, which RFC 9112
+  forbids for a 204 and which desynchronised a client that trusts the status. (#432)
+- A `Date` or `Server` header the application sets replaces the automatic one, so a
+  proxy can pass on the origin's. The response used to carry both. (#432)
+- `res.sendFile` ignores a `Range` header on methods other than GET and HEAD (RFC
+  9110 14.2), as `req.serveContent` does. (#429)
+- A static file or directory in the served root whose name starts with `..`, such
+  as `..data`, is served instead of answered 404. (#429)
+- `staticHandler("")` keeps to the current directory, as `staticHandler(".")` does:
+  it used to follow symlinks that lead out of it. (#429)
+- `res.sendFile`, `staticHandler` and `req.serveContent` no longer send the
+  configured `Cache-Control` with a 412 or 416, which allowed a cache to keep the
+  error and answer later requests for the file with it. (#428)
+- A `res.onDrain` callback that raises cuts its response on every protocol, and a
+  `ws.onDrain` its WebSocket. Unless the bytes it waited for had just left over
+  HTTP/1.1, the client was left waiting for the rest until a timeout. (#430)
+- On Linux, a graceful shutdown of a server with several loops no longer holds up
+  HTTP/3 responses in flight. The first loop to finish closed its UDP socket, which
+  moved the clients of the others to a loop that did not know them; they waited for
+  the end of `shutdownGrace` and were cut. (#437)
+- Over HTTP/3, a handler that raises a `Defect`, or a WebSocket callback, body sink
+  or `streamRoute` predicate that raises, closes its own connection, as over
+  HTTP/1.1 and HTTP/2. It used to stay open with the request unanswered, and other
+  requests that had arrived with it could go unanswered too. (#430)
+- A ref moved to a worker with `req.blocking(isolate(...))`, or returned or raised
+  by an awaited `req.blocking`, no longer corrupts memory. With `--mm:orc` a value
+  whose type can form cycles crashed the server after some hundreds of requests.
+  Such calls now run the cycle collector on the thread that gives the value away;
+  calls that pass plain values do not. (#431)
+- `req.blocking` rejects a generic object with a `ref` or a closure in one of its
+  fields (`DoublyLinkedList[int]`) at compile time, like any other object. So it does
+  a `proc` type without a calling convention, which is a closure, a `ref` that is the
+  only field of its `case` branch, and one in a type that has its name in common with
+  a plain one. Such a value was shared with the worker unnoticed; wrap it in
+  `isolate(...)`. (#431)
+- `headerTimeout` covers a request head that does not arrive whole over HTTP/3,
+  where nothing did, and is a total over HTTP/2, where every byte received
+  extended the wait. HTTP/3 resets the stream, or closes the connection if it
+  carries nothing else. (#439)
+- HTTP/3: an Extended CONNECT that the application does not accept is ended by
+  `bodyTimeout`, as over HTTP/2. (#436)
+- HTTP/3: `bodyTimeout` applies to uploads. A request whose client sends none of
+  its body for that long, although it could, is ended: its stream is reset, the
+  handler sees the end of the body with `req.bodyComplete` false, and the other
+  requests on the connection go on. Until now such a handler waited for as long as
+  the connection lasted. (#439)
+- HTTP/3: what one connection's `blocking:` work can hold is bounded, as on HTTP/2:
+  `maxConcurrentStreams` tasks and `max(h3ConnWindow, maxBodySize)` bytes of
+  request bodies. At either the client gets no credit for more data or streams
+  until a task is done. (#430)
+- HTTP/2: `bodyTimeout` no longer closes a connection whose uploads have used up
+  their flow-control window while their handlers do something else: the client may
+  not send until they read, and then has the full timeout to go on. (#439)
+- `req.clientCertSubject` returns the whole subject. It was cut off at 511 bytes
+  without a sign. (#432)
+- An HTTP/3 session is resumed only under the client verification policy it was
+  made with (`verifyClient` and the set of trusted CA certificates); otherwise the
+  client does a full handshake and presents its certificate again. The ticket keys
+  are shared by the whole process (#382), so before this a session stayed valid
+  after the client CA changed, and on another server in the same process with a
+  different policy. (#432)
+- Two `reloadTls` calls within a second both reach HTTP/3. An event loop picks up a
+  reload on its next tick and saw only the latest call, so a bare `reloadTls()`
+  right after one that named new material left HTTP/3 on the old one. (#432)
+- `rateLimit` policies no longer interfere with each other. A bucket now belongs
+  to its key and its policy (`ratePerSec`, `burst`) together. Before, calls with
+  different policies shared one bucket per key, and pruning judged every bucket by
+  the current caller's policy, so a generous limit could give an exhausted strict
+  one its full allowance back. Calling with a changed rate or burst now starts
+  from a full bucket. (#432)
+- `rateLimit` refills a key that is asked about more often than once a
+  millisecond. Elapsed time was cut to whole milliseconds at every call, so a busy
+  key earned back too few tokens, or none. (#432)
+- `rateLimit` stores a key longer than 64 bytes as a digest, so the cap on the
+  number of buckets also bounds the memory when keys come from a header. (#432)
+- A `blocking:` body, sync or awaited, no longer holds up the other requests on its
+  HTTP/2 connection: a health check sharing a connection with a slow upload is
+  answered at once. A connection can have `maxConcurrentStreams` such bodies queued
+  or running, holding `max(h2ConnWindow, maxBodySize)` of request bodies; at either
+  limit it is not read until one is done. A client that sends more than 1 MiB
+  meanwhile is made to wait, where it used to be disconnected. A graceful shutdown
+  sends its GOAWAY notice to such a connection at once. (#430)
+- An exception in a sync `req.stream(chunk, last)` block answers `500` when no
+  response was started, instead of leaving the client without an answer. A streamed
+  response in progress is still aborted. The block does not run again for that
+  request; it used to run for every later chunk. (#440)
+- `newVortex(asyncHandler, streamRoute = ...)` delivers the request body to
+  `req.read()` and `req.stream(chunk)` on both async adapters. It used to read as
+  empty, so an upload was acknowledged with a `200` and lost. The predicate decides
+  per request: one it does not pick keeps the buffered `req.body`. The same goes
+  for a handler wrapped with `toHandler`, and a `req.onBody` sink of the handler's
+  own still gets the whole body. (#439)
+- `req.read()` fails with a `ValueError` where nothing feeds it (a buffered route, a
+  `req.doAsync:` block of a sync handler, a thread that is not the request's loop)
+  instead of returning `""`, which reads as the end of the body. Reads past the end
+  of a streamed body still return `""`. (#439)
+- An exception that left an awaitable `req.blocking` body could corrupt the
+  cycle collector's state and crash the server later: it was registered with the
+  worker thread's collector and freed by the loop thread. (#430)
+- `res.sendFile` works from a `blocking:` body, from another request's worker and
+  from a thread of the application's own. In a `blocking:` body it answered 500,
+  and in a `-d:danger` build or over HTTP/3 it changed state belonging to the
+  event loop from the wrong thread. (#424)
+- An async handler that completes while its `res.sendFile` is still going out over
+  HTTP/1.1 no longer cuts the file short and closes the connection. (#424)
+- `If-None-Match`, `If-Match` and `If-Range` match an entity tag that contains a
+  comma. (#429)
+- `res.sendFile` and `staticHandler` read the whole response from one open file.
+  They used to open the path again for every chunk, so a file replaced during a
+  download arrived as a mix of the old and the new one, under the old `ETag`. A
+  streamed download now holds one descriptor until it ends, however it does. A
+  FIFO or device is a 404 and no longer blocks a worker. (#429)
+- An HTTP/1.1 chunked upload to a streaming route is no longer refused or cut
+  when a single chunk, or what arrived in one read, is larger than `maxBodySize`,
+  and one whose handler calls `req.onBody` late waits in the socket instead of
+  being closed. A chunk size close to 2^63 is answered 413 like any other that is
+  too large. (#429)
+- A router pattern with segments after `*` used to drop them silently and match
+  everything below the `*`. It, and any other pattern that cannot be matched as
+  written (`/a/:`, `/a/{id}.json`, `/a/*.js`), now raises the new
+  `RoutePatternError` at registration. Such segments with `*`, `{` or `}` used to
+  be taken literally. (#429)
+- Two routes that name the capture at the same position differently
+  (`GET /u/:id`, `GET /u/:owner/repos`) each see their own name in `req.param`;
+  the first one registered used to win for both. A path that is only the
+  beginning of a longer route now falls through to a more general route that
+  matches it (`/a/b` to `/a/*` beside `/a/b/c`) instead of answering 404. (#429)
+- An HTTP/1.1 WebSocket client that sent many small messages at once, together more
+  than `maxWsMessageSize`, could have its connection closed as if one message had
+  been too large. (#431)
+- `ws.bufferedAmount` was 0 on HTTP/2, and `onDrain` never came, when all of it was
+  sent while the client's flow-control window was shut. (#431)
+- An HTTP/1.1 request still being received when a graceful shutdown begins, an
+  upload to a buffered route for one, is now read to its end and answered within
+  `shutdownGrace`, with `Connection: close`. Its connection used to be closed at
+  once. HTTP/2, HTTP/3 and streaming routes already finished theirs. (#430)
 - A WebSocket no longer waits for the end of a download on the same connection.
   A response keeps its turn among those of the same urgency until it is complete
   (RFC 9218, unless it is incremental), and over HTTP/2 and HTTP/3 that held for
@@ -2049,6 +2331,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On an async streaming route `Expect: 100-continue` is answered by the first
+  `req.read()` that has to wait for the client, no longer as the handler starts.
+  A handler can check a token over an `await` and refuse the upload before any of
+  it is sent, as a sync handler already could. `bodyTimeout` does not run until the
+  client has been asked for the body. `res.sendHead` with a 2xx status asks for it
+  too. After any other status the client may not send it, so a read then ends at
+  once with `req.bodyComplete` false, unless some of it had been sent. (#428)
+- An exception that escapes application code is now one line on stderr when no
+  `onError` hook is set. Most were dropped without a trace: only the 500 showed
+  that something had failed. (#430)
+- The `ETag` that `res.sendFile` and `staticHandler` make for a file includes the
+  nanoseconds of its modification time, so a file rewritten within one second is
+  no longer answered with a stale 304. Clients fetch each file once more after the
+  upgrade. (#429)
+- HTTP/2 and HTTP/3 answer 413 for a request body over `maxBodySize`, as
+  HTTP/1.1 does, instead of resetting the stream. (#429)
 - An awaitable `req.blocking(...)` called once the response is complete (after
   `res.send`, `res.finish`, `res.abort` or `res.sendFile`) now always raises
   `RequestGoneError`, with `answered` true even if the client leaves before the

@@ -60,6 +60,14 @@ withServer(RequestHandler(handler), initVortexConfig(numThreads = 1), srv):
       s.sendText("proto?")
       check s.recvText() == "json"
 
+    test "an offer spread over several fields counts as one list (#432)":
+      let (s, resp) = openOffer("mqtt\r\nsec-websocket-protocol: json\r\n" &
+                                "Sec-WebSocket-Protocol: stomp, chat")
+      defer: s.close()
+      check "Sec-WebSocket-Protocol: chat" in resp
+      s.sendText("proto?")
+      check s.recvText() == "chat"
+
     test "no matching protocol: header omitted, subprotocol empty":
       let (s, resp) = openOffer("mqtt, stomp")
       defer: s.close()

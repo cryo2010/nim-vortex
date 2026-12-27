@@ -138,11 +138,18 @@ proc appendFrame*(dst: var string, opcode: WsOpcode,
     dst.setLen(old + n)
     copyMem(addr dst[old], unsafeAddr payload[0], n)
 
+const closeNoStatus* = 1005'u16
+  ## What a close frame without a status code reads as (RFC 6455 7.1.5). Never on
+  ## the wire itself: appendClose turns it back into an empty close frame.
+
 proc appendClose*(dst: var string, code: uint16, reason: openArray[char] = "") =
   ## A close frame: 2-byte big-endian status code, then an optional reason.
   ## A control frame's payload is capped at 125 bytes (RFC 6455 5.5); with the
   ## 2-byte code that leaves 123 for the reason, so truncate rather than emit an
   ## illegal oversized control frame.
+  if code == closeNoStatus:
+    dst.appendFrame(opClose, "")
+    return
   let rlen = min(reason.len, 123)
   var payload = newStringOfCap(2 + rlen)
   payload.add char(uint8((code shr 8) and 0xff))

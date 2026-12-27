@@ -19,7 +19,8 @@
 ## line (noteAsyncDefect).
 
 import std/[monotimes, strutils]
-from ../eventloop import opLog
+import ../oplog
+export failureSummary       # for the adapter suite
 from ../request import RequestGoneError, clientLeftMsg, answeredMsg
 
 # One line per loop thread and kind at most every `logSec`, with the running
@@ -28,11 +29,6 @@ from ../request import RequestGoneError, clientLeftMsg, answeredMsg
 # follow the same rule).
 const logSec = 5
 
-const maxSummary = 500
-  ## Characters of the error message kept in the log line: a runtime's message
-  ## can carry a whole formatted traceback or a payload, and the line is meant
-  ## to be read in a log.
-
 type Tally = object
   count: int
   loggedAt: int64                       # MonoTime ticks (ns); 0 = never logged
@@ -40,23 +36,6 @@ type Tally = object
 var detached {.threadvar.}: Tally
 var asyncDefects {.threadvar.}: Tally
 var droppedWork {.threadvar.}: Tally
-
-proc failureSummary*(e: ref Exception): string =
-  ## The error on one line: its message up to the traceback the runtimes append
-  ## (asyncdispatch's "Async traceback:", chronos's and a raised Defect's
-  ## "Stack trace:" header), at most maxSummary characters. Exported for the
-  ## adapter suite only.
-  for line in e.msg.splitLines:
-    let l = line.strip
-    if l.startsWith("Async traceback") or l.startsWith("Stack trace"): break
-    if l.len > 0:
-      if result.len > 0: result.add ' '
-      result.add l
-    if result.len > maxSummary:
-      result.setLen(maxSummary)
-      result.add "..."
-      break
-  if result.len == 0: result = $e.name
 
 proc due(t: var Tally): bool =
   ## Count one, and say whether this one is logged (see logSec).

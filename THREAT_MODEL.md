@@ -46,7 +46,7 @@ names the test/fuzz/conformance coverage (see the Verification section).
 | Spoofed `X-Forwarded-*` / RFC 7239 `Forwarded` headers | Believed only from a peer in `trustedProxies`; ignored entirely when none is configured (fail-safe). `req.clientIp` walks the chain and returns the first non-trusted hop, peeling only trusted proxies, so a forged prefix can't move the result | `test_forwarded` |
 | Cross-site WebSocket hijacking (CSWSH) | `req.originAllowed(allowed)` gates the upgrade on an Origin allowlist; a cross-site page sends its own Origin, which is not in the list | `test_ws_origin` |
 | Host-header confusion (HTTP/1.1) | A request with no `Host`, or more than one, is rejected with 400 (RFC 9112 3.2) | `test_http1_parser` |
-| Unauthenticated client (when auth is required) | Optional mutual TLS: `verifyClient = Optional/Require` makes OpenSSL validate the client cert during the handshake; `req.clientCertSubject()` exposes the verified subject | `test_tls_advanced`, `test_tls_key_options` |
+| Unauthenticated client (when auth is required) | Optional mutual TLS: `verifyClient = Optional/Require` makes OpenSSL validate the client cert during the handshake; `req.clientCert` identifies the client by subject, SAN entries, issuer, serial and SHA-256 fingerprint, with names made to mislead (an embedded NUL, a line break) escaped or set apart, and the CA rotates through `reloadTls` without old sessions outliving it | `test_tls_advanced`, `test_tls_key_options`, `test_tls_client_identity`, `test_tls_client_ca_reload`, `test_h3_tls_ctx` |
 
 ### Tampering (integrity)
 
@@ -95,12 +95,12 @@ resource is bounded.
 | Slowloris / slow body / slow read | Coarse timeout wheel: `headerTimeout` (first byte → headers), `bodyTimeout` (*idle* during the body, re-armed on each read, so a stalled upload fires while an actively-transferring one on a slow link does not; it pauses while an HTTP/1.1 upload waits for its own handler to catch up; it also arms while an HTTP/2 stream still awaits the client's head/body, an Extended CONNECT nobody accepted included; an accepted WebSocket is reaped by its ping/pong keepalive instead, and its frames do not re-arm the timeout for a stalled body beside it), `keepAliveTimeout` (idle between requests); `writeTimeout` (idle while output is pending, re-armed only when the socket takes bytes, so a client that never drains its response is cut off even if it keeps sending or has half-closed) and the optional `responseTimeout`. An HTTP/2 or HTTP/3 client that keeps its flow-control window shut on output it is owed is closed after `bodyTimeout` too, or loses only the stalled responses (reset, buffers freed) if the connection carries a live WebSocket or an unfinished answer as well. The timeout sweep measures that by the bytes the client takes, not by the frames it sends, so PINGs or a busy WebSocket do not extend it, and it covers a stall that begins outside an inbound event (a streamed `sendFile` chunk parking on a shut window). A client can still hold a stalled stream by keeping another request on the connection moving | `test_security_dos`, `test_half_close`, `test_http2_backpressure`, `test_http2_ws_timeout`, `nimble h3websocket` |
 | Oversized header / body | 431 / 413 with reliable delivery via lingering close (see Elevation of privilege) | `test_http1_parser`, `test_http1_server`, `test_security_dos` |
 | Integer overflow | Overflow guards on Content-Length and chunk-size parsing (413 rather than wrapping); fixed-width and bounded varints elsewhere | `test_security_parsing` |
-| Connection / stream exhaustion | `maxConnections` (accept-and-drop past the cap, keeping the accept queue clear); `maxConcurrentStreams` advertised and enforced (excess refused with RST_STREAM); the HTTP/2 receive buffer is compacted as frames are consumed and bounded while a `blocking:` worker holds a connection | `test_security_dos` |
+| Connection / stream exhaustion | `maxConnections` (accept-and-drop past the cap, keeping the accept queue clear); `maxConcurrentStreams` advertised and enforced (excess refused with RST_STREAM); the HTTP/2 receive buffer is compacted as frames are consumed. `blocking:` tasks outlive a reset stream, so they have a cap of their own per HTTP/2 connection, in number (`maxConcurrentStreams`) and in body bytes held (`max(h2ConnWindow, maxBodySize)`): at it the connection is not read, with at most 1 MiB read ahead | `test_security_dos`, `test_http2_blocking_input` |
 | Worker-pool saturation (slow or stuck `blocking:` endpoint) | `maxBlockingQueue` caps the tasks waiting for a free worker; past it the sync `blocking:` template answers 503 and the awaitable form raises `PoolSaturatedError`, so one slow endpoint cannot queue work without bound. `shutdownHardTimeout` bounds `close`/`waitFor` when a handler never returns (the thread is detached, not joined) | `test_blocking_pool` |
 | Streaming-upload memory exhaustion | A streaming request body (`req.onBody` / `req.read`) is compacted out of the receive buffer as it is consumed, so it stays O(read-burst): an HTTP/1.1 `Transfer-Encoding: chunked` upload no longer retains the whole raw body (a fast chunked upload could otherwise drive RSS to gigabytes and OOM the server). On HTTP/2 and HTTP/3 the per-connection receive window (`h2ConnWindow` / `h3ConnWindow`) additionally caps total un-consumed upload buffer across all streams, regardless of stream count (the analog of Go's `MaxUploadBufferPerConnection`) | `test_http2_flowcontrol`, `test_streaming_request` |
-| Buffered-upload memory exhaustion (HTTP/2) | A buffered (non-streaming) body is retained until END_STREAM dispatch and its flow-control bytes are credited on receipt, so `h2ConnWindow` does not bound it: 256 concurrently trickled POSTs could pin `maxBodySize` each. An independent per-connection aggregate of un-dispatched buffered bytes, `max(h2ConnWindow, maxBodySize)` (never below the 64 KiB default receive window), caps that; the stream that crosses it is reset with REFUSED_STREAM (retryable, the handler never ran) and every teardown path releases the reservation | `test_http2_backpressure` |
+| Buffered-upload memory exhaustion (HTTP/2) | A buffered (non-streaming) body is retained until END_STREAM dispatch and its flow-control bytes are credited on receipt, so `h2ConnWindow` does not bound it: 256 concurrently trickled POSTs could pin `maxBodySize` each. An independent per-connection aggregate of un-dispatched buffered bytes, `max(h2ConnWindow, maxBodySize)` (never below the 64 KiB default receive window, nor below the route `maxBodySize` of a buffered request on the connection), caps that; the stream that crosses it is reset with REFUSED_STREAM (retryable, the handler never ran) and every teardown path releases the reservation | `test_http2_backpressure` |
 | Decompression bomb (request body) | `decompressRequest` (opt-in) decodes gzip/br/zstd bounded by `maxBodySize`; a bomb hits 413, a corrupt body 400, before the handler runs. Streaming routes are not decoded: their handlers get the encoded bytes, so a handler that decodes them must bound the result itself | `test_request_decompression` |
-| Per-client request flooding | Token-bucket rate limiting, `rateLimit(key, ratePerSec, burst)`, keyed on the client IP; returns 429 over budget (per-loop-thread, see Residual risk / [HARDENING.md](HARDENING.md)) | `test_ratelimit` |
+| Per-client request flooding | Token-bucket rate limiting, `rateLimit(key, ratePerSec, burst)`, keyed on the client IP; returns 429 over budget. Per loop thread; `newRateLimiter` makes a limit that holds for the whole process (see [HARDENING.md](HARDENING.md)). Both bound their memory under a distinct-key flood | `test_ratelimit`, `test_ratelimit_shared` |
 | Keep-alive amortization abuse | `maxRequestsPerSocket` (opt-in) answers the last allowed request with `Connection: close` | `test_http1_server` |
 
 ### Elevation of privilege
@@ -108,20 +108,19 @@ resource is bounded.
 | Threat | Defense | Verified by |
 |--------|---------|-------------|
 | Handler bug taking down the server | A handler exception becomes a 500 and the loop survives; an unexpected exception in a connection's processing closes only that connection, never the loop thread, and one raised by a sweep over all connections (timeouts, shutdown) skips the rest of that pass; one raised while a worker's result is applied leaves the other results of the batch intact; a handler or body sink whose write finds the client gone leaves nothing to act on the closed connection; a limit or timeout of `high(int)` means unlimited rather than overflowing; HTTP/2 and HTTP/3 protocol errors send GOAWAY / stream resets rather than crashing | `test_graceful_shutdown`, `test_security_dos`, `test_early_response`, `test_outbox_batch` |
-| Cross-thread memory corruption | A `req.blocking:` worker reads a value-only request snapshot, never live loop memory; regressed under ThreadSanitizer | `test_blocking_race`, `test_thread_race` (CI `testrace`) |
+| Cross-thread memory corruption | A `req.blocking:` worker reads a value-only request snapshot, never live loop memory; which is why an HTTP/2 connection can be read on while its workers run; regressed under ThreadSanitizer | `test_blocking_race`, `test_http2_blocking_input`, `test_thread_race` (CI `testrace`) |
 | Path traversal (static files) | `res.sendFile` resolves within the configured root and rejects traversal | `test_static_files` |
 | Truncated error delivery | Lingering close: on a mid-stream rejection (for example an oversized header) vortex half-closes and drains the peer to its FIN before closing, so the 4xx is delivered instead of being lost to a TCP RST; bounded by a deadline, a byte cap and the connection cap. HTTPS takes the same path, with `close_notify` queued ahead of the FIN: close_notify is a TLS record and does not stop the kernel sending RST | `test_http1_server`, `test_tls_io` |
 
 ## Out of scope
 
-- **Strict per-IP or global rate limiting.** vortex ships a per-client token
-  bucket (`rateLimit`), but its state is per loop thread: with `numThreads > 1`
-  and SO_REUSEPORT a client can receive up to `rate x numThreads`. For a strict
-  global limit, run a single loop thread or enforce it at a fronting proxy / load
-  balancer / CDN, which is also where you resolve the real client IP. This is the
-  consensus of the mainstream server ecosystem (Node's `http` core, Go's
-  `net/http`, Python's ASGI/WSGI servers all treat per-IP as infrastructure's
-  job).
+- **Rate limiting across processes or hosts.** `rateLimit` counts per loop thread
+  (with `numThreads > 1` and SO_REUSEPORT a client can receive up to
+  `rate x numThreads`) and `newRateLimiter` per process. For a limit over several
+  processes or hosts, enforce it at a fronting proxy / load balancer / CDN, which
+  is also where you resolve the real client IP. This is the consensus of the
+  mainstream server ecosystem (Node's `http` core, Go's `net/http`, Python's
+  ASGI/WSGI servers all treat per-IP as infrastructure's job).
 - **Transport cryptography.** The primitives are OpenSSL's (TLS) and ngtcp2's
   (QUIC). vortex sets policy (versions, ciphers, verification) but trusts the
   libraries for the crypto itself.
@@ -132,8 +131,8 @@ resource is bounded.
 
 These are future work, not open holes:
 
-- **Rate limiting is per loop thread** (see Out of scope): not a strict global
-  cap under `numThreads > 1`.
+- **`rateLimit` is per loop thread:** not a strict cap under `numThreads > 1`. Use
+  `newRateLimiter` for one that holds for the whole process.
 - **OCSP stapling is static:** a configured response is stapled but not refreshed
   automatically; rotate it yourself.
 - **No persisted fuzz corpus:** the libFuzzer harnesses run in CI, but each run
@@ -153,7 +152,7 @@ Security behavior is covered at several levels.
   the frame level via `h2client` (rapid-reset / PING / SETTINGS floods must
   GOAWAY while a well-behaved request still succeeds; oversized requests
   rejected; stalled requests time out; connections past the cap dropped);
-  `test_security_headers*`, `test_ratelimit`, `test_ws_origin`,
+  `test_security_headers*`, `test_ratelimit*`, `test_ws_origin`,
   `test_proxy_protocol`, and `test_tls_*` cover the SEC1-SEC5 hardening features;
   `test_http1_server` confirms the lingering close delivers a 431 before closing,
   and `test_tls_io` that an HTTPS connection takes the same path (a FIN, never a

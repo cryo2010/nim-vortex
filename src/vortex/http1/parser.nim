@@ -28,11 +28,13 @@ const disallowedTrailers = ["transfer-encoding", "content-length", "host",
 type
   ParseResult* = enum
     prNeedMore   ## incomplete input, read more bytes and call again
+    prHead       ## the head is in, none of the body parsed (only with
+                 ## ParserLimits.stopAtHead); call again to go on
     prComplete   ## a full request (incl. body) is available
     prError      ## protocol error; respond with errorStatus and close
 
   ParsePhase = enum
-    ppReqLine, ppHeaders, ppBody,
+    ppReqLine, ppHeaders, ppHead, ppBody,
     ppChunkSize, ppChunkData, ppChunkCRLF, ppTrailers,
     ppComplete, ppError
 
@@ -44,6 +46,8 @@ type
     maxHeaderSize*: int
     maxHeaderCount*: int
     maxBodySize*: int
+    stopAtHead*: bool         ## return prHead once per request, so that the
+                              ## caller can limitBody it
 
   RequestParser* = object
     phase: ParsePhase
@@ -60,6 +64,11 @@ type
     expectContinue*: bool
     bodyStart*: int           ## valid when not chunked
     bodyLen*: int             ## non-chunked body length
+    maxBody*: int64           ## the body limit of this request, once its head is
+                              ## in: limits.maxBodySize or what limitBody set
+    limitTotal: bool          ## maxBody bounds the whole chunked body, not only
+                              ## the part of it still in `chunkBody`
+    chunkTotal: int64         ## decoded size of the chunks announced so far
     chunkRemaining: int64
     trailerCount: int         ## trailer fields seen (bounded like headers)
     seenContentLength: bool
@@ -110,6 +119,10 @@ proc inBody*(p: RequestParser): bool {.inline.} =
   ## True once the request head is parsed and body bytes are pending.
   p.phase in {ppBody, ppChunkSize, ppChunkData, ppChunkCRLF, ppTrailers}
 
+proc headDone*(p: RequestParser): bool {.inline.} =
+  ## True once the whole request head is parsed, until the next reset.
+  p.phase notin {ppReqLine, ppHeaders, ppError}
+
 proc started*(p: RequestParser): bool {.inline.} =
   ## True if any bytes of the current request have been consumed.
   p.phase != ppReqLine or p.pos != p.reqStart
@@ -131,10 +144,19 @@ proc reset*(p: var RequestParser, reqStart: int) =
   p.bodyStart = 0
   p.bodyLen = 0
   p.chunkRemaining = 0
+  p.maxBody = 0
+  p.limitTotal = false
+  p.chunkTotal = 0
   p.trailerCount = 0
   p.seenContentLength = false
   p.seenTE = false
   p.seenHost = false
+
+proc limitBody*(p: var RequestParser, size: int) =
+  ## Replace this request's body limit (on prHead). It counts the whole body,
+  ## chunked or not, whether or not the caller takes chunks out of `chunkBody`.
+  p.maxBody = size
+  p.limitTotal = true
 
 proc fail(p: var RequestParser, status: HttpCode): ParseResult =
   p.phase = ppError
@@ -336,28 +358,29 @@ proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
           if p.minor == 1 and not p.seenHost:
             return p.fail(Http400)
           p.pos = nl + 1
-          if p.chunked:
-            # Record where the head ends (the first chunk-size begins) so a
-            # streaming chunked body can drop consumed raw framing from the
-            # receive buffer while keeping the head intact (see eventloop
-            # feedBody). Unused by chunked parsing otherwise.
-            p.bodyStart = p.pos
-            p.phase = ppChunkSize
-          elif p.contentLength > 0:
-            if p.contentLength > int64(limits.maxBodySize):
-              return p.fail(Http413)
-            p.bodyStart = p.pos
-            p.bodyLen = int(p.contentLength)
-            p.phase = ppBody
-          else:
-            p.bodyStart = p.pos
-            p.bodyLen = 0
-            p.phase = ppComplete
-            return prComplete
+          p.bodyStart = p.pos
+          p.maxBody = limits.maxBodySize
+          p.phase = ppHead
+          if limits.stopAtHead: return prHead
           continue
         let res = p.parseHeaderLine(buf, lineEnd, limits)
         if res == prError: return res
       p.pos = nl + 1
+
+    of ppHead:
+      # bodyStart also matters for a chunked body: it is where the head ends, so
+      # consumed chunk framing can be dropped from the receive buffer with the
+      # head intact (see eventloop dropRawChunks).
+      if p.chunked:
+        p.phase = ppChunkSize
+      elif p.contentLength > 0:
+        if p.contentLength > p.maxBody: return p.fail(Http413)
+        p.bodyLen = int(p.contentLength)
+        p.phase = ppBody
+      else:
+        p.bodyLen = 0
+        p.phase = ppComplete
+        return prComplete
 
     of ppBody:
       let have = dataEnd - p.bodyStart
@@ -401,8 +424,10 @@ proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
         inc digits
         inc i
       if digits == 0: return p.fail(Http400)
-      if int64(chunkBody.len) + size > int64(limits.maxBodySize):
-        return p.fail(Http413)
+      # Compared by subtraction: `size` can be close to int64.high.
+      let taken = if p.limitTotal: p.chunkTotal else: int64(chunkBody.len)
+      if size > p.maxBody - taken: return p.fail(Http413)
+      if p.limitTotal: p.chunkTotal += size
       p.pos = nl + 1
       p.chunkRemaining = size
       p.phase = if size == 0: ppTrailers else: ppChunkData

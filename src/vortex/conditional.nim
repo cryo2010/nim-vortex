@@ -24,13 +24,25 @@ proc etagIn*(headerVal, etag: string, strong: bool): bool =
   ## If-Match and If-Range); weak compares opaque-tag values (If-None-Match).
   let oursWeak = etag.startsWith("W/")
   let oursTag = if oursWeak: etag[2..^1].strip() else: etag
-  for raw in headerVal.split(','):
-    var t = raw.strip()
-    if t == "*": return true
-    let theirsWeak = t.startsWith("W/")
-    if theirsWeak: t = t[2..^1].strip()
+  var i = 0
+  while i < headerVal.len:
+    if headerVal[i] in {' ', '\t', ','}:
+      inc i
+      continue
+    let theirsWeak = headerVal.continuesWith("W/", i)
+    if theirsWeak: i += 2
+    # A quoted tag runs to its closing quote and may hold commas; anything else
+    # ("*", or a tag sent without its quotes) to the next comma.
+    let start = i
+    if i < headerVal.len and headerVal[i] == '"':
+      i = headerVal.find('"', i + 1)
+      i = if i < 0: headerVal.len else: i + 1
+    else:
+      while i < headerVal.len and headerVal[i] != ',': inc i
+    let t = headerVal[start ..< i].strip()
+    if t == "*" and not theirsWeak: return true
     if strong and (theirsWeak or oursWeak): continue   # strong: no weak tag
-    if t == oursTag: return true
+    if t.len > 0 and t == oursTag: return true
   false
 
 type Precondition* = enum

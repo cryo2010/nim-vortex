@@ -1,0 +1,5 @@
+*
+!src
+!examples/relay
+**/nimcache
+**/.DS_Store

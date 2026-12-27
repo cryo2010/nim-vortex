@@ -37,7 +37,8 @@ when not defined(plainHttp):
     {.importc: "vq_test_engine_host_subject", cdecl.}
   # The real reload ABI, driven directly.
   proc vqEngineReloadCert(e: pointer, certFile, keyFile: cstring,
-                          sni: pointer, sniLen: csize_t): cint
+                          sni: pointer, sniLen: csize_t,
+                          clientCaPem: cstring): cint
     {.importc: "vq_engine_reload_cert", cdecl.}
   proc vqEngineLastError(e: pointer): cstring
     {.importc: "vq_engine_last_error", cdecl.}
@@ -61,6 +62,13 @@ when not defined(plainHttp):
     {.importc: "vq_test_engine_host_count", cdecl.}
   proc vqTestSniSubject(e: pointer, name: cstring, buf: cstring, len: csize_t)
     {.importc: "vq_test_sni_subject", cdecl.}
+  proc vqTestEngineNewMtls(certPem, keyPem: cstring, verifyClient: cint,
+                           caFile, caPem, host, hostCertFile,
+                           hostKeyFile: cstring): pointer
+    {.importc: "vq_test_engine_new_mtls", cdecl.}
+  proc vqTestMtlsConnect(e: pointer, certPem, keyPem, sni: cstring,
+                         resume: cint, reused: ptr cint): cint
+    {.importc: "vq_test_mtls_connect", cdecl.}
 
   suite "ngtcp2 ossl backend initialization (#357)":
     test "the backend initializes successfully":
@@ -161,8 +169,9 @@ when not defined(plainHttp):
     vqTestEngineHostSubject(e, buf.cstring, csize_t(buf.len))
     $cast[cstring](addr buf[0])
 
-  proc reload(e: pointer, cert = "", key = ""): bool =
-    vqEngineReloadCert(e, cert.cstring, key.cstring, nil, 0) == 0
+  proc reload(e: pointer, cert = "", key = "", clientCa = ""): bool =
+    vqEngineReloadCert(e, cert.cstring, key.cstring, nil, 0,
+                       clientCa.cstring) == 0
 
   proc sniSubject(e: pointer, name: string): string =
     ## What an h3 client asking for `name` is served, per the shim's own
@@ -603,6 +612,114 @@ when not defined(plainHttp):
       check (rv and 8) != 0     # and resumed it on the OTHER engine's context
       check (rv and 16) != 0    # via our callback on the decrypt side
 
+  # Two client CAs, and a client certificate from each.
+  for ca in ["cca1", "cca2"]:
+    must("openssl req -x509 -newkey rsa:2048 -nodes -keyout " & dir & "/" & ca &
+         ".key -out " & dir & "/" & ca & ".pem -days 2 -subj /CN=" & ca)
+    must("openssl req -newkey rsa:2048 -nodes -keyout " & dir & "/" & ca &
+         "-client.key -out " & dir & "/c.csr -subj /CN=client-of-" & ca)
+    must("openssl x509 -req -in " & dir & "/c.csr -CA " & dir & "/" & ca &
+         ".pem -CAkey " & dir & "/" & ca & ".key -CAcreateserial -out " & dir &
+         "/" & ca & "-client.pem -days 2")
+  let ca1 = readFile(dir / "cca1.pem")
+  let ca2 = readFile(dir / "cca2.pem")
+
+  proc mtlsEngine(verify: int, caFile = "", caPem = "", host = ""): pointer =
+    vqTestEngineNewMtls(startCert.cstring, startKey.cstring, cint(verify),
+                        caFile.cstring, caPem.cstring, host.cstring,
+                        cstring(dir / "web.pem"), cstring(dir / "web.key"))
+
+  proc connect(e: pointer, client = "", sni = "",
+               resume = false): tuple[ok, reused: bool] =
+    let cert = if client.len > 0: readFile(dir / client & "-client.pem") else: ""
+    let key = if client.len > 0: readFile(dir / client & "-client.key") else: ""
+    var reused: cint
+    let rv = vqTestMtlsConnect(e, cert.cstring, key.cstring, sni.cstring,
+                               cint(ord(resume)), addr reused)
+    check rv >= 0
+    (rv == 1, reused == 1)
+
+  suite "the QUIC client CA rotates, and sessions go with it (#432)":
+    test "a replacement CA takes over in the default and per-host contexts":
+      let e = mtlsEngine(3, caPem = ca1, host = "web.example.com")
+      check e != nil
+      defer: vqEngineFree(e)
+      for sni in ["", "web.example.com"]:
+        check connect(e, "cca1", sni).ok
+        check not connect(e, "cca2", sni).ok
+      check reload(e, clientCa = ca2)
+      for sni in ["", "web.example.com"]:
+        check not connect(e, "cca1", sni).ok
+        check connect(e, "cca2", sni).ok
+      check reload(e)                          # a bare reload keeps the new one
+      check connect(e, "cca2").ok
+      check not connect(e, "cca1").ok
+
+    # Every resumption below starts from the ticket of a full handshake: this
+    # client cannot use one it got while resuming.
+
+    test "a session from before the rotation is not resumed":
+      for sni in ["", "web.example.com"]:
+        let e = mtlsEngine(3, caPem = ca1, host = "web.example.com")
+        check e != nil
+        defer: vqEngineFree(e)
+        check connect(e, "cca1", sni) == (true, false)
+        check reload(e)                        # same CA: still resumes
+        check connect(e, "cca1", sni, resume = true) == (true, true)
+        check connect(e, "cca1", sni) == (true, false)
+        check reload(e, clientCa = ca1 & ca2)
+        # Still trusted, but on its certificate and not on the old session.
+        check connect(e, "cca1", sni, resume = true) == (true, false)
+        check connect(e, "cca1", sni) == (true, false)
+        check reload(e, clientCa = ca2)
+        check connect(e, "cca1", sni, resume = true) == (false, false)
+
+    test "the same for a CA file replaced on disk and a bare reload":
+      let caFile = dir / "live-ca.pem"
+      writeFile(caFile, ca1)
+      let e = mtlsEngine(3, caFile = caFile)
+      check e != nil
+      defer: vqEngineFree(e)
+      check connect(e, "cca1") == (true, false)
+      writeFile(caFile, ca2)
+      check reload(e)
+      check connect(e, "cca1", resume = true) == (false, false)
+      check connect(e, "cca2").ok
+
+    test "loops that trust the same CA still resume each other's sessions":
+      let a = mtlsEngine(3, caPem = ca1 & ca2)
+      let b = mtlsEngine(3, caPem = ca2 & ca1)   # the order does not matter
+      check a != nil and b != nil
+      defer:
+        vqEngineFree(a)
+        vqEngineFree(b)
+      check connect(a, "cca1").ok
+      check connect(b, "cca1", resume = true) == (true, true)
+
+    test "a session from a server with another client policy is not resumed":
+      # The ticket keys are process-wide, so another server's tickets decrypt.
+      let open = mtlsEngine(0)
+      let optional = mtlsEngine(1, caPem = ca1)
+      let strict = mtlsEngine(3, caPem = ca1)
+      check open != nil and optional != nil and strict != nil
+      defer:
+        vqEngineFree(open)
+        vqEngineFree(optional)
+        vqEngineFree(strict)
+      for e in [open, optional]:
+        check connect(e) == (true, false)      # no client certificate
+        check connect(strict, resume = true) == (false, false)
+
+    test "a CA bundle that does not load leaves the running one in place":
+      let e = mtlsEngine(3, caPem = ca1)
+      check e != nil
+      defer: vqEngineFree(e)
+      check not reload(e, clientCa = ca2 & "-----BEGIN CERTIFICATE-----\nzz\n")
+      check "client CA" in $vqEngineLastError(e)
+      check connect(e, "cca1").ok
+      check not connect(e, "cca2").ok
+
+  suite "the QUIC session-ticket key rotates (#382)":
     test "the key rotates and the previous one is honoured once more":
       # Run last: it ages the process-wide key by two lifetimes.
       let rv = vqTestTicketKeyCycle()

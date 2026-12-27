@@ -3,9 +3,11 @@
 ## One H2Conn per connection, touched only by the owning loop thread
 ## (workers respond through the protocol-neutral outbox).
 
-import std/[tables, strutils, json, deques, sets]
+import std/[tables, strutils, json, deques, options, sets]
+from std/httpcore import Http413, `$`
 import ./frames, ./hpack
 import ../connection
+import ../lifecycle
 import ../fieldrules   # token delimiters + pseudo-header machine shared with
                        # the h1 parser and the h3 backend (no drift)
 import ../websocket/codec as wscodec
@@ -40,6 +42,9 @@ type
                                      ## reconciled against contentLength at
                                      ## END_STREAM even for streaming routes,
                                      ## which do not retain the body (#237)
+    bodyRefused: bool                ## answered 413: the rest of the body is
+                                     ## dropped and the handler, if not
+                                     ## started, never is
     rs*: RequestState                ## per-request state shared with h1/h3
                                      ## (responded, lazy caches, pathParams,
                                      ## streaming flags/callbacks)
@@ -99,6 +104,9 @@ type
                               ## (RFC 9113 3.4: it MUST be a SETTINGS frame)
     contStream*: uint32              ## awaiting CONTINUATION for this stream
     contEndStream*: bool
+    headAt*: int64                   ## nowSec since which a header block (or the
+                                     ## preface) has been arriving; 0 = none is.
+                                     ## See h2NoteHead
     contRefuse*: uint32              ## if non-zero, the stream now buffering its
                                      ## header block is being REFUSED with this
                                      ## error code: decode the block (keep HPACK
@@ -176,6 +184,9 @@ type
                               ## instruction of this value at the start of the
                               ## next response header block (-1 = none), owed when
                               ## the peer lowers SETTINGS_HEADER_TABLE_SIZE (#240.8)
+    routeCap: int             ## the largest route maxBodySize a buffered request
+                              ## on this connection had: the aggregate below must
+                              ## leave room for one such body (#429)
     bufferedBytes*: int       ## total un-dispatched buffered (non-streaming)
                               ## request-body bytes held across all streams. The
                               ## connection receive window credits buffered bodies
@@ -213,6 +224,8 @@ type
                                    ## ordinary stream moved for real: response
                                    ## DATA went out, or upload bytes were consumed
                                    ## and their window returned
+    creditGiven*: bool             ## since then, an upload that had used up its
+                                   ## window got some back
     peerHeard*: bool               ## since then, input came that did not re-arm it
     backlogStreams*: int           ## streams with unsent pendingBody bytes
     windowBlockedStreams*: int     ## of those, the ones with sendWindow <= 0
@@ -526,7 +539,8 @@ proc noteIfClientLeft(h2: H2Conn, c: ptr Connection, sid: uint32,
          (not st.rs.responded or st.respPhase == rpStreaming)):
     noteClientLeft(h2.core, reqKey(c.fd, c.gen, sid, 0))
 
-proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises: [].} =
+proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
+                    outcome = RequestOutcome.Aborted) {.gcsafe, raises: [].} =
   ## The single stream-removal primitive for every teardown path (normal
   ## completion, RST_STREAM in either direction, stream error, connection
   ## close). It reconciles outstanding flow-control credit and fires any parked
@@ -544,6 +558,9 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
   ## The stream is removed BEFORE the callbacks run, so a callback that responds
   ## (res.send/res.write) sees the stream already gone and cannot double-delete
   ## or double-decrement activeStreams.
+  ##
+  ## `outcome` is how the request ends unless its response went out in full
+  ## (completeStream, which has reported it by now) (#430).
   # withValue (not h2.streams[sid]) so this stays raises:[] -- the Table `[]`
   # accessor raises KeyError, which would flag the whole res.send path in the
   # strict-effect async build even behind the membership guard.
@@ -562,6 +579,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
       h2.bufferedBytes -= st.bufferedCounted
       st.bufferedCounted = 0
     noteIfClientLeft(h2, c, sid, st[])
+    endLife(h2.core, st.rs, outcome)
     w = detachWs(h2, st[])
     bodyCb = st.rs.onBodyCb
     st.rs.onBodyCb = nil
@@ -632,6 +650,7 @@ proc completeStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
   h2.streams.withValue(sid, st):
     rst = not st.endStreamSeen and st.ws == nil
     window = st.recvRemaining
+    endLifeAt(h2.core, c, st.rs)
   if rst:
     c.wbuf.addRstStream(sid, errNoError)
     h2.recordServerReset(sid, window)
@@ -933,6 +952,7 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   c.wbuf.setLen(oldLen + chunk)
   copyMem(addr c.wbuf[oldLen], addr st.pendingBody[st.pendingPos], chunk)
   h2.noteDataSent(c, st.ws != nil)
+  st.rs.noteSentH2(c, chunk)
   st.pendingPos += chunk
   st.sendWindow -= int32(chunk)
   h2.connSendWindow -= int32(chunk)
@@ -996,15 +1016,13 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   let backlog = st.pendingBody.len - st.pendingPos
   w.h2Pending = backlog
   wsOutputMoved(w, backlog)
+  wsNoteBacklog(h2.core, c, w)
   if backlog == 0:
     if w.wantClose:
       h2WsFinalize(h2, c, sid)
     elif w.backedUp:
       w.backedUp = false
-      if w.onDrain != nil:
-        noteDrainFire(h2.core)          # #421
-        try: w.onDrain(WebSocket(core: h2.core, fd: c.fd, gen: c.gen, stream: sid))
-        except Exception: discard
+      wsFireDrain(h2.core, w)
   else:
     w.backedUp = true
     # Do NOT RST_STREAM(CANCEL) a close just because a send window is exhausted.
@@ -1014,6 +1032,8 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
     # drain gracefully; a genuinely stuck stream is reaped by the clock
     # that bounds a window the peer keeps shut (h2SweepStall, #236) or by
     # sweepWsIdle, which bounds a ping's answer and a queued close alike (#240.9).
+
+proc h2StreamAbort*(c: ptr Connection, sid: uint32) {.gcsafe.}
 
 proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## Resume streamed-response producers parked on the connection write-buffer
@@ -1046,7 +1066,11 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
     # strict-effect async handler (res.send -> h2Respond -> h2Schedule).
     noteDrainFire(h2.core)             # #421
     try: cb(h2.core, c.fd, c.gen, sid)
-    except Exception: discard
+    except Exception:
+      # It will not go on with the response: cut that, or the client waits for
+      # the end of it. As in runDrainKicks.
+      try: h2StreamAbort(c, sid)
+      except Exception: discard
   h2.resuming = false
 
 proc h2NextUrgency(h2: H2Conn): int =
@@ -1134,6 +1158,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     let oldLen = c.wbuf.len
     c.wbuf.setLen(oldLen + chunk)
     copyMem(addr c.wbuf[oldLen], unsafeAddr data[off], chunk)
+    st.rs.noteSentH2(c, chunk)
     st.sendWindow -= int32(chunk)
     h2.connSendWindow -= int32(chunk)
     off += chunk
@@ -1175,6 +1200,9 @@ proc handlePriorityUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   elif psid > h2.lastStreamId and h2.pendingPriority.len < maxPendingPriority:
     h2.pendingPriority[psid] = field            # ahead of HEADERS: apply on open
 
+proc creditStream(h2: H2Conn, c: ptr Connection, sid: uint32, n: int) {.gcsafe.}
+  ## Forward declaration; with the receive windows below.
+
 proc wsFlushH2(core: ptr LoopCore, c: ptr Connection,
                w: WsConn) {.nimcall, gcsafe.} =
   ## `WsConn.flush` for HTTP/2: append produced frames to the stream's
@@ -1191,8 +1219,12 @@ proc wsFlushH2(core: ptr LoopCore, c: ptr Connection,
     w.outBuf.setLen 0
     st.pendingIsLast = false
     h2.syncSendState(st)                 # backlog grew (#339)
+    w.h2Pending = st.pendingBody.len - st.pendingPos
+    if st.sendWindow <= 0 or h2.connSendWindow <= 0: w.backedUp = true
+  h2.creditStream(c, sid, wsTakeCredit(w))
   h2.h2Enqueue(sid)
   h2.h2Schedule(c)
+  wsNoteBacklog(core, c, w)              # nothing went out: a shut window
 
 proc h2SetPriority*(c: ptr Connection, sid: uint32, urgency: uint8,
                     incremental: bool) {.raises: [].} =
@@ -1295,6 +1327,7 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
   if h2 == nil or sid notin h2.streams or h2.streams[sid].rs.responded: return
   template st: H2Stream = h2.streams[sid]
   st.rs.responded = true
+  st.rs.noteStatus(code)
   st.respPhase = if st.isHead: rpHeadSent else: rpStreaming
   st.respDeclaredLen = contentLength
   st.respBodyWritten = 0
@@ -1303,9 +1336,11 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
   var hb = ""
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, code)
-  if serverHeader.len > 0:
+  # The handler's own Server and Date win: a proxy passes the origin's on.
+  if serverHeader.len > 0 and not hasField(extraHeaders, "server"):
     encodeHeader(hb, "server", serverHeader)
-  encodeHeader(hb, "date", dateStr)
+  if not hasField(extraHeaders, "date"):
+    encodeHeader(hb, "date", dateStr)
   if contentType.len > 0:
     encodeHeader(hb, "content-type", contentType)
   if altSvc.len > 0:
@@ -1368,15 +1403,17 @@ proc fireEndedDrain(h2: H2Conn, c: ptr Connection, sid: uint32,
 proc h2StreamAbort*(c: ptr Connection, sid: uint32) =
   ## Abort a streamed response mid-body: RST_STREAM(INTERNAL_ERROR) so the peer
   ## sees the transfer was cut short, not cleanly completed. No-op unless the
-  ## stream is an open streamed response.
+  ## stream is an open streamed response, or a file that is on its way (fileDue).
   ##
   ## A parked drain callback is detached first and fired once after the stream
   ## is torn down (fireEndedDrain, #408), so a coroutine parked in
   ## `await res.drained()` resumes on a response whose `write` returns false.
   let h2 = h2Conn(c)
   if h2 == nil or sid notin h2.streams or
-      h2.streams[sid].respPhase != rpStreaming:
+      (h2.streams[sid].respPhase != rpStreaming and
+       not h2.streams[sid].rs.fileDue):
     return
+  h2.streams[sid].rs.responded = true
   h2.streams[sid].respPhase = rpAborted
   let drainCb = h2.streams[sid].rs.onRespDrain
   h2.streams[sid].rs.onRespDrain = nil  # teardownStream must not fire it too
@@ -1455,6 +1492,23 @@ proc h2WsTeardownAll*(c: ptr Connection) =
   for sid, st in h2.streams.mpairs:
     let w = detachWs(h2, st)
     if w != nil: wsStreamClosed(h2.core, c, w)
+
+proc h2WsNoteBacklogs*(c: ptr Connection) =
+  ## The connection is going away once a worker lets go of it: publish that nothing
+  ## is left of what its WebSockets had to send.
+  let h2 = H2Conn(c.h2)
+  for st in h2.streams.mvalues:
+    if st.ws != nil: wsNoteBacklog(h2.core, c, WsConn(st.ws))
+
+proc h2EndAll*(c: ptr Connection, outcome: RequestOutcome) =
+  ## The connection is going away under its open streams (#430). One closed
+  ## after a connection error is the server's doing, whoever caused it.
+  let how = if c.state == csClosing or c.closeAfterFlush: RequestOutcome.Aborted
+            else: outcome
+  let h2 = H2Conn(c.h2)
+  for st in h2.streams.mvalues:
+    if st.rs.life != nil: st.rs.life.dropUnsent(c.stall.taken)
+    endLife(h2.core, st.rs, how)
 
 proc h2NotifyClosed*(c: ptr Connection) =
   ## Deliver a final onBody(last=true) AND fire any parked onRespDrain for every
@@ -1601,6 +1655,8 @@ proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
   if proto.len > 0: encodeHeader(hb, "sec-websocket-protocol", proto)
   if ext.len > 0: encodeHeader(hb, "sec-websocket-extensions", ext)
   emitHeaderBlock(h2, c, sid, hb)                        # never END_STREAM
+  st.rs.noteStatus(200)
+  endLifeAt(h2.core, c, st.rs)
   true
 
 proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
@@ -1612,14 +1668,18 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   if h2 == nil or sid notin h2.streams: return
   if h2.streams[sid].rs.responded: return
   h2.streams[sid].rs.responded = true
+  h2.streams[sid].rs.noteStatus(code)
+  dropGone(h2.streams[sid].rs)
   let skipBody = h2.streams[sid].isHead
   let bodiless = bodilessStatus(code)
   var hb = ""
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, code)
-  if serverHeader.len > 0:
+  # The handler's own Server and Date win: a proxy passes the origin's on.
+  if serverHeader.len > 0 and not hasField(extraHeaders, "server"):
     encodeHeader(hb, "server", serverHeader)
-  encodeHeader(hb, "date", dateStr)
+  if not hasField(extraHeaders, "date"):
+    encodeHeader(hb, "date", dateStr)
   if contentType.len > 0 and not bodiless:
     encodeHeader(hb, "content-type", contentType)
   if not bodiless:
@@ -1675,7 +1735,9 @@ proc creditStream(h2: H2Conn, c: ptr Connection, sid: uint32, n: int) =
   st.pendingWindow += n
   if st.pendingWindow * 2 >= h2.streamRecvWindow:
     c.wbuf.addWindowUpdate(sid, st.pendingWindow)
-    if st.ws == nil: h2.bodyProgress = true
+    if st.ws == nil:
+      h2.bodyProgress = true
+      if st.recvRemaining <= 0: h2.creditGiven = true
     st.recvRemaining += st.pendingWindow   # window grows by what we just granted
     st.pendingWindow = 0
 
@@ -1686,6 +1748,7 @@ proc creditConn(h2: H2Conn, c: ptr Connection, n: int) {.gcsafe, raises: [].} =
   h2.pendingConnWindow += n
   if h2.pendingConnWindow * 2 >= h2.connRecvWindow:
     c.wbuf.addWindowUpdate(0, h2.pendingConnWindow)
+    if h2.connRecvRemaining <= 0: h2.creditGiven = true
     h2.connRecvRemaining += h2.pendingConnWindow  # window grows by the grant
     h2.pendingConnWindow = 0
 
@@ -1786,13 +1849,60 @@ proc h2SetOnBody*(c: ptr Connection, sid: uint32, cb: BodyCb,
     h2.streams[sid].rs.bodyTaken = true
     cb(toOpenArray("", 0, -1), true)
     return
-  h2DeliverBody(h2, c, sid, h2.streams[sid].endStreamSeen)
+  h2DeliverBody(h2, c, sid, h2.streams[sid].endStreamSeen or
+                            h2.streams[sid].bodyRefused)
+
+# --- body limit -------------------------------------------------------------
+
+proc overLimit(h2: H2Conn, st: H2Stream, more: int): bool =
+  ## Whether `more` body bytes would take this request past its limit. A route's
+  ## own maxBodySize counts the whole body. The server's applies to a body held in
+  ## memory, so not to a streaming route's: there the receive window bounds that.
+  if st.rs.reqStreaming and st.rs.bodyLimit.isNone: return false
+  let have = if st.rs.reqStreaming: st.bodyReceived else: int64(st.body.len)
+  int64(more) > int64(st.rs.bodyCap(h2.maxBody)) - have
+
+proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
+  ## The request body is over its limit: answer 413, unless the handler has
+  ## answered already, and take no more of it. A response that is still being
+  ## streamed is reset, as HTTP/1.1 cuts it.
+  template st: H2Stream = h2.streams[sid]
+  if st.respPhase == rpStreaming:
+    h2.streamError(c, sid, errCancel)
+    return
+  st.bodyRefused = true
+  if st.bufferedCounted > 0:
+    h2.bufferedBytes -= st.bufferedCounted
+    st.bufferedCounted = 0
+  st.body.setLen(0)
+  if h2.core.respHeaders.len > 0:
+    h2.core.respHeaders.del reqKey(c.fd, c.gen, sid, 0)
+  # Its handler, if it runs, did not end the request itself (#431, #433).
+  noteIfClientLeft(h2, c, sid, st)
+  fireGone(h2.core, st.rs)
+  h2Respond(c, 413, sid, h2.core.dateStr, h2.core.serverHeader, "text/plain", [],
+            $Http413, h2.core.altSvc, h2.core.secHeaders)
+  # Usually the response is out and the stream with it, sink included. Not if
+  # the client's window is shut: the handler must not wait for that.
+  if sid in h2.streams and st.rs.onBodyCb != nil:
+    let cb = st.rs.onBodyCb
+    st.rs.onBodyCb = nil
+    noteDrainFire(h2.core)
+    try: cb(toOpenArray("", 0, -1), true)
+    except Exception: discard
+
+proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
+  ## The request was answered 413 by the codec: its handler must not start.
+  let h2 = h2Conn(c)
+  if h2 == nil: return false
+  h2.streams.withValue(sid, st): result = st.bodyRefused
 
 # --- request validation / dispatch -----------------------------------------
 
 proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
                    endStream: bool, ready: var seq[uint32]) =
   ## Decode the accumulated header block and validate the request head.
+  h2.headAt = 0                     # a block that follows has its own time
   var fields: seq[(string, string)]
   try:
     h2.decoder.decodeHeaderBlock(h2.headerBlock, 0, h2.headerBlock.len, fields)
@@ -1802,6 +1912,9 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
   h2.headerBlock.setLen(0)
   if sid notin h2.streams: return    # e.g. trailers for a reset stream
   template st: H2Stream = h2.streams[sid]
+  if st.headersDone and st.bodyRefused and endStream:
+    h2.noteEndStream(st)           # trailers of a body already answered 413
+    return
   if st.headersDone:
     # Trailers: allowed only with END_STREAM. Capture the fields for
     # req.trailers; a pseudo-header in the trailer section is malformed
@@ -1844,6 +1957,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     # byte validation (RFC 9113 8.2.1), the authority-or-Host rule
     # (RFC 9113 8.3.1), and RFC 8441 Extended CONNECT classification (the
     # stream stays open for WebSocket framing after dispatch).
+    st.rs.life.setHead(fields)
     var meth, path, scheme, authority, protocol: string
     let klass = classifyRequestHead(fields, meth, path, scheme, authority,
                                     protocol)
@@ -1883,9 +1997,6 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if listSize > h2.maxHeaderList:
       h2.streamError(c, sid, errEnhanceYourCalm)
       return
-    if st.contentLength > int64(h2.maxBody):
-      h2.streamError(c, sid, errRefusedStream)
-      return
     st.headers = move(fields)
     st.headersDone = true
     st.isHead = meth == "HEAD"
@@ -1894,6 +2005,12 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if not st.isWsConnect and hasStreamRoute(h2.core) and
         callStreamRoute(h2.core, c.fd, c.gen, sid):
       st.rs.reqStreaming = true          # dispatch on headers; DATA -> onBody
+    if st.contentLength > int64(st.rs.bodyCap(h2.maxBody)):
+      if st.isWsConnect: h2.streamError(c, sid, errRefusedStream)
+      else: h2.refuseBody(c, sid)
+      return
+    if st.rs.bodyLimit.isSome and not st.rs.reqStreaming:
+      h2.routeCap = max(h2.routeCap, st.rs.bodyLimit.get)
   if st.isWsConnect and not st.dispatched:
     # Dispatch as soon as the headers are in; DATA becomes WebSocket framing.
     st.rs.bodyEnded = true         # a handshake has no request body to wait for
@@ -1964,6 +2081,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # A streaming body's DATA payload has its connection-window credit deferred
   # to consumption (set below); 0 means credit the whole frame eagerly.
   var streamingConnDefer = 0
+  var wsHeld = false             # a paused WebSocket: see wsHoldsCredit
   if sid notin h2.streams and
       h2.absorbAfterReset(sid, fh.length, (fh.flags and flagEndStream) != 0):
     # We reset this stream with NO_ERROR after its complete response, and the
@@ -1994,17 +2112,28 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       c.stall.moved = true                # an upload in progress (h2SweepStall)
     if st.ws != nil:
       # RFC 8441 WebSocket stream: DATA payload is WebSocket framing.
-      wsFeed(h2.core, c, WsConn(st.ws),
+      let w = WsConn(st.ws)
+      wsFeed(h2.core, c, w,
                c.rbuf.toOpenArray(dataStart, dataStart + dataLen - 1))
-      if (fh.flags and flagEndStream) != 0 and sid in h2.streams and
-          h2.streams[sid].ws != nil:
-        wsPeerClosed(h2.core, c, WsConn(h2.streams[sid].ws))
-    elif st.body.len + dataLen > h2.maxBody:
+      if sid in h2.streams and h2.streams[sid].ws == w:
+        if wsHoldsCredit(w):
+          w.uncredited += fh.length      # wsFlushH2 returns them
+          wsHeld = true
+        if (fh.flags and flagEndStream) != 0:
+          h2.noteEndStream(h2.streams[sid])
+          wsPeerClosed(h2.core, c, w)
+    elif st.bodyRefused or
+        (not st.isWsConnect and h2.overLimit(st, dataLen)):
+      # Over the limit now, or the rest of a body that was: dropped, with only
+      # the connection window credited below.
+      if (fh.flags and flagEndStream) != 0: h2.noteEndStream(st)
+      if not st.bodyRefused: h2.refuseBody(c, sid)
+    elif st.isWsConnect and st.body.len + dataLen > h2.maxBody:
       h2.streamError(c, sid, errRefusedStream)
     elif st.isWsConnect:
       # WebSocket frames can arrive in the same read batch as the Extended
       # CONNECT HEADERS, before the handler runs acceptWebSocket. Buffer them
-      # in st.body (bounded by the maxBody check above); h2WsAccept moves them
+      # in st.body (bounded by the check above); h2WsAccept moves them
       # into the WsConn's inBuf, pumped once the handler installs onMessage.
       if dataLen > 0:
         let old = st.body.len
@@ -2062,12 +2191,12 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # dispatch, and its connection-window bytes are credited eagerly (a body
       # larger than the window must be, or it could never arrive). So the
       # window does NOT bound buffered memory; an independent per-connection
-      # aggregate does. cap >= maxBody, so any single upload fits; concurrent
-      # trickled bodies that together exceed it get the offender REFUSED_STREAM
-      # (retryable) instead of pinning ~2 GiB (#235).
+      # aggregate does. cap >= the largest limit, so any single upload fits;
+      # concurrent trickled bodies that together exceed it get the offender
+      # REFUSED_STREAM (retryable) instead of pinning ~2 GiB (#235).
       st.bufferedCounted += dataLen
       h2.bufferedBytes += dataLen
-      if h2.bufferedBytes > max(h2.connRecvWindow, h2.maxBody):
+      if h2.bufferedBytes > max(h2.connRecvWindow, max(h2.maxBody, h2.routeCap)):
         h2.streamError(c, sid, errRefusedStream)
       elif (fh.flags and flagEndStream) != 0:
         h2.noteEndStream(st)
@@ -2093,7 +2222,8 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.creditConn(c, connNow)
     if fh.streamId in h2.streams and
         not h2.streams[fh.streamId].endStreamSeen and
-        not h2.streams[fh.streamId].rs.reqStreaming:
+        not h2.streams[fh.streamId].rs.reqStreaming and
+        not h2.streams[fh.streamId].bodyRefused and not wsHeld:
       h2.creditStream(c, fh.streamId, fh.length)
 
 proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
@@ -2221,6 +2351,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         sendWindow: h2.peerInitialWindow, contentLength: -1,
         recvRemaining: h2.streamRecvWindow, urgency: defaultUrgency,
         awaitsClient: true)
+      beginLife(h2.core, h2.streams[sid].rs, HttpProtocol.Http2, c.remoteAddr)
       inc h2.activeStreams
       inc h2.awaitingClientStreams   # no END_STREAM yet (#339); finishHeaders
                                      # clears it if this HEADERS carried one
@@ -2464,7 +2595,7 @@ proc handleRstStream(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
     # deliver onClose to a WebSocket, and fire onBodyCb(last=true) /
     # onRespDrain so a handler suspended in await req.read()/res.drained()
     # resumes instead of leaking a zombie coroutine (#232).
-    h2.teardownStream(c, fh.streamId)
+    h2.teardownStream(c, fh.streamId, RequestOutcome.ClientGone)
   # Rapid Reset (CVE-2023-44487): a peer that opens then immediately
   # resets streams costs handler work while never holding concurrency.
   # Cap cumulative resets per connection.
@@ -2597,6 +2728,20 @@ proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
       c.rlen -= h2.parsePos
     h2.parsePos = 0
 
+proc h2NoteHead*(c: ptr Connection, now: int64) =
+  ## Called when the input there is has been taken: does it end inside a header
+  ## block, or the preface? headerTimeout counts from there to the end of it,
+  ## whatever arrives in between, as on HTTP/1.1. Nothing else can come before
+  ## that end, so it is the whole connection that waits.
+  ##
+  ## A body sink or WebSocket callback that h2Feed ran may have found the client
+  ## gone by writing to it, and with that closed the connection.
+  let h2 = h2Conn(c)
+  if h2 == nil: return
+  if h2.prefaceDone and h2.contStream == 0 and
+      (c.rlen < 4 or c.rbuf[3] != char(ftHeaders)): h2.headAt = 0
+  elif h2.headAt == 0: h2.headAt = now
+
 proc h2ActiveStreams*(c: ptr Connection): int =
   if c.h2 == nil: 0 else: h2Conn(c).activeStreams
 
@@ -2618,26 +2763,36 @@ proc h2BodyDeadlineArmed*(c: ptr Connection) =
   ## The body deadline was (re)armed: measure from here.
   let h2 = h2Conn(c)
   h2.bodyProgress = false
+  h2.creditGiven = false
   h2.peerHeard = false
 
 proc h2BodyStillMoving*(c: ptr Connection): bool =
-  ## Asked when the body deadline of a connection expires. Beside a WebSocket the
-  ## passes that carry no request frame do not re-arm it (see h2Feed), and that
-  ## covers two kinds of silence which are not a stalled client: it reads a
-  ## response whose request side is still open, so it sends only WINDOW_UPDATEs,
-  ## or it holds back an upload because the server has not returned any window.
+  ## Asked when the body deadline of a connection expires: is it the server that
+  ## holds the uploads up? It is while every upload still open has used up its
+  ## window, or the connection's is used up: the client may send nothing until the
+  ## handlers read. When they do, the client gets a full bodyTimeout to go on.
+  ## HTTP/1.1 stops reading the socket; for HTTP/3 see h3SweepUploads. One client
+  ## that could send and does not is a stall, whatever its other streams wait for.
+  ##
+  ## Beside a WebSocket the passes that carry no request frame do not re-arm the
+  ## deadline (see h2Feed), and that covers another silence: the client reads a
+  ## response whose request side is still open, so it sends only WINDOW_UPDATEs.
   ## Judged by what the ordinary streams did, never by the frames themselves,
-  ## which cost a slowloris nothing. The client must have been heard from as
-  ## well, so this is no more lenient than a connection without a WebSocket.
+  ## which cost a slowloris nothing, and the client must have been heard from, so
+  ## this is no more lenient than a connection without a WebSocket.
   let h2 = h2Conn(c)
-  if h2 == nil or not h2.peerHeard: return false
-  if h2.bodyProgress: return true
-  if h2.connRecvRemaining <= 0: return true
-  # Only the uploads that are out of window excuse the client: one that could
-  # send and does not is the stall. Scanned once per bodyTimeout at most.
+  if h2 == nil: return false
+  if h2.creditGiven or (h2.peerHeard and h2.bodyProgress): return true
+  # Scanned once per bodyTimeout at most.
+  var uploads = 0
   for st in h2.streams.mvalues:
-    if st.awaitsClient and st.recvRemaining > 0: return false
-  h2.awaitingClientStreams > 0
+    if not st.awaitsClient: continue
+    # An answered or refused one is not waiting for its handler to read.
+    if st.bodyRefused or (st.rs.responded and st.respPhase != rpStreaming):
+      return false
+    if st.recvRemaining > 0 and h2.connRecvRemaining > 0: return false
+    inc uploads
+  uploads > 0
 
 proc h2CheckCounters*(c: ptr Connection) =
   ## Debug-only audit of the per-connection aggregates against a full scan: the
