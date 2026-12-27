@@ -438,3 +438,14 @@ task exampleRegistryTest, "Example: OCI container registry, all its checks (Dock
   # Official OCI conformance suite, skopeo, crane, navi over h1/h2/h3, vanishing
   # clients, full disk, kill -9. REGISTRY_BIG_MIB=2100 moves an image over 2 GiB.
   exec "sh examples/registry/run.sh test"
+
+task exampleRelay, "Example: realtime event hub with SSE, WebSockets and Redis (Docker)":
+  # Two chronos replicas behind HAProxy, with a browser demo at
+  # https://localhost:8443/ (RELAY_HOST_PORT to change). Runs until Ctrl-C. See
+  # examples/relay/README.md.
+  exec "sh examples/relay/run.sh up"
+
+task exampleRelayTest, "Test the realtime event hub example (Docker)":
+  # Restarts, kills, stalled readers and more against the running stack, with
+  # nim-navi clients. RELAY_SUBSCRIBERS=2000 for the full profile.
+  exec "sh examples/relay/run.sh test"
