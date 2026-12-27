@@ -16,12 +16,14 @@ half-open abort, a torn-down connection) is EXPECTED, so the worker loop tallies
 it and swallows it. Nothing here hard-fails on a wire error the way the canary's
 drive() does -- the canary is the correctness oracle and its contract must stay
 untouched, so this file must never import or alter the verified client's failure
-semantics. The one thing chaos DOES assert is an fd leak: it samples the server's
-open-fd count before and after and fails if teardown leaked descriptors.
+semantics. Chaos DOES assert two things. An fd leak: it samples the server's
+open-fd count before and after and fails if teardown leaked descriptors. And, on
+h2, that a connection survives the cancellation of one of its streams (b_abort).
 
     Exit codes
       0  ran, connected at least once, fd assertion passed (induced errors swallowed)
-      1  fd leak (final > baseline + SLACK)
+      1  fd leak (final > baseline + SLACK), or an h2 connection lost to a cancelled
+         stream
       2  internal error / unknown behavior name / missing fd field on /stats
       3  self-watchdog tripped (SECONDS + DRAIN + 45)
       4  never connected once (must not pass silently)
@@ -34,6 +36,7 @@ import asyncio, os, random, socket, sys, time, traceback
 from collections import Counter
 from urllib.parse import urlparse
 
+import httpx
 from transport import (
     PROTO, BASE, SECONDS, REPORT, IS_H3, WORKLOAD,
     gen_chunk, session, get_server_stats)
@@ -97,6 +100,7 @@ SETTLE = 60
 WATCHDOG = SECONDS + DRAIN + 45
 
 connects = [0]            # count of successful transport opens across the whole run
+cut = [0]                 # h2 connections unusable after one stream was cancelled
 
 # --- behaviors (one iteration each; any may raise -- the caller swallows) -----
 # Each behavior draws EVERY timing / count / choice from the per-worker rng it is
@@ -207,10 +211,10 @@ async def b_abort(rng):
                 elif kind in ("end", "err"): break   # server finished / reset first
             s.abort_stream(sid)
         return
-    # h1/h2: exit the httpx stream context early -- httpx sends RST_STREAM (h2) /
-    # drops the connection (h1) on an early aclose. session().stream is an async
-    # generator, so aclose() at the target chunk count is the early cancel.
-    async with session() as s:
+    # h1/h2: leave the stream early. session().stream is an async generator, so
+    # aclose() at the target chunk count is the early cancel: it sends RST_STREAM
+    # on h2, and httpx drops the connection on h1.
+    async with session(keepalive_expiry=None) as s:
         connects[0] += 1
         gen = s.stream("GET", "/download")
         await gen.__anext__()                 # status
@@ -219,6 +223,25 @@ async def b_abort(rng):
             got += 1
             if got >= want: break
         await gen.aclose()                    # early cancel: RST_STREAM (h2)
+        if PROTO != "h2": return
+        # The other streams of the connection must not pay for the cancelled one:
+        # it has to serve the next request, itself. The one outcome of this file
+        # that is not expected, so it fails the cell. A timeout is only a loaded
+        # host, and is tallied like any other error.
+        before, t0 = s.connections(), time.monotonic()
+        try:
+            status, _, _ = await asyncio.wait_for(s.get("/plaintext"), 20)
+            why = (f"status {status}" if status != 200 else
+                   "connection replaced" if s.connections() != before else "")
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            print("chaos: no answer in 20s on an h2 connection after a stream was "
+                  "cancelled (not counted)", flush=True)
+            raise
+        except httpx.TransportError as e: why = f"{type(e).__name__}: {e}"
+        if why:
+            cut[0] += 1
+            print(f"chaos: h2 connection unusable {time.monotonic() - t0:.1f}s after "
+                  f"a stream was cancelled ({why})", flush=True)
 
 async def _vanish(rng, path, headers=None):
     """Shared vanish machinery: abrupt death, no goodbye, on a GET stream of
@@ -943,6 +966,10 @@ async def run(enabled):
         print("chaos: final fd sample failed (could not reach /stats)", flush=True)
         return 2
 
+    if cut[0]:
+        print(f"FAIL chaos: {cut[0]} h2 connections did not survive the "
+              f"cancellation of one stream", flush=True)
+        return 1
     if final > baseline + SLACK:
         # The elapsed stamp is here so a future disagreement between this clock
         # and the canary's is legible from the log alone: a "leak" of exactly the
