@@ -354,6 +354,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/2: cancelling one large download no longer closes the whole connection. Some
+  clients, Python's `h2` for one, answer each DATA frame still in flight on the
+  cancelled stream with another RST_STREAM. Every one counted towards
+  `maxResetStreams`, so the server ended the connection and with it all its other
+  requests. Only the reset of an open stream counts now. The peer may repeat one per
+  DATA frame it was sent; any more count towards `maxControlFrames`.
 - On macOS, a server started on port 0 no longer gets a port that another program
   already uses on `127.0.0.1`, which then received the IPv4 loopback connections
   meant for the server. (#432)
