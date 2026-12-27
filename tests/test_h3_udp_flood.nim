@@ -29,10 +29,8 @@
 ## still (10 s): the pre-fix failure is "never served", not "served slowly", so
 ## the assertion does not need to be tight, and letting curl finish keeps a slow
 ## answer on a loaded runner distinguishable from no answer at all. Measured on
-## a 14-core host (13 senders), five runs: 0.46-1.7 s with the budget, and the
-## full 10 s curl timeout with it removed. The flood is sized to the host
-## (`countProcessors() - 1` senders), because a fixed count oversubscribed a
-## 2-vCPU runner and measured its scheduler instead.
+## a 14-core host (4 senders), 20 runs: 17-314 ms with the budget, and the
+## full 10 s curl timeout with it removed.
 
 import std/[unittest, net, httpcore, os, times, strutils, osproc, atomics]
 import vortex/[settings, request, server]
@@ -44,12 +42,15 @@ when not defined(plainHttp):
   let curlBin = requireCurl()
   let (certPath, keyPath) = makeCertPair("nh3_flood_")
 
-  let blasters = max(1, osproc.countProcessors() - 1)
+  let blasters = clamp(osproc.countProcessors() - 1, 1, 4)
     ## Sender threads. One less than the host has cores, so a thread is always
     ## left for the loop: a fixed 4 oversubscribed a 2-vCPU CI runner and the
     ## suite then measured the runner's scheduler rather than the receive
     ## budget. One is enough to starve an unbounded drain (the datagrams cost
-    ## the server more than the sender), so the floor keeps the signal.
+    ## the server more than the sender), so the floor keeps the signal. More than
+    ## a few add nothing but a loopback too busy to carry the TCP request: with
+    ## 13 on a 14-core Mac it took 0.8 to 10 s, with 4 it takes under 0.4 s, and
+    ## without the budget it is not served with either.
 
   const
     requestBudgetMs = 5_000  ## a TCP request must complete inside this
@@ -57,8 +58,8 @@ when not defined(plainHttp):
       ## `ngReceive` while the flood runs, so it does not recover inside 5 s
       ## either (measured with the budget removed: the full 10 s curl timeout,
       ## never served). With the budget in place the request lands in well under
-      ## 2 s even with every core but one blasting, so this bound can be
-      ## generous about a loaded runner without losing the signal.
+      ## 1 s, so this bound can be generous about a loaded runner without losing
+      ## the signal.
     curlTimeoutSec = 10
       ## Deliberately longer than requestBudgetMs: curl must be allowed to
       ## finish so "served, but slowly" shows up as a latency the check reports,

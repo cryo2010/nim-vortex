@@ -774,7 +774,7 @@ The five behaviors (each iteration picks timings from the seeded RNG):
 - `slowread` - stream `/download` (sometimes `/sse`), read a chunk, sleep, clean close: write-scheduler stalls and slow-consumer fairness.
 - `slowwrite` - `POST /upload` with a wrong `x-sha1`, drip-feed small chunks with sleeps (the 400 is expected and swallowed): long-held streaming request state.
 - `idle` - open a WS or keep-alive connection, do nothing for 10-30 s, clean close: keep-alive slot occupancy, ping path, QUIC idle-timeout straddling.
-- `abort` - read part of `/download` then cancel cleanly (h2 RST_STREAM; h3 STOP_SENDING), sometimes abort an upload mid-generator: mid-transfer cancellation cleanup.
+- `abort` - read part of `/download` then cancel cleanly (h2 RST_STREAM, after which the same connection must serve another request, or the cell fails; h3 STOP_SENDING), sometimes abort an upload mid-generator: mid-transfer cancellation cleanup.
 - `vanish` - abrupt death with no goodbye (h1/h2 `SO_LINGER=0` TCP RST; h3 dropped UDP transport, reaped via idle timeout): abrupt-peer-death cleanup and fd reclamation.
 
 The workload-targeted variants (tally keys `workload:style`, printed next to the
@@ -808,7 +808,7 @@ fixed order, so a given `VORTEX_CHAOS_SEED` replays the same schedule.
 | Code | Meaning |
 |------|---------|
 | `0` | ran, connected at least once, fd assertion passed (induced errors tallied + swallowed) |
-| `1` | fd leak (`final > baseline + 8`) |
+| `1` | fd leak (`final > baseline + 8`), or an h2 connection that was unusable after one of its streams was cancelled (each prints a `chaos: h2 connection unusable` line with the reason) |
 | `2` | internal error / unknown behavior name / missing fd field in `/stats` |
 | `3` | self-watchdog fired (also what run.sh reports if the sidecar never exits within its poll cap) |
 | `4` | never connected once (must not pass silently) |

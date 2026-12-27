@@ -48,6 +48,27 @@ proc sendAll*(c: var H2TestConn, data: string) =
     if n <= 0: return
     off += n
 
+when defined(linux):
+  var TIOCOUTQ {.importc, header: "<sys/ioctl.h>".}: culong
+elif defined(macosx):
+  var SO_NWRITE {.importc, header: "<sys/socket.h>".}: cint
+
+proc waitArrived*(c: H2TestConn, ms = 10_000) =
+  ## Wait until the server's kernel has acknowledged all that was sent, for a
+  ## test in which the server must have it before the next step. A send() that
+  ## returned says only that it is on its way.
+  for _ in 0 ..< ms:
+    var n: cint = 0
+    when defined(linux):
+      doAssert ioctl(cint(c.sock.getFd), TIOCOUTQ, addr n) == 0
+    elif defined(macosx):
+      var size = SockLen(sizeof(n))
+      doAssert getsockopt(c.sock.getFd, SOL_SOCKET, SO_NWRITE, addr n,
+                          addr size) == 0
+    if n == 0: return
+    discard usleep(1000)
+  doAssert false, "the request did not reach the server"
+
 proc sendAndDrain*(c: var H2TestConn, data: string, chunk = 4096) =
   ## Send `data` in chunks, draining any already-available response bytes into
   ## the read buffer between chunks. A single blocking send of a large request

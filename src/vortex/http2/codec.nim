@@ -163,6 +163,10 @@ type
                               ## that makes a client emit thousands of benign
                               ## WINDOW_UPDATEs, and it must not be mistaken for
                               ## a flood (#335).
+    resetCredit*: int         ## RST_STREAMs on closed streams the peer may
+                              ## still send uncharged: one per DATA frame we
+                              ## sent (see handleRstStream). Needs no cap: one
+                              ## buys a 13-byte frame that costs a table lookup
     windowCredit*: int        ## no-progress WINDOW_UPDATEs the peer has earned
                               ## by consuming response DATA (one per
                               ## windowCreditBytes sent, capped); a benign
@@ -725,6 +729,7 @@ proc noteDataProgress(h2: H2Conn, n: int, frames = 1) {.inline.} =
   h2.windowCreditBytes -= earned * windowCreditBytes
   earned += 2 * max(frames, 1)
   h2.windowCredit = min(h2.windowCredit + earned, windowCreditCap * h2.maxControlFrames)
+  h2.resetCredit += max(frames, 1)
   if h2.controlFrameCount == 0:
     h2.dataSinceDecay = 0          # nothing owed: don't carry decay forward
     return
@@ -2584,18 +2589,24 @@ proc handleRstStream(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
     h2.connError(c, errProtocol); return   # even id = idle push stream (#240.1)
   if fh.streamId > h2.lastStreamId:
     h2.connError(c, errProtocol); return   # RST on idle stream
-  if fh.streamId notin h2.streams and fh.streamId in h2.serverReset:
-    # The client's reset racing (or answering) our RST_STREAM(NO_ERROR) after a
-    # complete response (#404): RFC 9113 5.1 has it ignored, and it is not a
-    # Rapid Reset either (the request was answered in full). One per stream.
-    h2.serverReset.del fh.streamId
+  if fh.streamId notin h2.streams:
+    # The stream is closed already, so this cancels nothing and is not a Rapid
+    # Reset. Three correct clients send it: one whose reset raced (or answers)
+    # our RST_STREAM(NO_ERROR) after a complete response (#404), one per stream;
+    # one that cancelled a response we had just finished; and one that cancelled
+    # a download and resets the stream again for every DATA frame that was still
+    # in flight, thousands for a large response in small frames. RFC 9113 5.4.2
+    # discourages the last, but Python's h2 does it. So each DATA frame we sent
+    # pays for one, and the rest is overhead.
+    if fh.streamId in h2.serverReset: h2.serverReset.del fh.streamId
+    elif h2.resetCredit > 0: dec h2.resetCredit
+    else: h2.noteControlFrame(c)
     return
-  if fh.streamId in h2.streams:
-    # Unified teardown: reclaim deferred connection-window credit (#231),
-    # deliver onClose to a WebSocket, and fire onBodyCb(last=true) /
-    # onRespDrain so a handler suspended in await req.read()/res.drained()
-    # resumes instead of leaking a zombie coroutine (#232).
-    h2.teardownStream(c, fh.streamId, RequestOutcome.ClientGone)
+  # Unified teardown: reclaim deferred connection-window credit (#231),
+  # deliver onClose to a WebSocket, and fire onBodyCb(last=true) /
+  # onRespDrain so a handler suspended in await req.read()/res.drained()
+  # resumes instead of leaking a zombie coroutine (#232).
+  h2.teardownStream(c, fh.streamId, RequestOutcome.ClientGone)
   # Rapid Reset (CVE-2023-44487): a peer that opens then immediately
   # resets streams costs handler work while never holding concurrency.
   # Cap cumulative resets per connection.

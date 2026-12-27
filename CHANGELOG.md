@@ -354,6 +354,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/2: cancelling one large download no longer closes the whole connection. Some
+  clients, Python's `h2` for one, answer each DATA frame still in flight on the
+  cancelled stream with another RST_STREAM. Every one counted towards
+  `maxResetStreams`, so the server ended the connection and with it all its other
+  requests. Only the reset of an open stream counts now. The peer may repeat one per
+  DATA frame it was sent; any more count towards `maxControlFrames`.
+- Stress harness: the Python client no longer slows down over a long h2 soak. The
+  `h2` library keeps a record of the last 65536 closed streams per connection, and
+  the request workers hold their connections for the whole run, so 30 minutes of
+  `stressMixed` cost the client 215 MiB and 22% of its request rate. The record is
+  now capped at 1024 streams, and both stay flat.
+- Stress harness: the chaos client's HTTP/2 aborts cancel the stream with RST_STREAM
+  and go on using the connection, and a cell fails if the connection does not
+  survive. `httpcore` sends no RST_STREAM when a response is closed early, so no
+  HTTP/2 soak had covered a cancelled stream.
 - On macOS, a server started on port 0 no longer gets a port that another program
   already uses on `127.0.0.1`, which then received the IPv4 loopback connections
   meant for the server. (#432)

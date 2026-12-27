@@ -56,6 +56,9 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, 'z'.repeat(parkedResp))
   of "/big":
     res.send(Http200, 'z'.repeat(bigResp))
+  of "/open":
+    res.sendHead(Http200, "text/plain")        # and never finished
+    discard res.write("x")
   of "/sse":
     # A small-frame streaming producer: every write flushes its own DATA frame
     # (h2WriteDirect), so the client sees sseEvents frames of sseChunk bytes and
@@ -76,6 +79,15 @@ var srv = newVortex(RequestHandler(handler),
 var srvDefault = newVortex(RequestHandler(handler),
                            initVortexConfig(numThreads = 1)).start(0)
   ## Default maxControlFrames (1000), for the two clients that must NOT trip it.
+
+const resetCap = 4
+  ## maxResetStreams for srvReset: a cancelled download answered with one
+  ## RST_STREAM per late DATA frame passes it many times over.
+
+var srvReset = newVortex(RequestHandler(handler),
+                         initVortexConfig(numThreads = 1,
+                                          maxResetStreams = resetCap,
+                                          maxControlFrames = budget)).start(0)
 
 proc get(path: string): seq[(string, string)] =
   @[(":method", "GET"), (":scheme", "http"), (":path", path),
@@ -414,6 +426,69 @@ suite "HTTP/2 WINDOW_UPDATE data dribbles (#234)":
     check updates == bigResp div 4096
     c.close()
 
+suite "HTTP/2 repeated RST_STREAM on a closed stream":
+
+  test "a cancelled download reset once per late DATA frame survives":
+    # A client that cancels a download still receives the DATA in flight, and
+    # Python's h2 answers each such frame with another RST_STREAM. Every one used
+    # to count towards maxResetStreams, so one cancel closed the connection under
+    # all its other requests. The small frames matter: there are far more of them
+    # than the control-frame budget and the window credit cover.
+    var c = newH2TestConn(srvReset.port)
+    var f = ""
+    f.addRequest(1, get("/sse"), endStream = true)
+    c.sendAll(f)
+    var frames = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+      fs.dataBytes(1) >= sseEvents * sseChunk)
+    let sent = frames.dataFrames(1)
+    check sent > 10 * budget
+    var u = ""
+    for _ in 0 ..< sent: u.addRstStream(1, errCancel)
+    u.addHeaders(3)
+    c.sendAll(u)
+    frames.add c.readUntilResponse(3)
+    check frames.goawayError() == -1
+    check frames.hasResponse(3)
+    c.close()
+
+  test "a RST_STREAM flood on a closed stream trips ENHANCE_YOUR_CALM":
+    # Past the one per DATA frame, a repeated reset is overhead like any other.
+    var f = ""
+    for _ in 0 ..< flood: f.addRstStream(1, errCancel)
+    check floodAfterGet(f).goawayError() == int(errEnhanceYourCalm)
+
+  test "resets that end a live stream still count towards maxResetStreams":
+    # The Rapid Reset defence itself: each one here cancels a request in progress.
+    var c = newH2TestConn(srvReset.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 .. resetCap:
+      f.addRequest(sid, post("/", 100), endStream = false)
+      f.addRstStream(sid, errCancel)
+      sid += 2
+    c.sendAll(f)
+    check c.readUntilGoaway().goawayError() == int(errEnhanceYourCalm)
+    c.close()
+
+  test "resets of responses under way count, one read batch at a time":
+    # Rapid Reset spread out so that each request is already being served when
+    # its reset arrives, not merely queued.
+    var c = newH2TestConn(srvReset.port)
+    var frames: seq[Frame]
+    var sid = 1'u32
+    for _ in 0 .. resetCap:
+      var f = ""
+      f.addRequest(sid, get("/open"), endStream = true)
+      c.sendAll(f)
+      frames.add c.readUntilResponse(sid)
+      check frames.hasResponse(sid)
+      c.sendRst(sid)
+      sid += 2
+    frames.add c.readUntilGoaway()
+    check frames.goawayError() == int(errEnhanceYourCalm)
+    c.close()
+
 srv.close()
 srvDefault.close()
+srvReset.close()
 echo "http2 control-frame budget ok"

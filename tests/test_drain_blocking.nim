@@ -149,6 +149,7 @@ suite "graceful drain: sync blocking (#435)":
     var k: Closer
     k.beginClose(srv)
     c.h2get(3, "/quick")            # behind the pinned stream 1
+    c.waitArrived()
     gate.store(true)
     let fr = c.readFrames(10_000, until = proc(fr: seq[Frame]): bool =
       fr.body(1) == "gated" and fr.body(3) == "quick")

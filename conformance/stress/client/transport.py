@@ -16,6 +16,7 @@ import gzip, hashlib, json, os, urllib.parse
 from collections import Counter
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
+import h2.connection, h2.errors
 import httpx
 try:
     from websockets.exceptions import WebSocketException
@@ -214,6 +215,14 @@ def expected_gets() -> list:
     ]
 
 # --- transport sessions (httpx for h1/h2, aioquic for h3) --------------------
+# h2 remembers how each of the last 2**16 closed streams of a connection ended.
+# A request worker keeps one connection for the whole soak, so those histories
+# kept growing: in 30 minutes of h2 `mixed` the client went from 90 to 305 MiB
+# and lost 22% of its request rate. Capped, both stay flat. The history only
+# decides how a late HEADERS or PUSH_PROMISE on a closed stream is answered; an
+# evicted stream gets the stricter answer (a connection error), never a laxer one.
+h2.connection.H2Connection.MAX_CLOSED_STREAMS = 1024
+
 # The negotiated HTTP version httpx must report for each pinned proto. httpx's
 # http2=True enables h2 but still ALPN-negotiates, so it *can* land on h1 if the
 # server didn't offer h2; verifying every response's version turns that silent
@@ -226,6 +235,22 @@ def _pin_check(r):
         raise ProtocolPinError(
             f"negotiated {r.http_version}, want {want} (VORTEX_PROTO={PROTO}); "
             f"no fallback allowed")
+
+async def _reset_h2(r):
+    """Cancel the h2 stream of a response that is being abandoned (RST_STREAM).
+
+    httpcore never sends one: closing a response early only forgets the stream
+    locally, so the server would keep sending until the connection closed. That
+    left a cancelled stream on a live connection, which is what every browser
+    produces, untested. The stream may just have ended, or the connection may be
+    gone: neither matters to a caller that is leaving."""
+    s = r.stream
+    while not hasattr(s, "_connection"):      # httpx and pool wrappers
+        s = getattr(s, "_httpcore_stream", None) or s._stream
+    try:
+        s._connection._h2_state.reset_stream(s._stream_id, h2.errors.ErrorCodes.CANCEL)
+        await s._connection._write_outgoing_data(s._request)
+    except Exception: pass
 
 class HttpxSession:
     """httpx AsyncClient with the H3Session shape (paths relative to BASE)."""
@@ -249,21 +274,33 @@ class HttpxSession:
             # Accept-Encoding, so the server may gzip the stream; the sse/download
             # workloads verify the logical payload (SSE framing / plaintext SHA),
             # so decode transparently -- reading raw would feed gzip to the parser.
-            async for chunk in r.aiter_bytes():
-                yield chunk
+            try:
+                async for chunk in r.aiter_bytes():
+                    yield chunk
+            except GeneratorExit:             # the caller stopped reading early
+                if r.http_version == "HTTP/2": await _reset_h2(r)
+                raise
+    def connections(self):
+        """The connections of the pool, to tell whether one was replaced."""
+        return list(self.c._transport._pool.connections)
     async def upload(self, path, headers, agen):
         r = await self.c.post(BASE + path, content=agen, headers=headers or {})
         _pin_check(r)
         return r.status_code
 
 @asynccontextmanager
-async def session():
+async def session(keepalive_expiry=5.0):
+    """`keepalive_expiry`: seconds after which httpx replaces an idle h1/h2
+    connection, by default its own default; None = never."""
     if IS_H3:
         u = urlparse(BASE)
         async with connect_h3(u.hostname, u.port or 443) as s:
             yield s
     else:
-        async with httpx.AsyncClient(http2=(PROTO == "h2"), verify=False, timeout=60.0) as c:
+        limits = httpx.Limits(max_connections=100, max_keepalive_connections=20,
+                              keepalive_expiry=keepalive_expiry)
+        async with httpx.AsyncClient(http2=(PROTO == "h2"), verify=False, timeout=60.0,
+                                     limits=limits) as c:
             yield HttpxSession(c)
 
 async def get_server_stats(s) -> tuple:
