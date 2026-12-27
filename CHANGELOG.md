@@ -354,6 +354,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A server with HTTP/3 started on port 0 no longer fails at random with "Address
+  already in use". It takes a free TCP port and the UDP port of the same number, and
+  picks another one now when the UDP port is taken. On macOS the server could also
+  share that port with another program, which then got the HTTP/3 datagrams, and
+  the TCP port with one that uses it on `::1`.
 - HTTP/2: cancelling one large download no longer closes the whole connection. Some
   clients, Python's `h2` for one, answer each DATA frame still in flight on the
   cancelled stream with another RST_STREAM. Every one counted towards
