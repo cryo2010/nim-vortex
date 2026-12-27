@@ -48,3 +48,5 @@ For a single handler with no routing, pass it straight to `newVortex`:
 - [Handlers](/guide/handlers): what may run on the event loop, and `req.blocking:`
 - [Routing](/guide/routing) and [middleware](/guide/middleware)
 - [Configuration](/guide/configuration) and [TLS](/guide/tls)
+- [Example projects](https://github.com/cryo2010/nim-vortex/tree/main/examples):
+  complete services, from a video origin to a reverse proxy

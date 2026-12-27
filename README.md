@@ -49,6 +49,7 @@ app.serve(8080)
   - [WebSockets](#websockets)
   - [Observability](#observability)
   - [Server lifecycle](#server-lifecycle)
+- [Example projects](#example-projects)
 - [Security](#security)
 - [Thanks](#thanks)
 
@@ -1881,6 +1882,13 @@ Each client then gets the last event and a clean end of stream on HTTP/1.1, 2 an
 soon as the last one is through. The listener is closed by then, so nobody comes
 back here. An async handler that loops on its own stream can check `req.isDraining`
 on each turn instead.
+
+## Example projects
+
+[examples/](examples/README.md) has five complete services built on vortex, each
+with a test suite that runs it against real clients: a live video origin, a
+container image registry, an order API with rolling deploys, a realtime event hub
+and a reverse proxy.
 
 ## Security
 
