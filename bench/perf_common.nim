@@ -3,12 +3,15 @@
 
 import std/[os, atomics, strutils, posix, nativesockets, net]
 
+const responseBody* = "Hello, World!"   # what every server under test answers
+
 type
   ClientCtx* = tuple
     port: int
     depth: int
     stop: ptr Atomic[bool]
     total: ptr Atomic[int64]
+    errors: ptr Atomic[int64]
 
   ClientProc* = proc (ctx: ClientCtx) {.thread, nimcall.}
 
@@ -28,7 +31,7 @@ proc connectLocal*(port: int): SocketHandle =
   # non-pipelining server fed a pipelined batch) can't block the client thread
   # forever -- the client reconnects and re-checks the stop flag instead of the
   # whole orchestrator hanging on joinThread.
-  var tv = Timeval(tv_sec: posix.Time(0), tv_usec: Suseconds(200_000))
+  var tv = Timeval(tv_sec: posix.Time(2), tv_usec: Suseconds(0))
   discard setsockopt(result, cint(SOL_SOCKET), cint(SO_RCVTIMEO),
                      addr tv, SockLen(sizeof(tv)))
 
@@ -58,6 +61,13 @@ proc contentLengthOf*(buf: string, start, headerEnd: int): int =
     i = nl + 2
   -1
 
+proc countError*(ctx: ClientCtx) =
+  ## Record a failed connect, a timeout or a wrong answer. The pause keeps a
+  ## client that fails every time from using up the local ports, which would
+  ## fail the rows after it too.
+  discard ctx.errors[].fetchAdd(1, moRelaxed)
+  sleep(100)
+
 proc h1ClientLoop*(ctx: ClientCtx) {.thread.} =
   ## Keep-alive pipelined HTTP/1.1 load; reconnects when the server
   ## closes the connection so close-happy servers are measured fairly.
@@ -71,7 +81,7 @@ proc h1ClientLoop*(ctx: ClientCtx) {.thread.} =
     if fd == osInvalidSocket:
       fd = connectLocal(ctx.port)
       if fd == osInvalidSocket:
-        sleep(10)
+        ctx.countError()
         continue
     block batch:
       var sent = 0
@@ -90,15 +100,18 @@ proc h1ClientLoop*(ctx: ClientCtx) {.thread.} =
         if n <= 0:
           fd.close()
           fd = osInvalidSocket
+          if n < 0: ctx.countError()
           break batch
         have += n
         while pending > 0:
           let headerEnd = findSub(buf, have, pos, "\r\n\r\n")
           if headerEnd < 0: break
           let bodyLen = contentLengthOf(buf, pos, headerEnd)
-          if bodyLen < 0:
+          if bodyLen != responseBody.len or
+              not buf.continuesWith("HTTP/1.1 200", pos):
             fd.close()
             fd = osInvalidSocket
+            ctx.countError()
             break batch
           let respEnd = headerEnd + 4 + bodyLen
           if respEnd > have: break
@@ -110,22 +123,23 @@ proc h1ClientLoop*(ctx: ClientCtx) {.thread.} =
     fd.close()
 
 proc runLoad*(client: ClientProc, port: int,
-              conns, seconds, depth: int): float =
-  ## Requests per second measured over `seconds`.
+              conns, seconds, depth: int): tuple[rps: float, errors: int64] =
+  ## Requests per second measured over `seconds`, and the client errors.
   var stop: Atomic[bool]
-  var total: Atomic[int64]
+  var total, errors: Atomic[int64]
   stop.store(false)
   total.store(0)
+  errors.store(0)
   var threads = newSeq[Thread[ClientCtx]](conns)
   for i in 0 ..< conns:
     createThread(threads[i], client,
                  (port: port, depth: depth, stop: addr stop,
-                  total: addr total))
+                  total: addr total, errors: addr errors))
   sleep(seconds * 1000)
   stop.store(true)
   for t in threads.mitems:
     joinThread(t)
-  float(total.load()) / float(seconds)
+  (float(total.load()) / float(seconds), errors.load())
 
 proc waitReady*(port: int): bool =
   for attempt in 0 ..< 100:
@@ -140,11 +154,20 @@ proc report*(results: seq[(string, float)]) =
   var best = 0.0
   for (_, rps) in results:
     best = max(best, rps)
+  if best == 0: return
   echo ""
   echo "relative:"
   for (name, rps) in results:
     echo "  ", name.alignLeft(26),
          align(formatFloat(100 * rps / best, ffDecimal, 1), 6), "%"
 
-proc printRow*(name: string, rps: float) =
-  echo name.alignLeft(26), align(formatFloat(rps, ffDecimal, 0), 10), " req/s"
+proc measure*(results: var seq[(string, float)], name: string,
+              client: ClientProc, port, conns, seconds, depth: int) =
+  ## Warm up, measure and print one row. Errors, or no response at all, make
+  ## the benchmark exit nonzero.
+  discard runLoad(client, port, conns, 1, depth)
+  let (rps, errors) = runLoad(client, port, conns, seconds, depth)
+  results.add (name, rps)
+  echo name.alignLeft(26), align($int(rps), 10), " req/s",
+       (if errors > 0: "  (" & $errors & " client errors)" else: "")
+  if errors > 0 or rps == 0: programResult = 1

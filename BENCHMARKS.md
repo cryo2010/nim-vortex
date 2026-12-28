@@ -81,17 +81,21 @@ can't be hidden by pipelining and drops to ~200 k req/s in both servers.
 
 No other Nim server speaks HTTP/2, so this compares vortex's h2c path against
 its own HTTP/1.1 on the same server. 32 connections, 64 concurrent streams,
-4 s:
+5 s, median of three runs:
 
 | Path | req/s | vs h1 |
 |------|------:|------:|
-| HTTP/1.1 (pipeline depth 8) | 1,358,786 | 100% |
-| HTTP/2 (single thread) | 1,318,272 | 97% |
-| HTTP/2 (multi-thread) | 1,295,024 | 95% |
+| HTTP/1.1 (pipeline depth 8) | 1,326,161 | 100% |
+| HTTP/2 (multi-thread) | 1,152,128 | 87% |
+| HTTP/2 (single thread) | 1,127,091 | 85% |
+| HTTP/2 (asyncdispatch adapter, suspending) | 873,779 | 66% |
+| HTTP/2 (chronos adapter, suspending) | 857,459 | 65% |
 
-HTTP/2 framing costs a few percent over pipelined HTTP/1.1 for a trivial
+HTTP/2 framing costs about 15% over pipelined HTTP/1.1 for a trivial
 response — the multiplexing/flow-control bookkeeping in exchange for real
-concurrency and header compression.
+concurrency and header compression. A handler that suspends on every request
+costs far less here than on pipelined HTTP/1.1, since streams do not wait for
+each other.
 
 HTTP/3 throughput is measured separately with `nimble h3load`
 ([conformance/h3load](conformance/h3load), Docker): it drives the vortex HTTP/3
@@ -107,7 +111,7 @@ not used.
 - Its async adapters (asyncdispatch, chronos) add no measurable overhead when
   the handler doesn't actually suspend, so `await`-style code is free until you
   await real I/O.
-- HTTP/2 and HTTP/3 trade a few percent of trivial-response throughput for
+- HTTP/2 trades about 15% of trivial-response throughput for
   multiplexing — the expected shape.
 - **These are loopback, single-host, macOS numbers.** For multi-core scaling,
   run the harness on Linux, where `SO_REUSEPORT` spreads load across the

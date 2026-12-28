@@ -303,6 +303,14 @@ jobs:
             -d:chronosStrictReentrancy=true -p:src \
             --nimcache:nimcache/test_adapter_chronos_strict \
             -o:tests/test_adapter_chronos_strict tests/test_adapter.nim
+      - name: HTTP/2 benchmark smoke
+        # `nimble perf2` with a small load: it fails when a server does not
+        # start or a request is not answered. Its numbers mean nothing here. In
+        # this job because the benchmark needs chronos.
+        run: |
+          nim c -r --mm:orc --threads:on -d:danger -d:plainHttp \
+            -d:benchSeconds=1 -d:benchConns=4 -d:benchStreams=16 \
+            -o:bench/perf_http2 bench/perf_http2.nim
 
   testdeflate:
     runs-on: ubuntu-latest

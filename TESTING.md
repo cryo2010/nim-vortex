@@ -53,7 +53,8 @@ nimble stress          # short smoke of all six
 nimble loadtest        # k6: hold a load, chart latency + server CPU/mem  (localhost:3000)
 nimble saturate        # h2load: saturate, chart server CPU/mem + req/s   (localhost:3001)
 
-nimble perf perf2   # local throughput comparison vs other servers (not pass/fail)
+nimble perf         # local HTTP/1.1 throughput vs other servers (not pass/fail)
+nimble perf2        # local HTTP/2 vs HTTP/1.1 throughput on vortex (not pass/fail)
 nimble bench        # Dockerized per-workload perf suite: req/s | MB/s + latency
 ```
 
@@ -499,8 +500,8 @@ Local (non-Docker) throughput tools:
 
 | Task | Measures |
 |------|----------|
-| `nimble perf` | HTTP/1.1 throughput vs httpbeast / chronos / mummy |
-| `nimble perf2` | HTTP/2 throughput |
+| `nimble perf` | HTTP/1.1 throughput vs httpbeast / powpow / mummy / asynchttpserver / chronos |
+| `nimble perf2` | HTTP/2 (h2c) throughput vs HTTP/1.1 on vortex; CI runs a short smoke of it |
 | `nimble benchServer` | Builds the release TechEmpower server (`bench/handlers`) for `bench/run.sh` (wrk/oha/ab/h2load) |
 
 The Dockerized `bench` suite runs anywhere (builds happen in Linux containers);

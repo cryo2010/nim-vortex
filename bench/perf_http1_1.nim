@@ -117,13 +117,12 @@ proc orchestrate() =
                          options = {poParentStreams})
     if not waitReady(t.port):
       echo t.name, ": failed to start"
+      programResult = 1
       p.kill()
       p.close()
       continue
-    discard runLoad(h1ClientLoop, t.port, benchConns, 1, depth) # warmup
-    let rps = runLoad(h1ClientLoop, t.port, benchConns, benchSeconds, depth)
-    results.add (t.name, rps)
-    printRow(t.name, rps)
+    results.measure(t.name, h1ClientLoop, t.port, benchConns, benchSeconds,
+                    depth)
     p.kill()
     p.close()
     sleep(300)

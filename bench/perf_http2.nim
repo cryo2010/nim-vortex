@@ -15,10 +15,12 @@
 ##
 ## The h2 client speaks the real protocol from raw frames: preface +
 ## SETTINGS, then batches of `benchStreams` concurrent GET streams
-## (static-table HPACK: ":method GET, :scheme http, :path /"), counting
-## END_STREAM flags and replenishing the connection flow-control window
-## every batch. Responses are never HPACK-decoded; framing is enough for
-## counting, which keeps the client cheap relative to the server.
+## (":method GET, :scheme http, :path /, :authority bench"), counting the
+## complete responses and replenishing the connection flow-control window
+## every batch. Responses are not HPACK-decoded: the client only checks the
+## status byte and the body, which keeps it cheap relative to the server.
+## A reset, a timeout or any other response is a client error, shown on its
+## row.
 
 import std/[os, osproc, strutils, atomics, posix, nativesockets, net,
             httpcore]
@@ -52,9 +54,11 @@ proc serveOursAsync(port: int) =
 # --- HTTP/2 client -----------------------------------------------------------
 
 const
-  # ":method GET" (0x82), ":scheme http" (0x86), ":path /" (0x84):
-  # a complete GET request from three static-table HPACK indexes.
-  reqPayload = "\x82\x86\x84"
+  # ":method GET" (0x82), ":scheme http" (0x86) and ":path /" (0x84) are
+  # static-table HPACK indexes; ":authority bench" is a literal without
+  # indexing. An http request must name its authority (RFC 9113 8.3.1).
+  reqPayload = "\x82\x86\x84\x01\x05bench"
+  status200 = '\x88'                 # ":status 200", also a static index
 
 proc sendAll(fd: SocketHandle, data: string): bool =
   var sent = 0
@@ -77,7 +81,7 @@ proc h2ClientLoop(ctx: ClientCtx) {.thread.} =
     if fd == osInvalidSocket:
       fd = connectLocal(ctx.port)
       if fd == osInvalidSocket:
-        sleep(10)
+        ctx.countError()
         continue
       # Preface + our (empty) SETTINGS.
       outBuf.setLen(0)
@@ -86,6 +90,7 @@ proc h2ClientLoop(ctx: ClientCtx) {.thread.} =
       if not sendAll(fd, outBuf):
         fd.close()
         fd = osInvalidSocket
+        ctx.countError()
         continue
       sid = 1
       have = 0
@@ -95,6 +100,7 @@ proc h2ClientLoop(ctx: ClientCtx) {.thread.} =
       template die() =
         fd.close()
         fd = osInvalidSocket
+        ctx.countError()
         break batch
       # One batch of concurrent streams.
       outBuf.setLen(0)
@@ -103,7 +109,10 @@ proc h2ClientLoop(ctx: ClientCtx) {.thread.} =
                               flagEndHeaders or flagEndStream, sid)
         outBuf.add reqPayload
         sid += 2
-      if sid > 0x7ff00000'u32: die()   # stream ids near exhaustion
+      if sid > 0x7ff00000'u32:         # stream ids near exhaustion
+        fd.close()
+        fd = osInvalidSocket
+        break batch
       if not sendAll(fd, outBuf): die()
       var pending = ctx.depth
       var dataBytes = 0
@@ -118,12 +127,18 @@ proc h2ClientLoop(ctx: ClientCtx) {.thread.} =
           if have - pos < frameHeaderLen + fh.length: break
           if fh.typ <= uint8(high(FrameType)):
             case FrameType(fh.typ)
-            of ftHeaders, ftData:
-              if FrameType(fh.typ) == ftData:
-                dataBytes += fh.length
-              if (fh.flags and flagEndStream) != 0:
-                dec pending
-                inc count
+            of ftHeaders:
+              if fh.length == 0 or buf[pos + frameHeaderLen] != status200:
+                die()
+            of ftData:
+              # The whole body arrives in one frame.
+              if (fh.flags and flagEndStream) == 0 or
+                  fh.length != responseBody.len or
+                  not buf.continuesWith(responseBody, pos + frameHeaderLen):
+                die()
+              dataBytes += fh.length
+              dec pending
+              inc count
             of ftSettings:
               if (fh.flags and flagAck) == 0 and not settingsAcked:
                 settingsAcked = true
@@ -171,11 +186,9 @@ proc orchestrate() =
       sleep(300)
     if not waitReady(port):
       echo label, ": failed to start"
+      programResult = 1
       return
-    discard runLoad(client, port, benchConns, 1, depth)       # warmup
-    let rps = runLoad(client, port, benchConns, benchSeconds, depth)
-    results.add (label, rps)
-    printRow(label, rps)
+    results.measure(label, client, port, benchConns, benchSeconds, depth)
 
   bench("h2", "nhs", 9201, h2ClientLoop, benchStreams)
   bench("h2-1thread", "nhs-1t", 9202, h2ClientLoop, benchStreams)
