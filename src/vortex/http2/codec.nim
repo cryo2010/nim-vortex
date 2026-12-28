@@ -1502,14 +1502,17 @@ proc installWsHooks*(core: ptr LoopCore) =
   ## reach per-stream state without importing the h2 codec.
   core.hooks.wsStreamLookup = h2WsLookup
 
-proc h2WsTeardownAll*(c: ptr Connection) =
+proc wsTeardownAll(h2: H2Conn, c: ptr Connection) =
   ## Deliver onClose (1006) for every WebSocket stream when the connection
-  ## dies. Loop thread; called from the event loop's closeConn.
-  if c.h2 == nil: return
-  let h2 = H2Conn(c.h2)
-  for sid, st in h2.streams.mpairs:
-    let w = detachWs(h2, st)
-    if w != nil: wsStreamClosed(h2.core, c, w)
+  ## dies. Loop thread; called from h2NotifyClosed.
+  while h2.wsStreams > 0:            # again: an onClose may accept another one
+    # Detach them all first: an onClose may answer another stream, which takes
+    # that one out of the table.
+    var closed: seq[WsConn]
+    for st in h2.streams.mvalues:
+      let w = detachWs(h2, st)
+      if w != nil: closed.add w
+    for w in closed: wsStreamClosed(h2.core, c, w)
 
 proc h2WsNoteBacklogs*(c: ptr Connection) =
   ## The connection is going away once a worker lets go of it: publish that nothing
@@ -1529,8 +1532,9 @@ proc h2EndAll*(c: ptr Connection, outcome: RequestOutcome) =
     endLife(h2.core, st.rs, how)
 
 proc h2NotifyClosed*(c: ptr Connection) =
-  ## Deliver a final onBody(last=true) AND fire any parked onRespDrain for every
-  ## stream still open when the connection died, so a handler suspended in
+  ## Deliver a final onBody(last=true), onClose for every RFC 8441 WebSocket, AND
+  ## fire any parked onRespDrain for every stream still open when the connection
+  ## died, so a handler suspended in
   ## await req.read() (consumer) or await res.drained() (producer) resumes and
   ## its Future / reader-table entry / finally-cleanup runs instead of leaking a
   ## zombie coroutine. Loop thread; called from closeConn. No flow-control credit
@@ -1542,19 +1546,24 @@ proc h2NotifyClosed*(c: ptr Connection) =
   # the iterator we are walking.
   var bodyCbs: seq[(uint32, BodyCb)]
   var drainCbs: seq[(uint32, RespDrainCb)]
+  template takeDrain(sid: uint32, st: var H2Stream) =
+    if st.rs.onRespDrain != nil:
+      drainCbs.add (sid, st.rs.onRespDrain)
+      st.rs.onRespDrain = nil
   for sid, st in h2.streams.mpairs:
     noteIfClientLeft(h2, c, sid, st)
     if st.rs.onBodyCb != nil:
       bodyCbs.add (sid, st.rs.onBodyCb)
       st.rs.onBodyCb = nil
-    if st.rs.onRespDrain != nil:
-      drainCbs.add (sid, st.rs.onRespDrain)
-      st.rs.onRespDrain = nil
+    takeDrain(sid, st)
   var empty: string
   for (sid, cb) in bodyCbs:
     noteDrainFire(h2.core)               # a teardown callback runs (#421)
     try: cb(toOpenArray(empty, 0, -1), true)
-    except CatchableError: discard
+    except Exception: discard            # a Defect too: the others are still owed
+  h2.wsTeardownAll(c)
+  # Also what the callbacks above registered: nothing else will ever fire it.
+  for sid, st in h2.streams.mpairs: takeDrain(sid, st)
   for (sid, cb) in drainCbs:
     # onRespDrain wraps an unannotated user producer (raises: [Exception]); catch
     # Exception so the connection-close path stays raises:[] under strict-effect
@@ -1562,6 +1571,7 @@ proc h2NotifyClosed*(c: ptr Connection) =
     noteDrainFire(h2.core)
     try: cb(h2.core, c.fd, c.gen, sid)
     except Exception: discard
+  h2.wsTeardownAll(c)                    # one a drain callback accepted
 
 proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   ## True if any open stream owes response bytes (queued in pendingBody) it
