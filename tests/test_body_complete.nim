@@ -375,7 +375,9 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
       c.sendAll(f)
       check c.h2Body(3) == "false"
 
-withServer(rt.toHandler, initVortexConfig(numThreads = 1, bodyTimeout = 1),
+# Not 1: deadlines count whole seconds, so that one can be up in no time at all,
+# before the five bytes that follow the head.
+withServer(rt.toHandler, initVortexConfig(numThreads = 1, bodyTimeout = 3),
            rt.streamPredicate, srvT):
   suite "req.bodyComplete on a body timeout (#434)":
     test "h1":

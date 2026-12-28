@@ -13,11 +13,13 @@ import ./h2client
 proc handler(req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok")
 
-# Tight idle/body timeouts so the sweep fires within the test's read window.
+# Tight idle/body timeouts so the sweep fires within the test's read window. Not
+# 1 for the idle one: deadlines count whole seconds, so it could be up in no time
+# at all, between the preface and the request.
 var srv = newVortex(RequestHandler(handler),
                     initVortexConfig(numThreads = 1, headerTimeout = 2,
                                      bodyTimeout = 1,
-                                     keepAliveTimeout = 1)).start(0)
+                                     keepAliveTimeout = 2)).start(0)
 
 suite "HTTP/2 timeout closes announce a GOAWAY":
   test "an idle connection is closed with GOAWAY(NO_ERROR) naming the last stream":
