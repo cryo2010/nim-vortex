@@ -164,6 +164,8 @@ type
                                  # object, or by server.pinHandlers.
     shared: ptr ServerShared     # the server's stop flag
     lastWallSec: int64
+    kicks: seq[ReqKey]           # HTTP/1 kicks made inside another (kickImpl)
+    kicking: bool
     pumpCap: int                 # adapter-suggested selector timeout cap
     adapterFd: int               # the async adapter's dispatcher selector fd,
                                  # registered for Read once it exists (#419);
@@ -786,10 +788,11 @@ proc closeConn(loop: Loop, c: ptr Connection,
     c.rs.bodyEnded = false
     let cb = c.rs.onBodyCb
     c.rs.onBodyCb = nil
-    var empty: string
-    noteDrainFire(addr loop.core)     # a teardown callback runs (#421)
-    try: cb(toOpenArray(empty, 0, -1), true)
-    except Exception: discard         # a Defect too: this slot must be freed
+    let core = addr loop.core
+    core.afterCallback(proc () {.gcsafe, raises: [].} =
+      noteDrainFire(core)             # a teardown callback runs (#421)
+      try: cb(toOpenArray("", 0, -1), true)
+      except Exception: discard)      # a Defect too: this slot must be freed
   if c.h2 == nil and c.rs.onRespDrain != nil:
     # A streamed HTTP/1.1 response's producer is still parked on a drain (the
     # client disconnected mid-body). Fire it once so an async adapter suspended
@@ -804,9 +807,11 @@ proc closeConn(loop: Loop, c: ptr Connection,
     let cb = c.rs.onRespDrain
     c.rs.onRespDrain = nil
     c.respBackedUp = false
-    noteDrainFire(addr loop.core)
-    try: cb(addr loop.core, c.fd, c.gen, 0)
-    except Exception: discard    # unannotated user producer (raises: [Exception])
+    let (core, fd, gen) = (addr loop.core, c.fd, c.gen)
+    core.afterCallback(proc () {.gcsafe, raises: [].} =
+      noteDrainFire(core)
+      try: cb(core, fd, gen, 0)
+      except Exception: discard) # unannotated user producer (raises: [Exception])
     # Drop a registration the producer made from inside the callback: nothing
     # will ever fire it, and the slot would hold its closure until reuse.
     c.rs.onRespDrain = nil
@@ -1453,11 +1458,14 @@ proc finishEarly(loop: Loop, c: ptr Connection): bool =
   if c.rs.onBodyCb != nil:
     let cb = c.rs.onBodyCb
     c.rs.onBodyCb = nil
-    var empty: string
-    noteDrainFire(addr loop.core)
-    streamCall(c):
-      try: cb(toOpenArray(empty, 0, -1), true)
+    let core = addr loop.core
+    core.afterCallback(proc () {.gcsafe, raises: [].} =
+      let caller = c.gen == gen      # else `c` is closed, or another client's
+      if caller: c.inStreamCall = true
+      noteDrainFire(core)
+      try: cb(toOpenArray("", 0, -1), true)
       except Exception: discard
+      if caller: c.inStreamCall = false)
   result = c.gen == gen and c.state != csFree and not c.closeRequested
 
 proc discardInput(loop: Loop, c: ptr Connection) =
@@ -1864,45 +1872,70 @@ when not defined(plainHttp):
       if k != pkFileChunk: slot.held.drop stream
       h3SyncHold(addr loop.core, idx)
 
-proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
-              stream: uint32, serial: uint32) {.nimcall, gcsafe.} =
-  ## LoopCore.hooks.kick: adapters call this on the loop thread after a
-  ## deferred respond. Redundant calls are harmless. An HTTP/1 kick whose
+proc kicked(loop: Loop, fd: int32, gen, stream,
+            serial: uint32): ptr Connection =
+  ## The connection a kick has something to do for, or nil. An HTTP/1 kick whose
   ## `serial` is not the connection's current request serial comes from a
   ## handle of a request that already finished (an async body that outlived
   ## it, a stale `res.finish`): it must not resume the NEXT request, which
   ## would reset it under its handler or close it as "left mid-stream" (#407).
+  if fd < 0:
+    return nil                 # h3 responses flush inside h3Respond
+  let c = conn(addr loop.core, fd, gen)
+  # closeRequested: the connection is being torn down (a teardown callback in
+  # closeConn resumed a producer that called finish), or its close is deferred
+  # behind a worker pin. Either way there is no pipeline left to resume.
+  # csDraining: an earlier kick for this request already flushed it and began
+  # the linger close (a send or finish kicks at once, and the handler's
+  # completion kick follows with the same serial, #412); resuming again
+  # would flip the state back to csClosing and half-close a second time.
+  if c == nil or c.closeRequested or c.state == csDraining: return nil
+  if stream == 0 and c.reqSerial != serial: return nil   # stale h1 handle (#407)
+  if stream == 0 and not (c.awaitingResponse and c.rs.responded) and
+      not (c.endedEarly and not c.inStreamCall):
+    return nil                 # nothing deferred is pending. A response that
+                               # ended before its request body is; one made
+                               # inside the dispatch is wound up on its return
+  if stream == 0 and c.rs.fileAnswer and c.rs.respStreaming:
+    return nil                 # a handler that called sendFile has completed.
+                               # The file streams on by itself, and its last
+                               # chunk resumes the pipeline (#424)
+  c
+
+proc resumeKicked(loop: Loop, c: ptr Connection, stream: uint32) =
+  let gen = c.gen
+  try: loop.resumeAfterRespond(c, stream)
+  except Exception as e:
+    # From the handler of the pipelined request that was next. Whoever sent
+    # this response is not to have it, and the request must not stay in the
+    # buffer, where the client's next bytes would start its handler again.
+    loop.reportCaught(c, e)
+    if c.gen == gen and c.state != csFree:
+      loop.closeConn(c, RequestOutcome.Aborted)
+
+proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
+              stream: uint32, serial: uint32) {.nimcall, gcsafe.} =
+  ## LoopCore.hooks.kick: adapters call this on the loop thread after a deferred
+  ## respond. Redundant calls are harmless. An HTTP/1 kick can start the handler
+  ## of a pipelined request, and that one answer the next connection's: those wait
+  ## their turn here, as nested they would overflow the stack (see afterCallback).
   {.gcsafe.}:
     let loop = cast[Loop](loopPtr)
-    if fd < 0:
-      return                     # h3 responses flush inside h3Respond
-    let c = conn(addr loop.core, fd, gen)
-    # closeRequested: the connection is being torn down (a teardown callback in
-    # closeConn resumed a producer that called finish), or its close is deferred
-    # behind a worker pin. Either way there is no pipeline left to resume.
-    # csDraining: an earlier kick for this request already flushed it and began
-    # the linger close (a send or finish kicks at once, and the handler's
-    # completion kick follows with the same serial, #412); resuming again
-    # would flip the state back to csClosing and half-close a second time.
-    if c == nil or c.closeRequested or c.state == csDraining: return
-    if stream == 0 and c.reqSerial != serial: return   # stale h1 handle (#407)
-    if stream == 0 and not (c.awaitingResponse and c.rs.responded) and
-        not (c.endedEarly and not c.inStreamCall):
-      return                     # nothing deferred is pending. A response that
-                                 # ended before its request body is; one made
-                                 # inside the dispatch is wound up on its return
-    if stream == 0 and c.rs.fileAnswer and c.rs.respStreaming:
-      return                     # a handler that called sendFile has completed.
-                                 # The file streams on by itself, and its last
-                                 # chunk resumes the pipeline (#424)
-    try: loop.resumeAfterRespond(c, stream)
-    except Exception as e:
-      # From the handler of the pipelined request that was next. Whoever sent
-      # this response is not to have it, and the request must not stay in the
-      # buffer, where the client's next bytes would start its handler again.
-      loop.reportCaught(c, e)
-      if c.gen == gen and c.state != csFree:
-        loop.closeConn(c, RequestOutcome.Aborted)
+    let c = loop.kicked(fd, gen, stream, serial)
+    if c == nil: return
+    if stream != 0:
+      loop.resumeKicked(c, stream)
+      return
+    if loop.kicking:
+      loop.kicks.add (fd, gen, stream, serial)
+      return
+    loop.kicking = true
+    loop.resumeKicked(c, stream)
+    while loop.kicks.len > 0:
+      for (fd, gen, stream, serial) in move loop.kicks:
+        let c = loop.kicked(fd, gen, stream, serial)
+        if c != nil: loop.resumeKicked(c, stream)
+    loop.kicking = false
 
 proc flushImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
   ## LoopCore.hooks.flushHook: write a connection's pending output now. Used by a

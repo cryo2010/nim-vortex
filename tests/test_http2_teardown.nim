@@ -24,8 +24,15 @@ var sinkEof: Atomic[int]      ## onBody(last=true) deliveries on /sink
 var parkArmed: Atomic[int]    ## /park producers parked with an onDrain armed
 var drainFired: Atomic[int]   ## parked onRespDrain callbacks invoked
 var waiting {.threadvar.}: seq[Request]   ## /later uploads, without a sink yet
+var chain {.threadvar.}: seq[proc () {.gcsafe.}]   ## each ends a /next stream
+var depth {.threadvar.}: int
+var chained: Atomic[int]      ## /next streams that wait
+var chainEnds: Atomic[int]    ## last callbacks of /next streams
+var nested: Atomic[int]       ## how deep these calls were inside each other
 
 const
+  ways = ["body", "empty", "204", "head", "finish", "trailers", "abort", "drain",
+          "drain-abort", "ws", "reset"]    ## how a /next stream ends
   connWindow = 128 * 1024     ## server connection receive window
   streamWindow = 64 * 1024    ## server per-stream receive window
   frameSize = 16 * 1024       ## <= the server's SETTINGS_MAX_FRAME_SIZE
@@ -33,7 +40,50 @@ const
   uploadBytes = uploadFrames * frameSize   ## 48 KiB, under streamWindow
   parkBytes = 96 * 1024       ## one write past respHighWater: the producer parks
 
+proc endNext() {.gcsafe.} =
+  ## The last callback of one /next stream ends the one after it.
+  chainEnds.atomicInc
+  inc depth
+  nested.store max(nested.load, depth)
+  if chain.len > 0:
+    let next = chain[0]
+    chain.delete 0
+    next()
+  dec depth
+
+proc hold(req: Request, res: Response, how: string) =
+  ## Leave the stream to `endNext`, which ends it `how`.
+  if how.startsWith("ws"):
+    let ws = req.acceptWebSocket()
+    ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      endNext()
+    chain.add proc () {.gcsafe.} = ws.close()
+    return
+  if how in ["finish", "trailers", "abort"]: res.sendHead(Http200, "text/plain")
+  if how in ["drain", "drain-abort"]:
+    res.sendHead(Http200, "text/plain")
+    discard res.write('p'.repeat(parkBytes))
+    res.onDrain proc (r: Response) {.gcsafe.} = endNext()
+  else:
+    req.onBody proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      if last: endNext()
+  chain.add proc () {.gcsafe.} =
+    case how
+    of "body": res.send(Http200, "x")
+    of "204": res.send(Http204, "")
+    of "head": res.sendHead(Http200, "text/plain")
+    of "trailers":
+      res.trailers["x-sum"] = "1"
+      res.finish()
+    of "finish", "drain": res.finish()
+    of "abort", "drain-abort": res.abort()
+    else: res.send(Http200, "")
+
 proc handler(req: Request, res: Response) {.gcsafe.} =
+  if req.path.startsWith("/next/"):
+    hold(req, res, req.path[6 .. ^1])
+    chained.atomicInc
+    return
   case req.path
   of "/sink":
     # manualAck and no ack at all: the bytes are delivered but their
@@ -69,6 +119,12 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
       discard parkArmed.fetchAdd(1)
   of "/echo":
     res.send(Http200, $req.body.len)
+  of "/skip-first":
+    chain.delete 0
+    res.send(Http200, "ok")
+  of "/end-next":
+    endNext()
+    res.send(Http200, "ok")
   else:
     res.send(Http200, "ok")
 
@@ -77,6 +133,7 @@ routes.streamPath("/sink")
 routes.streamPath("/raise")
 routes.streamPath("/later")
 routes.streamPath("/passes")
+for how in ways: routes.streamPath("/next/" & how)
 
 var srv = newVortex(RequestHandler(handler),
                     initVortexConfig(numThreads = 1,
@@ -245,6 +302,46 @@ suite "HTTP/2 stream teardown":
     check waitFor(proc(): bool = sinkOpen.load() == opens + 2)
     c.close()
     check waitFor(proc(): bool = sinkEof.load() == eofs + 1)
+
+  test "streams that end each other do so in turn, not nested":
+    const n = 10
+    for how in ways:
+      checkpoint how
+      chained.store 0
+      chainEnds.store 0
+      nested.store 0
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      if how.startsWith("drain"): f.addSettingFrame(setInitialWindowSize, 0)
+      for i in 0 ..< n:
+        let sid = uint32(2 * i + 1)
+        var fields = head("/next/" & how)
+        if how == "ws":
+          fields[0][1] = "CONNECT"
+          fields.insert((":protocol", "websocket"), 1)
+          fields.add ("sec-websocket-version", "13")
+        elif how == "head": fields[0][1] = "HEAD"
+        f.addRequest(sid, fields, endStream = how.startsWith("drain"))
+      c.sendAll(f)
+      check waitFor(proc (): bool = chained.load == n)
+      if how == "reset":
+        # The first in the chain ends on its own account: the client's reset.
+        f = ""
+        f.addRequest(2 * n + 1, head("/skip-first"), endStream = true)
+        c.sendAll(f)
+        discard c.readFrames(until = proc (fr: seq[Frame]): bool =
+          fr.hasResponse(2 * n + 1))
+        c.sendRst(1)
+      else:
+        f = ""
+        f.addRequest(2 * n + 1, head("/end-next"), endStream = true)
+        c.sendAll(f)
+      let want = if how == "reset": n else: n + 1       # /end-next is a call too
+      check waitFor(proc (): bool = chainEnds.load >= want)
+      check chainEnds.load == want
+      # One inside /end-next, whose handler is no last callback.
+      check nested.load == (if how == "reset": 1 else: 2)
+      c.close()
 
 srv.close()
 echo "http2 stream teardown ok"

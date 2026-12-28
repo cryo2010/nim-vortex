@@ -415,10 +415,12 @@ proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
   ## re-registration is rejected. Contain Exception: an unannotated user
   ## producer must not unwind into the engine (matches cbStreamClose).
   if cb == nil: return
-  noteDrainFire(conn.core)                  # #421
-  try: cb(conn.core, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
-          uint32(sid))
-  except Exception: discard
+  let (core, slot) = (conn.core, conn.slot)
+  let gen = core.h3slots[slot].gen
+  core.afterCallback(proc () {.gcsafe, raises: [].} =
+    noteDrainFire(core)                     # #421
+    try: cb(core, h3SlotFd(slot), gen, uint32(sid))
+    except Exception: discard)
 
 proc releaseSink(h3c: H3Conn, usid: uint64) =
   ## A handler waiting for the body gets its end, as truncated, now: the stream
@@ -1548,7 +1550,9 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
       conn.streams[sid].ws = nil
       conn.streams[sid].wsFinished = true
       vqStreamFinish(conn.vq, int64(sid))
-      wsStreamClosed(core, nil, w)
+      core.afterCallback(proc () {.gcsafe, raises: [].} =
+        try: wsStreamClosed(core, nil, w)
+        except Exception: discard)
     elif w.backedUp:
       w.backedUp = false
       wsFireDrain(core, w)

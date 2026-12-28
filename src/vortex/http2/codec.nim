@@ -551,6 +551,40 @@ proc noteIfClientLeft(h2: H2Conn, c: ptr Connection, sid: uint32,
          (not st.rs.responded or st.respPhase == rpStreaming)):
     noteClientLeft(h2.core, reqKey(c.fd, c.gen, sid, 0))
 
+proc h2Schedule(h2: H2Conn, c: ptr Connection) {.gcsafe.}
+
+proc fireEnded(h2: H2Conn, c: ptr Connection, sid: uint32, w: WsConn,
+               bodyCb: BodyCb, drainCb: RespDrainCb) {.raises: [].} =
+  ## Make the last callbacks of a stream that is over (nil: none).
+  ##
+  ## They are unannotated (raises: [Exception]) and res.send reaches this, which
+  ## in the strict-effect async build must be raises: [], so contain Exception.
+  let (core, fd, gen, inPass) = (h2.core, c.fd, c.gen, h2.scheduling)
+  core.afterCallback(proc () {.gcsafe, raises: [].} =
+    # What they send goes out by priority if the stream ended in a scheduler
+    # pass, also when that is over by now.
+    let late = inPass and not h2.scheduling
+    if late: h2.scheduling = true
+    if w != nil:
+      try: wsStreamClosed(core, nil, w)
+      except Exception: discard
+    if bodyCb != nil:
+      noteDrainFire(core)                 # a teardown callback runs (#421)
+      try: bodyCb(toOpenArray("", 0, -1), true)
+      except Exception: discard
+    if drainCb != nil:
+      noteDrainFire(core)
+      try: drainCb(core, fd, gen, sid)
+      except Exception: discard
+    if late:
+      h2.scheduling = false
+      let c = conn(core, fd, gen)
+      if c != nil:
+        try:
+          h2.h2Schedule(c)
+          core.hooks.flushHook(core.loopPtr, fd, gen)
+        except Exception: discard)
+
 proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
                     outcome = RequestOutcome.Aborted) {.gcsafe, raises: [].} =
   ## The single stream-removal primitive for every teardown path (normal
@@ -603,23 +637,8 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
     return                                # not present (already gone)
   h2.streams.del(sid)
   dec h2.activeStreams
-  # teardownStream is reachable from the normal res.send path (h2Respond ->
-  # h2Schedule -> teardownStream), which in the strict-effect async build must be
-  # raises:[]. The user callbacks are unannotated (raises: [Exception]), so
-  # contain Exception (not just CatchableError) at every call, as h2ResumeProducers
-  # does -- otherwise res.send is flagged "can raise an unlisted exception".
-  if w != nil:
-    try: wsStreamClosed(h2.core, c, w)
-    except Exception: discard
-  if bodyCb != nil:
-    var empty: string
-    noteDrainFire(h2.core)                # a teardown callback runs (#421)
-    try: bodyCb(toOpenArray(empty, 0, -1), true)
-    except Exception: discard
-  if drainCb != nil:
-    noteDrainFire(h2.core)
-    try: drainCb(h2.core, c.fd, c.gen, sid)
-    except Exception: discard
+  if w != nil or bodyCb != nil or drainCb != nil:
+    h2.fireEnded(c, sid, w, bodyCb, drainCb)
 
 proc streamError(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
   # RFC 9113 5.1 forbids RST_STREAM on an idle stream id (one never opened): a
@@ -1405,18 +1424,14 @@ proc fireEndedDrain(h2: H2Conn, c: ptr Connection, sid: uint32,
   ## rejected. An async producer suspended in `await res.drained()` while
   ## another task ended the response resumes now instead of on connection
   ## close (h2NotifyClosed, which this mirrors, finds the callback already
-  ## detached and cannot fire it a second time). The callback wraps an
-  ## unannotated user producer (raises: [Exception]), contained here.
+  ## detached and cannot fire it a second time).
   ##
   ## Dropped instead while closeConn is delivering the connection's teardown
   ## (closeInProgress): h2NotifyClosed detached every callback parked before
   ## the close up front and fires each once, so one present now was registered
   ## from inside a close notification, and firing it would re-enter a producer
   ## from its own finish/abort.
-  if cb == nil or c.closeInProgress: return
-  noteDrainFire(h2.core)                 # #421
-  try: cb(h2.core, c.fd, c.gen, sid)
-  except Exception: discard
+  if cb != nil and not c.closeInProgress: h2.fireEnded(c, sid, nil, nil, cb)
 
 proc h2StreamAbort*(c: ptr Connection, sid: uint32) =
   ## Abort a streamed response mid-body: RST_STREAM(INTERNAL_ERROR) so the peer

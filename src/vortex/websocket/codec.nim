@@ -828,7 +828,10 @@ proc wsCreditStall*(w: WsConn, gap: int64) =
 proc wsClosed*(core: ptr LoopCore, c: ptr Connection) =
   ## Called by the loop when an HTTP/1 connection is torn down.
   if c.ws == nil: return
-  wsStreamClosed(core, c, WsConn(c.ws))
+  let w = WsConn(c.ws)
+  core.afterCallback(proc () {.gcsafe, raises: [].} =
+    try: wsStreamClosed(core, nil, w)
+    except Exception: discard)
   c.ws = nil
 
 proc wsBackpressure*(core: ptr LoopCore, c: ptr Connection) =

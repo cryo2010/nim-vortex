@@ -1363,9 +1363,11 @@ proc fireAnsweredDrain(core: ptr LoopCore, c: ptr Connection) {.raises: [].} =
   let cb = takeEndedDrain(c)
   if cb == nil: return
   c.respBackedUp = false
-  noteDrainFire(core)          # #421
-  try: cb(core, c.fd, c.gen, 0)
-  except Exception: discard    # unannotated user producer (raises: [Exception])
+  let (fd, gen) = (c.fd, c.gen)
+  core.afterCallback(proc () {.gcsafe, raises: [].} =
+    noteDrainFire(core)        # #421
+    try: cb(core, fd, gen, 0)
+    except Exception: discard) # unannotated user producer (raises: [Exception])
 
 proc applyResponse*(core: ptr LoopCore, c: ptr Connection, stream: uint32,
                     code: int, contentType: string,
@@ -2312,9 +2314,10 @@ proc fireEndedDrain(res: Response, cb: RespDrainCb) {.raises: [].} =
   ## (closeConn finds the callback already detached). Runs before the kick that
   ## resumes the pipeline, so the callback's handle still names this request.
   if cb == nil: return
-  noteDrainFire(res.core)      # #421
-  try: cb(res.core, res.fd, res.gen, res.stream)
-  except Exception: discard
+  res.core.afterCallback(proc () {.gcsafe, raises: [].} =
+    noteDrainFire(res.core)    # #421
+    try: cb(res.core, res.fd, res.gen, res.stream)
+    except Exception: discard)
 
 proc dropEndedFields(res: Response) {.raises: [].} =
   ## Forget `res.headers` / `res.trailers` set on a response that has ended

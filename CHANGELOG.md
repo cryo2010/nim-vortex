@@ -354,6 +354,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Requests that end each other no longer overflow the stack: an `onBody`, `onDrain`
+  or WebSocket `onClose` that answers or ends the next waiting request, each in
+  turn, on any protocol. An empty HTTP/2 answer did so after some 180 streams in a
+  debug build and 2000 in a release build.
 - HTTP/2, when a client disconnects: a WebSocket `onClose` that answers another
   request of the connection no longer stops the event loop, an `onDrain` or
   `drained()` started from an `onClose` completes, an `onBody` registered from one

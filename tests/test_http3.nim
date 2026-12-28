@@ -17,7 +17,31 @@ const bigBody = "0123456789abcdef".repeat(8 * 1024)   # 128 KiB
 const bigFilePath = "/tmp/nhs_h3_bigfile.dat"
 writeFile(bigFilePath, "0123456789abcdef".repeat(64 * 1024))  # 1 MiB, > stream threshold
 
+const chainLen = 8
+var chain {.threadvar.}: seq[Response]
+var depth {.threadvar.}: int
+var nested: Atomic[int]         ## how deep `finishNext` was inside itself
+
+proc finishNext() {.gcsafe.} =
+  ## Ends the response that has waited longest, whose drain callback is this.
+  inc depth
+  nested.store max(nested.load, depth)
+  if chain.len > 0:
+    let next = chain[0]
+    chain.delete 0
+    next.finish()
+  dec depth
+
 proc handler(req: Request, res: Response) {.gcsafe.} =
+  if req.path.startsWith("/chain"):
+    chain.add res
+    if chain.len == chainLen:
+      for r in chain:
+        r.sendHead(Http200, "text/plain")
+        discard r.write("chained")
+        r.onDrain proc (r: Response) {.gcsafe.} = finishNext()
+      finishNext()
+    return
   case req.path
   of "/":
     res.send(Http200, "hello h3")
@@ -376,6 +400,13 @@ withServer(RequestHandler(handler),
       let (output, rc) = h3curl("-o /dev/null -w '%{size_download}' " & base & "/bigfile")
       check rc == 0
       check output == "1048576"
+
+    test "responses that end each other do not nest":
+      let (output, rc) = h3curl("-Z --parallel-immediate " & base &
+        "/chain[1-" & $chainLen & "]")
+      check rc == 0
+      check output.count("chained") == chainLen
+      check nested.load == 2              # the first call is the handler's own
 
     test "alt-svc advertised on h1/h2":
       let (output, rc) = execCmdEx(

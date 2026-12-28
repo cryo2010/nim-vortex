@@ -626,6 +626,11 @@ type
     slStopNow                 ## the same without drainDelay: a start() that
                               ## failed is taken back
 
+  EndCall = object
+    ## One that waits its turn (afterCallback). An object, as generics instantiated
+    ## for a bare closure type do not tell its `raises` from another's.
+    call: proc () {.gcsafe, raises: [].}
+
   LoopCore* = object
     ## The part of an event loop's state that `Request` handles must reach:
     ## connection slots plus per-loop cached strings.
@@ -700,6 +705,8 @@ type
       ## backend's fire sites (stream close, connection free, stream-writable
       ## drain, ended-response drain, h3 WebSocket onDrain, request-body
       ## delivery) count too, for the tail h3Drive. Loop-thread only.
+    endCalls: seq[EndCall]
+    inEndCall: bool
     clientLefts*: seq[ReqKey]
       ## Requests whose client went away before the response was complete, the
       ## last `clientLeftCap` of them (a ring; `clientLeftNext` is the next slot
@@ -843,6 +850,21 @@ template noteDrainFire*(core: ptr LoopCore) =
   ## A user drain or teardown callback is about to run (LoopCore.drainFires,
   ## #421). Unsigned, so it wraps rather than overflows.
   inc core.drainFires
+
+proc afterCallback*(core: ptr LoopCore,
+                    call: proc () {.gcsafe, raises: [].}) {.raises: [].} =
+  ## Make the last callbacks of a stream, response or connection that has ended:
+  ## now, or if this is inside such a call already, once that has returned. An
+  ## application may end the next stream in each, and nested, a few hundred of
+  ## those overflow the stack.
+  if core.inEndCall:
+    core.endCalls.add EndCall(call: call)
+    return
+  core.inEndCall = true
+  call()
+  while core.endCalls.len > 0:
+    for next in move core.endCalls: next.call()
+  core.inEndCall = false
 
 # The outbox's wakeup descriptor is vortex's own (#418): an eventfd on Linux, a
 # non-blocking pipe elsewhere. It used to be a std/selectors SelectEvent, but
