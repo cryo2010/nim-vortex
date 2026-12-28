@@ -15,7 +15,7 @@ when defined(wsDeflate):
 var concurrent: Atomic[int]
 var maxConcurrent: Atomic[int]
 var holding: Atomic[int]                  # requests in `held`
-var closes: Atomic[int]                   # onClose deliveries on /answers, /late
+var closes: Atomic[int]                   # onClose deliveries on /answers and /late
 var drains: Atomic[int]                   # onDrain calls on /drains responses
 var held {.threadvar.}: seq[Response]     # /hold requests, on the loop thread
 var late {.threadvar.}: seq[Request]      # /late requests, not yet accepted
@@ -56,6 +56,14 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
           discard concurrent.fetchSub(1)
       else:
         ws.send(data, kind)                    # echo, same kind
+  elif req.path == "/parks":
+    res.sendHead(Http200, "text/plain")
+    discard res.write(newString(1024 * 1024))     # more than the client's window
+    res.onDrain proc(r: Response) {.gcsafe.} =
+      if late.len > 0:
+        late.pop.acceptWebSocket().onClose =
+          proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+            discard closes.fetchAdd(1)
   elif req.path == "/hold":
     held.add res
     discard holding.fetchAdd(1)
@@ -302,9 +310,9 @@ withServer(RequestHandler(handler),
       check maxConcurrent.load == 1               # per-stream pin held
       c.close()
 
-    proc dropWith(ws, other: string, connect = false) =
-      ## Open four WebSockets on `ws`, each beside a request to `other` that is
-      ## left waiting, then drop the connection. Four: the loop survived one.
+    proc dropWith(first, second: string) =
+      ## Open four pairs of streams, the second of each being left waiting, then
+      ## drop the connection. Four: the loop survived one.
       const n = 4
       holding.store 0
       closes.store 0
@@ -312,14 +320,16 @@ withServer(RequestHandler(handler),
       var c = newH2TestConn(port)
       var f = ""
       proc open(sid: uint32, path: string) =
-        f.addExtendedConnect(sid,
-          {":method": "CONNECT", ":protocol": "websocket", ":scheme": "http",
-           ":path": path, ":authority": "x", "sec-websocket-version": "13"})
+        if path in ["/hold", "/parks"]:
+          f.addRequest(sid, {":method": "GET", ":path": path,
+                             ":scheme": "http", ":authority": "x"})
+        else:
+          f.addExtendedConnect(sid,
+            {":method": "CONNECT", ":protocol": "websocket", ":scheme": "http",
+             ":path": path, ":authority": "x", "sec-websocket-version": "13"})
       for i in 0'u32 ..< n:
-        open(4 * i + 1, ws)
-        if connect: open(4 * i + 3, other)
-        else: f.addRequest(4 * i + 3, {":method": "GET", ":path": other,
-                                       ":scheme": "http", ":authority": "x"})
+        open(4 * i + 1, first)
+        open(4 * i + 3, second)
       c.sendRaw(f)
       check holding.reaches n
       c.close()
@@ -337,7 +347,12 @@ withServer(RequestHandler(handler),
       check stillServes()
 
     test "a WebSocket accepted by an onClose as the connection dies is closed too":
-      dropWith("/accepts", "/late", connect = true)
+      dropWith("/accepts", "/late")
+      check closes.reaches 4
+      check stillServes()
+
+    test "a WebSocket accepted by an onDrain as the connection dies is closed too":
+      dropWith("/parks", "/late")
       check closes.reaches 4
       check stillServes()
 

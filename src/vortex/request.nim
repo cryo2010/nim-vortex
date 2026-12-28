@@ -2209,6 +2209,11 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
     # client out of window sends nothing that would flush it later.
     try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
     except Exception: discard
+    if c.closeRequested:         # closing: no more body, as for HTTP/1 below
+      rs = reqState(req)
+      if rs != nil and rs.onBodyCb != nil:
+        rs.onBodyCb = nil
+        req.endSink(cb)
     return
   if c.rs.bodyEnded and not (c.rs.reqStreaming and c.inStreamCall):
     # The whole body is in and nothing further will deliver it: a request

@@ -1571,6 +1571,7 @@ proc h2NotifyClosed*(c: ptr Connection) =
     noteDrainFire(h2.core)
     try: cb(h2.core, c.fd, c.gen, sid)
     except Exception: discard
+  h2.wsTeardownAll(c)                    # one a drain callback accepted
 
 proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   ## True if any open stream owes response bytes (queued in pendingBody) it

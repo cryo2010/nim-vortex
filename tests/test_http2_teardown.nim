@@ -23,6 +23,7 @@ var sinkBytes: Atomic[int]    ## body bytes delivered to the never-acking sink
 var sinkEof: Atomic[int]      ## onBody(last=true) deliveries on /sink
 var parkArmed: Atomic[int]    ## /park producers parked with an onDrain armed
 var drainFired: Atomic[int]   ## parked onRespDrain callbacks invoked
+var waiting {.threadvar.}: seq[Request]   ## /later uploads, without a sink yet
 
 const
   connWindow = 128 * 1024     ## server connection receive window
@@ -47,6 +48,15 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
       if last:
         discard sinkEof.fetchAdd(1)
         raise newException(AssertionDefect, "the sink failed"))
+  of "/later":
+    waiting.add req
+    discard sinkOpen.fetchAdd(1)
+  of "/passes":
+    discard sinkOpen.fetchAdd(1)
+    req.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      if last:
+        waiting.pop.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+          if last: discard sinkEof.fetchAdd(1)))
   of "/park":
     # A streamed response the client refuses to read (it advertised a zero
     # initial window): the first write backs up and the producer parks on its
@@ -65,6 +75,8 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
 let routes = newStreamRoutes()
 routes.streamPath("/sink")
 routes.streamPath("/raise")
+routes.streamPath("/later")
+routes.streamPath("/passes")
 
 var srv = newVortex(RequestHandler(handler),
                     initVortexConfig(numThreads = 1,
@@ -221,6 +233,18 @@ suite "HTTP/2 stream teardown":
     check waitFor(proc(): bool = sinkOpen.load() == opens + 3)
     c.close()
     check waitFor(proc(): bool = sinkEof.load() == eofs + 3)
+
+  test "a body sink registered while the connection dies gets its last call":
+    var c = newH2TestConn(srv.port)
+    let opens = sinkOpen.load()
+    let eofs = sinkEof.load()
+    var f = ""
+    f.addRequest(1, head("/later"), endStream = false)
+    f.addRequest(3, head("/passes"), endStream = false)
+    c.sendAll(f)
+    check waitFor(proc(): bool = sinkOpen.load() == opens + 2)
+    c.close()
+    check waitFor(proc(): bool = sinkEof.load() == eofs + 1)
 
 srv.close()
 echo "http2 stream teardown ok"
