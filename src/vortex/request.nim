@@ -1260,7 +1260,7 @@ proc handlerRaised*(req: Request, e: ref Exception) {.raises: [].} =
   req.reportError(e)
   try:
     let rs = reqState(req)
-    if rs != nil: dropGone(rs[])
+    if rs != nil: dropGone(req.core, rs[])
   except CatchableError: discard
 
 # --- responding -------------------------------------------------------------
@@ -2187,7 +2187,7 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
     # An async handler that uses a sink of its own instead of req.read: the
     # adapter's reader holds all there is so far, and the sink starts with that.
     let whole = rs.bodyTaken and rs.bodyEnded
-    rs.onBodyCb = nil
+    let replaced = move rs.onBodyCb       # freed last (as in dropGone)
     if whole or unread.len > 0: cb(unread, whole)
     req.ackBody(unread.len)
     if whole: return
@@ -2679,7 +2679,7 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
 proc endedByApp(res: Response) =
   ## `finish` or `abort` of a response under way: no onDisconnect after it.
   let rs = reqState(res)
-  if rs != nil and rs.responded: dropGone(rs[])
+  if rs != nil and rs.responded: dropGone(res.core, rs[])
 
 proc finish*(res: Response) {.raises: [].} =
   ## Terminate a streaming response: the chunked 0-chunk plus any `res.trailers`
@@ -2833,6 +2833,7 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   # An ended response has no drain left to report, and its state may already
   # be the next request's (h1 keep-alive): never store a callback on it (#408).
   if ended(res): return
+  let replaced = move rs.onRespDrain     # freed last (as in dropGone)
   rs.onRespDrain = proc(core: ptr LoopCore, fd: int32, gen: uint32,
                         stream: uint32) {.gcsafe.} =
     forgetReported()
@@ -2995,7 +2996,7 @@ proc abort*(res: Response) {.raises: [].} =
     if currentThreadId() != res.core.threadId: return
     res.endedByApp()
     let rs = reqState(res)
-    if rs != nil and rs[].fileDue: dropGone(rs[])
+    if rs != nil and rs[].fileDue: dropGone(res.core, rs[])
     if res.fd < 0:
       when not defined(plainHttp):
         let h3c = h3ConnOf(res.core, res.fd, res.gen)

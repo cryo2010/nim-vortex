@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/2: an object captured by an `onDisconnect`, `onBody` or `onDrain` callback may
+  answer another request in its destructor. The server could crash when that callback
+  was dropped: by a HEAD answered with `sendHead` or an accepted WebSocket, for example.
 - Requests that end each other no longer overflow the stack: an `onBody`, `onDrain`
   or WebSocket `onClose` that answers or ends the next waiting request, each in
   turn, on any protocol. An empty HTTP/2 answer did so after some 180 streams in a

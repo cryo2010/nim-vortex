@@ -33,6 +33,7 @@ var nested: Atomic[int]       ## how deep these calls were inside each other
 const
   ways = ["body", "empty", "204", "head", "finish", "trailers", "abort", "drain",
           "drain-abort", "ws", "reset"]    ## how a /next stream ends
+  keepers = 38                ## /keep streams of a connection
   connWindow = 128 * 1024     ## server connection receive window
   streamWindow = 64 * 1024    ## server per-stream receive window
   frameSize = 16 * 1024       ## <= the server's SETTINGS_MAX_FRAME_SIZE
@@ -79,7 +80,58 @@ proc hold(req: Request, res: Response, how: string) =
     of "abort", "drain-abort": res.abort()
     else: res.send(Http200, "")
 
+type
+  AnswersObj = object          ## answers a request when it is destroyed
+    res: Response
+    armed: bool
+  Answers = ref AnswersObj
+
+proc `=destroy`(a: AnswersObj) =
+  if a.armed:
+    try: {.gcsafe.}: a.res.send(Http200, "")
+    except Exception: discard
+
+var kept {.threadvar.}: seq[(Request, Response)]
+
+proc keep(req: Request, res: Response, how: string, victim: int) =
+  ## Hold the request, with a closure that owns an Answers for another one.
+  if victim >= 0:
+    let a = Answers(res: kept[victim][1], armed: true)
+    case how
+    of "sink":
+      req.onBody proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+        discard a.armed
+    of "drain":
+      res.sendHead(Http200, "text/plain")
+      discard res.write('p'.repeat(parkBytes))
+      res.onDrain proc (r: Response) {.gcsafe.} = discard a.armed
+    else: req.onDisconnect proc (r: Request) {.gcsafe.} = discard a.armed
+  kept.add (req, res)
+
+proc dropClosure(how: string) =
+  ## End or go on with the last one kept, which frees its closure.
+  let (req, res) = kept[^1]
+  case how
+  of "sink":
+    req.onBody proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      if last: res.send(Http200, "")
+  of "drain":
+    res.onDrain proc (r: Response) {.gcsafe.} = r.finish()
+  of "head": res.sendHead(Http200, "text/plain")
+  of "ws": discard req.acceptWebSocket()
+  else: res.send(Http200, "")
+  kept.setLen 0
+
 proc handler(req: Request, res: Response) {.gcsafe.} =
+  if req.path.startsWith("/keep/"):
+    let part = req.path.split('/')
+    keep(req, res, part[2], parseInt(part[3]))
+    chained.atomicInc
+    return
+  if req.path.startsWith("/drop/"):
+    dropClosure(req.path[6 .. ^1])
+    res.send(Http200, "")
+    return
   if req.path.startsWith("/next/"):
     hold(req, res, req.path[6 .. ^1])
     chained.atomicInc
@@ -133,6 +185,7 @@ routes.streamPath("/sink")
 routes.streamPath("/raise")
 routes.streamPath("/later")
 routes.streamPath("/passes")
+for victim in 0 ..< keepers: routes.streamPath("/keep/sink/" & $victim)
 for how in ways: routes.streamPath("/next/" & how)
 
 var srv = newVortex(RequestHandler(handler),
@@ -342,6 +395,51 @@ suite "HTTP/2 stream teardown":
       # One inside /end-next, whose handler is no last callback.
       check nested.load == (if how == "reset": 1 else: 2)
       c.close()
+
+  test "a closure freed with its request may answer another one":
+    # The answer removes a stream from the table while the first is being ended.
+    # Which of them that moves depends on the victim, so take each in turn.
+    const n = keepers
+    for how in ["send", "head", "ws", "sink", "drain"]:
+      for victim in 0 ..< n:
+        checkpoint how & " " & $victim
+        chained.store 0
+        var c = newH2TestConn(srv.port)
+        const last = 2'u32 * n + 1
+        var f = ""
+        if how == "drain": f.addSettingFrame(setInitialWindowSize, 1000)
+        for i in 0 ..< n:
+          f.addRequest(uint32(2 * i + 1), head("/keep/hold/-1"), endStream = true)
+        var fields = head("/keep/" & how & "/" & $victim)
+        if how == "head": fields[0][1] = "HEAD"
+        elif how == "ws":
+          fields[0][1] = "CONNECT"
+          fields.insert((":protocol", "websocket"), 1)
+          fields.add ("sec-websocket-version", "13")
+        f.addRequest(last, fields, endStream = how notin ["ws", "sink"])
+        c.sendAll(f)
+        check waitFor(proc (): bool = chained.load == n + 1)
+        f = ""
+        f.addRequest(last + 2, head("/drop/" & how), endStream = true)
+        if how == "drain":
+          f.addWindowUpdate(0, 2 * parkBytes)
+          f.addWindowUpdate(last, 2 * parkBytes)
+        elif how == "sink": f.addData(last, "x", endStream = true)
+        c.sendAll(f)
+        # The victim, the request that did this, and the one kept last (whose
+        # stream, as a WebSocket, only our own close frame would end).
+        var want = @[uint32(2 * victim + 1), last + 2]
+        if how != "ws": want.add last
+        proc done(fr: seq[Frame]): bool =
+          var got: set[uint8]
+          for x in fr:
+            if x.typ in [uint8(ftData), uint8(ftHeaders)] and
+                (x.flags and flagEndStream) != 0: got.incl uint8(x.streamId)
+          for sid in want:
+            if uint8(sid) notin got: return false
+          true
+        check done(c.readFrames(timeoutMs = 5000, until = done))
+        c.close()
 
 srv.close()
 echo "http2 stream teardown ok"

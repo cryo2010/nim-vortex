@@ -1714,7 +1714,7 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   st.rs.responded = true
   st.rs.noteStatus(code)
   let skipBody = st.isHead
-  dropGone(st.rs)                        # may run a destructor: `st` ends here
+  dropGone(h2.core, st.rs)
   let bodiless = bodilessStatus(code)
   var hb = newStringOfCap(256)
   h2.emitTableSizeUpdate(hb)
@@ -1897,6 +1897,7 @@ proc h2SetOnBody*(c: ptr Connection, sid: uint32, cb: BodyCb,
   let owed = h2.unackedBody(sid)
   h2.creditStream(c, sid, owed)
   h2.creditConnFor(c, sid, owed)
+  let replaced = move h2.streams[sid].rs.onBodyCb  # freed last (as in dropGone)
   h2.streams[sid].rs.onBodyCb = cb
   h2.streams[sid].bodyManualAck = manualAck
   if h2.streams[sid].isWsConnect:

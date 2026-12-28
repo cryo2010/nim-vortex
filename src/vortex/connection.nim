@@ -1498,15 +1498,18 @@ func fileDue*(rs: RequestState): bool {.inline.} =
   ## `sendFile` has the request, and the head is still to come from the worker.
   rs.fileAnswer and not rs.responded
 
-proc dropGone*(rs: var RequestState) {.inline.} =
-  ## The application ended the request itself: there is nothing to tell it.
-  if rs.life != nil: rs.life.onGone.setLen(0)
+proc dropGone*(core: ptr LoopCore, rs: var RequestState) {.inline.} =
+  ## The application ended the request itself: there is nothing to tell it. The
+  ## loop frees the callbacks, at the end of its pass: a destructor of what they
+  ## captured may answer another request, which moves `rs` under the caller.
+  if rs.life != nil and rs.life.onGone.len > 0:
+    core.events.add RequestLife(onGone: move rs.life.onGone, dropped: true)
 
 proc endLife*(core: ptr LoopCore, rs: var RequestState,
               outcome: RequestOutcome) {.raises: [].} =
   ## The request is over, now. (HTTP/1 goes through endH1.)
   if rs.life == nil: return
-  if outcome == RequestOutcome.Completed: dropGone(rs)
+  if outcome == RequestOutcome.Completed: dropGone(core, rs)
   let life = move rs.life
   if core.config.onComplete.prc != nil: life.conclude(outcome)
   if life.over or life.onGone.len > 0: core.events.add life
@@ -1518,7 +1521,7 @@ proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
   if c.pendingOut == 0 or core.config.onComplete.prc == nil:
     endLife(core, rs, RequestOutcome.Completed)
   else:
-    dropGone(rs)
+    dropGone(core, rs)
     rs.life.endPos = c.stall.taken + c.pendingOut
     c.ending.add move rs.life
 

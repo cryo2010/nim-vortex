@@ -832,7 +832,8 @@ proc closeConn(loop: Loop, c: ptr Connection,
         tlsShutdown(c.ssl)
       freeTlsSession(c.ssl)
       c.ssl = nil
-  c.h2 = nil
+  let ended = move c.h2          # freed last: a destructor of what the
+                                 # application left in it may send
   clearRespHeaders(addr loop.core, c.fd, c.gen)  # drop pending res.headers, if any
   # Actually freeing: no worker task may still pin this slot (R2). The guard at
   # the top defers while pinned, and c.closeRequested (set above) makes
@@ -1772,7 +1773,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     # would have it read the rest of that body as the next request. A streamed
     # response still open (a failed worker behind a sendHead) is cut, as below.
     c.rs.respStreaming = false
-    dropGone(c.rs)
+    dropGone(addr loop.core, c.rs)
     endH1(addr loop.core, c, RequestOutcome.Aborted)
     if loop.finishEarly(c): loop.flushOut(c)
   elif c.closeAfterFlush:
@@ -1785,7 +1786,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     # let the next response's bytes be read as chunk data of this one (response
     # desync). Flush whatever is buffered and close instead of resetting.
     c.rs.respStreaming = false
-    dropGone(c.rs)
+    dropGone(addr loop.core, c.rs)
     endH1(addr loop.core, c, RequestOutcome.Aborted)
     c.state = csClosing
     c.closeAfterFlush = true
@@ -2563,7 +2564,7 @@ when not defined(plainHttp):
                                  # closeRequested in closeConn)
     if slot.conn != nil:
       h3Free(H3Conn(slot.conn))
-      slot.conn = nil
+    let ended = move slot.conn   # freed last, as in closeConn
     clearRespHeaders(addr loop.core, h3SlotFd(idx), slot.gen)
     inc slot.gen
     slot.closeReq = false
@@ -3800,6 +3801,9 @@ proc runEvents(loop: Loop) {.gcsafe.} =
   let batch = move loop.core.events
   let hook = loop.core.config.onComplete
   for life in batch:
+    if life.dropped:
+      noteDrainFire(addr loop.core)      # so may the end of what it captured
+      continue
     for cb in life.onGone:
       noteDrainFire(addr loop.core)      # it may complete a Future (#421)
       try: cb()
@@ -3922,6 +3926,7 @@ proc run*(loop: Loop) =
         let qt = ngTimeoutMs()
         if qt >= 0:
           timeoutMs = max(1, min(timeoutMs, qt))
+      if loop.h3FlushPending: timeoutMs = 0        # runEvents had one send
     if loop.sslReady.len > 0:
       # Decrypted plaintext is waiting inside OpenSSL for a connection whose
       # socket is drained: there is no event to wait for, so do not wait. Without

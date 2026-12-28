@@ -1317,7 +1317,7 @@ proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
   var nv = toVq(hdrs)
   let sendBody = body.len > 0 and not st.isHead and not bodiless
   st.rs.noteStatus(code)
-  dropGone(st.rs)
+  dropGone(core, st.rs)
   if sendBody: st.rs.noteSent(body.len)
   vqSubmitResponse(conn.vq, int64(sid), cint(code), addr nv[0], csize_t(nv.len),
     (if sendBody: cast[ptr uint8](unsafeAddr body[0]) else: nil),
@@ -1431,6 +1431,7 @@ proc h3SetRespComp*(conn: H3Conn, sid: uint64, comp: RootRef, enc: string) =
 proc h3SetOnBody*(conn: H3Conn, sid: uint64, cb: BodyCb, manualAck = false) =
   if sid notin conn.streams: return
   h3AckBody(conn, sid, high(int))   # a replaced sink's bytes, as in h2SetOnBody
+  let replaced = move conn.streams[sid].rs.onBodyCb  # freed last (as in dropGone)
   conn.streams[sid].rs.onBodyCb = cb
   conn.streams[sid].bodyManualAck = manualAck
   if conn.streams[sid].isWsConnect:        # as in h2SetOnBody
