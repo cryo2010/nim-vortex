@@ -77,12 +77,14 @@ proc h1ClientLoop*(ctx: ClientCtx) {.thread.} =
   var buf = newString(256 * 1024)
   var count = 0'i64
   var fd = osInvalidSocket
+  var answered = false      # this connection has had a complete response
   while not ctx.stop[].load(moRelaxed):
     if fd == osInvalidSocket:
       fd = connectLocal(ctx.port)
       if fd == osInvalidSocket:
         ctx.countError()
         continue
+      answered = false
     block batch:
       var sent = 0
       while sent < request.len:
@@ -90,6 +92,7 @@ proc h1ClientLoop*(ctx: ClientCtx) {.thread.} =
         if n <= 0:
           fd.close()
           fd = osInvalidSocket
+          if not answered: ctx.countError()
           break batch
         sent += n
       var pending = ctx.depth
@@ -98,9 +101,11 @@ proc h1ClientLoop*(ctx: ClientCtx) {.thread.} =
       while pending > 0:
         let n = recv(fd, addr buf[have], buf.len - have, cint(0))
         if n <= 0:
+          let timedOut = n < 0 and errno == EAGAIN
           fd.close()
           fd = osInvalidSocket
-          if n < 0: ctx.countError()
+          # A close between responses is allowed.
+          if timedOut or not answered or pos < have: ctx.countError()
           break batch
         have += n
         while pending > 0:
@@ -115,6 +120,12 @@ proc h1ClientLoop*(ctx: ClientCtx) {.thread.} =
             break batch
           let respEnd = headerEnd + 4 + bodyLen
           if respEnd > have: break
+          if not buf.continuesWith(responseBody, headerEnd + 4):
+            fd.close()
+            fd = osInvalidSocket
+            ctx.countError()
+            break batch
+          answered = true
           pos = respEnd
           dec pending
           inc count
@@ -163,10 +174,11 @@ proc report*(results: seq[(string, float)]) =
 
 proc measure*(results: var seq[(string, float)], name: string,
               client: ClientProc, port, conns, seconds, depth: int) =
-  ## Warm up, measure and print one row. Errors, or no response at all, make
-  ## the benchmark exit nonzero.
-  discard runLoad(client, port, conns, 1, depth)
-  let (rps, errors) = runLoad(client, port, conns, seconds, depth)
+  ## Warm up, measure and print one row. Errors (in the warmup too), or no
+  ## response at all, make the benchmark exit nonzero.
+  let warmup = runLoad(client, port, conns, 1, depth)
+  var (rps, errors) = runLoad(client, port, conns, seconds, depth)
+  errors += warmup.errors
   results.add (name, rps)
   echo name.alignLeft(26), align($int(rps), 10), " req/s",
        (if errors > 0: "  (" & $errors & " client errors)" else: "")

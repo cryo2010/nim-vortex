@@ -10,8 +10,8 @@
 ##
 ## Build and run (deps resolved by the nimble task):
 ##   nimble perf
-## or by hand, with httpbeast and chronos installed:
-##   nim c -r -d:danger --threads:on --mm:orc bench/perf_http1_1.nim
+## or by hand, with httpbeast, powpow, mummy and chronos installed:
+##   nim c -r -d:danger -d:plainHttp --threads:on --mm:orc bench/perf_http1_1.nim
 ##
 ## Tunables: -d:benchSeconds=5 -d:benchConns=32 -d:benchDepth=8
 ##

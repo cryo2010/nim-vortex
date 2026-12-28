@@ -53,8 +53,8 @@ nimble stress          # short smoke of all six
 nimble loadtest        # k6: hold a load, chart latency + server CPU/mem  (localhost:3000)
 nimble saturate        # h2load: saturate, chart server CPU/mem + req/s   (localhost:3001)
 
-nimble perf         # local HTTP/1.1 throughput vs other servers (not pass/fail)
-nimble perf2        # local HTTP/2 vs HTTP/1.1 throughput on vortex (not pass/fail)
+nimble perf         # local HTTP/1.1 throughput vs other servers (fails on errors, not on speed)
+nimble perf2        # local HTTP/2 vs HTTP/1.1 throughput on vortex (same)
 nimble bench        # Dockerized per-workload perf suite: req/s | MB/s + latency
 ```
 
