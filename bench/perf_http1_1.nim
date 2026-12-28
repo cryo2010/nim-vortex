@@ -10,8 +10,8 @@
 ##
 ## Build and run (deps resolved by the nimble task):
 ##   nimble perf
-## or by hand, with httpbeast and chronos installed:
-##   nim c -r -d:danger --threads:on --mm:orc bench/perf_http1_1.nim
+## or by hand, with httpbeast, powpow, mummy and chronos installed:
+##   nim c -r -d:danger -d:plainHttp --threads:on --mm:orc bench/perf_http1_1.nim
 ##
 ## Tunables: -d:benchSeconds=5 -d:benchConns=32 -d:benchDepth=8
 ##
@@ -117,13 +117,12 @@ proc orchestrate() =
                          options = {poParentStreams})
     if not waitReady(t.port):
       echo t.name, ": failed to start"
+      programResult = 1
       p.kill()
       p.close()
       continue
-    discard runLoad(h1ClientLoop, t.port, benchConns, 1, depth) # warmup
-    let rps = runLoad(h1ClientLoop, t.port, benchConns, benchSeconds, depth)
-    results.add (t.name, rps)
-    printRow(t.name, rps)
+    results.measure(t.name, h1ClientLoop, t.port, benchConns, benchSeconds,
+                    depth)
     p.kill()
     p.close()
     sleep(300)

@@ -13,7 +13,9 @@ proc powHandler(req: HttpRequest, res: HttpResponse) {.gcsafe.} =
 
 proc servePowpow*(port: int) =
   ## All-cores multi-thread server (numThreads = 0 -> countProcessors()).
-  let server = newMultiThreadHttpServer()
+  let server =
+    when declared(newMultiThreadHttpServer): newMultiThreadHttpServer()
+    else: newHttpServer(numThreads = 0)      # its name since powpow 0.1.11
   server.start(powHandler, "127.0.0.1", port)
 
 proc servePowpow1*(port: int) =

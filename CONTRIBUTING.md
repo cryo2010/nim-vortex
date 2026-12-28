@@ -129,8 +129,8 @@ sh bench/run.sh         # drive load: wrk / oha / ab, plus h2load for HTTP/2
 
 `bench/run.sh` honors `PORT`, `DUR`, and `CONNS` environment variables.
 
-Comparison benchmarks pit vortex against httpbeast, std/asynchttpserver,
-and chronos. The task requirements (httpbeast, chronos) install
+Comparison benchmarks pit vortex against httpbeast, powpow, mummy,
+std/asynchttpserver, and chronos. The task requirements install
 automatically:
 
 ```sh
