@@ -1507,9 +1507,13 @@ proc h2WsTeardownAll*(c: ptr Connection) =
   ## dies. Loop thread; called from the event loop's closeConn.
   if c.h2 == nil: return
   let h2 = H2Conn(c.h2)
-  for sid, st in h2.streams.mpairs:
+  # Detach them all first: an onClose may answer another stream, which takes that
+  # one out of the table.
+  var closed: seq[WsConn]
+  for st in h2.streams.mvalues:
     let w = detachWs(h2, st)
-    if w != nil: wsStreamClosed(h2.core, c, w)
+    if w != nil: closed.add w
+  for w in closed: wsStreamClosed(h2.core, c, w)
 
 proc h2WsNoteBacklogs*(c: ptr Connection) =
   ## The connection is going away once a worker lets go of it: publish that nothing

@@ -14,10 +14,17 @@ when defined(wsDeflate):
 
 var concurrent: Atomic[int]
 var maxConcurrent: Atomic[int]
+var holding: Atomic[int]                  # requests in `held`
+var closes: Atomic[int]                   # onClose deliveries on /answers
+var held {.threadvar.}: seq[Response]     # /hold requests, on the loop thread
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
   if req.isWebSocketUpgrade:
     let ws = req.acceptWebSocket(["chat", "json"])
+    if req.path == "/answers":
+      ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+        if held.len > 0: held.pop.send(Http200, "peer left")
+        discard closes.fetchAdd(1)
     ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       if data == "proto?":
         ws.send(ws.subprotocol)
@@ -31,6 +38,9 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
           discard concurrent.fetchSub(1)
       else:
         ws.send(data, kind)                    # echo, same kind
+  elif req.path == "/hold":
+    held.add res
+    discard holding.fetchAdd(1)
   else:
     res.send(Http200, "not ws")
 
@@ -268,6 +278,32 @@ withServer(RequestHandler(handler),
       for i in 0 ..< 4: check msgs[i].payload == "b:blockme"
       check maxConcurrent.load == 1               # per-stream pin held
       c.close()
+
+    test "an onClose may answer another stream when the connection dies":
+      const n = 4
+      var c = newH2TestConn(port)
+      var f = ""
+      for i in 0'u32 ..< n:
+        f.addExtendedConnect(4 * i + 1,
+          {":method": "CONNECT", ":protocol": "websocket", ":scheme": "http",
+           ":path": "/answers", ":authority": "x", "sec-websocket-version": "13"})
+        f.addRequest(4 * i + 3, {":method": "GET", ":path": "/hold",
+                                 ":scheme": "http", ":authority": "x"})
+      c.sendRaw(f)
+      for _ in 1 .. 200:
+        if holding.load == n: break
+        sleep(10)
+      check holding.load == n
+      c.close()
+      for _ in 1 .. 200:
+        if closes.load == n: break
+        sleep(10)
+      check closes.load == n
+      var d = newH2TestConn(port)             # the loop thread is still there
+      d.sendHeaders(1)
+      check d.readFrames(2000, until = proc(fr: seq[Frame]): bool =
+        fr.hasResponse(1)).hasResponse(1)
+      d.close()
 
     when defined(wsDeflate):
       test "permessage-deflate negotiated and round-trips over HTTP/2":
