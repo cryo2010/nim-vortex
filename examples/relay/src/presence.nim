@@ -87,7 +87,7 @@ proc run(cfg: Config) {.thread.} =
       if last: break
       RedisErrors.add
       redis.close()
-      stderr.writeLine "relay: presence: ", e.msg
+      logLine "presence: ", e.msg
       sleep 400
     sleep flushMs
   redis.close()

@@ -108,7 +108,7 @@ still serving then, so a migration must suit both versions.
 
 | Variable | Default | |
 | --- | --- | --- |
-| `ORDERS_DATABASE_URL` | | libpq connection string; give it a `connect_timeout` |
+| `ORDERS_DATABASE_URL` | | libpq connection string; give it a `connect_timeout`. That does not cover looking up the host: the image sets `RES_OPTIONS=timeout:1`, and `--dns-search .` keeps search domains from adding to it |
 | `ORDERS_SESSION_SECRETS` | | comma-separated, 32 characters or more each |
 | `ORDERS_TLS_CERT`, `ORDERS_TLS_KEY` | | PEM files |
 | `ORDERS_TRUSTED_PROXIES` | | peers that must send a PROXY header; empty: no proxy |

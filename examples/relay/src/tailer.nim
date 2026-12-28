@@ -62,7 +62,7 @@ proc run(a: Args) {.thread.} =
     except CatchableError as e:
       RedisErrors.add
       redis.close()
-      stderr.writeLine "relay: tail: ", e.msg
+      logLine "tail: ", e.msg
       sleep 250
   redis.close()
 
@@ -78,7 +78,7 @@ proc firstId*(cfg: Config, stopAsked: var Atomic[bool]): EventId =
       redis.close()
       return
     except CatchableError as e:
-      stderr.writeLine "relay: waiting for Redis: ", e.msg
+      logLine "waiting for Redis: ", e.msg
       sleep 500
 
 proc startTail*(cfg: Config, loops: seq[LoopHandle], start: EventId) =

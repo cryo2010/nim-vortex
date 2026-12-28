@@ -176,7 +176,7 @@ generation=0
 start_replica() {  # a|b step-of-the-secret-rotation
   generation=$((generation + 1))
   echo "$generation" > "$tmp/$1"
-  run -d --name "$p-$1" --network-alias "orders-$1" --stop-timeout 40 \
+  run -d --name "$p-$1" --network-alias "orders-$1" --stop-timeout 40 --dns-search . \
     --log-driver json-file --read-only --cap-drop ALL --security-opt no-new-privileges \
     -v "$certs":/certs:ro -v "$secrets/app-url":/run/secrets/db:ro \
     -v "$secrets/sessions.$2":/run/secrets/sessions:ro \

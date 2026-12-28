@@ -26,6 +26,11 @@ var
   settings: Settings                  ## set before serving, then read only
   passwordLimit = newRateLimiter(ratePerSec = 5, burst = 50)
 
+proc logLine(parts: varargs[string, `$`]) =
+  ## One write per line, so that threads do not mix theirs.
+  let line = "registry: " & parts.join("") & "\n"
+  discard stderr.writeBuffer(unsafeAddr line[0], line.len)
+
 # --- responses ---------------------------------------------------------------
 
 proc fail(res: Response, status: int, code, message: string,
@@ -39,7 +44,7 @@ proc fail(res: Response, r: Refusal) =
 proc failStorage(res: Response, e: ref OSError) =
   if e.isFull: res.fail(507, "UNKNOWN", "the registry's storage is full")
   else:
-    stderr.writeLine "registry: storage error: ", e.msg
+    logLine "storage error: ", e.msg
     res.fail(500, "UNKNOWN", "storage error")
 
 # --- who may do what ---------------------------------------------------------
@@ -172,7 +177,7 @@ proc releaseLoop() {.thread.} =
         {.gcsafe.}: r.writer.suspend(r.batch)
       else: r.writer.drop()
     except CatchableError as e:
-      stderr.writeLine "registry: upload ", r.writer.id, " not saved: ", e.msg
+      logLine "upload ", r.writer.id, " not saved: ", e.msg
       r.writer.drop()
 
 proc release(u: Upload, keep: bool) =
@@ -503,7 +508,7 @@ proc routes(maxBlobBytes: int): Router =
   app
 
 proc die(message: string) {.noreturn.} =
-  stderr.writeLine "registry: ", message
+  logLine message
   quit(1)
 
 proc envInt(name: string, default: int): int =
@@ -595,7 +600,7 @@ proc serve() =
     if waited >= interval:
       waited = 0
       try: count(expiredUploads, sweepUploads(settings.uploadTtl))
-      except CatchableError as e: stderr.writeLine "registry: sweep: ", e.msg
+      except CatchableError as e: logLine "sweep: ", e.msg
     sleep(200)
     waited += 200
 

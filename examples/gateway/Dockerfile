@@ -50,6 +50,9 @@ RUN nim c -o:/out/origin gateway/verify/origin.nim && \
     nim c -d:naviHttp3 -o:/out/verify gateway/verify/verify.nim
 
 FROM ${BASE} AS runtime
+# Ask again after a second when a name server does not answer, not after the default 5:
+# navi looks names up on the event loop, which stands still meanwhile.
+ENV RES_OPTIONS=timeout:1
 RUN for i in 1 2 3 4 5; do \
       pacman -Syu --noconfirm --needed --disable-sandbox \
         openssl libngtcp2 libnghttp3 curl && break; \
