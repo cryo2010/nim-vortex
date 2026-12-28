@@ -20,20 +20,34 @@ proc pattern(n: int): string =
 proc same(a, b: string): bool = a == b
   ## `check a == b` would print both, and they are large.
 
-var held {.threadvar.}: Response   # the stream `/hold` left open
+var held {.threadvar.}: seq[Response]   # the streams not answered yet
 var bufferedPeak: Atomic[int]
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
   if req.path == "/hold":
-    held = res
+    held.add res
   elif req.path == "/echo":
     res.send(Http200, req.body)
   elif req.path == "/early":
     # Answered before the request has ended, so the end of the response ends the
     # sink as well, from inside the scheduler pass that sends it.
     req.onBody(proc (data: openArray[char], last: bool) {.gcsafe.} =
-      if last: held.send(Http200, "held"))
+      if last:
+        for r in move held: r.send(Http200, "held"))
     res.send(Http200, pattern(100))
+  elif req.path == "/chain":
+    # The end of each response answers the stream that came after it.
+    held.add res
+    req.onBody(proc (data: openArray[char], last: bool) {.gcsafe.} =
+      if last and held.len > 0:
+        let next = held[0]
+        held.delete 0
+        next.send(Http200, "c"))
+  elif req.path == "/start":
+    let first = held[0]
+    held.delete 0
+    first.send(Http200, "c")
+    res.send(Http200, "started")
   else:
     res.send(Http200, pattern(parseInt(req.path.strip(chars = {'/'}))))
     let c = conn(res.core, res.fd, res.gen)
@@ -41,9 +55,12 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
 
 const streaming = proc (core: ptr LoopCore, fd: int32, gen: uint32,
                         stream: uint32): bool {.gcsafe.} =
-  Request(core: core, fd: fd, gen: gen, stream: stream).path == "/early"
+  let req = Request(core: core, fd: fd, gen: gen, stream: stream)
+  if req.path == "/answered": response(req).send(Http200, "predicate")
+  req.path in ["/early", "/chain"]
 
-var srv = newVortex(RequestHandler(handler), initVortexConfig(numThreads = 1),
+var srv = newVortex(RequestHandler(handler), initVortexConfig(numThreads = 1,
+                                                           maxConcurrentStreams = 1000),
                     streamRoute = streaming).start(0)
 
 proc addGet(buf: var string, sid: uint32, path: string, priority = "u=3",
@@ -151,7 +168,9 @@ suite "HTTP/2 buffered responses":
     f.addGet(5, "/20000")
     f.addGet(7, "/20000")
     c.sendRaw(f)
-    check c.readFrames(300).count(ftData) == 0
+    # All are answered but the first, which waits for the end of the second.
+    check c.readFrames(until = proc (fr: seq[Frame]): bool =
+      fr.count(ftHeaders) >= 3).count(ftData) == 0
     f = ""
     f.addSettingFrame(setInitialWindowSize, wide)
     c.sendRaw(f)
@@ -159,6 +178,47 @@ suite "HTTP/2 buffered responses":
     check fr.dataFrames.len == 6
     check fr.dataFrames[0] == (3'u32, 100, true)
     check fr.dataFrames[^1] == (1'u32, 4, true)
+    c.close()
+
+  test "responses sent as another one ends go out by priority":
+    var c = connect(wide, int(wide))
+    var f = ""
+    f.addGet(1, "/hold", "u=7")
+    f.addGet(3, "/hold", "u=0")
+    f.addGet(5, "/early", endStream = false)
+    c.sendRaw(f)
+    let fr = c.readFrames(until = ended(3))
+    check fr.dataFrames == @[(5'u32, 100, true), (3'u32, 4, true),
+                             (1'u32, 4, true)]
+    c.close()
+
+  test "nor do such responses nest, however many follow each other":
+    const n = 400                                # deep enough to end a debug build
+    var c = connect(wide, int(wide))
+    var f = ""
+    for i in 0 ..< n: f.addGet(uint32(2 * i + 1), "/chain", endStream = false)
+    f.addGet(2 * n + 1, "/start")
+    c.sendAll(f)
+    let fr = c.readFrames(until = ended(n + 1))
+    var got: seq[uint32]
+    for (sid, size, last) in fr.dataFrames:
+      if size == 1 and last: got.add sid
+    var want: seq[uint32]
+    for i in 0 ..< n: want.add uint32(2 * i + 1)
+    check got == want
+    c.close()
+
+  test "a stream-route predicate that answers costs the other streams nothing":
+    var c = connect(wide, int(wide))
+    var f = ""
+    f.addGet(1, "/10")
+    f.addGet(3, "/answered")
+    f.addGet(5, "/20")
+    c.sendRaw(f)
+    let fr = c.readFrames(until = ended(3))
+    check fr.body(1) == pattern(10)
+    check fr.body(3) == "predicate"
+    check fr.body(5) == pattern(20)
     c.close()
 
   test "a large response is not buffered past respHighWater":

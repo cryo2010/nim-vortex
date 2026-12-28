@@ -1161,7 +1161,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
   ## END_STREAM, and the caller completes the stream. A mid-body write leaves it
   ## false; finish(), trailers and the WebSocket close stay with emitOneFrame.
   let st = h2.findStream(sid)
-  if st.ws != nil: return 0
+  if st == nil or st.ws != nil: return 0
   if st.pendingBody.len > st.pendingPos: return 0    # queued bytes go first
   if h2.h2NextUrgency() >= 0: return 0               # another stream's turn
   var off = 0
@@ -1688,8 +1688,8 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   if st == nil or st.rs.responded: return
   st.rs.responded = true
   st.rs.noteStatus(code)
-  dropGone(st.rs)
   let skipBody = st.isHead
+  dropGone(st.rs)                        # may run a destructor: `st` ends here
   let bodiless = bodilessStatus(code)
   var hb = newStringOfCap(256)
   h2.emitTableSizeUpdate(hb)
@@ -1722,15 +1722,20 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
     # inside a scheduler pass is queued whole: the pass hands out the turns.
     let sent = if h2.scheduling: 0 else: h2.h2WriteDirect(c, sid, body, last = true)
     if sent == body.len:
+      # Ended as in a pass: what the stream's callbacks send is queued and goes
+      # out by priority, and does not nest however many streams follow.
+      h2.scheduling = true
       h2.completeStream(c, sid)
-      h2.h2ResumeProducers(c)            # as at the end of a scheduler pass
-      return
-    st.pendingBody = newString(body.len - sent)
-    copyMem(addr st.pendingBody[0], unsafeAddr body[sent], body.len - sent)
-    st.pendingPos = 0
-    st.pendingIsLast = true
-    h2.syncSendState(st[])               # backlog grew (#339)
-    h2.h2Enqueue(sid)
+      h2.scheduling = false
+    else:
+      let st = h2.findStream(sid)
+      if st == nil: return
+      st.pendingBody = newString(body.len - sent)
+      copyMem(addr st.pendingBody[0], unsafeAddr body[sent], body.len - sent)
+      st.pendingPos = 0
+      st.pendingIsLast = true
+      h2.syncSendState(st[])             # backlog grew (#339)
+      h2.h2Enqueue(sid)
     h2.h2Schedule(c)
 
 proc h2SendInformational*(c: ptr Connection, code: int, sid: uint32,
@@ -2893,5 +2898,4 @@ proc h2Stream*(c: ptr Connection, sid: uint32): ptr H2Stream =
   ## codec state at all -- dereferencing it here SIGSEGVed the h2+sync chaos
   ## soak. Mirrors the guard every sibling accessor already has.
   let h2 = h2Conn(c)
-  if h2 == nil: return nil
-  if sid in h2.streams: addr h2.streams[sid] else: nil
+  if h2 == nil: nil else: h2.findStream(sid)
