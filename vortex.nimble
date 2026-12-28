@@ -39,7 +39,7 @@ proc ensureNimblePath() =
 taskRequires "perf", "httpbeast >= 0.4.0"
 taskRequires "perf", "chronos >= 4.0.0"
 taskRequires "perf", "mummy >= 0.4.0"
-taskRequires "perf", "powpow >= 0.1.8"
+taskRequires "perf", "powpow == 0.1.8"   # later releases renamed the server API
 
 task perf, "Run the HTTP/1.1 throughput comparison benchmark":
   ensureNimblePath()

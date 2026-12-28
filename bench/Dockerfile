@@ -31,10 +31,14 @@ COPY tests ./tests
 COPY fuzz ./fuzz
 COPY bench/*.nim bench/run.sh ./bench/
 
-RUN nimble install httpbeast chronos -y
-RUN nim c --mm:orc --threads:on -d:danger \
+# The package index from its source: the sites nimble asks first can fail.
+RUN mkdir -p ~/.nimble && curl -fsSL --retry 3 -o ~/.nimble/packages_official.json \
+      https://raw.githubusercontent.com/nim-lang/packages/master/packages.json
+RUN nimble install -y "nimcrypto@>= 0.6.0" "chronos@>= 4.0.0" \
+      "httpbeast@>= 0.4.0" "mummy@>= 0.4.0" "powpow@== 0.1.8"
+RUN nim c --mm:orc --threads:on -d:danger -d:plainHttp \
       -o:bench/perf_http1_1 bench/perf_http1_1.nim && \
-    nim c --mm:orc --threads:on -d:danger \
+    nim c --mm:orc --threads:on -d:danger -d:plainHttp \
       -o:bench/perf_http2 bench/perf_http2.nim
 
 CMD ["./bench/perf_http1_1"]
