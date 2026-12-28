@@ -90,7 +90,7 @@ task leakcheck, "Leak gate for the async adapters' per-thread state (needs chron
   # tests/test_adapter.nim built against asyncdispatch and chronos, run under
   # `leaks --atExit` on macOS (LeakSanitizer on Linux); fails on a leaked
   # dispatcher or adapter table (#422). CI runs the script directly in the
-  # sanitize job (a failure here would be masked by nim-lang/nimble#1802).
+  # leakcheck job (a failure here would be masked by nim-lang/nimble#1802).
   exec "bash tests/leakcheck.sh asyncdispatch chronos"
 
 proc runCodecTest(test, flags: string) =

@@ -30,7 +30,11 @@ jobs:
       fail-fast: false
       matrix:
         mm: [orc, arc]         # memory managers; orc is the recommended one
+        # tests/run.sh runs this share of the suites. Every share has to be listed:
+        # nothing notices one that is missing, and its suites would not run.
+        shard: ["1/4", "2/4", "3/4", "4/4"]
     env:
+      SHARD: ${{ matrix.shard }}
       NIM_MM: ${{ matrix.mm }}   # tests/config.nims reads this
       NIM_COMPRESS: "1"          # build gzip/brotli/zstd so those tests run
     steps:
@@ -60,18 +64,19 @@ jobs:
         run: bash tests/run.sh
 
       - name: TLS material never prompts for a passphrase (tty guard)
+        if: startsWith(matrix.shard, '1/')    # once for each memory manager
         # The suites above run without a controlling tty, so a private key that
         # (re)introduces OpenSSL's interactive "Enter PEM pass phrase" prompt
         # reads EOF and passes silently -- exactly how the QUIC engine's missing
         # passphrase callback hid for so long. Re-run the prompt-prone suites
         # under a real PTY (util-linux `script`) with a timeout: a prompt now
         # blocks -> timeout -> failure, and any prompt text also fails the grep.
-        # Reuses the binaries `nim c -r` already built next to each source.
+        # Built here, since the suites may be in another share.
         run: |
           set -euo pipefail
           for t in test_tls_key_options test_tls_h3_material; do
             echo "== pty guard: $t =="
-            if [ ! -x "tests/$t" ]; then echo "missing tests/$t"; exit 1; fi
+            nim c --hints:off "tests/$t.nim"
             out=$(timeout 90 script -qec "tests/$t" /dev/null) || {
               echo "$out"
               echo "FAIL: $t hung or errored under a PTY (passphrase prompt?)"
@@ -84,6 +89,7 @@ jobs:
           done
 
       - name: Build zero-dependency variant
+        if: startsWith(matrix.shard, '1/')
         run: >-
           nim c --mm:${{ matrix.mm }} --threads:on -d:plainHttp
           -o:/tmp/vortex_plain src/vortex.nim
@@ -219,12 +225,17 @@ jobs:
 
   sanitize:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]   # as in the test job
     # Privileged so we can lower the host's mmap randomization (see below);
     # arch for OpenSSL >= 3.5, like the test job.
     container:
       image: archlinux:latest
       options: --privileged
     env:
+      SHARD: ${{ matrix.shard }}
       NIM_SANITIZE: "1"          # tests/config.nims adds -fsanitize=address,undefined
       NIM_COMPRESS: "1"          # ASan-cover the gzip/brotli/zstd paths too
       ASAN_OPTIONS: detect_leaks=0:detect_container_overflow=0
@@ -247,8 +258,26 @@ jobs:
         # fails the job. Direct via tests/run.sh (not `nimble test`) so a failure
         # is not masked by nim-lang/nimble#1802.
         run: bash tests/run.sh
+
+  leakcheck:
+    runs-on: ubuntu-latest
+    container:                   # as in the sanitize job
+      image: archlinux:latest
+      options: --privileged
+    env:
+      NIM_COMPRESS: "1"
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - name: Lower ASLR entropy for AddressSanitizer
+        run: sysctl -w vm.mmap_rnd_bits=28 || true
+      - name: Install toolchain
+        run: >-
+          pacman -Syu --noconfirm --needed --disable-sandbox
+          nim gcc git curl openssl zlib brotli zstd libngtcp2 libnghttp3
+      - uses: actions/checkout@v7
+      - name: Install nimcrypto
+        run: sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
       - name: Install chronos
-        if: ${{ !cancelled() }}
         # For the leak gate's chronos build. Retry: nimble fetches chronos's deps
         # from several git remotes, which occasionally hit a transient error.
         run: |
@@ -259,14 +288,13 @@ jobs:
           done
           [ -n "$ok" ] || { echo "chronos install failed after retries"; exit 1; }
       - name: Leak gate for the async adapters' per-thread state (LeakSanitizer)
-        # The suite above runs with LeakSanitizer off (detect_leaks=0 in the job
-        # env: the whole-suite report has leaks unrelated to any one change).
-        # This step turns it on for the shared adapter suite, built against
+        # The sanitize job runs with LeakSanitizer off (detect_leaks=0 in its env:
+        # the whole-suite report has leaks unrelated to any one change).
+        # This job turns it on for the shared adapter suite, built against
         # asyncdispatch and chronos, and fails on any leaked root allocated by a
         # dispatcher or by the adapters' thread-local tables: a loop thread's
         # teardown must release those, and each leaked once per loop thread
         # that used the adapter (#422). The script sets its own ASAN_OPTIONS.
-        if: ${{ !cancelled() }}
         run: bash tests/leakcheck.sh asyncdispatch chronos
 
   testchronos:

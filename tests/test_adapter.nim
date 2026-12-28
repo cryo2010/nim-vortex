@@ -1911,7 +1911,7 @@ proc hLoopCpu(req: Request, res: Response) {.async.} =
 # sleeps its full wait costs under a millisecond over their 2 s windows (0.0008
 # s measured), but a sanitizer build slows each wakeup: macOS ASan measured
 # 0.0019-0.0021 s on chronos, about 1.4x headroom under 0.003, and CI's Linux
-# sanitize job runs this suite under ASan+LSan (tests/leakcheck.sh; -d:useMalloc
+# leakcheck job runs this suite under ASan+LSan (tests/leakcheck.sh; -d:useMalloc
 # is what NIM_SANITIZE=1 implies). The fallbacks the checks must still catch, a
 # 5 ms wake cap on a timer or on the dispatcher's I/O, cost 0.013 s and more, so
 # three times the limit still fails them.
