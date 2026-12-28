@@ -15,16 +15,34 @@ when defined(wsDeflate):
 var concurrent: Atomic[int]
 var maxConcurrent: Atomic[int]
 var holding: Atomic[int]                  # requests in `held`
-var closes: Atomic[int]                   # onClose deliveries on /answers
+var closes: Atomic[int]                   # onClose deliveries on /answers, /late
+var drains: Atomic[int]                   # onDrain calls on /drains responses
 var held {.threadvar.}: seq[Response]     # /hold requests, on the loop thread
+var late {.threadvar.}: seq[Request]      # /late requests, not yet accepted
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
-  if req.isWebSocketUpgrade:
+  if req.path == "/late":
+    late.add req
+    discard holding.fetchAdd(1)
+  elif req.isWebSocketUpgrade:
     let ws = req.acceptWebSocket(["chat", "json"])
     if req.path == "/answers":
       ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
         if held.len > 0: held.pop.send(Http200, "peer left")
         discard closes.fetchAdd(1)
+    elif req.path == "/accepts":
+      ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+        if late.len > 0:
+          late.pop.acceptWebSocket().onClose =
+            proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+              discard closes.fetchAdd(1)
+    elif req.path == "/drains":
+      ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+        if held.len > 0:
+          let r = held.pop
+          r.sendHead(Http200, "text/plain")
+          discard r.write("peer left")
+          r.onDrain proc(r: Response) {.gcsafe.} = discard drains.fetchAdd(1)
     ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       if data == "proto?":
         ws.send(ws.subprotocol)
@@ -43,6 +61,11 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     discard holding.fetchAdd(1)
   else:
     res.send(Http200, "not ws")
+
+proc reaches(a: var Atomic[int], n: int): bool =
+  for _ in 1 .. 500:
+    if a.load == n: return true
+    sleep(10)
 
 # --- WebSocket framing over DATA --------------------------------------------
 
@@ -279,31 +302,49 @@ withServer(RequestHandler(handler),
       check maxConcurrent.load == 1               # per-stream pin held
       c.close()
 
-    test "an onClose may answer another stream when the connection dies":
+    proc dropWith(ws, other: string, connect = false) =
+      ## Open four WebSockets on `ws`, each beside a request to `other` that is
+      ## left waiting, then drop the connection. Four: the loop survived one.
       const n = 4
+      holding.store 0
+      closes.store 0
+      drains.store 0
       var c = newH2TestConn(port)
       var f = ""
-      for i in 0'u32 ..< n:
-        f.addExtendedConnect(4 * i + 1,
+      proc open(sid: uint32, path: string) =
+        f.addExtendedConnect(sid,
           {":method": "CONNECT", ":protocol": "websocket", ":scheme": "http",
-           ":path": "/answers", ":authority": "x", "sec-websocket-version": "13"})
-        f.addRequest(4 * i + 3, {":method": "GET", ":path": "/hold",
-                                 ":scheme": "http", ":authority": "x"})
+           ":path": path, ":authority": "x", "sec-websocket-version": "13"})
+      for i in 0'u32 ..< n:
+        open(4 * i + 1, ws)
+        if connect: open(4 * i + 3, other)
+        else: f.addRequest(4 * i + 3, {":method": "GET", ":path": other,
+                                       ":scheme": "http", ":authority": "x"})
       c.sendRaw(f)
-      for _ in 1 .. 200:
-        if holding.load == n: break
-        sleep(10)
-      check holding.load == n
+      check holding.reaches n
       c.close()
-      for _ in 1 .. 200:
-        if closes.load == n: break
-        sleep(10)
-      check closes.load == n
-      var d = newH2TestConn(port)             # the loop thread is still there
-      d.sendHeaders(1)
-      check d.readFrames(2000, until = proc(fr: seq[Frame]): bool =
+
+    proc stillServes(): bool =
+      var c = newH2TestConn(port)
+      c.sendHeaders(1)
+      result = c.readFrames(2000, until = proc(fr: seq[Frame]): bool =
         fr.hasResponse(1)).hasResponse(1)
-      d.close()
+      c.close()
+
+    test "an onClose may answer another stream when the connection dies":
+      dropWith("/answers", "/hold")
+      check closes.reaches 4
+      check stillServes()
+
+    test "a WebSocket accepted by an onClose as the connection dies is closed too":
+      dropWith("/accepts", "/late", connect = true)
+      check closes.reaches 4
+      check stillServes()
+
+    test "an onDrain registered by an onClose as the connection dies is called":
+      dropWith("/drains", "/hold")
+      check drains.reaches 4
+      check stillServes()
 
     when defined(wsDeflate):
       test "permessage-deflate negotiated and round-trips over HTTP/2":

@@ -815,8 +815,7 @@ proc closeConn(loop: Loop, c: ptr Connection,
   if c.ws != nil:
     wsClosed(addr loop.core, c)   # deliver onClose (1006 if no peer close)
   if c.h2 != nil:
-    h2NotifyClosed(c)             # last=true for every streaming request sink
-    h2WsTeardownAll(c)            # onClose for every RFC 8441 WebSocket stream
+    h2NotifyClosed(c)             # the same, for every stream
   when not defined(plainHttp):
     if c.ssl != nil:
       # One close_notify per session: beginLingerClose may already have sent it

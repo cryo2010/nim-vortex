@@ -41,6 +41,12 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     req.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
       discard sinkBytes.fetchAdd(chunk.len)
       if last: discard sinkEof.fetchAdd(1), manualAck = true)
+  of "/raise":
+    discard sinkOpen.fetchAdd(1)
+    req.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      if last:
+        discard sinkEof.fetchAdd(1)
+        raise newException(AssertionDefect, "the sink failed"))
   of "/park":
     # A streamed response the client refuses to read (it advertised a zero
     # initial window): the first write backs up and the producer parks on its
@@ -58,6 +64,7 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
 
 let routes = newStreamRoutes()
 routes.streamPath("/sink")
+routes.streamPath("/raise")
 
 var srv = newVortex(RequestHandler(handler),
                     initVortexConfig(numThreads = 1,
@@ -203,6 +210,17 @@ suite "HTTP/2 stream teardown":
     c.close()                            # disconnect with both streams open
     check waitFor(proc(): bool = sinkEof.load() > eofs)
     check waitFor(proc(): bool = drainFired.load() > drained)
+
+  test "a body sink that raises a Defect does not cost the others their last call":
+    var c = newH2TestConn(srv.port)
+    let opens = sinkOpen.load()
+    let eofs = sinkEof.load()
+    var f = ""
+    for sid in [1'u32, 3, 5]: f.addRequest(sid, head("/raise"), endStream = false)
+    c.sendAll(f)
+    check waitFor(proc(): bool = sinkOpen.load() == opens + 3)
+    c.close()
+    check waitFor(proc(): bool = sinkEof.load() == eofs + 3)
 
 srv.close()
 echo "http2 stream teardown ok"

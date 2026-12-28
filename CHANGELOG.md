@@ -354,8 +354,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- HTTP/2: a WebSocket `onClose` that answers another request of the same connection
-  no longer stops the event loop when the client disconnects.
+- HTTP/2, when a client disconnects: a WebSocket `onClose` that answers another
+  request of the connection no longer stops the event loop, an `onDrain` or
+  `drained()` started from an `onClose` completes, and an `onBody` callback that
+  raises a Defect no longer costs the other uploads their last call.
 - A server with HTTP/3 started on port 0 no longer fails at random with "Address
   already in use". It takes a free TCP port and the UDP port of the same number, and
   picks another one now when the UDP port is taken. On macOS the server could also
