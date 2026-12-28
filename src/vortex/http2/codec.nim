@@ -1721,6 +1721,7 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
     # stream is waiting (h2WriteDirect); only the rest is queued. A send from
     # inside a scheduler pass is queued whole: the pass hands out the turns.
     let sent = if h2.scheduling: 0 else: h2.h2WriteDirect(c, sid, body, last = true)
+    if sent > 0: h2.wsTurn = true        # as after a response's turn in a pass
     if sent == body.len:
       # Ended as in a pass: what the stream's callbacks send is queued and goes
       # out by priority, and does not nest however many streams follow.

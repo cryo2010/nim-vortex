@@ -9,6 +9,7 @@ import vortex/[settings, request, server]
 import vortex/connection
 import vortex/http2/frames
 import ./h2client
+import ./wsclient
 
 const wide = 1'u32 shl 24          # a window that never binds here
 
@@ -26,6 +27,9 @@ var bufferedPeak: Atomic[int]
 proc handler(req: Request, res: Response) {.gcsafe.} =
   if req.path == "/hold":
     held.add res
+  elif req.path == "/ws":
+    req.acceptWebSocket().onMessage =
+      proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} = ws.send(data)
   elif req.path == "/echo":
     res.send(Http200, req.body)
   elif req.path == "/early":
@@ -178,6 +182,26 @@ suite "HTTP/2 buffered responses":
     check fr.dataFrames.len == 6
     check fr.dataFrames[0] == (3'u32, 100, true)
     check fr.dataFrames[^1] == (1'u32, 4, true)
+    c.close()
+
+  test "after a response the next turn is a WebSocket's":
+    var c = connect(wide)
+    check c.extendedConnect(1, "/ws") == "200"
+    var f = ""
+    f.addGet(3, "/65535")                        # all the connection may send
+    c.sendRaw(f)
+    check c.readFrames(until = arrived(65535)).body(3).len == 65535
+    f = ""
+    f.addGet(5, "/10")
+    f.addData(1, buildFrame(1, "turn"))
+    c.sendRaw(f)
+    check c.readFrames(until = proc (fr: seq[Frame]): bool =
+      fr.count(ftHeaders) >= 1).count(ftData) == 0
+    f = ""
+    f.addWindowUpdate(0, 1000)
+    c.sendRaw(f)
+    let fr = c.readFrames(until = ended(1))
+    check fr.dataFrames == @[(1'u32, 6, false), (5'u32, 10, true)]
     c.close()
 
   test "responses sent as another one ends go out by priority":
