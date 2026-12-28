@@ -86,17 +86,18 @@ its own HTTP/1.1 on the same server. 32 connections, 64 concurrent streams,
 
 | Path | req/s | vs h1 |
 |------|------:|------:|
-| HTTP/1.1 (pipeline depth 8) | 1,309,886 | 100% |
-| HTTP/2 (multi-thread) | 978,086 | 75% |
-| HTTP/2 (single thread) | 989,772 | 76% |
-| HTTP/2 (asyncdispatch adapter, suspending) | 748,748 | 57% |
-| HTTP/2 (chronos adapter, suspending) | 708,992 | 54% |
+| HTTP/1.1 (pipeline depth 8) | 1,337,811 | 100% |
+| HTTP/2 (multi-thread) | 1,793,728 | 134% |
+| HTTP/2 (single thread) | 1,792,089 | 134% |
+| HTTP/2 (asyncdispatch adapter, suspending) | 1,166,387 | 87% |
+| HTTP/2 (chronos adapter, suspending) | 1,129,932 | 84% |
 
-On this host HTTP/2 framing costs about 25% over pipelined HTTP/1.1 for a trivial
-response — the multiplexing/flow-control bookkeeping in exchange for real
-concurrency and header compression. A handler that suspends on every request
-costs far less here than on pipelined HTTP/1.1, since streams do not wait for
-each other.
+HTTP/2 comes out ahead only because its client has 64 requests under way per
+connection and the HTTP/1.1 client 8, so that each read and write carries more of
+them. With a pipeline depth of 64 (`-d:benchDepth=64`) HTTP/1.1 reaches about 4.4M
+req/s: framing, flow control and header compression make an HTTP/2 response the
+more expensive one. A handler that suspends on every request costs far less here
+than on pipelined HTTP/1.1, since streams do not wait for each other.
 
 HTTP/3 throughput is measured separately with `nimble h3load`
 ([conformance/h3load](conformance/h3load), Docker): it drives the vortex HTTP/3
@@ -112,8 +113,9 @@ not used.
 - Its async adapters (asyncdispatch, chronos) add no measurable overhead when
   the handler doesn't actually suspend, so `await`-style code is free until you
   await real I/O.
-- HTTP/2 trades about 25% of trivial-response throughput for
-  multiplexing — the expected shape.
+- A trivial HTTP/2 response costs more CPU than an HTTP/1.1 one, but clients that
+  use concurrent streams still get more of them per second than from HTTP/1.1 at
+  pipeline depth 8.
 - **These are loopback, single-host, macOS numbers.** For multi-core scaling,
   run the harness on Linux, where `SO_REUSEPORT` spreads load across the
   per-thread listeners.

@@ -571,7 +571,9 @@ suite "HTTP/2 WebSocket timeouts (#436)":
     ## kernel buffers megabytes, and what follows it must reach us in time.
     var got = 0
     while got < hugeLen:
-      let fr = c.readFrames(3000, maxFrames = 40)
+      # Not a moment longer than it takes: a ping comes right behind the end.
+      let fr = c.readFrames(3000, maxFrames = 40,
+        until = proc(fr: seq[Frame]): bool = fr.endedOn(3))
       if fr.len == 0: break
       for x in fr:
         if x.typ == uint8(ftData) and x.streamId == 3: got += x.payload.len
