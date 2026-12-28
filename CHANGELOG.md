@@ -2351,6 +2351,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Small HTTP/2 responses cost much less CPU: a server that `res.send`s a few bytes
+  per request answers about 80% more of them. That undoes the slowdown that came
+  with the write scheduler of 0.5.0, and more. Such a response is written at once
+  when no other stream is waiting, and is queued as before when one is, so the order
+  and the fairness between streams stay the same.
 - On an async streaming route `Expect: 100-continue` is answered by the first
   `req.read()` that has to wait for the client, no longer as the handler starts.
   A handler can check a token over an `await` and refuse the upload before any of

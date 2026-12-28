@@ -289,6 +289,14 @@ proc parsePriorityField(v: string, urgency: var uint8, incremental: var bool) =
 proc h2Conn*(c: ptr Connection): H2Conn {.inline.} =
   H2Conn(c.h2)
 
+proc findStream(h2: H2Conn, sid: uint32): ptr H2Stream {.inline, raises: [].} =
+  ## nil if gone. One lookup for a proc that reads many fields: `h2.streams[sid]`
+  ## hashes and probes each time it is written, and those lookups were most of the
+  ## cost of a small response. Valid until the table is next changed, so look
+  ## again after anything that can open or end a stream, user callbacks included.
+  h2.streams.withValue(sid, st): return st
+  nil
+
 proc newH2Conn*(core: ptr LoopCore, maxBody, maxHeaderList,
                 maxConcurrentStreams, maxResetStreams,
                 maxControlFrames: int,
@@ -850,7 +858,10 @@ proc emitHeaderBlock(h2: H2Conn, c: ptr Connection, sid: uint32,
     if first: flags = flags or firstFrameFlags
     c.wbuf.addFrameHeader(chunk,
       (if first: ftHeaders else: ftContinuation), flags, sid)
-    c.wbuf.add hb[off ..< off + chunk]
+    if chunk > 0:
+      let at = c.wbuf.len
+      c.wbuf.setLen(at + chunk)
+      copyMem(addr c.wbuf[at], unsafeAddr hb[off], chunk)
     off += chunk
     first = false
 
@@ -909,9 +920,9 @@ proc h2Sendable(h2: H2Conn, st: H2Stream): bool =
 proc h2Enqueue(h2: H2Conn, sid: uint32) =
   ## Add a stream to the round-robin ready-queue if it can send now and is not
   ## already queued (O(1) dedupe via inSendQ).
-  if sid notin h2.streams: return
-  template st: H2Stream = h2.streams[sid]
-  if not st.inSendQ and h2.h2Sendable(st):
+  let st = h2.findStream(sid)
+  if st == nil: return
+  if not st.inSendQ and h2.h2Sendable(st[]):
     st.inSendQ = true
     if st.ws != nil: h2.wsQ[st.urgency].addLast(sid)
     else: h2.sendQ[st.urgency].addLast(sid)
@@ -932,8 +943,8 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   ## size and both flow-control windows. Returns true if a body frame went out.
   ## Terminal handling for an empty backlog that owes END_STREAM: emit trailers
   ## (trailing HEADERS) or a bare END_STREAM DATA, then drop the stream.
-  if sid notin h2.streams: return false
-  template st: H2Stream = h2.streams[sid]
+  let st = h2.findStream(sid)
+  if st == nil: return false
   let remaining = st.pendingBody.len - st.pendingPos
   if remaining == 0:
     if st.ws == nil and st.pendingIsLast:
@@ -962,8 +973,8 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   st.sendWindow -= int32(chunk)
   h2.connSendWindow -= int32(chunk)
   h2.noteDataProgress(chunk)   # outbound progress decays the flood budget (#335)
-  compactPendingBody(st)   # reclaim the sent prefix, not only on a full drain (#331)
-  h2.syncSendState(st)     # backlog / send window both moved (#339)
+  compactPendingBody(st[]) # reclaim the sent prefix, not only on a full drain (#331)
+  h2.syncSendState(st[])   # backlog / send window both moved (#339)
   if last:
     h2.completeStream(c, sid)
   true
@@ -1103,16 +1114,17 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
     let ws = h2.wsQ[u].len > 0 and (h2.wsTurn or h2.sendQ[u].len == 0)
     h2.wsTurn = not ws
     let sid = if ws: h2.wsQ[u].popFirst() else: h2.sendQ[u].popFirst()
-    if sid notin h2.streams: continue
-    template st: H2Stream = h2.streams[sid]
+    var st = h2.findStream(sid)
+    if st == nil: continue
     st.inSendQ = false
     let isWs = st.ws != nil
     discard emitOneFrame(h2, c, sid)
-    if sid notin h2.streams: continue        # emitted a terminal frame and dropped
+    st = h2.findStream(sid)
+    if st == nil: continue                   # emitted a terminal frame and dropped
     if isWs:
       h2.h2WsAfterEmit(c, sid)               # WebSockets interleave (incremental)
       if sid in h2.streams and h2.h2Sendable(h2.streams[sid]): h2.h2Enqueue(sid)
-    elif h2.h2Sendable(st):
+    elif h2.h2Sendable(st[]):
       st.inSendQ = true
       if st.incremental: h2.sendQ[st.urgency].addLast(sid)   # round-robin
       else: h2.sendQ[st.urgency].addFirst(sid)               # keep this stream's turn
@@ -1120,7 +1132,7 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
   h2.h2ResumeProducers(c)
 
 proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
-                   data: openArray[char]): int =
+                   data: openArray[char], last = false): int =
   ## Emit as many DATA frames as flow control allows STRAIGHT from the producer's
   ## buffer into c.wbuf, and return how many bytes went out (#334). The caller
   ## parks whatever is left in pendingBody, exactly as the whole chunk used to be:
@@ -1144,11 +1156,11 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
   ##     stops at, re-checked per frame so one write cannot buffer a whole
   ##     response in RAM.
   ## Frame shape is emitOneFrame's: bounded by SETTINGS_MAX_FRAME_SIZE and both
-  ## flow-control windows, never padded. END_STREAM is never set here -- this
-  ## runs only for a mid-body write (respPhase == rpStreaming, so pendingIsLast
-  ## is still false); finish(), trailers and the WebSocket close stay with
-  ## emitOneFrame.
-  template st: H2Stream = h2.streams[sid]
+  ## flow-control windows, never padded. `last` says that `data` ends the response
+  ## (a buffered one, h2Respond): the frame with its last byte then carries
+  ## END_STREAM, and the caller completes the stream. A mid-body write leaves it
+  ## false; finish(), trailers and the WebSocket close stay with emitOneFrame.
+  let st = h2.findStream(sid)
   if st.ws != nil: return 0
   if st.pendingBody.len > st.pendingPos: return 0    # queued bytes go first
   if h2.h2NextUrgency() >= 0: return 0               # another stream's turn
@@ -1159,7 +1171,8 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     var chunk = min(data.len - off, h2.peerMaxFrame)
     chunk = min(chunk, int(st.sendWindow))
     chunk = min(chunk, int(h2.connSendWindow))
-    c.wbuf.addFrameHeader(chunk, ftData, 0'u8, sid)
+    let ends = last and off + chunk == data.len
+    c.wbuf.addFrameHeader(chunk, ftData, (if ends: flagEndStream else: 0'u8), sid)
     let oldLen = c.wbuf.len
     c.wbuf.setLen(oldLen + chunk)
     copyMem(addr c.wbuf[oldLen], unsafeAddr data[off], chunk)
@@ -1174,7 +1187,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     # provokes one client WINDOW_UPDATE pair per frame, like any other.
     h2.noteDataSent(c, isWs = false)
     h2.noteDataProgress(off, frames)
-    h2.syncSendState(st)       # the send window moved (#339)
+    h2.syncSendState(st[])     # the send window moved (#339)
   off
 
 proc h2Reprioritize(h2: H2Conn, sid: uint32, fieldVal: string) =
@@ -1670,14 +1683,15 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
                 body: openArray[char], altSvc = "",
                 secHeaders: openArray[(string, string)] = []) =
   let h2 = h2Conn(c)
-  if h2 == nil or sid notin h2.streams: return
-  if h2.streams[sid].rs.responded: return
-  h2.streams[sid].rs.responded = true
-  h2.streams[sid].rs.noteStatus(code)
-  dropGone(h2.streams[sid].rs)
-  let skipBody = h2.streams[sid].isHead
+  if h2 == nil: return
+  let st = h2.findStream(sid)
+  if st == nil or st.rs.responded: return
+  st.rs.responded = true
+  st.rs.noteStatus(code)
+  dropGone(st.rs)
+  let skipBody = st.isHead
   let bodiless = bodilessStatus(code)
-  var hb = ""
+  var hb = newStringOfCap(256)
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, code)
   # The handler's own Server and Date win: a proxy passes the origin's on.
@@ -1703,12 +1717,19 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   if noBody:
     h2.completeStream(c, sid)
   else:
-    template st: H2Stream = h2.streams[sid]
-    st.pendingBody = newString(body.len)
-    copyMem(addr st.pendingBody[0], unsafeAddr body[0], body.len)
+    # Straight into the write buffer as far as flow control allows, when no other
+    # stream is waiting (h2WriteDirect); only the rest is queued. A send from
+    # inside a scheduler pass is queued whole: the pass hands out the turns.
+    let sent = if h2.scheduling: 0 else: h2.h2WriteDirect(c, sid, body, last = true)
+    if sent == body.len:
+      h2.completeStream(c, sid)
+      h2.h2ResumeProducers(c)            # as at the end of a scheduler pass
+      return
+    st.pendingBody = newString(body.len - sent)
+    copyMem(addr st.pendingBody[0], unsafeAddr body[sent], body.len - sent)
     st.pendingPos = 0
     st.pendingIsLast = true
-    h2.syncSendState(st)                 # backlog grew (#339)
+    h2.syncSendState(st[])               # backlog grew (#339)
     h2.h2Enqueue(sid)
     h2.h2Schedule(c)
 
@@ -1915,10 +1936,10 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     h2.connError(c, errCompression)
     return
   h2.headerBlock.setLen(0)
-  if sid notin h2.streams: return    # e.g. trailers for a reset stream
-  template st: H2Stream = h2.streams[sid]
+  var st = h2.findStream(sid)
+  if st == nil: return               # e.g. trailers for a reset stream
   if st.headersDone and st.bodyRefused and endStream:
-    h2.noteEndStream(st)           # trailers of a body already answered 413
+    h2.noteEndStream(st[])           # trailers of a body already answered 413
     return
   if st.headersDone:
     # Trailers: allowed only with END_STREAM. Capture the fields for
@@ -1941,7 +1962,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
         h2.streamError(c, sid, errProtocol)
         return
       st.trailers.add (name, val)
-    h2.noteEndStream(st)
+    h2.noteEndStream(st[])
     if st.rs.reqStreaming and st.dispatched:
       # A streaming route consumed the DATA via onBody as it arrived; the
       # trailers carry no body, but the sink still needs its terminating
@@ -2006,10 +2027,12 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     st.headersDone = true
     st.isHead = meth == "HEAD"
     if endStream:
-      h2.noteEndStream(st)
-    if not st.isWsConnect and hasStreamRoute(h2.core) and
-        callStreamRoute(h2.core, c.fd, c.gen, sid):
-      st.rs.reqStreaming = true          # dispatch on headers; DATA -> onBody
+      h2.noteEndStream(st[])
+    if not st.isWsConnect and hasStreamRoute(h2.core):
+      let streaming = callStreamRoute(h2.core, c.fd, c.gen, sid)
+      st = h2.findStream(sid)            # the predicate may be user code
+      if st == nil: return
+      if streaming: st.rs.reqStreaming = true    # dispatch on headers; DATA -> onBody
     if st.contentLength > int64(st.rs.bodyCap(h2.maxBody)):
       if st.isWsConnect: h2.streamError(c, sid, errRefusedStream)
       else: h2.refuseBody(c, sid)
