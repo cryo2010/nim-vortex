@@ -8,13 +8,15 @@ import vortex
 import vortex/http2/frames
 import ./helper, ./h2client
 
-const timeout = 3
+const
+  timeout = 3
+  stallTimeout = 5      ## of the test that stalls the loop, which leaves less of it
 
 let app = newVortex()
 app.get("/ok", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok"))
 app.get("/hog", proc (req: Request, res: Response) {.gcsafe.} =
-  sleep((timeout + 2) * 1000)               # on the loop's own thread
+  sleep((stallTimeout + 2) * 1000)          # on the loop's own thread
   res.send(Http200, "hog"))
 app.post("/busy", proc (req: Request, res: Response) {.gcsafe.} =
   req.blocking:
@@ -29,8 +31,8 @@ app.post("/late", proc (req: Request, res: Response) {.gcsafe.} =
     for i in 1 .. 4: res.write(repeat('l', 40_000))),    # not held back
   streaming = true)
 
-proc config(): VortexConfig =
-  initVortexConfig(numThreads = 1, workerThreads = 1, headerTimeout = timeout,
+proc config(headerTimeout = timeout): VortexConfig =
+  initVortexConfig(numThreads = 1, workerThreads = 1, headerTimeout = headerTimeout,
     bodyTimeout = 30, keepAliveTimeout = 30,
     maxBodySize = 60_000, h2ConnWindow = 65_535)
 
@@ -103,7 +105,8 @@ suite "headerTimeout over HTTP/2 (#439)":
       check fs.hasResponse(5)
 
   test "nor does time count in which the loop did not run":
-    withServer(app.toHandler, config(), srv):
+    # Up to 3 s do: 1.2 before the stall, its last one, and part of the next.
+    withServer(app.toHandler, config(stallTimeout), srv):
       var c = newH2TestConn(srv.port)
       defer: c.close()
       let whole = request(1, "GET", "/ok")
@@ -112,7 +115,7 @@ suite "headerTimeout over HTTP/2 (#439)":
       var other = newH2TestConn(srv.port)
       defer: other.close()
       other.sendRaw request(1, "GET", "/hog")
-      let fs = other.readFrames((timeout + 8) * 1000, until = proc (fs: seq[Frame]): bool =
+      let fs = other.readFrames((stallTimeout + 8) * 1000, until = proc (fs: seq[Frame]): bool =
         fs.hasResponse(1))
       check fs.hasResponse(1)
       sleep 300                                 # it had its chance to sweep
