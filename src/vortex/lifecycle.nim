@@ -64,6 +64,7 @@ type
                               ## Not set on one that only carries onGone
     onGone*: seq[proc () {.gcsafe.}]
                               ## `onDisconnect` callbacks (#431), run before that
+    dropped*: bool            ## onGone is only to be freed (dropGone)
     endPos*: int64            ## HTTP/1 and HTTP/2, once the response is complete:
                               ## where it ends in the bytes given to the socket
     queued: seq[(int64, int32)]

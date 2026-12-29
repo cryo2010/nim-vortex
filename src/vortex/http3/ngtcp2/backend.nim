@@ -405,7 +405,7 @@ proc endCut(h3c: H3Conn, sid: uint64, st: var H3Stream,
   if h3c.vq != nil: st.rs.noteSent(-int(vqStreamUnsent(h3c.vq, int64(sid))))
   endLife(h3c.core, st.rs, outcome)
 
-proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
+proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: var RespDrainCb) =
   ## Deliver a drain callback h3StreamAbort / h3StreamFinish detached before
   ## ending the response (#408), once, after the reset or FIN was submitted: a
   ## coroutine parked in `await res.drained()` while another task ended the
@@ -415,20 +415,13 @@ proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
   ## re-registration is rejected. Contain Exception: an unannotated user
   ## producer must not unwind into the engine (matches cbStreamClose).
   if cb == nil: return
-  noteDrainFire(conn.core)                  # #421
-  try: cb(conn.core, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
-          uint32(sid))
-  except Exception: discard
+  conn.core.endDrain(cb, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
+                     uint32(sid))
 
 proc releaseSink(h3c: H3Conn, usid: uint64) =
   ## A handler waiting for the body gets its end, as truncated, now: the stream
   ## stays in the table until the client is done with it, which may be never.
-  let cb = h3c.streams[usid].rs.onBodyCb
-  if cb == nil: return
-  h3c.streams[usid].rs.onBodyCb = nil
-  noteDrainFire(h3c.core)
-  try: cb(toOpenArray("", 0, -1), true)
-  except Exception: discard
+  h3c.core.endSink(h3c.streams[usid].rs.onBodyCb)
 
 proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64) =
   ## Reset a request the server will not go on with. It is over now, for its
@@ -442,8 +435,7 @@ proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64) =
   st.body.setLen(0)
   endCut(h3c, usid, st, RequestOutcome.Aborted)
   if h3c.vq != nil: vqStreamReset(h3c.vq, int64(usid), appErr)
-  let drainCb = st.rs.onRespDrain
-  st.rs.onRespDrain = nil
+  var drainCb = move st.rs.onRespDrain
   releaseSink(h3c, usid)
   h3c.fireEndedDrain(usid, drainCb)
 
@@ -466,6 +458,8 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   h3Respond(h3c.core, h3c, usid, 413, "text/plain", [], $Http413,
             h3c.core.secHeaders)
   if usid in h3c.streams: releaseSink(h3c, usid)
+
+proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome)
 
 proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
@@ -496,9 +490,9 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
           # Reject it instead, as a content-length mismatch is (#237).
           rejectStream(h3c, usid, 0x010e)
           return
-        endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-        h3c.bufferedBytes -= st.bufferedCounted    # release its reservation (#254)
-        vqStreamReset(h3c.vq, sid, 0x010e); h3c.streams.del(usid); return
+        if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x010e)
+        dropStream(h3c, usid, RequestOutcome.Aborted)   # may be a WebSocket
+        return
       st.trailers.add (name, val)
     return
   let arr = cast[ptr UncheckedArray[VqHeader]](hdrs)
@@ -558,7 +552,8 @@ proc deliverBody(h3c: H3Conn, usid: uint64, last: bool) =
     # The callback may res.send (deleting this stream from the table), so move
     # the buffer out and capture manualAck *before* the call, and touch nothing
     # on `st` afterwards -- re-check membership before crediting flow control.
-    let cb = st.rs.onBodyCb
+    var cb = st.rs.onBodyCb
+    defer: h3c.core.letGo cb
     # Only a streaming body's windows are credited on delivery; a buffered one's
     # were as it arrived.
     let manualAck = st.bodyManualAck or not st.rs.reqStreaming
@@ -638,9 +633,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       # the oversize-body path below does, or the shared window leaks.
       if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
       if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x010b)  # H3_REQUEST_REJECTED
-      noteIfClientLeft(h3c, usid, st)      # its handler may be waiting (#433)
-      endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-      h3c.streams.del(usid)
+      dropStream(h3c, usid, RequestOutcome.Aborted)   # its handler may be waiting
       return
     if len > 0:
       let old = st.body.len
@@ -794,26 +787,16 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
   endCut(h3c, usid, st, outcome)
   let w = if st.ws != nil: WsConn(st.ws) else: nil
   st.ws = nil
-  let bodyCb = st.rs.onBodyCb
-  st.rs.onBodyCb = nil
-  let drainCb = st.rs.onRespDrain
-  st.rs.onRespDrain = nil
+  var bodyCb = move st.rs.onBodyCb
+  var drainCb = move st.rs.onRespDrain
   h3c.bufferedBytes -= st.bufferedCounted      # release any buffered reservation (#254)
   creditRemainder(h3c, h3c.streams[usid])
   h3c.streams.del(usid)
-  if w != nil:
-    try: wsStreamClosed(h3c.core, nil, w)
-    except Exception: discard
-  if bodyCb != nil:
-    var empty: string
-    noteDrainFire(h3c.core)                 # a teardown callback runs (#421)
-    try: bodyCb(toOpenArray(empty, 0, -1), true)
-    except Exception: discard
+  if w != nil: wsStreamClosed(h3c.core, nil, w)
+  h3c.core.endSink(bodyCb)
   if drainCb != nil:
-    noteDrainFire(h3c.core)
-    try: drainCb(h3c.core, h3SlotFd(h3c.slot),
-                 h3c.core.h3slots[h3c.slot].gen, uint32(usid))
-    except Exception: discard
+    h3c.core.endDrain(drainCb, h3SlotFd(h3c.slot),
+                      h3c.core.h3slots[h3c.slot].gen, uint32(usid))
 
 proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
   dropStream(cast[H3Conn](connUd), uint64(sid), RequestOutcome.ClientGone)
@@ -954,14 +937,11 @@ proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
       # dispatch the next file read twice (two workers reading the same offset ->
       # duplicate bytes past Content-Length -> the client aborts the stream). The
       # drain re-registers itself per chunk (res.onDrain in applyFileChunk).
-      let cb = st.rs.onRespDrain
-      st.rs.onRespDrain = nil
-      noteDrainFire(h3c.core)               # #421
-      # A raise must not leave the shim callback, and the producer will not go on
-      # with its response: cut that, as in request.runDrainKicks.
-      try: cb(h3c.core, h3SlotFd(h3c.slot),
-              h3c.core.h3slots[h3c.slot].gen, uint32(usid))
-      except Exception: h3StreamAbort(h3c, usid)
+      # A producer that raised will not go on with its response: cut that, as in
+      # request.runDrainKicks. (Called from the engine only, so never `deep`.)
+      if not h3c.core.callDrain(st.rs.onRespDrain, h3SlotFd(h3c.slot),
+                                h3c.core.h3slots[h3c.slot].gen, uint32(usid)):
+        h3StreamAbort(h3c, usid)
 
 proc cbConnClose(user, connUd: pointer) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
@@ -1315,7 +1295,7 @@ proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
   var nv = toVq(hdrs)
   let sendBody = body.len > 0 and not st.isHead and not bodiless
   st.rs.noteStatus(code)
-  dropGone(st.rs)
+  dropGone(core, st.rs)
   if sendBody: st.rs.noteSent(body.len)
   vqSubmitResponse(conn.vq, int64(sid), cint(code), addr nv[0], csize_t(nv.len),
     (if sendBody: cast[ptr uint8](unsafeAddr body[0]) else: nil),
@@ -1360,8 +1340,7 @@ proc h3StreamAbort*(conn: H3Conn, sid: uint64) =
       not (conn.streams[sid].rs.respStreaming or conn.streams[sid].rs.fileDue): return
   conn.streams[sid].rs.responded = true
   conn.streams[sid].rs.respStreaming = false
-  let drainCb = conn.streams[sid].rs.onRespDrain
-  conn.streams[sid].rs.onRespDrain = nil
+  var drainCb = move conn.streams[sid].rs.onRespDrain
   endCut(conn, sid, conn.streams[sid], RequestOutcome.Aborted)
   vqStreamReset(conn.vq, int64(sid), 0x0102)   # H3_INTERNAL_ERROR
   conn.fireEndedDrain(sid, drainCb)
@@ -1383,8 +1362,7 @@ proc h3StreamFinish*(conn: H3Conn, sid: uint64,
     h3StreamAbort(conn, sid)   # resets the stream, fires a parked drain
     return
   conn.streams[sid].rs.respStreaming = false
-  let drainCb = conn.streams[sid].rs.onRespDrain
-  conn.streams[sid].rs.onRespDrain = nil
+  var drainCb = move conn.streams[sid].rs.onRespDrain
   # Submit any trailer fields before the FIN so nghttp3 keeps the stream open for
   # the trailing HEADERS (RFC 9114 4.1). Names must be lowercase on the wire.
   if trailers.len > 0:
@@ -1429,6 +1407,7 @@ proc h3SetRespComp*(conn: H3Conn, sid: uint64, comp: RootRef, enc: string) =
 proc h3SetOnBody*(conn: H3Conn, sid: uint64, cb: BodyCb, manualAck = false) =
   if sid notin conn.streams: return
   h3AckBody(conn, sid, high(int))   # a replaced sink's bytes, as in h2SetOnBody
+  let replaced = move conn.streams[sid].rs.onBodyCb  # freed last (as in dropGone)
   conn.streams[sid].rs.onBodyCb = cb
   conn.streams[sid].bodyManualAck = manualAck
   if conn.streams[sid].isWsConnect:        # as in h2SetOnBody
@@ -1498,18 +1477,11 @@ proc h3Free*(conn: H3Conn) =
     if st.rs.onRespDrain != nil:
       drainCbs.add (uint32(sid), st.rs.onRespDrain); st.rs.onRespDrain = nil
   conn.streams.clear()
-  var empty: string
-  for w in wss:
-    try: wsStreamClosed(conn.core, nil, w)
-    except Exception: discard
-  for cb in bodyCbs:
-    noteDrainFire(conn.core)                # a teardown callback runs (#421)
-    try: cb(toOpenArray(empty, 0, -1), true)
-    except Exception: discard
-  for (sid, cb) in drainCbs:
-    noteDrainFire(conn.core)
-    try: cb(conn.core, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen, sid)
-    except Exception: discard
+  for w in wss: wsStreamClosed(conn.core, nil, w)
+  for cb in bodyCbs.mitems: conn.core.endSink(cb)
+  for (sid, cb) in drainCbs.mitems:
+    conn.core.endDrain(cb, h3SlotFd(conn.slot),
+                       conn.core.h3slots[conn.slot].gen, sid)
   if conn.vq != nil:
     vqConnClose(conn.vq, 0)
     conn.vq = nil

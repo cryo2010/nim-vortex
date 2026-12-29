@@ -10,7 +10,7 @@
 import std/[unittest, net, posix, httpcore, strutils, atomics, os, osproc,
             monotimes]
 from std/times import inSeconds
-import vortex/[settings, request, server, routing, staticfiles]
+import vortex/[settings, request, server, connection, routing, staticfiles]
 import vortex/http2/frames
 import ./helper
 import ./h2client
@@ -304,6 +304,35 @@ proc waitFor(v: var Atomic[int], n: int, ms = 15_000): bool =
     if v.load >= n: return true
     sleep(10)
   v.load >= n
+
+var waiting {.threadvar.}: seq[Response]
+var depth {.threadvar.}: int
+var deepest: Atomic[int]       # how deep `answerNext` was inside itself
+var answers: Atomic[int]
+
+proc answerNext() {.gcsafe.} =
+  ## Answers the request that has waited longest, whose end calls this again.
+  answers.atomicInc
+  inc depth
+  deepest.store max(deepest.load, depth)
+  if waiting.len > 0:
+    let next = waiting[0]
+    waiting.delete 0
+    next.send(Http200, "next")
+  dec depth
+
+proc hNextUpload(req: Request, res: Response) {.gcsafe.} =
+  waiting.add res
+  req.stream(chunk, last):
+    if last: answerNext()
+  opened.atomicInc
+rt.post("/next-upload", hNextUpload, streaming = true)
+rt.get("/next", proc (req: Request, res: Response) {.gcsafe.} =
+  waiting.add res
+  opened.atomicInc)
+rt.get("/answer-next", proc (req: Request, res: Response) {.gcsafe.} =
+  answerNext()
+  res.send(Http200, "done"))
 
 const inner = "GET /canary HTTP/1.1\r\nHost: x\r\n\r\n"
 
@@ -668,6 +697,27 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
       let b = open(srv.port, head("/ws", hs & "\r\nContent-Length: 9", "GET") & "z")
       check b.readToEof.data.startsWith("HTTP/1.1 426")
       b.close()
+
+    test "responses that end each other, across connections, nest only so deep":
+      # The end of one is the last call of its sink, or starts the request
+      # pipelined behind it.
+      const n = 2 * maxCallDepth
+      for first in [head("/next-upload", "Content-Length: 9"),
+                    head("/next", "A: b", "GET") &
+                    head("/answer-next", "Connection: close", "GET")]:
+        reset()
+        deepest.store 0
+        answers.store 0
+        var clients: seq[Socket]
+        for i in 1 .. n:
+          clients.add open(srv.port, first)
+          check waitFor(opened, i)
+        let s = open(srv.port, head("/answer-next", "Connection: close", "GET"))
+        for c in clients: check "next" in c.readToEof.data
+        check s.readToEof.data.endsWith("done")
+        check answers.load == n + 1
+        check deepest.load <= maxCallDepth + 1       # one in the first /answer-next
+        for c in clients & s: c.close()
 
   suite "HTTP/2 and HTTP/3 response completed before the request body":
     test "h2: the client is told to stop, and the connection goes on":

@@ -315,7 +315,7 @@ proc extendedConnect*(c: var H2TestConn, sid: uint32, path: string,
   var f = ""
   f.addExtendedConnect(sid, hdrs)
   c.sendRaw(f)
-  let frames = c.readFrames(1500, until = proc(fr: seq[Frame]): bool =
+  let frames = c.readFrames(10_000, until = proc(fr: seq[Frame]): bool =
     for x in fr:
       if x.typ == uint8(ftHeaders) and x.streamId == sid: return true
     false)

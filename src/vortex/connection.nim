@@ -409,6 +409,7 @@ type
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
     respFraming*: RespFraming ## how the open streaming body is delimited
     respBackedUp*: bool       ## write() reported backpressure; onDrain pending
+    drainQueued*: bool        ## HTTP/1: its onDrain waits in LoopCore.laters
     bodyFed*: int             ## body bytes already delivered to onBody
     bodyUnacked*: int         ## manualAck streaming body: bytes delivered to
                               ## onBody but not yet ackBody'd. Bounds read-ahead
@@ -626,6 +627,11 @@ type
     slStopNow                 ## the same without drainDelay: a start() that
                               ## failed is taken back
 
+  LaterCall = object
+    ## One that waits its turn (`later`). An object, as generics instantiated
+    ## for a bare closure type do not tell its `raises` from another's.
+    call: proc () {.gcsafe, raises: [].}
+
   LoopCore* = object
     ## The part of an event loop's state that `Request` handles must reach:
     ## connection slots plus per-loop cached strings.
@@ -700,6 +706,9 @@ type
       ## backend's fire sites (stream close, connection free, stream-writable
       ## drain, ended-response drain, h3 WebSocket onDrain, request-body
       ## delivery) count too, for the tail h3Drive. Loop-thread only.
+    callDepth*: int           ## of `nested`
+    laters*: seq[LaterCall]
+    inLaters*: bool
     clientLefts*: seq[ReqKey]
       ## Requests whose client went away before the response was complete, the
       ## last `clientLeftCap` of them (a ring; `clientLeftNext` is the next slot
@@ -1410,6 +1419,100 @@ proc reportError*(core: ptr LoopCore, info: RequestInfo, e: ref Exception,
   except Exception as raised:
     opLog(printable("onError raised " & $raised.name & ": " & raised.msg))
 
+const maxCallDepth* = 16
+  ## How deep the callbacks that streams, responses and connections get at their end,
+  ## or once they have drained, are made inside each other. An application may end
+  ## the next request in each, or write to it, and a few hundred overflow the stack.
+  ## One that polls the async dispatcher at this depth, for another of them, waits
+  ## for itself, as that one is made once it has returned.
+static: doAssert maxCallDepth >= 1    # `runLaters` makes them one level up
+
+template deep*(core: LoopCore | ptr LoopCore): bool =
+  ## Make no such callback now: it has to wait its turn (`later`).
+  core.callDepth >= maxCallDepth
+
+proc later*(core: ptr LoopCore, call: proc () {.gcsafe, raises: [].}) =
+  ## If `core.deep`: call this once the deepest callback has returned, in order.
+  core.laters.add LaterCall(call: call)
+
+proc runLaters*(core: ptr LoopCore) {.raises: [].} =
+  ## One level up, so that each can make its callback, and one at a time: what they
+  ## add waits for this loop.
+  let depth = core.callDepth
+  core.callDepth = maxCallDepth - 1
+  core.inLaters = true
+  while core.laters.len > 0:
+    var batch = move core.laters
+    for i in 0 ..< batch.len:
+      try:
+        let next = move batch[i]     # freed here: what it captured may raise
+        next.call()
+      except Exception as e: core.reportError(RequestInfo(), e)
+  core.inLaters = false
+  core.callDepth = depth
+
+template nested*(core: ptr LoopCore, call: untyped) =
+  ## Make `call`, one of those callbacks, a level deeper.
+  inc core.callDepth
+  try: call
+  finally:
+    if core.laters.len > 0 and not core.inLaters: core.runLaters()
+    dec core.callDepth
+
+proc letGo*[T](core: ptr LoopCore, held: var T) {.raises: [].} =
+  ## Free what the application gave us. The destructor of something it captured may
+  ## answer another request, or raise a Defect, which the caller must not get.
+  let last = lastReported     # by the callback, whose raise may be on its way out
+  try:
+    let over {.used.} = move held
+  except Exception as e: core.reportError(RequestInfo(), e)
+  lastReported = last
+
+proc callSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
+  ## Take a body sink and give it its last call, as truncated.
+  if sink == nil: return
+  var cb: BodyCb
+  swap(cb, sink)
+  core.nested:
+    noteDrainFire(core)                  # a teardown callback runs (#421)
+    try: cb(toOpenArray("", 0, -1), true)
+    except Exception: discard            # reported by attachSink
+    core.letGo cb
+
+proc callDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
+                gen, stream: uint32): bool {.raises: [], discardable.} =
+  ## Take an onDrain and call it. False if it raised: a producer of a response still
+  ## open will not go on with that, so it is to be cut.
+  if drain == nil: return true
+  var cb: RespDrainCb
+  swap(cb, drain)
+  result = true
+  core.nested:
+    noteDrainFire(core)                  # #421
+    try: cb(core, fd, gen, stream)
+    except Exception: result = false     # reported by onDrain
+    core.letGo cb
+
+proc callSinkLater(core: ptr LoopCore, sink: BodyCb) =
+  var sink = sink
+  core.later(proc () {.gcsafe, raises: [].} = core.callSink(sink))
+
+proc callDrainLater(core: ptr LoopCore, drain: RespDrainCb, fd: int32,
+                    gen, stream: uint32) =
+  var drain = drain
+  core.later(proc () {.gcsafe, raises: [].} = core.callDrain(drain, fd, gen, stream))
+
+proc endSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
+  ## The request of this sink is over: callSink, now or in its turn.
+  if sink != nil and core.deep: core.callSinkLater(move sink)
+  else: core.callSink(sink)
+
+proc endDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
+               gen, stream: uint32) {.raises: [].} =
+  ## The response of this onDrain is over: callDrain, now or in its turn.
+  if drain != nil and core.deep: core.callDrainLater(move drain, fd, gen, stream)
+  else: core.callDrain(drain, fd, gen, stream)
+
 proc reportWsError*(core: ptr LoopCore, fd: int32, stream: uint32,
                     e: ref Exception) {.gcsafe, raises: [].} =
   ## The same for a WebSocket's callbacks, whose request is long over.
@@ -1476,15 +1579,18 @@ func fileDue*(rs: RequestState): bool {.inline.} =
   ## `sendFile` has the request, and the head is still to come from the worker.
   rs.fileAnswer and not rs.responded
 
-proc dropGone*(rs: var RequestState) {.inline.} =
-  ## The application ended the request itself: there is nothing to tell it.
-  if rs.life != nil: rs.life.onGone.setLen(0)
+proc dropGone*(core: ptr LoopCore, rs: var RequestState) {.inline.} =
+  ## The application ended the request itself: there is nothing to tell it. The
+  ## loop frees the callbacks, at the end of its pass: a destructor of what they
+  ## captured may answer another request, which moves `rs` under the caller.
+  if rs.life != nil and rs.life.onGone.len > 0:
+    core.events.add RequestLife(onGone: move rs.life.onGone, dropped: true)
 
 proc endLife*(core: ptr LoopCore, rs: var RequestState,
               outcome: RequestOutcome) {.raises: [].} =
   ## The request is over, now. (HTTP/1 goes through endH1.)
   if rs.life == nil: return
-  if outcome == RequestOutcome.Completed: dropGone(rs)
+  if outcome == RequestOutcome.Completed: dropGone(core, rs)
   let life = move rs.life
   if core.config.onComplete.prc != nil: life.conclude(outcome)
   if life.over or life.onGone.len > 0: core.events.add life
@@ -1496,7 +1602,7 @@ proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
   if c.pendingOut == 0 or core.config.onComplete.prc == nil:
     endLife(core, rs, RequestOutcome.Completed)
   else:
-    dropGone(rs)
+    dropGone(core, rs)
     rs.life.endPos = c.stall.taken + c.pendingOut
     c.ending.add move rs.life
 
@@ -1723,6 +1829,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.pins.reset()
   c.flushHold = 0            # a hold never outlives its loop turn; scrub anyway
   c.closeRequested = false
+  c.drainQueued = false
   c.closeAfterFlush = false
   c.cutShort = false
   c.lingerClose = false

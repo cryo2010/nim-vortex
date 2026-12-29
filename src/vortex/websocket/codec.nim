@@ -391,10 +391,12 @@ proc notifyClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   w.closeNotified = true
   if w.onClose != nil:
     noteDrainFire(core)           # a teardown callback runs (#421)
+    var cb = w.onClose            # it may set another in its own place
     try:
-      w.onClose(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
-                code, reason)
+      cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
+         code, reason)
     except Exception as e: reportWsError(core, w.fd, w.stream, e)
+    core.letGo cb
 
 proc failClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                code: uint16) =
@@ -460,8 +462,10 @@ proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     return false
   if w.onMessage != nil:
     let kind = if op == opBinary: WsKind.Binary else: WsKind.Text
-    w.onMessage(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
-                payload, kind)
+    var cb = w.onMessage          # as in notifyClose
+    defer: core.letGo cb
+    cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
+       payload, kind)
   true
 
 proc dispatchMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
@@ -720,7 +724,17 @@ when defined(wsDeflate):
     w.deflate.close()
     w.inflate.close()
 
-proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
+proc wsEnded(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.raises: [].} =
+  core.nested:
+    notifyClose(core, c, w, 1006, w.abortReason)
+    core.letGo w.onMessage
+    core.letGo w.onClose
+    core.letGo w.onDrain
+  when defined(wsDeflate):
+    wsClosePmd(w)
+
+proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection,
+                     w: WsConn) {.raises: [].} =
   ## Tear down one WebSocket's WsConn: deliver an abnormal onClose (1006) if
   ## the peer never closed cleanly, and free zlib state. Used for an h2
   ## stream reset and for every WS stream when the connection dies. Idempotent
@@ -730,9 +744,8 @@ proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## code, and must find the stream already gone.
   w.ended = true
   wsNoteBacklog(core, c, w)
-  notifyClose(core, c, w, 1006, w.abortReason)
-  when defined(wsDeflate):
-    wsClosePmd(w)
+  if core.deep: core.later(proc () {.gcsafe, raises: [].} = wsEnded(core, nil, w))
+  else: wsEnded(core, c, w)
 
 proc wsPeerClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## The transport reports the peer closed without a WebSocket close frame
@@ -843,20 +856,31 @@ proc wsMarkAborted*(w: WsConn) =
   w.aborted = true
   w.overflow = true
 
-proc wsFireDrain*(core: ptr LoopCore, w: WsConn) =
-  ## Call `onDrain`, on every protocol. One that raises will not go on with what it
-  ## was sending, so the WebSocket is aborted, as `res.onDrain`'s response is, and
-  ## not the other requests of the connection. By the loop, as this may be inside a
-  ## `ws.send` that emptied the backlog.
+proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
+  ## One that raises will not go on with what it was sending, so the WebSocket is
+  ## aborted, as `res.onDrain`'s response is, and not the other requests of the
+  ## connection. By the loop, as this may be inside a `ws.send` that emptied the
+  ## backlog.
   if w.onDrain == nil: return
   noteDrainFire(core)             # #421
   forgetReported()
-  try: w.onDrain(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
-  except Exception as e:
-    reportWsError(core, w.fd, w.stream, e)
-    if not w.ended:
-      wsMarkAborted(w)
-      wsQueueDue(core, w)
+  var cb = w.onDrain              # as in notifyClose
+  core.nested:
+    try: cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
+    except Exception as e:
+      reportWsError(core, w.fd, w.stream, e)
+      if not w.ended:
+        wsMarkAborted(w)
+        wsQueueDue(core, w)
+    core.letGo cb
+
+proc callWsDrainLater(core: ptr LoopCore, w: WsConn) =
+  core.later(proc () {.gcsafe, raises: [].} = callWsDrain(core, w))
+
+proc wsFireDrain*(core: ptr LoopCore, w: WsConn) {.raises: [].} =
+  ## Call `onDrain`, on every protocol.
+  if core.deep: callWsDrainLater(core, w)
+  else: callWsDrain(core, w)
 
 proc wsDrained*(core: ptr LoopCore, c: ptr Connection) =
   ## The write buffer just emptied. If this connection had been backed up,
@@ -1070,6 +1094,10 @@ proc `onMessage=`*(ws: WebSocket, cb: WsMessageCb) =
 
 proc `onClose=`*(ws: WebSocket, cb: WsCloseCb) =
   ## Loop-thread only (see onMessage=).
+  ##
+  ## Callbacks may end or write to other requests, whose callbacks then run inside
+  ## this one, up to a fixed depth; past that they run once it has returned. So do not
+  ## poll the async dispatcher (`waitFor`) in a callback until another was made.
   withWsConn(ws, _, w):
     w.onClose = cb
 
