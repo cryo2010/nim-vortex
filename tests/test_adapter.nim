@@ -2513,7 +2513,12 @@ var goneBodies: Atomic[int]              # worker bodies that started
 var goneHogging: Atomic[int]             # /hog requests under way
 var goneEnded: Atomic[int]               # handlers past their answer
 var goneStarted: Atomic[int]             # handlers that got their first chunk
-var goneStop, goneRetryDone, goneGate: Atomic[bool]
+var goneStop, goneRetryDone: Atomic[bool]
+var goneGates: array[1000, Atomic[bool]]
+  ## One for each scenario, never closed again: a worker that sleeps between two
+  ## looks would miss that and keep its place in the pool. Whoever waits, or opens
+  ## it late, does so for the `goneTurn` its request came in.
+var goneTurn: Atomic[int]
 var goneInSink {.threadvar.}: bool       # inside the raw onBody callback
 var goneResumedInSink: Atomic[bool]
 
@@ -2525,8 +2530,11 @@ proc goneReset() =
   goneEnded.store(0)
   goneHogging.store(0)
   goneStop.store(false)
-  goneGate.store(false)
+  goneTurn.atomicInc
   goneResumedInSink.store(false)
+
+proc goneOpen() = goneGates[goneTurn.load].store(true)
+proc goneIsOpen(): bool = goneGates[goneTurn.load].load
 
 proc goneBlock(req: Request, ms: int) {.async.} =
   ## One awaitable blocking call; records how it ended and lets the error out.
@@ -2604,6 +2612,7 @@ proc hGoneAfter(req: Request, res: Response) {.async.} =
   ## Under /left it first waits until its client has left (or its stream ended).
   let how = req.param("how")
   let left = req.path.startsWith("/left/")
+  let turn = goneTurn.load
   if how != "inline": await sleepMs(5)
   goneStarted.atomicInc
   case how
@@ -2628,10 +2637,10 @@ proc hGoneAfter(req: Request, res: Response) {.async.} =
   of "sse-open":                         # still open at the call
     discard res.sse().send("event")
   of "drain":
-    while not goneGate.load: await sleepMs(5)
+    while not goneGates[turn].load: await sleepMs(5)
     res.send(Http200, "small")
   of "gate":                             # its client leaves first
-    while not goneGate.load: await sleepMs(5)
+    while not goneGates[turn].load: await sleepMs(5)
   else: res.send(Http200, "small")
   goneEnded.atomicInc
   if left:
@@ -2643,9 +2652,10 @@ proc hGoneAfter(req: Request, res: Response) {.async.} =
 
 proc hGoneHog(req: Request, res: Response) {.async.} =
   ## Hold a worker, or a place in its queue, until the gate opens.
+  let turn = goneTurn.load
   goneHogging.atomicInc
-  discard req.blocking:
-    while not goneGate.load: sleep(2)
+  discard req.blocking(turn):
+    while not goneGates[turn].load: sleep(2)
     1
   res.send(Http200, "hog")
 
@@ -2666,12 +2676,13 @@ proc hGoneAfterDetached(req: Request, res: Response) {.async.} =
 proc hGonePinned(req: Request, res: Response) {.async.} =
   ## A worker's pin holds the connection's teardown back, so the request's state
   ## is still there after the client has gone.
-  proc hold(req: Request) {.async.} =
-    discard req.blocking:
-      while not goneGate.load: sleep(2)
+  let turn = goneTurn.load
+  proc hold(req: Request, turn: int) {.async.} =
+    discard req.blocking(turn):
+      while not goneGates[turn].load: sleep(2)
       1
   let file = req.path == "/pinned-file"
-  detach hold(req)
+  detach hold(req, turn)
   goneStarted.atomicInc
   let until = epochTime() + 10.0
   proc closing(): bool =
@@ -2682,7 +2693,7 @@ proc hGonePinned(req: Request, res: Response) {.async.} =
   if file:                               # refused: this answers nothing
     {.gcsafe.}: res.sendFile(goneFile)
   try: await goneBlock(req, 0)
-  finally: goneGate.store(true)
+  finally: goneGates[turn].store(true)
 
 proc hGoneWs(req: Request, res: Response) {.async.} =
   let ws = req.acceptWebSocket()
@@ -2783,7 +2794,7 @@ proc goneHogs(port: Port, curlBin = ""): Hogs =
     sleep(50)                            # the worker has picked it up
 
 proc goneRelease(h: Hogs) =
-  goneGate.store(true)
+  goneOpen()
   for s in h.socks:
     check s.readHttpResponse(3000).body == "hog"
     s.close()
@@ -3003,7 +3014,7 @@ block:
       check waitCount(goneStarted, 1)
       s.resetSock()
       checkGone()
-      check until(proc(): bool = goneGate.load, 5000)
+      check until(goneIsOpen, 5000)
       check oneGet("/alive") == "alive"
 
     test "h2: a client gone under another worker's pin fails the await":
@@ -3016,7 +3027,7 @@ block:
       check waitCount(goneStarted, 1)
       c.close()
       checkGone()
-      check until(proc(): bool = goneGate.load, 5000)
+      check until(goneIsOpen, 5000)
       check oneGet("/alive") == "alive"
 
     for (who, why) in {"app": goAnswered, "peer": goGone}:
@@ -3178,7 +3189,7 @@ suite suiteName & " (dropped blocking work is reported, #433)":
             c.sendRaw(ping)              # its ack: the reset was processed
             check c.readFrames(3000, until = proc(f: seq[Frame]): bool =
               f.count(ftPing) > 0).count(ftPing) > 0
-            goneGate.store(true)
+            goneOpen()
           checkGone(if reset: goGone else: goAnswered)
           check plainGet(lsrv.port, "/alive")
           c.close()
@@ -3194,7 +3205,7 @@ suite suiteName & " (dropped blocking work is reported, #433)":
         s.resetSock()
         check plainGet(lsrv.port, "/alive")
         sleep(100)                       # and its reset has been read
-        goneGate.store(true)
+        goneOpen()
         checkGone()
         check plainGet(lsrv.port, "/alive")
       check "dropped" notin log
@@ -3242,7 +3253,7 @@ suite suiteName & " (dropped blocking work is reported, #433)":
       check waitCount(goneStarted, 1)
       var k: Closer
       k.beginClose(dsrv)
-      goneGate.store(true)
+      goneOpen()
       checkGone(goAnswered)
       if h2: c.close() else: s.close()
       check k.finishClose() < 15_000
@@ -4268,7 +4279,7 @@ else:
             base3 & "/pinned")
           check rc != 0
           checkGone()
-          check until(proc(): bool = goneGate.load, 5000)
+          check until(goneIsOpen, 5000)
 
         proc h3AbortUpload(base, path: string) =
           ## curl gives up after 2 s with most of the body unsent, and closes
