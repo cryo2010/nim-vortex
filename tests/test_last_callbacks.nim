@@ -138,6 +138,27 @@ proc chat(req: Request) =
     for o in others: o.send("one left")
     dec depth
 
+proc swapsMessage(ws: WebSocket) =
+  let b = BombRef(act: Act(call: logs("message freed")))
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    ws.onMessage = nil
+    lines.add "message returns " & $(b != nil)
+    calls.atomicInc
+
+proc swapsDrain(ws: WebSocket) =
+  let b = BombRef(act: Act(call: logs("drain freed")))
+  ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
+    ws.onDrain = nil
+    lines.add "drain returns " & $(b != nil)
+    calls.atomicInc
+
+proc swapsClose(ws: WebSocket) =
+  let b = BombRef(act: Act(call: logs("close freed")))
+  ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+    ws.onClose = nil
+    lines.add "close returns " & $(b != nil)
+    calls.atomicInc
+
 proc swapsSink(req: Request) =
   let b = BombRef(act: Act(call: logs("sink freed")))
   req.onBody proc (d: openArray[char], last: bool) {.gcsafe.} =
@@ -195,6 +216,12 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   of "keep": kept.add (req, res)
   of "closing": onClosing(req, res, part[2])
   of "chat": chat(req)
+  of "swaps":
+    let ws = req.acceptWebSocket()
+    swapsMessage(ws)
+    swapsDrain(ws)
+    swapsClose(ws)
+    rooms.add ws
   of "sink": swapsSink(req)
   of "room": rooms.add req.acceptWebSocket()
   of "fill":
@@ -444,7 +471,22 @@ suite "connections and responses that act on each other":
     check deepest.load <= maxCallDepth + 1
     for s in s & g: s.close()
 
-  test "a body sink may replace itself":
+  test "a WebSocket callback may replace itself":
+    start()
+    let s = open(upgrade("/swaps"))
+    s.send("\x81\x80\0\0\0\0")
+    check waitFor(calls, 1)
+    check ask("/fill") == "full"
+    for _ in 1 .. 100:
+      if calls.load > 1: break
+      s.takeAll()
+    s.send("\x88\x80\0\0\0\0")
+    check waitFor(calls, 3)
+    check ask("/lines").splitLines == @["message returns true", "message freed",
+      "drain returns true", "drain freed", "close returns true", "close freed"]
+    s.close()
+
+  test "and so may a body sink":
     for h2 in [false, true]:
       start()
       if h2:

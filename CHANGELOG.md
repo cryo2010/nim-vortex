@@ -356,6 +356,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Defect raised by the destructor of something that an `onBody` or `onDrain` callback
   captured is reported to `onError`.
+- A WebSocket's `onMessage`, `onClose` and `onDrain` may set another callback in their
+  own place. That freed the one that was running.
 - HTTP/2: an `onDrain` or `drained()` started by another callback while its connection
   closes completes also when that one is an `onDrain`, or ends the response.
 - HTTP/2: an object captured by an `onDisconnect`, `onBody` or `onDrain` callback may

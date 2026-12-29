@@ -391,7 +391,7 @@ proc notifyClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   w.closeNotified = true
   if w.onClose != nil:
     noteDrainFire(core)           # a teardown callback runs (#421)
-    let cb = w.onClose
+    let cb = held(w.onClose)
     try:
       cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
          code, reason)
@@ -461,7 +461,7 @@ proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     return false
   if w.onMessage != nil:
     let kind = if op == opBinary: WsKind.Binary else: WsKind.Text
-    let cb = w.onMessage
+    let cb = held(w.onMessage)
     cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
        payload, kind)
   true
@@ -862,7 +862,7 @@ proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
   if w.onDrain == nil: return
   noteDrainFire(core)             # #421
   forgetReported()
-  let cb = w.onDrain
+  let cb = held(w.onDrain)
   core.nested:
     try: cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
     except Exception as e:
