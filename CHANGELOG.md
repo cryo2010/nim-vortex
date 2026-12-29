@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Stress canary: a transport error in the middle of a `streamdownload` transfer
+  now reports the stream's own state, not just the exception class: bytes
+  received of the expected size, seconds since the last chunk, seconds into
+  the transfer, and the client container that saw it. A 60 s httpx
+  `ReadTimeout` on one of 96 concurrent 1 GiB downloads in a 4 h soak could
+  not be told apart from a client process starved of CPU; the per-stream line
+  makes a server-side stall distinguishable from host contention.
 - `ws.abort()` is new public API: it ends a WebSocket without waiting for a client
   that is behind, by dropping what is queued, before or after `ws.close`. `onClose`
   gets code 1006. (#431)

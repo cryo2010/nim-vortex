@@ -612,25 +612,39 @@ async def w_streamdownload(conc: int = 1):
             st = await gen.__anext__()
             if st != 200: raise Fail(f"download status {st}")
             h = hashlib.sha1(); got = 0
-            async for chunk in gen:
-                h.update(chunk); got += len(chunk); add_xfer(len(chunk))
-                # The streaming workloads are the only ones whose unit of work is
-                # a whole transfer; every other `once()` checks the deadline per
-                # iteration itself. `drive` checks it only between transfers, and
-                # one 1 GiB transfer over h3 on a loaded host runs 2-3 minutes --
-                # far past main()'s deadline+60s safety net, which was sized for
-                # workloads that stop within one request. So the last transfer of
-                # a soak overran it and a clean hour was reported as a "stall"
-                # (measured: 125 s/transfer on streamupload h3, 163 s on
-                # streamdownload h3, versus 4-15 s on h1/h2, which is the only
-                # reason those cells passed). Abandon an in-flight transfer at the
-                # deadline instead: leave the body undrained -- exiting the
-                # per-transfer session below resets the stream -- and neither
-                # verify nor count it. This does not blunt the stall detector: a
-                # genuinely wedged stream delivers no chunk, so it never reaches
-                # here and main()'s wait_for still catches it.
-                if time.monotonic() >= deadline:
-                    return True
+            t0 = last = time.monotonic()
+            try:
+                async for chunk in gen:
+                    h.update(chunk); got += len(chunk); add_xfer(len(chunk))
+                    last = time.monotonic()
+                    # The streaming workloads are the only ones whose unit of work is
+                    # a whole transfer; every other `once()` checks the deadline per
+                    # iteration itself. `drive` checks it only between transfers, and
+                    # one 1 GiB transfer over h3 on a loaded host runs 2-3 minutes --
+                    # far past main()'s deadline+60s safety net, which was sized for
+                    # workloads that stop within one request. So the last transfer of
+                    # a soak overran it and a clean hour was reported as a "stall"
+                    # (measured: 125 s/transfer on streamupload h3, 163 s on
+                    # streamdownload h3, versus 4-15 s on h1/h2, which is the only
+                    # reason those cells passed). Abandon an in-flight transfer at the
+                    # deadline instead: leave the body undrained -- exiting the
+                    # per-transfer session below resets the stream -- and neither
+                    # verify nor count it. This does not blunt the stall detector: a
+                    # genuinely wedged stream delivers no chunk, so it never reaches
+                    # here and main()'s wait_for still catches it.
+                    if time.monotonic() >= deadline:
+                        return True
+            except (httpx.TransportError, ConnectionError, OSError) as e:
+                # Per-stream stall diagnostics. `drive` would report only the
+                # exception class, which cannot tell a server that stopped
+                # sending from a client process starved of CPU: say how far the
+                # stream got, how long it had been silent, and which client
+                # container saw it (the host name is the container id).
+                now = time.monotonic()
+                raise Fail(f"transport error ({type(e).__name__}) mid-download: {e}; "
+                           f"{got}/{STREAM} bytes, {now - last:.1f}s since the last "
+                           f"chunk, {now - t0:.1f}s into the transfer, "
+                           f"client {os.uname().nodename}") from e
             if got != STREAM or h.hexdigest() != want:
                 raise Fail(f"download mismatch: {got} bytes, sha {h.hexdigest()} != {want}")
             bump(200)
