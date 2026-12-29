@@ -87,7 +87,11 @@ proc answers(res: Response, body: string): proc () {.gcsafe.} =
   result = proc () {.gcsafe.} = res.send(Http200, body)
 
 proc fill(res: Response) =
-  ## More than a peer that does not read will take.
+  ## More than a peer that does not read will take. Linux may buffer megabytes
+  ## for it, unless told not to.
+  var size = cint(8192)
+  doAssert setsockopt(SocketHandle(res.fd), SOL_SOCKET, SO_SNDBUF, addr size,
+                      SockLen(sizeof size)) == 0
   res.sendHead(Http200, "text/plain")
   discard res.write('f'.repeat(2_000_000))
 
