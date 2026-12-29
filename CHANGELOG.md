@@ -361,6 +361,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own place. That freed the one that was running.
 - HTTP/2: an `onDrain` or `drained()` started by another callback while its connection
   closes completes also when that one is an `onDrain`, or ends the response.
+- HTTP/3: a WebSocket request that is reset before it is accepted, for sending too
+  much, gets its `onDrain` call, and a WebSocket whose client sends invalid trailers
+  its `onClose`.
 - HTTP/2: an object captured by an `onDisconnect`, `onBody` or `onDrain` callback may
   answer another request in its destructor. The server could crash when that callback
   was dropped: by a HEAD answered with `sendHead` or an accepted WebSocket, for example.

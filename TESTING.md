@@ -88,7 +88,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_http1_parser.nim` | HTTP/1.1 request-line and header parsing |
 | `test_http1_codec.nim` | HTTP/1.1 response framing |
 | `test_hpack.nim` | HPACK decoding against RFC 7541 Appendix C vectors |
-| `test_http3_connect.nim` | HTTP/3 Extended CONNECT header classifier (RFC 9220), without a live QUIC stream; also the h3 side of the shared `:method` / CONNECT / field-value rules (#240) |
+| `test_http3_connect.nim` | HTTP/3 Extended CONNECT header classifier (RFC 9220), without a live QUIC stream, and how a request ends that no client here can send; also the h3 side of the shared `:method` / CONNECT / field-value rules (#240) |
 
 ### HTTP/1.1
 

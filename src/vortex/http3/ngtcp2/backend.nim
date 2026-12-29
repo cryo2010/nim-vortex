@@ -460,6 +460,8 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
             h3c.core.secHeaders)
   if usid in h3c.streams: releaseSink(h3c, usid)
 
+proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome)
+
 proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
   let usid = uint64(sid)
@@ -489,9 +491,9 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
           # Reject it instead, as a content-length mismatch is (#237).
           rejectStream(h3c, usid, 0x010e)
           return
-        endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-        h3c.bufferedBytes -= st.bufferedCounted    # release its reservation (#254)
-        vqStreamReset(h3c.vq, sid, 0x010e); h3c.streams.del(usid); return
+        if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x010e)
+        dropStream(h3c, usid, RequestOutcome.Aborted)   # may be a WebSocket
+        return
       st.trailers.add (name, val)
     return
   let arr = cast[ptr UncheckedArray[VqHeader]](hdrs)
@@ -631,9 +633,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
       # the oversize-body path below does, or the shared window leaks.
       if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
       if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x010b)  # H3_REQUEST_REJECTED
-      noteIfClientLeft(h3c, usid, st)      # its handler may be waiting (#433)
-      endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-      h3c.streams.del(usid)
+      dropStream(h3c, usid, RequestOutcome.Aborted)   # its handler may be waiting
       return
     if len > 0:
       let old = st.body.len
