@@ -405,7 +405,7 @@ proc endCut(h3c: H3Conn, sid: uint64, st: var H3Stream,
   if h3c.vq != nil: st.rs.noteSent(-int(vqStreamUnsent(h3c.vq, int64(sid))))
   endLife(h3c.core, st.rs, outcome)
 
-proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
+proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: var RespDrainCb) =
   ## Deliver a drain callback h3StreamAbort / h3StreamFinish detached before
   ## ending the response (#408), once, after the reset or FIN was submitted: a
   ## coroutine parked in `await res.drained()` while another task ended the
@@ -415,7 +415,6 @@ proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
   ## re-registration is rejected. Contain Exception: an unannotated user
   ## producer must not unwind into the engine (matches cbStreamClose).
   if cb == nil: return
-  var cb = cb
   conn.core.endDrain(cb, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
                      uint32(sid))
 
@@ -436,8 +435,7 @@ proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64) =
   st.body.setLen(0)
   endCut(h3c, usid, st, RequestOutcome.Aborted)
   if h3c.vq != nil: vqStreamReset(h3c.vq, int64(usid), appErr)
-  let drainCb = st.rs.onRespDrain
-  st.rs.onRespDrain = nil
+  var drainCb = move st.rs.onRespDrain
   releaseSink(h3c, usid)
   h3c.fireEndedDrain(usid, drainCb)
 
@@ -554,7 +552,8 @@ proc deliverBody(h3c: H3Conn, usid: uint64, last: bool) =
     # The callback may res.send (deleting this stream from the table), so move
     # the buffer out and capture manualAck *before* the call, and touch nothing
     # on `st` afterwards -- re-check membership before crediting flow control.
-    let cb = st.rs.onBodyCb
+    var cb = st.rs.onBodyCb
+    defer: h3c.core.letGo cb
     # Only a streaming body's windows are credited on delivery; a buffered one's
     # were as it arrived.
     let manualAck = st.bodyManualAck or not st.rs.reqStreaming
@@ -1341,8 +1340,7 @@ proc h3StreamAbort*(conn: H3Conn, sid: uint64) =
       not (conn.streams[sid].rs.respStreaming or conn.streams[sid].rs.fileDue): return
   conn.streams[sid].rs.responded = true
   conn.streams[sid].rs.respStreaming = false
-  let drainCb = conn.streams[sid].rs.onRespDrain
-  conn.streams[sid].rs.onRespDrain = nil
+  var drainCb = move conn.streams[sid].rs.onRespDrain
   endCut(conn, sid, conn.streams[sid], RequestOutcome.Aborted)
   vqStreamReset(conn.vq, int64(sid), 0x0102)   # H3_INTERNAL_ERROR
   conn.fireEndedDrain(sid, drainCb)
@@ -1364,8 +1362,7 @@ proc h3StreamFinish*(conn: H3Conn, sid: uint64,
     h3StreamAbort(conn, sid)   # resets the stream, fires a parked drain
     return
   conn.streams[sid].rs.respStreaming = false
-  let drainCb = conn.streams[sid].rs.onRespDrain
-  conn.streams[sid].rs.onRespDrain = nil
+  var drainCb = move conn.streams[sid].rs.onRespDrain
   # Submit any trailer fields before the FIN so nghttp3 keeps the stream open for
   # the trailing HEADERS (RFC 9114 4.1). Names must be lowercase on the wire.
   if trailers.len > 0:

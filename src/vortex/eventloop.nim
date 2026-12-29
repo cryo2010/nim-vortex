@@ -1386,7 +1386,8 @@ proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   ## `c.bodyFed` tracks how much has been delivered; `last` is set once the
   ## whole body is in so the final call carries the tail with last=true.
   if c.rs.onBodyCb == nil: return
-  let cb = c.rs.onBodyCb
+  var cb = c.rs.onBodyCb
+  defer: loop.core.addr.letGo cb   # a destructor's Defect is not the client's
   let gen = c.gen
   template give(data: openArray[char], isLast: bool) =
     c.rs.bodyTaken = true

@@ -1806,7 +1806,8 @@ proc h2DeliverBody(h2: H2Conn, c: ptr Connection, sid: uint32, last: bool) =
     # The callback may res.send (deleting this stream from the table), so move
     # the buffer out and clear it *before* the call, and touch nothing on `st`
     # afterwards.
-    let cb = st.rs.onBodyCb
+    var cb = st.rs.onBodyCb
+    defer: h2.core.letGo cb        # a destructor's Defect is not the client's
     # Only a streaming body's windows are credited on delivery; a buffered one's
     # were as it arrived.
     let manualAck = st.bodyManualAck or not st.rs.reqStreaming

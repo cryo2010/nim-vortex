@@ -51,6 +51,16 @@ proc answerHeldAtEnd(req: Request) =
   let a = AnswersRef(res: held, armed: true)
   req.onDisconnect proc (r: Request) {.gcsafe.} = discard a.armed
 
+type
+  Bomb = object                 ## raises when it is destroyed
+    armed: bool
+  BombRef = ref Bomb
+
+proc `=destroy`(b: Bomb) =
+  if b.armed:
+    let none = newSeq[int](1)
+    {.cast(raises: []).}: discard none[none.len + 2]
+
 proc handler(req: Request, res: Response) {.gcsafe.} =
   if req.path.startsWith("/chain"):
     chain.add res
@@ -64,6 +74,14 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   case req.path
   of "/":
     res.send(Http200, "hello h3")
+  of "/bomb":
+    let b = BombRef(armed: true)
+    res.sendHead(Http200)
+    res.onDrain proc (r: Response) {.gcsafe.} =
+      r.onDrain proc (r: Response) {.gcsafe.} =
+        r.write("whole")
+        r.finish()
+      discard b.armed
   of "/held":
     held = res
     holds.atomicInc
@@ -432,6 +450,11 @@ withServer(RequestHandler(handler),
       check rc == 0
       check output.count("chained") == chainLen
       check nested.load <= maxCallDepth + 1      # the first is the handler's own
+
+    test "a Defect in the destructor of an onDrain capture does not end the response":
+      let (body, rc) = h3curl("-m 10 " & base & "/bomb")
+      check rc == 0
+      check body == "whole"
 
     test "what is sent as the last thing of a loop pass does not wait":
       # The answer is given when the loop frees the onDisconnect of another

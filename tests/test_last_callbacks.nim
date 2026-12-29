@@ -29,7 +29,7 @@ var
   lines {.threadvar.}: seq[string]
   depth {.threadvar.}: int
   deepest, arrived, calls, errors: Atomic[int]
-  gate, got: Atomic[bool]
+  gate, got, busy: Atomic[bool]
 
 proc waitFor(v: var Atomic[int], want: int): bool =
   for _ in 1 .. 1500:
@@ -175,6 +175,29 @@ proc answersLate(res: Response): proc () {.gcsafe.} =
     lines.add "ended " & $res.ended
     res.send(Http200, "")
 
+proc bangs(ws: WebSocket) =
+  ## Callbacks whose captures raise when they are freed.
+  let (a, b, c) = (BombRef(act: Act(call: bang)), BombRef(act: Act(call: bang)),
+                   BombRef(act: Act(call: bang)))
+  proc message(b: BombRef): WsMessageCb =
+    result = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      if data == "swap": ws.onMessage = nil
+      if b != nil: calls.atomicInc
+  proc close(b: BombRef): WsCloseCb =
+    result = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      if code != 1006: ws.onClose = nil
+      if b != nil: calls.atomicInc
+  proc drain(b: BombRef): WsDrainCb =
+    result = proc (ws: WebSocket) {.gcsafe.} =
+      ws.onDrain = nil
+      if b != nil: calls.atomicInc
+  ws.onMessage = message(a)
+  ws.onClose = close(b)
+  ws.onDrain = drain(c)
+
+proc countsDrain(res: Response) =
+  res.onDrain drainWith(bang, proc (r: Response) {.gcsafe.} = calls.atomicInc)
+
 proc onClosing(req: Request, res: Response, how: string) =
   ## Streams of an HTTP/2 connection that is about to close.
   case how
@@ -189,18 +212,19 @@ proc onClosing(req: Request, res: Response, how: string) =
     req.onBody proc (d: openArray[char], last: bool) {.gcsafe.} =
       other.onDrain proc (r: Response) {.gcsafe.} = calls.atomicInc
       if how == "finish": other.finish() else: other.abort()
-  of "again":                              # for ever, with a capture that answers
+  of "again", "bang":                      # for ever, with a capture that acts
     res.fill()
-    let other = kept[0][1]
+    let act = if how == "bang": bang else: kept[0][1].answersLate
     proc again(r: Response) {.gcsafe.} =
       calls.atomicInc
-      r.onDrain drainWith(other.answersLate, again)
+      r.onDrain drainWith(act, again)
     res.onDrain again
   else: discard
   kept.add (req, res)
 
 proc go(how: string) =
   ## Runs the chain once the clients are ready for it.
+  busy.store true
   while not gate.load: sleep 1
   case how
   of "drained":
@@ -257,8 +281,27 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
       res.send(Http200, "replaced")
     except Exception as e: res.send(Http200, "raised " & $e.name)
   of "bomb":
-    req.onDisconnect goneWith(bang)
-    if part[2] == "send": res.send(Http200, "ok")
+    case part[2]
+    of "drain":
+      # The second is registered with nothing to send, so the loop makes it by
+      # itself, and not as something was sent.
+      res.sendHead(Http200, "text/plain")
+      res.onDrain drainWith(bang, proc (r: Response) {.gcsafe.} =
+        r.onDrain drainWith(bang, proc (r: Response) {.gcsafe.} =
+          r.onDrain proc (r: Response) {.gcsafe.} = r.finish()))
+    of "finish":
+      res.fill()
+      res.countsDrain()
+      try: res.finish()
+      except Defect: lines.add "raised"
+    of "up": req.onBody sinkWith(bang, res.answers("got it"))
+    of "ws":
+      let ws = req.acceptWebSocket()
+      ws.bangs()
+      rooms.add ws
+    else:
+      req.onDisconnect goneWith(bang)
+      if part[2] == "send": res.send(Http200, "ok")
   of "polls":
     # Its last call waits for the last call of another request.
     let done = newFuture[void]("polls")
@@ -280,14 +323,18 @@ const streaming = proc (core: ptr LoopCore, fd: int32, gen: uint32,
   let path = Request(core: core, fd: fd, gen: gen, stream: stream,
                      serial: c.reqSerial).path
   for p in ["/hold/sink", "/hold/lost", "/hold/bang", "/hold/answers", "/hold/early",
-            "/sink", "/closing/finish", "/closing/abort", "/twice", "/keep/up", "/polls"]:
+            "/sink", "/closing/finish", "/closing/abort", "/twice", "/keep/up", "/polls",
+            "/bomb/up"]:
     if path.startsWith(p): return true
 
-let srv = newVortex(RequestHandler(handler), initVortexConfig(numThreads = 1,
-    maxConcurrentStreams = 1000,
-    onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
-      errors.atomicInc),
-  streamRoute = streaming).start(0)
+proc serve(): Vortex =
+  newVortex(RequestHandler(handler), initVortexConfig(numThreads = 1,
+      maxConcurrentStreams = 1000, shutdownGrace = 1,
+      onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
+        errors.atomicInc),
+    streamRoute = streaming).start(0)
+
+let srv = serve()
 
 proc h1(path: string, body = false, extra = ""): string =
   (if body: "POST " else: "GET ") & path & " HTTP/1.1\r\nHost: x\r\n" & extra &
@@ -302,6 +349,7 @@ proc start() =
   for v in [addr deepest, addr arrived, addr calls, addr errors]: v[].store 0
   gate.store false
   got.store false
+  busy.store false
 
 proc open(data: string): Socket =
   ## Its handler has run on return. A small buffer: some of them do not read.
@@ -315,6 +363,13 @@ proc open(data: string): Socket =
   result.send(data)
   check waitFor(arrived, before + 1)
 
+proc hog(how: string): Socket =
+  ## The loop is in `go` on return, until `gate`, and sees nothing else happen.
+  result = newSocket(buffered = false)
+  result.connect("127.0.0.1", srv.port)
+  result.send(h1("/go/" & how))
+  check waitFor(busy)
+
 proc upgrade(path: string): string =
   h1(path, extra = "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
     "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
@@ -325,9 +380,9 @@ proc reset(s: Socket) =
   discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr l, SockLen(sizeof l))
   s.close()
 
-proc takeAll(s: Socket) =
+proc takeAll(s: Socket, ms = 100) =
   ## Read what the server's kernel has, but not wait for more than that.
-  s.setRecvTimeout(100)
+  s.setRecvTimeout(ms)
   var buf = newString(65536)
   while recv(s.getFd, addr buf[0], buf.len, cint(0)) > 0: discard
 
@@ -341,6 +396,15 @@ proc ask(c: var H2TestConn, sid: uint32, path: string, wait = true,
   f.addRequest(sid, fields(path), endStream)
   c.sendAll f
   if wait: check waitFor(arrived, before + 1)
+
+proc openWs(c: var H2TestConn, sid: uint32, path: string) =
+  let before = arrived.load
+  var f = ""
+  f.addExtendedConnect(sid, {":method": "CONNECT", ":protocol": "websocket",
+    ":scheme": "http", ":path": path, ":authority": "x",
+    "sec-websocket-version": "13"})
+  c.sendAll f
+  check waitFor(arrived, before + 1)
 
 proc chain(how: string): int =
   ## `n` requests of one HTTP/2 connection, each ended by the one before it.
@@ -364,9 +428,7 @@ suite "last callbacks that end other requests":
                       "X-Id: " & $i & "\r\n") &
                    (if how in ["send", "finish"]: h1("/after/" & $i) else: ""))
       if how == "lost": lost.add s else: clients.add s
-    let g = newSocket(buffered = false)
-    g.connect("127.0.0.1", srv.port)
-    g.send(h1("/go/x"))
+    let g = hog("x")
     for s in lost: s.reset()
     gate.store true
     check waitFor(calls, n + 1)
@@ -426,6 +488,65 @@ suite "last callbacks that end other requests":
     check waitFor(errors, 2)
     s.close()
 
+  test "nor does one end the response, or the connection, of its callback":
+    for path in ["/bomb/drain", "/bomb/up"]:
+      checkpoint path
+      start()
+      let up = path == "/bomb/up"
+      let each = if up: 1 else: 2
+      let s = open(h1(path, body = up))
+      if up: s.send("0123456789")
+      var got = ""
+      while (if up: "got it" else: "0\r\n\r\n") notin got:
+        let more = s.recvAvailable
+        if more.len == 0: break
+        got.add more
+      check got.endsWith(if up: "got it" else: "0\r\n\r\n")
+      check waitFor(errors, each)
+      s.send(h1("/after/1"))
+      check "after" in s.recvAvailable
+      s.close()
+      var c = newH2TestConn(srv.port)
+      c.ask(1, path, endStream = not up)
+      if up:
+        var f = ""
+        f.addData(1, "0123456789", endStream = true)
+        c.sendAll f
+      check waitFor(errors, 2 * each)
+      c.ask(3, "/after/2", endStream = true)
+      let fr = c.readFrames(until = proc (fr: seq[Frame]): bool =
+        fr.hasResponse(3))
+      check fr.hasResponse(1)
+      check fr.hasResponse(3)
+      check fr.rstError(1) == -1
+      check errors.load == 2 * each
+      c.close()
+
+  test "nor reach a finish() that makes the callback":
+    start()
+    let s = open(h1("/bomb/finish"))
+    var c = newH2TestConn(srv.port)
+    c.ask(1, "/bomb/finish", endStream = true)
+    check calls.load == 2
+    check errors.load == 2
+    check ask("/lines") == ""
+    s.close()
+    c.close()
+
+  test "nor lose what waits its turn":
+    var core: LoopCore
+    var made = 0
+    proc addBomb() =
+      let b = BombRef(act: Act(call: bang))
+      core.addr.later proc () {.gcsafe, raises: [].} = discard b != nil
+    core.callDepth = maxCallDepth
+    addBomb()
+    core.addr.later proc () {.gcsafe, raises: [].} = inc made
+    core.addr.runLaters()
+    check made == 1
+    check not core.inLaters
+    check core.callDepth == maxCallDepth
+
 suite "connections and responses that act on each other":
   test "a room of WebSockets whose clients all leave at once":
     for h2 in [false, true]:
@@ -435,19 +556,11 @@ suite "connections and responses that act on each other":
       for i in 0 ..< n:
         if h2:
           var c = newH2TestConn(srv.port)
-          var f = fields("/chat", "CONNECT")
-          f.insert((":protocol", "websocket"), 1)
-          f.add ("sec-websocket-version", "13")
-          var data = ""
-          data.addRequest(1, f, endStream = false)
-          c.sendAll data
-          check waitFor(arrived, i + 1)
+          c.openWs(1, "/chat")
           cs.add c
           s.add c.sock
         else: s.add open(upgrade("/chat"))
-      let g = newSocket(buffered = false)
-      g.connect("127.0.0.1", srv.port)
-      g.send(h1("/go/x"))                     # the loop does not see them leave
+      let g = hog("x")                        # the loop does not see them leave
       for s in s: s.reset()
       gate.store true
       check waitFor(calls, n + 1)
@@ -479,12 +592,14 @@ suite "connections and responses that act on each other":
     var s: seq[Socket]
     for i in 0 ..< n: s.add open(upgrade("/room"))
     check ask("/fill") == "full"
-    let g = newSocket(buffered = false)
-    g.connect("127.0.0.1", srv.port)
-    g.send(h1("/go/ws"))
+    let g = hog("ws")
     for s in s: s.takeAll()
     gate.store true
-    check waitFor(calls, n + 1)
+    # What takeAll left in the server's kernel may hold a send up: read on.
+    for _ in 1 .. 100:
+      if calls.load > n: break
+      for s in s: s.takeAll(5)
+    check calls.load == n + 1
     check deepest.load <= maxCallDepth + 1
     for s in s & g: s.close()
 
@@ -502,6 +617,37 @@ suite "connections and responses that act on each other":
     check ask("/lines").splitLines == @["message returns true", "message freed",
       "drain returns true", "drain freed", "close returns true", "close freed"]
     s.close()
+
+  test "and one that raises when it is freed costs nobody else":
+    start()
+    var c = newH2TestConn(srv.port)
+    for sid in [1'u32, 3]: c.openWs(sid, "/bomb/ws")
+    var f = ""
+    f.addData(1, "\x81\x84\0\0\0\0swap")
+    c.sendAll f
+    check waitFor(errors, 1)                 # onMessage
+    check ask("/fill") == "full"
+    f = ""
+    f.addWindowUpdate(0, 10_000_000)
+    for sid in [1'u32, 3]: f.addWindowUpdate(sid, 10_000_000)
+    c.sendAll f
+    check waitFor(errors, 3)                 # both onDrain
+    f = ""
+    f.addData(1, "\x88\x82\0\0\0\0\x03\xe8")
+    c.sendAll f
+    check waitFor(errors, 4)                 # onClose
+    f = ""
+    f.addData(3, "\x81\x81\0\0\0\0x")
+    c.sendAll f
+    check waitFor(calls, 5)                  # the other one goes on
+    c.close()
+    check waitFor(calls, 6)
+    check waitFor(errors, 6)                 # its onMessage and onClose
+    let s = open(upgrade("/bomb/ws"))        # none was called when it closes
+    s.reset()
+    check waitFor(errors, 9)
+    check ask("/after/1") == "after"
+    check errors.load == 9
 
   test "and so may a body sink":
     for h2 in [false, true]:
@@ -538,8 +684,8 @@ suite "connections and responses that act on each other":
       fr.hasResponse(1)).hasResponse(1)
     c.close()
 
-suite "HTTP/2 onDrain registered while the connection closes":
-  test "is called, whoever registers it and whatever ends the response":
+suite "onDrain registered while the connection closes":
+  test "h2: is called, whoever registers it and whatever ends the response":
     for how in ["drain", "finish", "abort"]:
       checkpoint how
       start()
@@ -553,7 +699,7 @@ suite "HTTP/2 onDrain registered while the connection closes":
       check waitFor(calls, 1)
       check calls.load == 1
 
-  test "but once per response, and what is left is let go of":
+  test "h2: but once per response, and what is left is let go of":
     start()
     var c = newH2TestConn(srv.port)
     var f = ""
@@ -565,5 +711,39 @@ suite "HTTP/2 onDrain registered while the connection closes":
     check waitFor(calls, 1)
     check ask("/lines") == "ended true"      # not half of the connection freed
     check calls.load == 1
+
+  test "h1: is let go of, before the next connection comes":
+    start()
+    let other = open(h1("/keep/x"))
+    let s = open(h1("/closing/again"))
+    s.reset()
+    check "200 OK" in other.recvAvailable(15_000)
+    check calls.load == 1
+    other.close()
+
+  test "a Defect in the destructor of one that is left is reported":
+    for h2 in [false, true]:
+      start()
+      if h2:
+        var c = newH2TestConn(srv.port)
+        c.ask(1, "/closing/bang", endStream = true)
+        c.close()
+      else: open(h1("/closing/bang")).reset()
+      check waitFor(errors, 1)
+      check ask("/after/1") == "after"
+      check errors.load == 1
+      check calls.load == 1
+
+  test "and at a shutdown, for every connection":
+    start()
+    let other = serve()
+    var cs: seq[H2TestConn]
+    for i in 1 .. 3:
+      cs.add newH2TestConn(other.port)
+      cs[^1].ask(1, "/closing/bang", endStream = true)
+    other.stop()
+    check calls.load == 3
+    check errors.load == 3
+    for c in cs.mitems: c.close()
 
 srv.stop()

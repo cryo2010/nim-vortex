@@ -118,6 +118,27 @@ when not defined(plainHttp):
     h3SetOnBody(conn, 0, proc (d: openArray[char], last: bool) {.gcsafe.} =
       discard e != nil)
 
+  type
+    Bomb = object
+      armed: bool
+    BombRef = ref Bomb
+
+  proc `=destroy`(b: Bomb) =
+    if b.armed:
+      let none = newSeq[int](1)
+      {.cast(raises: []).}: discard none[none.len + 2]
+
+  proc setBombs(st: ptr H3Stream) =
+    ## Callbacks whose captures raise when they are freed.
+    let (a, b) = (BombRef(armed: true), BombRef(armed: true))
+    proc sink(b: BombRef): BodyCb =
+      result = proc (d: openArray[char], last: bool) {.gcsafe.} = discard b.armed
+    proc drain(b: BombRef): RespDrainCb =
+      result = proc (core: ptr LoopCore, fd: int32, gen, stream: uint32) {.gcsafe.} =
+        discard b.armed
+    st.rs.onBodyCb = sink(a)
+    st.rs.onRespDrain = drain(b)
+
   suite "how HTTP/3 requests end":
     var core: LoopCore
     core.config.maxWsMessage = 1000
@@ -158,6 +179,14 @@ when not defined(plainHttp):
         if last: inc ends)
       check ends == 1
       check conn.streams.len == 0
+
+    test "a Defect in the destructor of a capture stays with its callback":
+      let st = request()
+      st.setBombs()
+      deliverBody(conn, 0, last = true)      # a whole upload
+      check st.rs.onBodyCb == nil
+      rejectStream(conn, 0, 0)
+      check st.rs.onRespDrain == nil
       reset conn
 
 else:

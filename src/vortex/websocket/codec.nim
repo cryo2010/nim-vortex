@@ -391,11 +391,12 @@ proc notifyClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   w.closeNotified = true
   if w.onClose != nil:
     noteDrainFire(core)           # a teardown callback runs (#421)
-    let cb = held(w.onClose)
+    var cb = w.onClose            # it may set another in its own place
     try:
       cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
          code, reason)
     except Exception as e: reportWsError(core, w.fd, w.stream, e)
+    core.letGo cb
 
 proc failClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                code: uint16) =
@@ -461,7 +462,8 @@ proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     return false
   if w.onMessage != nil:
     let kind = if op == opBinary: WsKind.Binary else: WsKind.Text
-    let cb = held(w.onMessage)
+    var cb = w.onMessage          # as in notifyClose
+    defer: core.letGo cb
     cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
        payload, kind)
   true
@@ -862,7 +864,7 @@ proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
   if w.onDrain == nil: return
   noteDrainFire(core)             # #421
   forgetReported()
-  let cb = held(w.onDrain)
+  var cb = w.onDrain              # as in notifyClose
   core.nested:
     try: cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
     except Exception as e:
@@ -870,6 +872,7 @@ proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
       if not w.ended:
         wsMarkAborted(w)
         wsQueueDue(core, w)
+    core.letGo cb
 
 proc callWsDrainLater(core: ptr LoopCore, w: WsConn) =
   core.later(proc () {.gcsafe, raises: [].} = callWsDrain(core, w))

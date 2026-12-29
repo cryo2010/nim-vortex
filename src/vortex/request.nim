@@ -2302,14 +2302,13 @@ proc ended*(res: Response): bool {.raises: [].} =
   except Exception:
     true   # the lookups only raise on a table they just checked
 
-proc fireEndedDrain(res: Response, cb: RespDrainCb) {.raises: [].} =
+proc fireEndedDrain(res: Response, cb: var RespDrainCb) {.raises: [].} =
   ## HTTP/1.1 half of #408 (the h2/h3 codecs carry their own): deliver the drain
   ## callback `finish` / `abort` detached, once, after the response is torn
   ## down, so a coroutine parked in `await res.drained()` while another task
   ## ended the response resumes now instead of when the connection closes
   ## (closeConn finds the callback already detached). Runs before the kick that
   ## resumes the pipeline, so the callback's handle still names this request.
-  var cb = cb
   res.core.endDrain(cb, res.fd, res.gen, res.stream)
 
 proc dropFields(res: Response) {.raises: [].} =
@@ -2741,7 +2740,7 @@ proc finish*(res: Response) {.raises: [].} =
     if not c.rs.respStreaming: return
     c.rs.respStreaming = false
     c.respBackedUp = false
-    let drainCb = takeEndedDrain(c)   # fired once, below (#408)
+    var drainCb = takeEndedDrain(c)   # fired once, below (#408)
     let framing = c.respFraming
     c.respFraming = rfNone
     when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
@@ -2877,6 +2876,10 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
   var kicks: seq[ReqKey]
   swap(kicks, core.drainKicks)        # a re-registration lands on the next pass
   for (fd, gen, stream, serial) in kicks:
+    template cut() =
+      # A producer that raised must not stop the rest, and will not go on with its
+      # response: cut that, or the client waits for the end of it.
+      Response(core: core, fd: fd, gen: gen, stream: stream, serial: serial).abort()
     try:
       # The serial makes a kick queued by a finished h1 request resolve to nil
       # here rather than to the next request's state (#407).
@@ -2893,9 +2896,7 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
           # Bytes not yet handed to nghttp3 will be sent and acked, and that ack
           # fires the callback (backend.cbStreamWritable); none means drained.
           if h3StreamBacklog(h3c, uint64(stream)) > 0: continue
-          let cb = move st.rs.onRespDrain
-          noteDrainFire(core)         # #421
-          cb(core, fd, gen, stream)
+          if not core.callDrain(st.rs.onRespDrain, fd, gen, stream): cut()
         continue
       let c = conn(core, fd, gen)
       if c == nil: continue
@@ -2911,12 +2912,10 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
         if c.h2 == nil: continue
         let before = pendingOut(c)
         holdFlush(c)
-        let cb = h2DrainKick(c, stream)
+        var cb = h2DrainKick(c, stream)
         if releaseFlushHold(c) and pendingOut(c) > before:
           core.hooks.flushHook(core.loopPtr, fd, gen)
-        if cb != nil:
-          noteDrainFire(core)         # #421
-          cb(core, fd, gen, stream)
+        if not core.callDrain(cb, fd, gen, stream): cut()
         continue
       # h1: drained means the write buffer is empty. With bytes still queued,
       # mark the response (a registration made before sendHead, or one the
@@ -2927,13 +2926,8 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
         c.respBackedUp = true
         continue
       c.respBackedUp = false
-      let cb = move c.rs.onRespDrain
-      noteDrainFire(core)             # #421
-      cb(core, fd, gen, 0)
-    except Exception:
-      # A producer that raised must not stop the rest, and will not go on with its
-      # response: cut that, or the client waits for the end of it.
-      Response(core: core, fd: fd, gen: gen, stream: stream, serial: serial).abort()
+      if not core.callDrain(c.rs.onRespDrain, fd, gen, 0): cut()
+    except Exception: cut()
 
 proc bufferedAmount*(res: Response): int =
   ## Bytes queued for the streaming response but not yet written to the
@@ -3014,7 +3008,7 @@ proc abort*(res: Response) {.raises: [].} =
     c.rs.responded = true
     c.rs.respStreaming = false
     c.respBackedUp = false
-    let drainCb = takeEndedDrain(c)   # fired once, below (#408)
+    var drainCb = takeEndedDrain(c)   # fired once, below (#408)
     # No terminating chunk: closing mid-stream is the truncation signal. (For a
     # close-delimited HTTP/1.0 body there is no in-band signal; close is all we
     # have.)

@@ -1455,11 +1455,6 @@ template nested*(core: ptr LoopCore, call: untyped) =
     if core.laters.len > 0 and not core.inLaters: core.runLaters()
     dec core.callDepth
 
-proc held*[T](cb: T): T =
-  ## A callback to call that may be replaced meanwhile, perhaps by itself. `let cb =
-  ## w.onClose` does not hold it: ARC and ORC make that a mere alias of the field.
-  cb
-
 proc letGo*[T](core: ptr LoopCore, held: var T) {.raises: [].} =
   ## Free what the application gave us. The destructor of something it captured may
   ## answer another request, or raise a Defect, which the caller must not get.
