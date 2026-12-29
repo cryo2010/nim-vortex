@@ -139,6 +139,15 @@ when not defined(plainHttp):
     st.rs.onBodyCb = sink(a)
     st.rs.onRespDrain = drain(b)
 
+  proc raising(core: ptr LoopCore): BodyCb =
+    ## Reports its own error, as `attachSink` does, and its capture raises too.
+    let b = BombRef(armed: true)
+    result = proc (d: openArray[char], last: bool) {.gcsafe.} =
+      try: raise newException(ValueError, $b.armed)
+      except ValueError as e:
+        core.reportError(RequestInfo(), e)
+        raise
+
   suite "how HTTP/3 requests end":
     var core: LoopCore
     core.config.maxWsMessage = 1000
@@ -188,6 +197,19 @@ when not defined(plainHttp):
       rejectStream(conn, 0, 0)
       check st.rs.onRespDrain == nil
       reset conn
+
+    test "and does not make the callback's own error be reported again":
+      conn = H3Conn(core: addr core)
+      core.threadId = getThreadId()
+      var errors = 0
+      let hook: ErrorHook = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
+        inc errors
+      core.config.onError = cast[RawClosure](hook)
+      request().rs.onBodyCb = raising(addr core)
+      try: deliverBody(conn, 0, last = true)
+      except ValueError as e: reportError(addr core, RequestInfo(), e)
+      check errors == 2
+      reset core.config.onError
 
 else:
   echo "SKIP: plainHttp build has no HTTP/3"

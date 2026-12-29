@@ -80,6 +80,9 @@ proc drainWith(act: proc () {.gcsafe.},
 proc logs(line: string): proc () {.gcsafe.} =
   result = proc () {.gcsafe.} = lines.add line
 
+proc raises() {.gcsafe.} =
+  raise newException(ValueError, "")
+
 proc answers(res: Response, body: string): proc () {.gcsafe.} =
   result = proc () {.gcsafe.} = res.send(Http200, body)
 
@@ -306,6 +309,11 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
       try: res.finish()
       except Defect: lines.add "raised"
     of "up": req.onBody sinkWith(bang, res.answers("got it"))
+    of "up-raises": req.onBody sinkWith(bang, raises)
+    of "up-answers":                       # another one, whose onDrain raises
+      let other = kept[0][1]
+      other.onDrain proc (r: Response) {.gcsafe.} = raises()
+      req.onBody sinkWith(other.answers("x"), raises)
     of "ws":
       let ws = req.acceptWebSocket()
       ws.bangs()
@@ -362,14 +370,14 @@ proc start() =
   got.store false
   busy.store false
 
-proc open(data: string): Socket =
+proc open(data: string, port = srv.port): Socket =
   ## Its handler has run on return. A small buffer: some of them do not read.
   result = newSocket(buffered = false)
   result.setSockOpt(OptReuseAddr, false)
   var size = cint(8192)
   discard setsockopt(result.getFd, SOL_SOCKET, SO_RCVBUF, addr size,
                      SockLen(sizeof size))
-  result.connect("127.0.0.1", srv.port)
+  result.connect("127.0.0.1", port)
   let before = arrived.load
   result.send(data)
   check waitFor(arrived, before + 1)
@@ -702,6 +710,29 @@ suite "connections and responses that act on each other":
       fr.hasResponse(1)).hasResponse(1)
     c.close()
 
+  test "a sink's own error is reported once, whatever its destructor does":
+    for how in ["up-raises", "up-answers"]:
+      for body in ["Content-Length: 4\r\n\r\nabcd",
+                   "Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n", "h2"]:
+        checkpoint how & " " & body
+        start()
+        let other = open(h1("/keep/x"))
+        if body == "h2":
+          var c = newH2TestConn(srv.port)
+          c.ask(1, "/bomb/" & how)
+          var f = ""
+          f.addData(1, "abcd", endStream = true)
+          c.sendAll f
+          check waitFor(errors, 2)
+          c.close()
+        else:
+          let s = open("POST /bomb/" & how & " HTTP/1.1\r\nHost: x\r\n" & body)
+          check waitFor(errors, 2)
+          s.close()
+        check ask("/after/1") == "after"
+        check errors.load == 2
+        other.close()
+
 suite "onDrain registered while the connection closes":
   test "h2: is called, whoever registers it and whatever ends the response":
     for how in ["drain", "finish", "abort"]:
@@ -759,9 +790,12 @@ suite "onDrain registered while the connection closes":
     for i in 1 .. 3:
       cs.add newH2TestConn(other.port)
       cs[^1].ask(1, "/closing/bang", endStream = true)
+    var ss: seq[Socket]
+    for i in 1 .. 3: ss.add open(h1("/closing/bang"), other.port)
     other.stop()
-    check calls.load == 3
-    check errors.load == 3
+    check calls.load == 6
+    check errors.load == 6
     for c in cs.mitems: c.close()
+    for s in ss: s.close()
 
 srv.stop()

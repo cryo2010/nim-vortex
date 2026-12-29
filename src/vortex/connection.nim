@@ -1462,9 +1462,11 @@ template nested*(core: ptr LoopCore, call: untyped) =
 proc letGo*[T](core: ptr LoopCore, held: var T) {.raises: [].} =
   ## Free what the application gave us. The destructor of something it captured may
   ## answer another request, or raise a Defect, which the caller must not get.
+  let last = lastReported     # by the callback, whose raise may be on its way out
   try:
     let over {.used.} = move held
   except Exception as e: core.reportError(RequestInfo(), e)
+  lastReported = last
 
 proc callSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
   ## Take a body sink and give it its last call, as truncated.
