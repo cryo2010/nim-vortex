@@ -414,6 +414,7 @@ proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
   ## `res.write` returns false, `res.drained()` completes (next loop turn) and a
   ## re-registration is rejected. Contain Exception: an unannotated user
   ## producer must not unwind into the engine (matches cbStreamClose).
+  if cb == nil: return
   var cb = cb
   conn.core.endDrain(cb, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
                      uint32(sid))
@@ -794,8 +795,9 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
   h3c.streams.del(usid)
   if w != nil: wsStreamClosed(h3c.core, nil, w)
   h3c.core.endSink(bodyCb)
-  h3c.core.endDrain(drainCb, h3SlotFd(h3c.slot),
-                    h3c.core.h3slots[h3c.slot].gen, uint32(usid))
+  if drainCb != nil:
+    h3c.core.endDrain(drainCb, h3SlotFd(h3c.slot),
+                      h3c.core.h3slots[h3c.slot].gen, uint32(usid))
 
 proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
   dropStream(cast[H3Conn](connUd), uint64(sid), RequestOutcome.ClientGone)
