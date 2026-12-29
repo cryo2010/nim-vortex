@@ -164,8 +164,6 @@ type
                                  # object, or by server.pinHandlers.
     shared: ptr ServerShared     # the server's stop flag
     lastWallSec: int64
-    kicks: seq[ReqKey]           # HTTP/1 kicks made inside another (kickImpl)
-    kicking: bool
     pumpCap: int                 # adapter-suggested selector timeout cap
     adapterFd: int               # the async adapter's dispatcher selector fd,
                                  # registered for Read once it exists (#419);
@@ -737,6 +735,16 @@ template leftOpen(c: ptr Connection): bool =
   c.h2 == nil and (c.awaitingResponse or c.rs.reqStreaming) and
     not c.rs.fileAnswer and (not c.rs.responded or c.rs.respStreaming)
 
+proc later(loop: Loop, c: ptr Connection,
+           step: proc (loop: Loop, c: ptr Connection) {.nimcall.}) =
+  ## LoopCore.later, for a connection that is still there by then.
+  let (fd, gen) = (c.fd, c.gen)
+  loop.core.addr.later(proc () {.gcsafe, raises: [].} =
+    let c = conn(addr loop.core, fd, gen)
+    if c == nil: return
+    try: {.gcsafe.}: step(loop, c)
+    except Exception as e: loop.reportCaught(nil, e))
+
 proc closeConn(loop: Loop, c: ptr Connection,
                outcome = RequestOutcome.ClientGone) =
   ## `outcome` is what the requests still open on `c` end as (#430): a caller
@@ -760,6 +768,14 @@ proc closeConn(loop: Loop, c: ptr Connection,
     c.state = csClosing
     if c.ws != nil: wsNoteBacklog(addr loop.core, c, WsConn(c.ws))
     elif c.h2 != nil: h2WsNoteBacklogs(c)
+    return
+  if loop.core.deep:
+    # As with a pin: the last callbacks below wait their turn, and the request
+    # they are for has to be there until then.
+    c.closeRequested = true
+    c.state = csClosing
+    loop.later(c, proc (loop: Loop, c: ptr Connection) =
+      loop.closeConn(c))
     return
   # Committed to freeing this slot: mark it closing BEFORE firing any teardown
   # callback below. Those callbacks resume suspended producers/consumers so their
@@ -786,13 +802,7 @@ proc closeConn(loop: Loop, c: ptr Connection,
     # one registered after the body had already ended: req.bodyComplete must
     # read false in this call (#434).
     c.rs.bodyEnded = false
-    let cb = c.rs.onBodyCb
-    c.rs.onBodyCb = nil
-    let core = addr loop.core
-    core.afterCallback(proc () {.gcsafe, raises: [].} =
-      noteDrainFire(core)             # a teardown callback runs (#421)
-      try: cb(toOpenArray("", 0, -1), true)
-      except Exception: discard)      # a Defect too: this slot must be freed
+    loop.core.addr.endSink(c.rs.onBodyCb)
   if c.h2 == nil and c.rs.onRespDrain != nil:
     # A streamed HTTP/1.1 response's producer is still parked on a drain (the
     # client disconnected mid-body). Fire it once so an async adapter suspended
@@ -804,17 +814,11 @@ proc closeConn(loop: Loop, c: ptr Connection,
     # makes the flush and kick hooks no-ops, so none of that reaches the
     # socket, the selector or the pipeline of this dying slot. A queued kick
     # for this request finds its generation gone and does nothing.
-    let cb = c.rs.onRespDrain
-    c.rs.onRespDrain = nil
     c.respBackedUp = false
-    let (core, fd, gen) = (addr loop.core, c.fd, c.gen)
-    core.afterCallback(proc () {.gcsafe, raises: [].} =
-      noteDrainFire(core)
-      try: cb(core, fd, gen, 0)
-      except Exception: discard) # unannotated user producer (raises: [Exception])
+    loop.core.addr.endDrain(c.rs.onRespDrain, c.fd, c.gen, 0)
     # Drop a registration the producer made from inside the callback: nothing
     # will ever fire it, and the slot would hold its closure until reuse.
-    c.rs.onRespDrain = nil
+    loop.core.addr.letGo c.rs.onRespDrain
     c.rs.drainKickQueued = false
     c.respBackedUp = false
   if c.ws != nil:
@@ -832,7 +836,7 @@ proc closeConn(loop: Loop, c: ptr Connection,
         tlsShutdown(c.ssl)
       freeTlsSession(c.ssl)
       c.ssl = nil
-  let ended = move c.h2          # freed last: a destructor of what the
+  var ended = move c.h2          # freed last: a destructor of what the
                                  # application left in it may send
   clearRespHeaders(addr loop.core, c.fd, c.gen)  # drop pending res.headers, if any
   # Actually freeing: no worker task may still pin this slot (R2). The guard at
@@ -855,6 +859,7 @@ proc closeConn(loop: Loop, c: ptr Connection,
   c.state = csFree
   c.closeRequested = false
   dec loop.connCount
+  if ended != nil: loop.core.addr.nested: loop.core.addr.letGo ended
 
 when defined(linux):
   type
@@ -1201,6 +1206,10 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       wsDrained(addr loop.core, c)   # fire onDrain if this WS was backed up
       return
     elif c.rs.respStreaming and c.respBackedUp:
+      if c.rs.onRespDrain != nil and loop.core.deep:
+        loop.later(c, proc (loop: Loop, c: ptr Connection) =
+          loop.flushOut(c))
+        return
       c.respBackedUp = false
       if c.rs.onRespDrain != nil:
         # Fire once, then clear -- the producer re-registers if it wants the next
@@ -1208,13 +1217,10 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         # streamer's read-ahead: it may prefetch the next chunk while still backed
         # up (no fresh onDrain registered), and a persistent callback would then
         # re-fire spuriously on the next full drain (issue #273).
-        let cb = c.rs.onRespDrain
-        c.rs.onRespDrain = nil
-        noteDrainFire(addr loop.core)       # #421
         let res = Response(core: addr loop.core, fd: c.fd, gen: c.gen,
                            serial: c.reqSerial)
-        try: cb(addr loop.core, c.fd, c.gen, 0)  # resume a streamed body
-        except Exception: res.abort()       # as in runDrainKicks
+        if not res.core.callDrain(c.rs.onRespDrain, c.fd, c.gen, 0):
+          res.abort()                       # as in runDrainKicks
       return
     else:
       # HTTP/2: the socket drained c.wbuf; run the write scheduler to refill it
@@ -1456,17 +1462,7 @@ proc finishEarly(loop: Loop, c: ptr Connection): bool =
   c.dlKind = dkNone               # bounds the flush, dkDrain what follows it
   loop.clearBodyPause(c)
   let gen = c.gen
-  if c.rs.onBodyCb != nil:
-    let cb = c.rs.onBodyCb
-    c.rs.onBodyCb = nil
-    let core = addr loop.core
-    core.afterCallback(proc () {.gcsafe, raises: [].} =
-      let caller = c.gen == gen      # else `c` is closed, or another client's
-      if caller: c.inStreamCall = true
-      noteDrainFire(core)
-      try: cb(toOpenArray("", 0, -1), true)
-      except Exception: discard
-      if caller: c.inStreamCall = false)
+  streamCall(c): loop.core.addr.callSink(c.rs.onBodyCb)
   result = c.gen == gen and c.state != csFree and not c.closeRequested
 
 proc discardInput(loop: Loop, c: ptr Connection) =
@@ -1914,29 +1910,33 @@ proc resumeKicked(loop: Loop, c: ptr Connection, stream: uint32) =
     if c.gen == gen and c.state != csFree:
       loop.closeConn(c, RequestOutcome.Aborted)
 
+proc kickLater(loop: Loop, key: ReqKey) {.gcsafe.}
+
 proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
               stream: uint32, serial: uint32) {.nimcall, gcsafe.} =
   ## LoopCore.hooks.kick: adapters call this on the loop thread after a deferred
   ## respond. Redundant calls are harmless. An HTTP/1 kick can start the handler
-  ## of a pipelined request, and that one answer the next connection's: those wait
-  ## their turn here, as nested they would overflow the stack (see afterCallback).
+  ## of a pipelined request, and that one answer the next connection's.
   {.gcsafe.}:
     let loop = cast[Loop](loopPtr)
     let c = loop.kicked(fd, gen, stream, serial)
     if c == nil: return
-    if stream != 0:
-      loop.resumeKicked(c, stream)
-      return
-    if loop.kicking:
-      loop.kicks.add (fd, gen, stream, serial)
-      return
-    loop.kicking = true
-    loop.resumeKicked(c, stream)
-    while loop.kicks.len > 0:
-      for (fd, gen, stream, serial) in move loop.kicks:
-        let c = loop.kicked(fd, gen, stream, serial)
-        if c != nil: loop.resumeKicked(c, stream)
-    loop.kicking = false
+    if loop.core.deep:
+      # Behind the last callbacks of this request, which wait as well. The
+      # response need not.
+      loop.kickLater((fd, gen, stream, serial))
+      if stream == 0 and c.rs.bodyEnded: loop.flushOut(c)
+    else:
+      loop.core.addr.nested: loop.resumeKicked(c, stream)
+
+proc kickLater(loop: Loop, key: ReqKey) =
+  loop.core.addr.later(proc () {.gcsafe, raises: [].} =
+    let (fd, gen, stream, serial) = key
+    try:
+      let c = loop.kicked(fd, gen, stream, serial)
+      if c != nil:
+        loop.core.addr.nested: loop.resumeKicked(c, stream)
+    except Exception as e: loop.reportCaught(nil, e))
 
 proc flushImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} =
   ## LoopCore.hooks.flushHook: write a connection's pending output now. Used by a
@@ -2564,7 +2564,7 @@ when not defined(plainHttp):
                                  # closeRequested in closeConn)
     if slot.conn != nil:
       h3Free(H3Conn(slot.conn))
-    let ended = move slot.conn   # freed last, as in closeConn
+      slot.conn = nil
     clearRespHeaders(addr loop.core, h3SlotFd(idx), slot.gen)
     inc slot.gen
     slot.closeReq = false

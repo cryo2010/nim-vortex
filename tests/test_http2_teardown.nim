@@ -14,7 +14,7 @@
 ## leak.
 
 import std/[unittest, net, httpcore, strutils, atomics, os]
-import vortex/[settings, request, server, streaming]
+import vortex/[settings, request, server, connection, streaming]
 import vortex/http2/frames
 import ./h2client
 
@@ -356,8 +356,8 @@ suite "HTTP/2 stream teardown":
     c.close()
     check waitFor(proc(): bool = sinkEof.load() == eofs + 1)
 
-  test "streams that end each other do so in turn, not nested":
-    const n = 10
+  test "streams that end each other nest only so deep":
+    const n = 2 * maxCallDepth
     for how in ways:
       checkpoint how
       chained.store 0
@@ -392,8 +392,8 @@ suite "HTTP/2 stream teardown":
       let want = if how == "reset": n else: n + 1       # /end-next is a call too
       check waitFor(proc (): bool = chainEnds.load >= want)
       check chainEnds.load == want
-      # One inside /end-next, whose handler is no last callback.
-      check nested.load == (if how == "reset": 1 else: 2)
+      # One more in /end-next, whose handler is no last callback.
+      check nested.load <= maxCallDepth + (if how == "reset": 0 else: 1)
       c.close()
 
   test "a closure freed with its request may answer another one":

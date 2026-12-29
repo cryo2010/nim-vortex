@@ -17,7 +17,7 @@ const bigBody = "0123456789abcdef".repeat(8 * 1024)   # 128 KiB
 const bigFilePath = "/tmp/nhs_h3_bigfile.dat"
 writeFile(bigFilePath, "0123456789abcdef".repeat(64 * 1024))  # 1 MiB, > stream threshold
 
-const chainLen = 8
+const chainLen = 2 * maxCallDepth
 var chain {.threadvar.}: seq[Response]
 var depth {.threadvar.}: int
 var nested: Atomic[int]         ## how deep `finishNext` was inside itself
@@ -406,7 +406,7 @@ withServer(RequestHandler(handler),
         "/chain[1-" & $chainLen & "]")
       check rc == 0
       check output.count("chained") == chainLen
-      check nested.load == 2              # the first call is the handler's own
+      check nested.load <= maxCallDepth + 1      # the first is the handler's own
 
     test "alt-svc advertised on h1/h2":
       let (output, rc) = execCmdEx(

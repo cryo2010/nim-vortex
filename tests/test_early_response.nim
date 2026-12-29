@@ -10,7 +10,7 @@
 import std/[unittest, net, posix, httpcore, strutils, atomics, os, osproc,
             monotimes]
 from std/times import inSeconds
-import vortex/[settings, request, server, routing, staticfiles]
+import vortex/[settings, request, server, connection, routing, staticfiles]
 import vortex/http2/frames
 import ./helper
 import ./h2client
@@ -698,10 +698,10 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
       check b.readToEof.data.startsWith("HTTP/1.1 426")
       b.close()
 
-    test "responses that end each other, across connections, do not nest":
+    test "responses that end each other, across connections, nest only so deep":
       # The end of one is the last call of its sink, or starts the request
       # pipelined behind it.
-      const n = 10
+      const n = 2 * maxCallDepth
       for first in [head("/next-upload", "Content-Length: 9"),
                     head("/next", "A: b", "GET") &
                     head("/answer-next", "Connection: close", "GET")]:
@@ -716,7 +716,7 @@ withServer(rt.toHandler, cfg, rt.streamPredicate, srv):
         for c in clients: check "next" in c.readToEof.data
         check s.readToEof.data.endsWith("done")
         check answers.load == n + 1
-        check deepest.load <= 2           # one inside the first /answer-next
+        check deepest.load <= maxCallDepth + 1       # one in the first /answer-next
         for c in clients & s: c.close()
 
   suite "HTTP/2 and HTTP/3 response completed before the request body":

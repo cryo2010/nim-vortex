@@ -1360,14 +1360,10 @@ proc fireAnsweredDrain(core: ptr LoopCore, c: ptr Connection) {.raises: [].} =
   ## `res.ended` true, `write` returning false and `drained()` completing; it
   ## runs before the reset, so its handle still names this request, and
   ## detaching first leaves nothing for closeConn to fire again.
-  let cb = takeEndedDrain(c)
+  var cb = takeEndedDrain(c)
   if cb == nil: return
   c.respBackedUp = false
-  let (fd, gen) = (c.fd, c.gen)
-  core.afterCallback(proc () {.gcsafe, raises: [].} =
-    noteDrainFire(core)        # #421
-    try: cb(core, fd, gen, 0)
-    except Exception: discard) # unannotated user producer (raises: [Exception])
+  core.endDrain(cb, c.fd, c.gen, 0)
 
 proc applyResponse*(core: ptr LoopCore, c: ptr Connection, stream: uint32,
                     code: int, contentType: string,
@@ -2119,11 +2115,8 @@ proc endDeclinedBody*(req: Request) {.raises: [].} =
   if req.fd < 0 or req.stream != 0: return
   let c = try: liveConn(req) except Exception: nil
   if c == nil or not c.declinedBody or c.rs.onBodyCb == nil: return
-  let cb = c.rs.onBodyCb
-  c.rs.onBodyCb = nil
   c.rs.bodySplit = true            # whatever comes after all, nobody has it whole
-  try: cb(toOpenArray("", 0, -1), true)
-  except Exception: discard        # reported where it was raised
+  req.core.endSink(c.rs.onBodyCb)
 
 proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
 
@@ -2179,6 +2172,8 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
     except Exception as e:
       req.reportError(e)             # whoever called may only contain it (#430)
       raise
+  var replaced: BodyCb              # freed last: a destructor of what it captured
+                                    # may answer a request, this one included
   var rs = reqState(req)
   let hook = req.core.hooks.takeUnreadHook
   var unread = ""
@@ -2187,7 +2182,7 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
     # An async handler that uses a sink of its own instead of req.read: the
     # adapter's reader holds all there is so far, and the sink starts with that.
     let whole = rs.bodyTaken and rs.bodyEnded
-    let replaced = move rs.onBodyCb       # freed last (as in dropGone)
+    replaced = move rs.onBodyCb
     if whole or unread.len > 0: cb(unread, whole)
     req.ackBody(unread.len)
     if whole: return
@@ -2229,6 +2224,7 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
   if c.closeRequested or c.state != csActive:
     req.endSink(cb)              # answered early, or closing: no more body
     return
+  if c.rs.onBodyCb != nil: replaced = move c.rs.onBodyCb
   c.rs.onBodyCb = cb
   c.rs.bodyManualAck = manualAck
   # HTTP/1 Expect: 100-continue -> send it now that the handler is reading the
@@ -2313,20 +2309,24 @@ proc fireEndedDrain(res: Response, cb: RespDrainCb) {.raises: [].} =
   ## ended the response resumes now instead of when the connection closes
   ## (closeConn finds the callback already detached). Runs before the kick that
   ## resumes the pipeline, so the callback's handle still names this request.
-  if cb == nil: return
-  res.core.afterCallback(proc () {.gcsafe, raises: [].} =
-    noteDrainFire(res.core)    # #421
-    try: cb(res.core, res.fd, res.gen, res.stream)
-    except Exception: discard)
+  var cb = cb
+  res.core.endDrain(cb, res.fd, res.gen, res.stream)
+
+proc dropFields(res: Response) {.raises: [].} =
+  let key = reqKey(res.fd, res.gen, res.stream, res.serial)
+  if res.core.respHeaders.len > 0: res.core.respHeaders.del key
+  if res.core.respTrailers.len > 0: res.core.respTrailers.del key
+
+proc dropFieldsLater(res: Response) =
+  res.core.later(proc () {.gcsafe, raises: [].} = dropFields(res))
 
 proc dropEndedFields(res: Response) {.raises: [].} =
   ## Forget `res.headers` / `res.trailers` set on a response that has ended
   ## (from a fired drain callback, say): nothing will emit them, and on an
   ## HTTP/1.1 keep-alive connection the handle's words would otherwise outlive
   ## it (#408); the serial keeps the key this request's own (#407).
-  let key = reqKey(res.fd, res.gen, res.stream, res.serial)
-  if res.core.respHeaders.len > 0: res.core.respHeaders.del key
-  if res.core.respTrailers.len > 0: res.core.respTrailers.del key
+  dropFields(res)
+  if res.core.deep: dropFieldsLater(res)     # that callback waits its turn
 
 proc h2Writable(res: Response): bool =
   ## Backpressure verdict for an HTTP/2 streamed write: writable only when both
@@ -2893,8 +2893,7 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
           # Bytes not yet handed to nghttp3 will be sent and acked, and that ack
           # fires the callback (backend.cbStreamWritable); none means drained.
           if h3StreamBacklog(h3c, uint64(stream)) > 0: continue
-          let cb = st.rs.onRespDrain
-          st.rs.onRespDrain = nil
+          let cb = move st.rs.onRespDrain
           noteDrainFire(core)         # #421
           cb(core, fd, gen, stream)
         continue
@@ -2928,8 +2927,7 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
         c.respBackedUp = true
         continue
       c.respBackedUp = false
-      let cb = c.rs.onRespDrain
-      c.rs.onRespDrain = nil
+      let cb = move c.rs.onRespDrain
       noteDrainFire(core)             # #421
       cb(core, fd, gen, 0)
     except Exception:

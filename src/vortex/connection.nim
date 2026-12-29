@@ -626,8 +626,8 @@ type
     slStopNow                 ## the same without drainDelay: a start() that
                               ## failed is taken back
 
-  EndCall = object
-    ## One that waits its turn (afterCallback). An object, as generics instantiated
+  LaterCall = object
+    ## One that waits its turn (`later`). An object, as generics instantiated
     ## for a bare closure type do not tell its `raises` from another's.
     call: proc () {.gcsafe, raises: [].}
 
@@ -705,8 +705,9 @@ type
       ## backend's fire sites (stream close, connection free, stream-writable
       ## drain, ended-response drain, h3 WebSocket onDrain, request-body
       ## delivery) count too, for the tail h3Drive. Loop-thread only.
-    endCalls: seq[EndCall]
-    inEndCall: bool
+    callDepth*: int           ## of `nested`
+    laters*: seq[LaterCall]
+    inLaters*: bool
     clientLefts*: seq[ReqKey]
       ## Requests whose client went away before the response was complete, the
       ## last `clientLeftCap` of them (a ring; `clientLeftNext` is the next slot
@@ -850,21 +851,6 @@ template noteDrainFire*(core: ptr LoopCore) =
   ## A user drain or teardown callback is about to run (LoopCore.drainFires,
   ## #421). Unsigned, so it wraps rather than overflows.
   inc core.drainFires
-
-proc afterCallback*(core: ptr LoopCore,
-                    call: proc () {.gcsafe, raises: [].}) {.raises: [].} =
-  ## Make the last callbacks of a stream, response or connection that has ended:
-  ## now, or if this is inside such a call already, once that has returned. An
-  ## application may end the next stream in each, and nested, a few hundred of
-  ## those overflow the stack.
-  if core.inEndCall:
-    core.endCalls.add EndCall(call: call)
-    return
-  core.inEndCall = true
-  call()
-  while core.endCalls.len > 0:
-    for next in move core.endCalls: next.call()
-  core.inEndCall = false
 
 # The outbox's wakeup descriptor is vortex's own (#418): an eventfd on Linux, a
 # non-blocking pipe elsewhere. It used to be a std/selectors SelectEvent, but
@@ -1431,6 +1417,95 @@ proc reportError*(core: ptr LoopCore, info: RequestInfo, e: ref Exception,
       opLog(printable(subject & " failed: " & $e.name & ": " & failureSummary(e)))
   except Exception as raised:
     opLog(printable("onError raised " & $raised.name & ": " & raised.msg))
+
+const maxCallDepth* = 16
+  ## How deep the callbacks that streams, responses and connections get at their end,
+  ## or once they have drained, are made inside each other. An application may end
+  ## the next request in each, or write to it, and a few hundred overflow the stack.
+
+template deep*(core: LoopCore | ptr LoopCore): bool =
+  ## Make no such callback now: it has to wait its turn (`later`).
+  core.callDepth >= maxCallDepth
+
+proc later*(core: ptr LoopCore, call: proc () {.gcsafe, raises: [].}) =
+  ## If `core.deep`: call this once the deepest callback has returned, in order.
+  core.laters.add LaterCall(call: call)
+
+proc runLaters*(core: ptr LoopCore) {.raises: [].} =
+  ## One level up, so that each can make its callback, and one at a time: what they
+  ## add waits for this loop.
+  let depth = core.callDepth
+  core.callDepth = maxCallDepth - 1
+  core.inLaters = true
+  while core.laters.len > 0:
+    var batch = move core.laters
+    for i in 0 ..< batch.len:
+      try:
+        let next = move batch[i]     # freed here: what it captured may raise
+        next.call()
+      except Exception as e: core.reportError(RequestInfo(), e)
+  core.inLaters = false
+  core.callDepth = depth
+
+template nested*(core: ptr LoopCore, call: untyped) =
+  ## Make `call`, one of those callbacks, a level deeper.
+  inc core.callDepth
+  try: call
+  finally:
+    if core.laters.len > 0 and not core.inLaters: core.runLaters()
+    dec core.callDepth
+
+proc letGo*[T](core: ptr LoopCore, held: var T) {.raises: [].} =
+  ## Free what the application gave us. The destructor of something it captured may
+  ## answer another request, or raise a Defect, which the caller must not get.
+  try:
+    let over {.used.} = move held
+  except Exception as e: core.reportError(RequestInfo(), e)
+
+proc callSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
+  ## Take a body sink and give it its last call, as truncated.
+  if sink == nil: return
+  var cb: BodyCb
+  swap(cb, sink)
+  core.nested:
+    noteDrainFire(core)                  # a teardown callback runs (#421)
+    try: cb(toOpenArray("", 0, -1), true)
+    except Exception: discard            # reported by attachSink
+    core.letGo cb
+
+proc callDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
+                gen, stream: uint32): bool {.raises: [], discardable.} =
+  ## Take an onDrain and call it. False if it raised: a producer of a response still
+  ## open will not go on with that, so it is to be cut.
+  if drain == nil: return true
+  var cb: RespDrainCb
+  swap(cb, drain)
+  result = true
+  core.nested:
+    noteDrainFire(core)                  # #421
+    try: cb(core, fd, gen, stream)
+    except Exception: result = false     # reported by onDrain
+    core.letGo cb
+
+proc callSinkLater(core: ptr LoopCore, sink: BodyCb) =
+  var sink = sink
+  core.later(proc () {.gcsafe, raises: [].} = core.callSink(sink))
+
+proc callDrainLater(core: ptr LoopCore, drain: RespDrainCb, fd: int32,
+                    gen, stream: uint32) =
+  var drain = drain
+  core.later(proc () {.gcsafe, raises: [].} = core.callDrain(drain, fd, gen, stream))
+
+proc endSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
+  ## The request of this sink is over: callSink, now or in its turn.
+  if sink != nil and core.deep: core.callSinkLater(move sink)
+  else: core.callSink(sink)
+
+proc endDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
+               gen, stream: uint32) {.raises: [].} =
+  ## The response of this onDrain is over: callDrain, now or in its turn.
+  if drain != nil and core.deep: core.callDrainLater(move drain, fd, gen, stream)
+  else: core.callDrain(drain, fd, gen, stream)
 
 proc reportWsError*(core: ptr LoopCore, fd: int32, stream: uint32,
                     e: ref Exception) {.gcsafe, raises: [].} =

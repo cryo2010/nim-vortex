@@ -60,6 +60,7 @@ type
     pendingPos*: int
     pendingIsLast*: bool
     respBackedUp*: bool              ## write() hit the window; onDrain pending
+    drainTold: bool                  ## had its onDrain called by the connection's end
     bodyManualAck*: bool             ## defer stream WINDOW_UPDATE to req.ackBody
     isWsConnect*: bool               ## RFC 8441 Extended CONNECT websocket
     ws*: RootRef                     ## WsConn when this stream is a WebSocket
@@ -210,6 +211,7 @@ type
     wsTurn: bool                   ## the next turn is theirs
     scheduling*: bool         ## reentrancy guard for h2Schedule
     resuming*: bool           ## reentrancy guard for h2ResumeProducers
+    resumeQueued: bool        ## one waits its turn (resumeLater)
     # Deadline counters (#339): h2Input recomputes the connection's timeout
     # policy on EVERY input event, and h2AwaitingClient / h2BlockedOnPeerWindow
     # used to walk the whole stream table to answer it -- O(open streams) per
@@ -551,40 +553,6 @@ proc noteIfClientLeft(h2: H2Conn, c: ptr Connection, sid: uint32,
          (not st.rs.responded or st.respPhase == rpStreaming)):
     noteClientLeft(h2.core, reqKey(c.fd, c.gen, sid, 0))
 
-proc h2Schedule(h2: H2Conn, c: ptr Connection) {.gcsafe.}
-
-proc fireEnded(h2: H2Conn, c: ptr Connection, sid: uint32, w: WsConn,
-               bodyCb: BodyCb, drainCb: RespDrainCb) {.raises: [].} =
-  ## Make the last callbacks of a stream that is over (nil: none).
-  ##
-  ## They are unannotated (raises: [Exception]) and res.send reaches this, which
-  ## in the strict-effect async build must be raises: [], so contain Exception.
-  let (core, fd, gen, inPass) = (h2.core, c.fd, c.gen, h2.scheduling)
-  core.afterCallback(proc () {.gcsafe, raises: [].} =
-    # What they send goes out by priority if the stream ended in a scheduler
-    # pass, also when that is over by now.
-    let late = inPass and not h2.scheduling
-    if late: h2.scheduling = true
-    if w != nil:
-      try: wsStreamClosed(core, nil, w)
-      except Exception: discard
-    if bodyCb != nil:
-      noteDrainFire(core)                 # a teardown callback runs (#421)
-      try: bodyCb(toOpenArray("", 0, -1), true)
-      except Exception: discard
-    if drainCb != nil:
-      noteDrainFire(core)
-      try: drainCb(core, fd, gen, sid)
-      except Exception: discard
-    if late:
-      h2.scheduling = false
-      let c = conn(core, fd, gen)
-      if c != nil:
-        try:
-          h2.h2Schedule(c)
-          core.hooks.flushHook(core.loopPtr, fd, gen)
-        except Exception: discard)
-
 proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
                     outcome = RequestOutcome.Aborted) {.gcsafe, raises: [].} =
   ## The single stream-removal primitive for every teardown path (normal
@@ -637,8 +605,9 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
     return                                # not present (already gone)
   h2.streams.del(sid)
   dec h2.activeStreams
-  if w != nil or bodyCb != nil or drainCb != nil:
-    h2.fireEnded(c, sid, w, bodyCb, drainCb)
+  if w != nil: wsStreamClosed(h2.core, c, w)
+  h2.core.endSink(bodyCb)
+  h2.core.endDrain(drainCb, c.fd, c.gen, sid)
 
 proc streamError(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
   # RFC 9113 5.1 forbids RST_STREAM on an idle stream id (one never opened): a
@@ -1070,6 +1039,8 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
 
 proc h2StreamAbort*(c: ptr Connection, sid: uint32) {.gcsafe.}
 
+proc resumeLater(h2: H2Conn, fd: int32, gen: uint32) {.gcsafe, raises: [].}
+
 proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## Resume streamed-response producers parked on the connection write-buffer
   ## cap (respHighWater), now that a scheduler pass, a socket drain or a
@@ -1081,6 +1052,9 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   if h2.resuming: return
   if h2.backedUpProducers == 0: return   # nothing parked: skip the table scan
   if pendingOut(c) >= respHighWater: return
+  if h2.core.deep:
+    h2.resumeLater(c.fd, c.gen)
+    return
   h2.resuming = true
   var resumable: seq[uint32]
   for sid in h2.streams.keys:
@@ -1094,19 +1068,24 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
     template st: H2Stream = h2.streams[sid]
     if not st.respBackedUp or st.rs.onRespDrain == nil: continue
     clearBackedUp(h2, st)
-    let cb = st.rs.onRespDrain
-    st.rs.onRespDrain = nil            # fire once; the producer re-registers if it
-    # backs up again (res.write -> enqueue+schedule). Contain a raising producer
-    # so the effect stays `raises: []`: the scheduler is reachable from a
-    # strict-effect async handler (res.send -> h2Respond -> h2Schedule).
-    noteDrainFire(h2.core)             # #421
-    try: cb(h2.core, c.fd, c.gen, sid)
-    except Exception:
+    # Fires once; the producer re-registers if it backs up again (res.write ->
+    # enqueue+schedule).
+    if not h2.core.callDrain(st.rs.onRespDrain, c.fd, c.gen, sid):
       # It will not go on with the response: cut that, or the client waits for
       # the end of it. As in runDrainKicks.
       try: h2StreamAbort(c, sid)
       except Exception: discard
   h2.resuming = false
+
+proc resumeLater(h2: H2Conn, fd: int32, gen: uint32) =
+  if h2.resumeQueued: return
+  h2.resumeQueued = true
+  h2.core.later(proc () {.gcsafe, raises: [].} =
+    h2.resumeQueued = false
+    let c = conn(h2.core, fd, gen)
+    if c != nil:
+      try: h2.h2ResumeProducers(c)
+      except Exception: discard)
 
 proc h2NextUrgency(h2: H2Conn): int =
   ## Lowest non-empty urgency level (the highest-priority ready streams), or -1
@@ -1415,23 +1394,24 @@ proc h2StreamWrite*(c: ptr Connection, sid: uint32,
   if sid notin h2.streams: return 0
   h2.streams[sid].pendingBody.len - h2.streams[sid].pendingPos
 
-proc fireEndedDrain(h2: H2Conn, c: ptr Connection, sid: uint32,
-                    cb: RespDrainCb) {.raises: [].} =
-  ## Deliver a drain callback that h2StreamAbort / h2StreamFinish detached
-  ## before ending the response (#408). Fired once, AFTER the teardown, so the
-  ## callback observes a dead response: `res.write` returns false and is a
-  ## no-op, `res.drained()` completes (next loop turn) and a re-registration is
-  ## rejected. An async producer suspended in `await res.drained()` while
-  ## another task ended the response resumes now instead of on connection
-  ## close (h2NotifyClosed, which this mirrors, finds the callback already
-  ## detached and cannot fire it a second time).
+proc takeEndedDrain(h2: H2Conn, c: ptr Connection,
+                    st: var H2Stream): RespDrainCb {.raises: [].} =
+  ## Detach the drain callback of a response that h2StreamAbort / h2StreamFinish
+  ## is about to end (#408). It is called once, AFTER that, so it observes a dead
+  ## response: `res.write` returns false and is a no-op, `res.drained()` completes
+  ## (next loop turn) and a re-registration is rejected. An async producer
+  ## suspended in `await res.drained()` while another task ended the response
+  ## resumes now instead of on connection close (h2NotifyClosed, which finds the
+  ## callback already detached and cannot call it a second time).
   ##
-  ## Dropped instead while closeConn is delivering the connection's teardown
-  ## (closeInProgress): h2NotifyClosed detached every callback parked before
-  ## the close up front and fires each once, so one present now was registered
-  ## from inside a close notification, and firing it would re-enter a producer
-  ## from its own finish/abort.
-  if cb != nil and not c.closeInProgress: h2.fireEnded(c, sid, nil, nil, cb)
+  ## While closeConn is delivering the connection's teardown (closeInProgress) a
+  ## stream gets only its first: h2NotifyClosed calls every one parked before the
+  ## close, so another was registered by a producer that has been told, and calling
+  ## it would re-enter that from its own finish/abort.
+  result = move st.rs.onRespDrain
+  if result != nil and c.closeInProgress:
+    if st.drainTold: h2.core.letGo result
+    st.drainTold = true
 
 proc h2StreamAbort*(c: ptr Connection, sid: uint32) =
   ## Abort a streamed response mid-body: RST_STREAM(INTERNAL_ERROR) so the peer
@@ -1448,10 +1428,9 @@ proc h2StreamAbort*(c: ptr Connection, sid: uint32) =
     return
   h2.streams[sid].rs.responded = true
   h2.streams[sid].respPhase = rpAborted
-  let drainCb = h2.streams[sid].rs.onRespDrain
-  h2.streams[sid].rs.onRespDrain = nil  # teardownStream must not fire it too
+  var drainCb = h2.takeEndedDrain(c, h2.streams[sid])
   h2.streamError(c, sid, errInternal)
-  h2.fireEndedDrain(c, sid, drainCb)
+  h2.core.endDrain(drainCb, c.fd, c.gen, sid)
 
 proc h2StreamFinish*(c: ptr Connection, sid: uint32,
                      trailers: openArray[(string, string)] = []) =
@@ -1481,8 +1460,7 @@ proc h2StreamFinish*(c: ptr Connection, sid: uint32,
     h2StreamAbort(c, sid)      # tears the stream down, fires a parked drain
     return
   st.respPhase = rpFinished
-  let drainCb = st.rs.onRespDrain
-  st.rs.onRespDrain = nil
+  var drainCb = h2.takeEndedDrain(c, st)
   clearBackedUp(h2, st)            # finished: never let a drain path resume it
   if not st.isHead:                # HEAD: the stream already closed at its head
     st.pendingIsLast = true
@@ -1502,7 +1480,7 @@ proc h2StreamFinish*(c: ptr Connection, sid: uint32,
       c.wbuf.addFrameHeader(0, ftData, flagEndStream, sid)
       h2.completeStream(c, sid)
   # `st` may be gone by now (completeStream, or the scheduler finishing it).
-  h2.fireEndedDrain(c, sid, drainCb)
+  h2.core.endDrain(drainCb, c.fd, c.gen, sid)
 
 proc h2WsLookup(cp: pointer, stream: uint32): RootRef {.nimcall, gcsafe.} =
   ## LoopCore.hooks.wsStreamLookup: resolve a stream's WsConn for the public API.
@@ -1559,34 +1537,26 @@ proc h2NotifyClosed*(c: ptr Connection) =
   # Snapshot and detach the callbacks BEFORE firing any, so a callback that
   # responds (res.write/res.send mutating the streams table) cannot invalidate
   # the iterator we are walking.
-  var bodyCbs: seq[(uint32, BodyCb)]
+  var bodyCbs: seq[BodyCb]
   var drainCbs: seq[(uint32, RespDrainCb)]
   template takeDrain(sid: uint32, st: var H2Stream) =
-    if st.rs.onRespDrain != nil:
-      drainCbs.add (sid, st.rs.onRespDrain)
-      st.rs.onRespDrain = nil
+    # Once per stream: one that always registers another would never let go.
+    if st.rs.onRespDrain != nil and not st.drainTold:
+      drainCbs.add (sid, move st.rs.onRespDrain)
+      st.drainTold = true
   for sid, st in h2.streams.mpairs:
     noteIfClientLeft(h2, c, sid, st)
     if st.rs.onBodyCb != nil:
-      bodyCbs.add (sid, st.rs.onBodyCb)
-      st.rs.onBodyCb = nil
+      bodyCbs.add move st.rs.onBodyCb
     takeDrain(sid, st)
-  var empty: string
-  for (sid, cb) in bodyCbs:
-    noteDrainFire(h2.core)               # a teardown callback runs (#421)
-    try: cb(toOpenArray(empty, 0, -1), true)
-    except Exception: discard            # a Defect too: the others are still owed
-  h2.wsTeardownAll(c)
-  # Also what the callbacks above registered: nothing else will ever fire it.
-  for sid, st in h2.streams.mpairs: takeDrain(sid, st)
-  for (sid, cb) in drainCbs:
-    # onRespDrain wraps an unannotated user producer (raises: [Exception]); catch
-    # Exception so the connection-close path stays raises:[] under strict-effect
-    # async (as teardownStream / h2ResumeProducers do).
-    noteDrainFire(h2.core)
-    try: cb(h2.core, c.fd, c.gen, sid)
-    except Exception: discard
-  h2.wsTeardownAll(c)                    # one a drain callback accepted
+  for cb in bodyCbs.mitems: h2.core.endSink(cb)
+  while true:
+    h2.wsTeardownAll(c)
+    # Also what the callbacks registered: nothing else will ever fire it.
+    for sid, st in h2.streams.mpairs: takeDrain(sid, st)
+    if drainCbs.len == 0: break
+    var due = move drainCbs
+    for (sid, cb) in due.mitems: h2.core.endDrain(cb, c.fd, c.gen, sid)
 
 proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   ## True if any open stream owes response bytes (queued in pendingBody) it
@@ -1942,12 +1912,7 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
             $Http413, h2.core.altSvc, h2.core.secHeaders)
   # Usually the response is out and the stream with it, sink included. Not if
   # the client's window is shut: the handler must not wait for that.
-  if sid in h2.streams and st.rs.onBodyCb != nil:
-    let cb = st.rs.onBodyCb
-    st.rs.onBodyCb = nil
-    noteDrainFire(h2.core)
-    try: cb(toOpenArray("", 0, -1), true)
-    except Exception: discard
+  if sid in h2.streams: h2.core.endSink(st.rs.onBodyCb)
 
 proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
   ## The request was answered 413 by the codec: its handler must not start.

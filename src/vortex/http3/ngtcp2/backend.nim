@@ -414,23 +414,14 @@ proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: RespDrainCb) =
   ## `res.write` returns false, `res.drained()` completes (next loop turn) and a
   ## re-registration is rejected. Contain Exception: an unannotated user
   ## producer must not unwind into the engine (matches cbStreamClose).
-  if cb == nil: return
-  let (core, slot) = (conn.core, conn.slot)
-  let gen = core.h3slots[slot].gen
-  core.afterCallback(proc () {.gcsafe, raises: [].} =
-    noteDrainFire(core)                     # #421
-    try: cb(core, h3SlotFd(slot), gen, uint32(sid))
-    except Exception: discard)
+  var cb = cb
+  conn.core.endDrain(cb, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
+                     uint32(sid))
 
 proc releaseSink(h3c: H3Conn, usid: uint64) =
   ## A handler waiting for the body gets its end, as truncated, now: the stream
   ## stays in the table until the client is done with it, which may be never.
-  let cb = h3c.streams[usid].rs.onBodyCb
-  if cb == nil: return
-  h3c.streams[usid].rs.onBodyCb = nil
-  noteDrainFire(h3c.core)
-  try: cb(toOpenArray("", 0, -1), true)
-  except Exception: discard
+  h3c.core.endSink(h3c.streams[usid].rs.onBodyCb)
 
 proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64) =
   ## Reset a request the server will not go on with. It is over now, for its
@@ -796,26 +787,15 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
   endCut(h3c, usid, st, outcome)
   let w = if st.ws != nil: WsConn(st.ws) else: nil
   st.ws = nil
-  let bodyCb = st.rs.onBodyCb
-  st.rs.onBodyCb = nil
-  let drainCb = st.rs.onRespDrain
-  st.rs.onRespDrain = nil
+  var bodyCb = move st.rs.onBodyCb
+  var drainCb = move st.rs.onRespDrain
   h3c.bufferedBytes -= st.bufferedCounted      # release any buffered reservation (#254)
   creditRemainder(h3c, h3c.streams[usid])
   h3c.streams.del(usid)
-  if w != nil:
-    try: wsStreamClosed(h3c.core, nil, w)
-    except Exception: discard
-  if bodyCb != nil:
-    var empty: string
-    noteDrainFire(h3c.core)                 # a teardown callback runs (#421)
-    try: bodyCb(toOpenArray(empty, 0, -1), true)
-    except Exception: discard
-  if drainCb != nil:
-    noteDrainFire(h3c.core)
-    try: drainCb(h3c.core, h3SlotFd(h3c.slot),
-                 h3c.core.h3slots[h3c.slot].gen, uint32(usid))
-    except Exception: discard
+  if w != nil: wsStreamClosed(h3c.core, nil, w)
+  h3c.core.endSink(bodyCb)
+  h3c.core.endDrain(drainCb, h3SlotFd(h3c.slot),
+                    h3c.core.h3slots[h3c.slot].gen, uint32(usid))
 
 proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
   dropStream(cast[H3Conn](connUd), uint64(sid), RequestOutcome.ClientGone)
@@ -956,14 +936,11 @@ proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
       # dispatch the next file read twice (two workers reading the same offset ->
       # duplicate bytes past Content-Length -> the client aborts the stream). The
       # drain re-registers itself per chunk (res.onDrain in applyFileChunk).
-      let cb = st.rs.onRespDrain
-      st.rs.onRespDrain = nil
-      noteDrainFire(h3c.core)               # #421
-      # A raise must not leave the shim callback, and the producer will not go on
-      # with its response: cut that, as in request.runDrainKicks.
-      try: cb(h3c.core, h3SlotFd(h3c.slot),
-              h3c.core.h3slots[h3c.slot].gen, uint32(usid))
-      except Exception: h3StreamAbort(h3c, usid)
+      # A producer that raised will not go on with its response: cut that, as in
+      # request.runDrainKicks. (Called from the engine only, so never `deep`.)
+      if not h3c.core.callDrain(st.rs.onRespDrain, h3SlotFd(h3c.slot),
+                                h3c.core.h3slots[h3c.slot].gen, uint32(usid)):
+        h3StreamAbort(h3c, usid)
 
 proc cbConnClose(user, connUd: pointer) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
@@ -1501,18 +1478,11 @@ proc h3Free*(conn: H3Conn) =
     if st.rs.onRespDrain != nil:
       drainCbs.add (uint32(sid), st.rs.onRespDrain); st.rs.onRespDrain = nil
   conn.streams.clear()
-  var empty: string
-  for w in wss:
-    try: wsStreamClosed(conn.core, nil, w)
-    except Exception: discard
-  for cb in bodyCbs:
-    noteDrainFire(conn.core)                # a teardown callback runs (#421)
-    try: cb(toOpenArray(empty, 0, -1), true)
-    except Exception: discard
-  for (sid, cb) in drainCbs:
-    noteDrainFire(conn.core)
-    try: cb(conn.core, h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen, sid)
-    except Exception: discard
+  for w in wss: wsStreamClosed(conn.core, nil, w)
+  for cb in bodyCbs.mitems: conn.core.endSink(cb)
+  for (sid, cb) in drainCbs.mitems:
+    conn.core.endDrain(cb, h3SlotFd(conn.slot),
+                       conn.core.h3slots[conn.slot].gen, sid)
   if conn.vq != nil:
     vqConnClose(conn.vq, 0)
     conn.vq = nil
@@ -1551,9 +1521,7 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
       conn.streams[sid].ws = nil
       conn.streams[sid].wsFinished = true
       vqStreamFinish(conn.vq, int64(sid))
-      core.afterCallback(proc () {.gcsafe, raises: [].} =
-        try: wsStreamClosed(core, nil, w)
-        except Exception: discard)
+      wsStreamClosed(core, nil, w)
     elif w.backedUp:
       w.backedUp = false
       wsFireDrain(core, w)
