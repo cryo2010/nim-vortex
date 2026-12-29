@@ -409,6 +409,7 @@ type
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
     respFraming*: RespFraming ## how the open streaming body is delimited
     respBackedUp*: bool       ## write() reported backpressure; onDrain pending
+    drainQueued*: bool        ## HTTP/1: its onDrain waits in LoopCore.laters
     bodyFed*: int             ## body bytes already delivered to onBody
     bodyUnacked*: int         ## manualAck streaming body: bytes delivered to
                               ## onBody but not yet ackBody'd. Bounds read-ahead
@@ -1823,6 +1824,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.pins.reset()
   c.flushHold = 0            # a hold never outlives its loop turn; scrub anyway
   c.closeRequested = false
+  c.drainQueued = false
   c.closeAfterFlush = false
   c.cutShort = false
   c.lingerClose = false

@@ -121,11 +121,22 @@ proc hold(req: Request, res: Response, how, id: string) {.gcsafe.} =
       if not last: return
       if not req.core.deep: next()
       else:
-        kept[0][1].send(Http200, "early")
+        let (first, answer) = kept[0]
+        if first.path == "/keep/up":
+          first.onBody proc (d: openArray[char], last: bool) {.gcsafe.} =
+            lines.add "upload ended"
+        answer.send(Http200, "early")
         for _ in 1 .. 1000:
           if got.load: break
           sleep 5
         lines.add "read meanwhile: " & $got.load
+        # Many writes, one pending call of its onDrain.
+        let other = kept[1][1]
+        other.sendHead(Http200, "text/plain")
+        other.onDrain proc (r: Response) {.gcsafe.} = calls.atomicInc
+        let waiting = req.core.laters.len
+        for _ in 1 .. 50: discard other.write("x")
+        lines.add "queued: " & $(req.core.laters.len - waiting)
     acts.add proc () {.gcsafe.} = res.send(Http200, "x")
   else: discard
   kept.add (req, res)
@@ -446,18 +457,25 @@ suite "last callbacks that end other requests":
     for s in clients & g: s.close()
 
   test "h1: what the deepest one answers does not wait for it":
-    start()
-    var s = @[open(h1("/keep/x"))]
-    for i in 0 ..< maxCallDepth: s.add open(h1("/hold/early/x", body = true))
-    gate.store true
-    let g = newSocket(buffered = false)
-    g.connect("127.0.0.1", srv.port)
-    g.send(h1("/go/x"))
-    check "early" in s[0].recvAvailable(15_000)
-    got.store true
-    check "gone" in g.recvAvailable(15_000)
-    check ask("/lines") == "read meanwhile: true"
-    for s in s & g: s.close()
+    # Also for an upload that is still arriving, whose connection closes after it.
+    for upload in [false, true]:
+      start()
+      var s = @[open(if upload: h1("/keep/up", true, "Connection: close\r\n")
+                     else: h1("/keep/x")),
+                open(h1("/keep/x"))]
+      for i in 0 ..< maxCallDepth: s.add open(h1("/hold/early/x", body = true))
+      gate.store true
+      let g = hog("x")
+      check "early" in s[0].recvAvailable(15_000)
+      got.store true
+      check "gone" in g.recvAvailable(15_000)
+      check ask("/lines").splitLines == @["read meanwhile: true", "queued: 1"] &
+        (if upload: @["upload ended"] else: @[])
+      if upload:
+        var b: char
+        s[0].setRecvTimeout(15_000)
+        check recv(s[0].getFd, addr b, 1, cint(0)) == 0
+      for s in s & g: s.close()
 
   test "one may poll the async dispatcher until another was made":
     start()

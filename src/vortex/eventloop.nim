@@ -1207,8 +1207,11 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       return
     elif c.rs.respStreaming and c.respBackedUp:
       if c.rs.onRespDrain != nil and loop.core.deep:
-        loop.later(c, proc (loop: Loop, c: ptr Connection) =
-          loop.flushOut(c))
+        if not c.drainQueued:
+          c.drainQueued = true
+          loop.later(c, proc (loop: Loop, c: ptr Connection) =
+            c.drainQueued = false
+            loop.flushOut(c))
         return
       c.respBackedUp = false
       if c.rs.onRespDrain != nil:
@@ -1924,9 +1927,14 @@ proc kickImpl(loopPtr: pointer, fd: int32, gen: uint32,
     if c == nil: return
     if loop.core.deep:
       # Behind the last callbacks of this request, which wait as well. The
-      # response need not.
+      # response need not. An early one has its connection closed by the kick:
+      # by the flush, that would come before the sink's end.
       loop.kickLater((fd, gen, stream, serial))
-      if stream == 0 and c.rs.bodyEnded: loop.flushOut(c)
+      if stream == 0:
+        let closing = c.closeAfterFlush
+        if not c.rs.bodyEnded: c.closeAfterFlush = false
+        loop.flushOut(c)
+        c.closeAfterFlush = closing
     else:
       loop.core.addr.nested: loop.resumeKicked(c, stream)
 
