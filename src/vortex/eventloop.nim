@@ -3801,13 +3801,13 @@ proc runEvents(loop: Loop) {.gcsafe.} =
   let batch = move loop.core.events
   let hook = loop.core.config.onComplete
   for life in batch:
-    if life.dropped:
-      noteDrainFire(addr loop.core)      # so may the end of what it captured
-      continue
-    for cb in life.onGone:
-      noteDrainFire(addr loop.core)      # it may complete a Future (#421)
-      try: cb()
-      except Exception: discard          # reported by onDisconnect's wrapper
+    for cb in life.onGone.mitems:
+      noteDrainFire(addr loop.core)      # it may complete a Future (#421), or
+                                         # the end of what it captured
+      if not life.dropped:
+        try: cb()
+        except Exception: discard        # reported by onDisconnect's wrapper
+      loop.core.addr.letGo cb
     if not life.over: continue
     try:
       {.gcsafe.}:

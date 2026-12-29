@@ -67,6 +67,10 @@ proc sinkWith(act, last: proc () {.gcsafe.}): BodyCb =
   result = proc (d: openArray[char], isLast: bool) {.gcsafe.} =
     if b != nil and isLast and last != nil: last()
 
+proc goneWith(act: proc () {.gcsafe.}): proc (r: Request) {.gcsafe.} =
+  let b = BombRef(act: Act(call: act))
+  result = proc (r: Request) {.gcsafe.} = discard b != nil
+
 proc drainWith(act: proc () {.gcsafe.},
                call: proc (r: Response) {.gcsafe.}): proc (r: Response) {.gcsafe.} =
   let b = BombRef(act: Act(call: act))
@@ -252,6 +256,9 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
         if last: calls.atomicInc
       res.send(Http200, "replaced")
     except Exception as e: res.send(Http200, "raised " & $e.name)
+  of "bomb":
+    req.onDisconnect goneWith(bang)
+    if part[2] == "send": res.send(Http200, "ok")
   of "polls":
     # Its last call waits for the last call of another request.
     let done = newFuture[void]("polls")
@@ -408,6 +415,16 @@ suite "last callbacks that end other requests":
       check chain("bang") == n + 1
       check deepest.load <= maxCallDepth + 1
       check errors.load == n
+
+  test "a Defect in the destructor of an onDisconnect callback is, too":
+    start()
+    let s = open(h1("/bomb/send"))
+    check "ok" in s.recvAvailable
+    check waitFor(errors, 1)
+    let left = open(h1("/bomb/leave"))
+    left.close()
+    check waitFor(errors, 2)
+    s.close()
 
 suite "connections and responses that act on each other":
   test "a room of WebSockets whose clients all leave at once":
