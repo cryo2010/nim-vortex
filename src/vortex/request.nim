@@ -2158,6 +2158,10 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## `sendHead` with any other status the client has been told not to send the
   ## body: unless some of it is here, `cb` gets the end at once, with
   ## `req.bodyComplete` false.
+  ##
+  ## Callbacks may end or write to other requests, whose callbacks then run inside
+  ## this one, up to a fixed depth; past that they run once it has returned. So do not
+  ## poll the async dispatcher (`waitFor`) in a callback until another was made.
   req.attachSink(cb, manualAck, prompt = true)
 
 proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.} =
@@ -2821,6 +2825,10 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ##
   ## Loop-thread only to register, too: an off-thread registration is dropped
   ## silently, and a producer that then waits for the callback waits for good.
+  ##
+  ## Callbacks may end or write to other requests, whose callbacks then run inside
+  ## this one, up to a fixed depth; past that they run once it has returned. So do not
+  ## poll the async dispatcher (`waitFor`) in a callback until another was made.
   if currentThreadId() != res.core.threadId: return
   let captured = cb
   # The h3 reflush path cannot pass the handle words, so the callback closes

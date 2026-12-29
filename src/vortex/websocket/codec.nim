@@ -1094,6 +1094,10 @@ proc `onMessage=`*(ws: WebSocket, cb: WsMessageCb) =
 
 proc `onClose=`*(ws: WebSocket, cb: WsCloseCb) =
   ## Loop-thread only (see onMessage=).
+  ##
+  ## Callbacks may end or write to other requests, whose callbacks then run inside
+  ## this one, up to a fixed depth; past that they run once it has returned. So do not
+  ## poll the async dispatcher (`waitFor`) in a callback until another was made.
   withWsConn(ws, _, w):
     w.onClose = cb
 

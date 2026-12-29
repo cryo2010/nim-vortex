@@ -1423,6 +1423,9 @@ const maxCallDepth* = 16
   ## How deep the callbacks that streams, responses and connections get at their end,
   ## or once they have drained, are made inside each other. An application may end
   ## the next request in each, or write to it, and a few hundred overflow the stack.
+  ## One that polls the async dispatcher at this depth, for another of them, waits
+  ## for itself, as that one is made once it has returned.
+static: doAssert maxCallDepth >= 1    # `runLaters` makes them one level up
 
 template deep*(core: LoopCore | ptr LoopCore): bool =
   ## Make no such callback now: it has to wait its turn (`later`).

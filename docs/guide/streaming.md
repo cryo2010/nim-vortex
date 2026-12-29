@@ -186,6 +186,11 @@ An `onDrain` callback that raises, `s.onDrain` of an SSE stream too, cuts its
 response as `res.abort()` does, and [`onError`](/guide/observability#exceptions-onerror) hears of the
 exception. Other requests of an HTTP/2 or HTTP/3 connection go on.
 
+An `onBody`, `onDrain` or WebSocket `onClose` callback may end or write to another
+request, whose callback then runs inside it. Past a fixed depth that one runs after it
+instead, so do not poll the async dispatcher (`waitFor`) in a callback until another
+was made.
+
 `false` is not exclusively backpressure: a dead connection and a call from off
 the loop thread also return it. Streaming is loop-thread only (the handler, an
 async continuation, an `onDrain` callback, a loop timer), so check `req.isAlive`
