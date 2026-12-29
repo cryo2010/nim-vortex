@@ -1,6 +1,7 @@
-import std/[unittest, net, httpcore, osproc, strutils, os, atomics]
+import std/[unittest, net, httpcore, osproc, streams, strutils, os, atomics,
+            monotimes, times]
 import vortex/[settings, request, server, connection, staticfiles]
-import ./helper
+import ./helper, ./tlsclient
 
 # HTTP/3 needs a curl built with HTTP/3 (libnghttp3/ngtcp2 or OpenSSL QUIC);
 # helper.requireH3Curl prefers any system curl that advertises HTTP3 and falls
@@ -32,6 +33,24 @@ proc finishNext() {.gcsafe.} =
     next.finish()
   dec depth
 
+type
+  Answers = object              ## answers `res` when it is destroyed
+    res: Response
+    armed: bool
+  AnswersRef = ref Answers
+
+proc `=destroy`(a: Answers) =
+  if a.armed:
+    try: {.gcsafe.}: a.res.send(Http200, "from a destructor")
+    except Exception: discard
+
+var held {.threadvar.}: Response
+var holds: Atomic[int]
+
+proc answerHeldAtEnd(req: Request) =
+  let a = AnswersRef(res: held, armed: true)
+  req.onDisconnect proc (r: Request) {.gcsafe.} = discard a.armed
+
 proc handler(req: Request, res: Response) {.gcsafe.} =
   if req.path.startsWith("/chain"):
     chain.add res
@@ -45,6 +64,12 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   case req.path
   of "/":
     res.send(Http200, "hello h3")
+  of "/held":
+    held = res
+    holds.atomicInc
+  of "/answer-held":
+    answerHeldAtEnd(req)
+    res.send(Http200, "ok")
   of "/whoami":
     res.send(Http200, req.remoteAddress)
   of "/bigfile":
@@ -407,6 +432,31 @@ withServer(RequestHandler(handler),
       check rc == 0
       check output.count("chained") == chainLen
       check nested.load <= maxCallDepth + 1      # the first is the handler's own
+
+    test "what is sent as the last thing of a loop pass does not wait":
+      # The answer is given when the loop frees the onDisconnect of another
+      # request. Nothing else wakes it then for up to a second, so the client of
+      # that request, over TCP, must stay silent. The best of three, as a slow
+      # machine takes its time.
+      var best = initDuration(seconds = 60)
+      for i in 1 .. 3:
+        let before = holds.load
+        let p = startProcess(h3curlBin, args = ["-sk", "--http3-only", "-m", "10",
+                                                base & "/held"])
+        for _ in 1 .. 1000:
+          if holds.load > before: break
+          sleep 5
+        check holds.load == before + 1
+        let other = connectTls(srv.port)
+        sleep 50                          # its handshake is done with
+        let at = getMonoTime()
+        other.send "GET /answer-held HTTP/1.1\r\nHost: x\r\n\r\n"
+        check p.outputStream.readAll == "from a destructor"
+        best = min(best, getMonoTime() - at)
+        check p.waitForExit == 0
+        p.close()
+        other.close()
+      check best < initDuration(milliseconds = 500)
 
     test "alt-svc advertised on h1/h2":
       let (output, rc) = execCmdEx(

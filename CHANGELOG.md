@@ -364,6 +364,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: a WebSocket request that is reset before it is accepted, for sending too
   much, gets its `onDrain` call, and a WebSocket whose client sends invalid trailers
   its `onClose`.
+- HTTP/3: what an `onDisconnect` callback sends to another request leaves at once. It
+  could wait for up to a second.
 - HTTP/2: an object captured by an `onDisconnect`, `onBody` or `onDrain` callback may
   answer another request in its destructor. The server could crash when that callback
   was dropped: by a HEAD answered with `sendHead` or an accepted WebSocket, for example.
