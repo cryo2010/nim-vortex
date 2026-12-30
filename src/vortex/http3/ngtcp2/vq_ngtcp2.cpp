@@ -282,6 +282,23 @@ struct Material {
   std::string pkcs12;  // PKCS#12 DER bytes
 };
 
+// What is left of a connection we closed: enough to tell the client again (RFC
+// 9000 10.2.1). It may not have got the packet that said so, and would go on
+// sending until its idle timeout (#485).
+struct Closed {
+  std::string pkt;               // the CONNECTION_CLOSE
+  std::vector<uint8_t> peer;     // the one address it goes to
+  std::vector<std::string> cids;
+  uint64_t until = 0;
+  uint64_t packets = 0, heard = 0, sent = 0;   // since then: from the client, in
+                                               // number and bytes, and our bytes
+};
+// Longer than the 3 PTO that are required (on a fast network those are some 100 ms):
+// a client that is not answered waits longer each time before it sends again.
+constexpr uint64_t kClosedFor = 3 * NGTCP2_SECONDS;
+constexpr size_t kMaxClosed = 1024;   // per engine, the oldest go first. A packet
+                                      // is some 50 bytes, and 1200 at most
+
 struct Engine {
   VqConfig cfg{};
   SslCtxPtr ssl_ctx;                   // RAII: freed when the Engine is deleted
@@ -301,6 +318,9 @@ struct Engine {
   // Every CID that routes to a conn (our SCIDs + the client's original DCID).
   std::unordered_map<std::string, Conn *> byCid;
   std::vector<std::unique_ptr<Conn>> conns;
+  std::deque<std::shared_ptr<Closed>> closed;
+  std::unordered_map<std::string, std::shared_ptr<Closed>> closedByCid;
+  uint64_t closingUntil = 0;           // 3 PTO after the last close
   CipherPtr cidSeal, cidOpen;          // AES-128 under cfg.cid_key, see makeCid.
                                        // Null when the server has one loop
   // Scratch set on entry to vq_engine_recv so on_send/accept can address replies.
@@ -1405,6 +1425,72 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
 
 // --- egress -----------------------------------------------------------------
 
+void forgetOldestClosed(Engine *e) {
+  for (const std::string &key : e->closed.front()->cids) {
+    auto it = e->closedByCid.find(key);
+    if (it != e->closedByCid.end() && it->second == e->closed.front())
+      e->closedByCid.erase(it);
+  }
+  e->closed.pop_front();
+}
+
+void rememberClosed(Conn *c, const uint8_t *pkt, size_t n, const ngtcp2_addr &to,
+                    uint64_t now_ns) {
+  Engine *e = c->engine;
+  if (e->closed.size() >= kMaxClosed) forgetOldestClosed(e);
+  auto k = std::make_shared<Closed>();
+  k->pkt.assign(reinterpret_cast<const char *>(pkt), n);
+  const auto *addr = reinterpret_cast<const uint8_t *>(to.addr);
+  k->peer.assign(addr, addr + to.addrlen);
+  k->cids = c->cids;
+  const uint64_t closing = 3 * ngtcp2_conn_get_pto(c->conn);
+  k->until = now_ns + std::max(closing, kClosedFor);
+  e->closingUntil = std::max(e->closingUntil, now_ns + closing);
+  for (const std::string &key : k->cids) e->closedByCid[key] = k;
+  e->closed.push_back(std::move(k));
+}
+
+bool sameAddr(const void *a, const void *b) {
+  const auto *x = static_cast<const sockaddr *>(a);
+  const auto *y = static_cast<const sockaddr *>(b);
+  if (x->sa_family != y->sa_family) return false;
+  if (x->sa_family == AF_INET) {
+    const auto *p = static_cast<const sockaddr_in *>(a);
+    const auto *q = static_cast<const sockaddr_in *>(b);
+    return p->sin_port == q->sin_port && p->sin_addr.s_addr == q->sin_addr.s_addr;
+  }
+  const auto *p = static_cast<const sockaddr_in6 *>(a);
+  const auto *q = static_cast<const sockaddr_in6 *>(b);
+  return p->sin6_port == q->sin6_port &&
+         memcmp(&p->sin6_addr, &q->sin6_addr, sizeof p->sin6_addr) == 0;
+}
+
+// A packet of `n` bytes from `peer` for a connection we closed: say so again. To
+// the 1st, 2nd, 4th, 8th.. one only, so that two ends that both answer like this
+// stop, and never more than three times the bytes that came: the address may not
+// be validated. False if we did not close such a connection.
+//
+// An id we know nothing of gets no answer. A stateless reset would tell a client of
+// a server that was restarted, but only with a key for the tokens that outlives the
+// process, which would be one more secret to configure.
+bool answerClosed(Engine *e, const std::string &cid, size_t n, const void *peer,
+                  size_t peer_len, uint64_t now_ns) {
+  auto it = e->closedByCid.find(cid);
+  if (it == e->closedByCid.end() || it->second->until <= now_ns) return false;
+  Closed &k = *it->second;
+  if (!sameAddr(k.peer.data(), peer)) return true;
+  k.heard += n;
+  const uint64_t nth = ++k.packets;
+  if ((nth & (nth - 1)) == 0 && k.sent + k.pkt.size() <= 3 * k.heard &&
+      e->cfg.cb.on_send) {
+    k.sent += k.pkt.size();
+    e->cfg.cb.on_send(e->cfg.user, nullptr,
+                      reinterpret_cast<uint8_t *>(k.pkt.data()), k.pkt.size(),
+                      const_cast<void *>(peer), peer_len);
+  }
+  return true;
+}
+
 // Emit the pending CONNECTION_CLOSE(ccerr) and mark the conn for reaping: the
 // terminal packet ngtcp2 documents for every error path other than DRAINING,
 // DROP_CONN and an idle close.
@@ -1416,9 +1502,12 @@ void sendConnClose(Conn *c, uint64_t now_ns) {
   ngtcp2_ssize nw = ngtcp2_conn_write_connection_close(
       c->conn, &ps.path, &pi, buf, sizeof buf, &c->ccerr, now_ns);
   auto &send = c->engine->cfg.cb.on_send;
-  if (nw > 0 && send)
-    send(c->engine->cfg.user, reinterpret_cast<VqConn *>(c), buf,
-         static_cast<size_t>(nw), ps.path.remote.addr, ps.path.remote.addrlen);
+  if (nw > 0) {              // else the client closed first, and wants no answer
+    if (send)
+      send(c->engine->cfg.user, reinterpret_cast<VqConn *>(c), buf,
+           static_cast<size_t>(nw), ps.path.remote.addr, ps.path.remote.addrlen);
+    rememberClosed(c, buf, static_cast<size_t>(nw), ps.path.remote, now_ns);
+  }
   c->closed = true;
 }
 
@@ -1543,15 +1632,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
       // vq_conn_shutdown -- have now been serialized, so emit the
       // CONNECTION_CLOSE(ccerr) that completes the clean shutdown instead of
       // going silent and forcing the peer to wait out its idle timeout (R15).
-      if (c->wantGracefulClose && !c->closed) {
-        ngtcp2_ssize cw = ngtcp2_conn_write_connection_close(
-            c->conn, &ps.path, &pi, buf, sizeof buf, &c->ccerr, now_ns);
-        if (cw > 0 && send)
-          send(c->engine->cfg.user, reinterpret_cast<VqConn *>(c), buf,
-               static_cast<size_t>(cw), ps.path.remote.addr,
-               ps.path.remote.addrlen);
-        c->closed = true;
-      }
+      if (c->wantGracefulClose) sendConnClose(c, now_ns);
       return;   // congestion-limited or nothing left to send
     }
     if (send && send(c->engine->cfg.user, reinterpret_cast<VqConn *>(c), buf,
@@ -2580,9 +2661,11 @@ void vq_engine_recv(VqEngine *eng, const uint8_t *pkt, size_t len,
   if (rv < 0) return;
 
   Conn *c = nullptr;
-  auto it = e->byCid.find(cidKey(vc.dcid, vc.dcidlen));
+  const std::string cid = cidKey(vc.dcid, vc.dcidlen);
+  auto it = e->byCid.find(cid);
   if (it != e->byCid.end()) c = it->second;
   if (!c) {
+    if (answerClosed(e, cid, len, peer, peer_len, now_ns)) return;
     // A client whose address changed: the kernel now gives us the packets of a
     // connection another loop has (#472). Before the handshake is over a client
     // uses an id of its own making, which says nothing. If it moves that early we
@@ -2605,9 +2688,12 @@ void vq_engine_recv_handed(VqEngine *eng, const uint8_t *pkt, size_t len,
   auto *e = reinterpret_cast<Engine *>(eng);
   ngtcp2_version_cid vc;
   if (ngtcp2_pkt_decode_version_cid(&vc, pkt, len, kScidLen) != 0) return;
-  auto it = e->byCid.find(cidKey(vc.dcid, vc.dcidlen));
+  const std::string cid = cidKey(vc.dcid, vc.dcidlen);
+  auto it = e->byCid.find(cid);
   if (it != e->byCid.end())
     feedConn(it->second, pkt, len, peer, peer_len, now_ns);
+  else
+    answerClosed(e, cid, len, peer, peer_len, now_ns);
 }
 
 void vq_engine_pump(VqEngine *eng, uint64_t now_ns) {
@@ -2648,9 +2734,15 @@ void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns) {
   // The loops run this on every pass (at least once a second), which is where
   // the session-ticket key's hourly rotation is driven from: see ticketKeyTick.
   ticketKeyTick();
+  while (!e->closed.empty() && e->closed.front()->until <= now_ns)
+    forgetOldestClosed(e);
   for (auto &c : e->conns)
     if (c->conn && ngtcp2_conn_get_expiry(c->conn) <= now_ns)
       if (ngtcp2_conn_handle_expiry(c->conn, now_ns) != 0) c->closed = true;
+}
+
+int vq_engine_closing(VqEngine *eng, uint64_t now_ns) {
+  return now_ns < reinterpret_cast<Engine *>(eng)->closingUntil;
 }
 
 // --- response submission ----------------------------------------------------

@@ -265,6 +265,10 @@ uint64_t vq_engine_next_expiry_ns(VqEngine *e, uint64_t now_ns);
 /* Fire expired ngtcp2 timers (loss detection, idle, etc.). */
 void vq_engine_handle_expiry(VqEngine *e, uint64_t now_ns);
 
+/* Nonzero while a client may still have to be told again that we closed its
+ * connection: for 3 PTO after the close (RFC 9000 10.2). */
+int vq_engine_closing(VqEngine *e, uint64_t now_ns);
+
 /* ---- response submission (from the loop thread) --------------------------- */
 /* One-shot response: status + headers (+ optional body), FIN if fin!=0. */
 void vq_submit_response(VqConn *conn, int64_t stream_id, int status,

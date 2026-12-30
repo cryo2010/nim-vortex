@@ -75,6 +75,60 @@ when not defined(plainHttp):
         c.close()
       srv.close()
 
+  suite "HTTP/3 close":
+    # The first packet with the CONNECTION_CLOSE is lost. The client sends again
+    # what was not acknowledged, and has to hear of the close then (#485).
+    proc loseTheClose(c: H3Raw) =
+      c.deaf = true
+      discard c.start(headers(request("GET", "/")))      # to be acknowledged
+
+    test "is repeated after an error":
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 4, certFile = certs.cert, keyFile = certs.key))
+      let c = h3Connect(int(srv.port))
+      check c.get("/").body == "ok"
+      c.loseTheClose()
+      c.send(c.control, frame(4, ""))                    # a second SETTINGS
+      check c.waitFor(5, c.dropped >= 1)
+      c.settle 5
+      c.deaf = false
+      check c.waitFor(5, c.closed != -1)
+      check c.closed == 0x105                            # H3_FRAME_UNEXPECTED
+      c.close()
+      srv.close()
+
+    test "is repeated less and less":
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+      let c = h3Connect(int(srv.port))
+      check c.get("/").body == "ok"
+      c.deaf = true
+      c.send(c.control, frame(4, ""))
+      check c.waitFor(5, c.dropped >= 1)
+      let sid = c.open()
+      let before = c.dropped
+      for i in 0 ..< 60:                                 # a packet each
+        c.send(sid, "x")
+        c.poll(1)
+      check c.dropped - before in 1 .. 8
+      c.close()
+      srv.close()
+
+    test "is repeated when the server shuts down":
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+      let c = h3Connect(int(srv.port))
+      check c.get("/").body == "ok"
+      c.loseTheClose()
+      check c.waitFor(5, c.dropped >= 1)                 # the answer
+      srv.requestShutdown()
+      let answered = c.dropped
+      check c.waitFor(5, c.dropped > answered)
+      c.deaf = false
+      check c.waitFor(5, c.closed != -1)
+      c.close()
+      srv.close()
+
   suite "HTTP/3 handshake":
     test "a client that offers no ALPN protocol is refused (#475)":
       var srv = app.start(0, config = initVortexConfig(

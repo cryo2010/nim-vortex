@@ -222,6 +222,7 @@ type
                                  # continuations once all connections are gone
     drainOnWorkers: bool         # drainComplete found only worker tasks left
     servesQuic: bool             # counted in ServerShared.quicLoops
+    quicLeaveAt: int64           # monotonic ms: see leaveQuic; 0 = not waiting
     warnedDrainStuck: bool       # one-time warning emitted when graceful
                                  # shutdown is blocked by a still-running worker
     acceptDropped: array[AcceptDropCause, int]
@@ -3865,13 +3866,21 @@ proc drainComplete(loop: Loop): bool =
   loop.drainOnWorkers = loop.workerTasks() > 0
   not loop.drainOnWorkers
 
-proc leaveQuic(loop: Loop): bool =
+proc leaveQuic(loop: Loop, abort = false): bool =
   ## This loop is drained: may it close its UDP socket? Only once the server's
   ## other loops are drained too, or the grace period is over. The kernel picks the
   ## socket for a datagram among those bound to the port, so with one fewer it
   ## picks again for every connection, and the other loops would no longer hear
   ## from clients they are still answering.
+  ##
+  ## Before that it stays for the clients that did not hear of the close (#485):
+  ## 3 PTO, which is a few round trips, and a second at most, as after a handshake
+  ## that failed it would be three.
   if loop.servesQuic:
+    when not defined(plainHttp):
+      if not abort and ngClosing() and loop.core.nowSec < loop.drainDeadline:
+        if loop.quicLeaveAt == 0: loop.quicLeaveAt = monoMs() + 1000
+        if monoMs() < loop.quicLeaveAt: return false
     loop.servesQuic = false
     discard loop.shared.quicLoops.fetchSub(1)
   loop.udpFd < 0 or loop.shared.quicLoops.load <= 0 or
@@ -3979,7 +3988,7 @@ proc releaseOnAbort(loop: Loop) =
     discard posix.close(cint(loop.listenFd))
     loop.listenFd = -1
   if loop.udpFd >= 0:
-    discard loop.leaveQuic()
+    discard loop.leaveQuic(abort = true)
     when not defined(plainHttp): leaveHandover()
     discard posix.close(cint(loop.udpFd))
     loop.udpFd = -1
@@ -4019,7 +4028,8 @@ proc run*(loop: Loop) =
       # Check the grace deadline promptly. A worker's task ends without a wakeup
       # when its last message was already applied, so poll for that.
       timeoutMs = if loop.drainOnWorkers: 5
-                  elif loop.udpFd >= 0 and not loop.servesQuic: 10  # leaveQuic
+                  elif loop.udpFd >= 0 and
+                      (loop.quicLeaveAt != 0 or not loop.servesQuic): 10  # leaveQuic
                   else: 100
     elif loop.drainAt != 0:             # serving out drainDelay
       timeoutMs = int(clamp(loop.drainAt - monoMs(), 1'i64, 1000'i64))

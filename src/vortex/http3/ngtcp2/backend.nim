@@ -126,6 +126,7 @@ proc vqEngineRecv(e: ptr VqEngine, pkt: ptr uint8, len: csize_t, peer: pointer,
 proc vqEngineRecvHanded(e: ptr VqEngine, pkt: ptr uint8, len: csize_t, peer: pointer,
   peerLen: csize_t, nowNs: uint64) {.importc: "vq_engine_recv_handed".}
 proc vqEnginePump(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_pump".}
+proc vqEngineClosing(e: ptr VqEngine, nowNs: uint64): cint {.importc: "vq_engine_closing".}
 proc vqEngineNextExpiry(e: ptr VqEngine, nowNs: uint64): uint64 {.importc: "vq_engine_next_expiry_ns".}
 proc vqEngineHandleExpiry(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_handle_expiry".}
 proc vqSubmitResponse(conn: ptr VqConn, sid: int64, status: cint, hdrs: ptr VqHeader,
@@ -1233,6 +1234,8 @@ proc ngReceive*(): bool =
 
 proc ngPump*() = vqEnginePump(gEngine, ngNowNs())
 proc ngHandleExpiry*() = vqEngineHandleExpiry(gEngine, ngNowNs())
+proc ngClosing*(): bool = vqEngineClosing(gEngine, ngNowNs()) != 0
+  ## A client may have missed that we closed its connection (vq_engine_closing).
 proc ngTimeoutMs*(): int =
   let now = ngNowNs()
   let e = vqEngineNextExpiry(gEngine, now)

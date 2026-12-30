@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/3 client learns that the server closed its connection even if the packet
+  that says so is lost: the server answers what it sends in the next seconds with the
+  close again. It got no answer, and waited for its idle timeout. (#485)
 - With more than one thread, an HTTP/3 connection survives a client whose address or
   port changes, as on a new network or behind a NAT that forgot it. The kernel gave
   its packets to another event loop, which did not know the connection and dropped
