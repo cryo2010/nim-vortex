@@ -195,10 +195,13 @@ void AnnotateBenignRaceSized(const char*, int, const volatile void*, unsigned lo
   proc typedHook(p, env: pointer) {.nimcall, gcsafe, raises: [].} =
     ## For every type whose objects carry it.
     if head(p).isShared: return
+    let desc = typeOf(p)
     var tracer: pointer
-    while tracer == nil:            # nil: this thread saw the hook before the entry
+    while tracer == nil:            # nil: this thread saw the hook before the entry,
       let m = atomicLoadN(addr reg.typed, ATOMIC_ACQUIRE)
-      tracer = m.entries[m.slotOf(typeOf(p))].tracer
+      let i = m.slotOf(desc)        # or no entry yet in a slot that is another type's
+      if atomicLoadN(addr m.entries[i].desc, ATOMIC_ACQUIRE) == desc:
+        tracer = m.entries[i].tracer
     cast[TraceProc](tracer)(p, env)
 
   proc untypedHook[i: static int](p, env: pointer) {.nimcall, gcsafe, raises: [].} =
