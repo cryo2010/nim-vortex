@@ -66,6 +66,13 @@ app.get("/one", proc (req: Request, res: Response) {.gcsafe.} =
   res.sendHead(Http200, "text/plain")
   if not res.write("event"): res.write(" refused")
   res.finish())
+var burstMs: Atomic[int]
+app.get("/burst", proc (req: Request, res: Response) {.gcsafe.} =
+  let s = res.sse()
+  let t0 = getMonoTime()
+  for i in 1 .. 20_000: s.send("x")
+  burstMs.store(int((getMonoTime() - t0).inMilliseconds))
+  s.close())
 proc accept(req: Request, res: Response) {.gcsafe.} =
   let ws = req.acceptWebSocket()
   ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
@@ -191,6 +198,33 @@ suite "the other connections get their turn under a flood (#478)":
       srv.close()
       check (getMonoTime() - t0).inMilliseconds < 8000
       check stopped.load
+
+suite "what a write costs":
+  test "is no more with many stalled streams on the connection (#503)":
+    ## Every write looked at each of them.
+    proc burst(stalled: int): int =
+      result = high(int)
+      for _ in 0 ..< 3:                    # the best of three, for a busy machine
+        var srv = serve()
+        var c = newH2TestConn(srv.port)
+        var batch = ""
+        batch.addSettingFrame(4, 0)
+        batch.addWindowUpdate(0, 1 shl 30)
+        for i in 0 ..< stalled:
+          batch.addRequest(uint32(2 * i + 1), h2Request("GET", "/endless"))
+        burstMs.store(-1)
+        batch.addRequest(uint32(2 * stalled + 1), h2Request("GET", "/burst"))
+        c.sendAll(batch)
+        for _ in 0 ..< 20_000:
+          if burstMs.load >= 0: break
+          sleep(1)
+        check burstMs.load >= 0
+        result = min(result, burstMs.load)
+        c.close()
+        srv.close()
+    let (alone, among) = (burst(0), burst(200))
+    checkpoint "alone " & $alone & " ms, among 200 stalled streams " & $among & " ms"
+    check among < 3 * alone + 20
 
 suite "one client's work is spread over turns, and none of it is lost (#478)":
   const n = 200                # of 5 ms each: a second in one go

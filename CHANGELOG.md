@@ -384,6 +384,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 1.5 MB over HTTP/2 and HTTP/3: 1000 such streams, four connections' worth, were
   enough to use up the memory of a small host. There, files and ranges over
   128 KiB are streamed; it was 512 KiB. (#477)
+- HTTP/2: a small write no longer costs more with every stalled stream on its
+  connection. Each one looked through all streams for a response that may go on, so an
+  event stream beside 200 downloads that the client did not read took over thirty times
+  as long. (#503)
 - A streaming handler whose client reads fast no longer holds its loop thread for the
   whole response. A backlog never built up, so `res.write` returned true, and
   `await res.write` completed at once, until all was written: a 1 GB download made other
