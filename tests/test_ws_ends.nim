@@ -36,6 +36,7 @@ var
   live: Atomic[int]              ## accepted, onClose not delivered
   release: Atomic[bool]          ## lets the "hold" bodies go
   errors: Atomic[int]
+  backlog: Atomic[int]           ## what "backlog" found waiting, -1 before
 
 proc act(ws: WebSocket, what: string) {.gcsafe.} =
   ## What the application does to its own socket from a callback.
@@ -95,6 +96,7 @@ proc serve(req: Request) =
       ws.blocking(data):
         while not release.load: sleep 2
         ws.send("held")
+    elif data == "backlog": backlog.store(ws.bufferedAmount)
     elif where == "onMessage": act(ws, what)
     elif where == "onDrain":
       ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
@@ -258,7 +260,8 @@ proc send(p: var Peer, bytes: string, fin = false) =
       p.q.send(p.id, (if bytes.len > 0: h3client.data(bytes) else: ""), fin)
       p.q.poll(0)
 
-proc open(kind: Kind, path = "/", quick = false): Peer =
+proc open(kind: Kind, path = "/", quick = false, window = 0): Peer =
+  ## With a `window` (HTTP/3 only) the server may send that much, and no more.
   let port = if kind != h3: (if quick: plainQuick.port else: plain.port)
              else:
                when defined(plainHttp): Port(0)
@@ -282,7 +285,7 @@ proc open(kind: Kind, path = "/", quick = false): Peer =
     result.c.sendRaw(f)
   of h3:
     when not defined(plainHttp):
-      result.q = h3Connect(int(port))
+      result.q = h3Connect(int(port), window)
       result.id = result.q.start(headers(connect(path.replace(" ", "+"))), fin = false)
   let p = addr result
   check p[].sees(if isLate: waiting.load == 1 else: opens.load > before)
@@ -373,6 +376,28 @@ for kind in Kind:
       check pongs[^1] == pings or p.sees(
         p.frames[^1].op == opPong and p.frames[^1].payload.strip == $pings)
       p.close()
+
+    if kind == h3:
+      test "nor when its window is shut for good (#484)":
+        # The client above takes everything, so it is hardly behind.
+        start()
+        backlog.store(-1)
+        var p = open(kind, window = 100_000)
+        p.send text("big") & text("big")
+        check p.sees(handled.load == 2)
+        const pings = 40_000                   # 5 MB
+        for i in 0 ..< pings div 1000:
+          var burst = ""
+          for j in 1 .. 1000: burst.add buildFrame(opPing, align($(1000 * i + j), 125))
+          p.send burst
+          p.take(5)
+        p.send text("backlog")
+        check p.sees(backlog.load >= 0, 40)
+        check backlog.load in 200_000 .. 210_000    # the second "big", and few pongs
+        check closes.load == 0
+        p.send("", fin = true)                 # it is not answered: the window is shut
+        check p.sees(closes.load == 1)
+        p.q.close()
 
   suite "messages, " & $kind:
     test "a backlog of all sizes arrives in order":
