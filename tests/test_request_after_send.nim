@@ -58,6 +58,13 @@ proc parts(req: Request, res: Response) {.gcsafe.} =
   res.sendHead(Http200, "text/plain")
   discard res.write("ok")
   res.finish()
+proc socket(req: Request, res: Response) {.gcsafe.} =
+  let ws = req.acceptWebSocket()
+  note "accepted " & req.describe
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    note data.strip(chars = {'.'}) & " " & req.describe
+  ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+    note "closed " & req.describe
 proc raising(req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok")
   raise newException(ValueError, "behind the answer")
@@ -140,6 +147,8 @@ app.post("/late/left/{id}", left)
 app.get("/plain/{id}", plain)
 app.post("/plain/{id}", plain)
 app.post("/parts/{id}", parts)
+app.get("/socket/{id}", socket)
+app.addRoute(HttpConnect, "/socket/{id}", socket)
 app.post("/raising/{id}", raising)
 app.get("/fields/{id}", fields)
 app.get("/late-fields/{id}", lateFields)
@@ -233,6 +242,38 @@ for (name, exchange) in exchanges:
     test "nothing is left once the handler is done":
       exchange.expect("POST", "/store/7", "abc", @[])
       exchange.expect("POST", "/stored/8", "abc", @["stored ''"])
+
+suite "the request of a WebSocket (#525)":
+  proc wants(verb: string): seq[string] =
+    for (what, n) in {"accepted": 1, "m": 2, "closed": 1}:
+      for _ in 1 .. n: result.add what & " " & expected(verb, "socket", "")
+  # So long that they lie over the request's own bytes, if in one buffer.
+  let message = buildFrame(0x1, "m" & repeat('.', 2000))
+
+  test "h1":
+    forget()
+    let s = connectTimeout(srv.port, 5000)
+    s.send("GET /socket/7?q=1 HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nX-B: 2\r\n" &
+           "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
+           "Sec-WebSocket-Key: " & wsTestKey & "\r\nSec-WebSocket-Version: 13\r\n" &
+           "\r\n" & message)
+    check until(proc (): bool = noted().len == 2)
+    s.send(message)
+    check until(proc (): bool = noted().len == 3)
+    s.close()
+    check until(proc (): bool = noted().len == 4)
+    check noted() == wants("GET")
+
+  test "h2":
+    forget()
+    var c = newH2TestConn(srv.port)
+    check c.extendedConnect(1, "/socket/7?q=1", {"x-a": "1", "x-b": "2"}) == "200"
+    c.sendData(1, message)
+    c.sendData(1, message)
+    check until(proc (): bool = noted().len == 3)
+    c.close()
+    check until(proc (): bool = noted().len == 4)
+    check noted()[0 .. 2] == wants("CONNECT")[0 .. 2]    # its stream is gone by then
 
 proc reset(s: Socket) =
   ## End the connection at once: a FIN alone may be from a client that waits.

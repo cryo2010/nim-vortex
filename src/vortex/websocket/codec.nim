@@ -1064,6 +1064,7 @@ proc wsClosed*(core: ptr LoopCore, c: ptr Connection) =
   if c.ws == nil: return
   wsStreamClosed(core, c, WsConn(c.ws))
   c.ws = nil
+  c.upgraded = nil
 
 proc wsBackpressure*(core: ptr LoopCore, c: ptr Connection) =
   ## The socket refused the last write, so bytes are parked in the write

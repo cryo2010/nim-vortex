@@ -474,6 +474,9 @@ template withCarrier(req: Request; c, h3c, onSnap, onH3, onH2, onH1: untyped) =
     if c != nil:
       if req.stream != 0:
         onH2
+      elif c.upgraded != nil:
+        let snap {.inject.} = addr KeptRequest(c.upgraded).snap
+        onSnap
       else:
         onH1
 
@@ -4672,6 +4675,9 @@ proc acceptWebSocket*(req: Request,
     return
   if c.ws != nil: return ws            # accepted before, by this request
   if c.rs.responded: return
+  # From here on the receive buffer holds frames, and the handler or `onMessage`
+  # would read those as this request: as its path, its cookies (#525).
+  c.upgraded = KeptRequest(snap: snapshotRequest(req))
   discard wsAccept(req.core, c, req.header("sec-websocket-key"),
                    req.core.config.maxWsMessage,
                    req.listField("sec-websocket-extensions"),

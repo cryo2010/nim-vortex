@@ -377,6 +377,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client. A message or chunk that its window had no room for was left out, nearly all
   of it: a client that read nothing escaped `maxWsSendBacklog`, `onDrain` was called
   and `res.write` said to go on although it had not taken what was sent. (#517)
+- The request of an HTTP/1.1 WebSocket stays readable, in the handler after
+  `req.acceptWebSocket` and in the callbacks of the WebSocket, as it always was over
+  HTTP/2 and HTTP/3. The client's frames lay in its place, so `req.path` or
+  `req.header("cookie")` returned bytes of a message, which the client chooses. (#525)
 - A loop over `req.headers` or `req.trailers` may answer the request, or `await`. Over
   HTTP/2 and HTTP/3 it went on with the memory of a stream that was gone by then, or
   had been moved as the client opened others. The handler then failed with an

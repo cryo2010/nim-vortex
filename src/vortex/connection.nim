@@ -364,6 +364,8 @@ type
     alpn*: string             ## negotiated protocol ("" until known)
     h2*: RootRef              ## http2.codec.H2Conn; nil = HTTP/1 (loop-only)
     ws*: RootRef              ## websocket.codec.WsConn; nil = not upgraded
+    upgraded*: KeptEntry      ## HTTP/1: the request that became `ws`, readable for
+                              ## as long as that is there, as a stream's is
     deadline*: int64          ## coarse monotonic seconds; 0 = no timeout
     dlKind*: DeadlineKind
     stall*: StallClock        ## h2: output held back by the peer's window
@@ -2162,6 +2164,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.h2 = nil
   c.h2Held = default(HeldWork)
   c.ws = nil
+  c.upgraded = nil
   c.deadline = 0
   c.dlKind = dkNone
   c.writeArmed = false
