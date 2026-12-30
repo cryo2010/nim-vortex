@@ -9,7 +9,8 @@
 ## HTTP/1 pauses request parsing until a response is produced; HTTP/2
 ## streams are independent.
 
-import std/[httpcore, strutils, sequtils, uri, tables, json, options, typetraits, macros, times]
+import std/[httpcore, strutils, sequtils, uri, tables, json, options, typetraits, macros, times,
+            sets]
 import ./connection
 from ./fieldrules import wireValue
 import ./lifecycle
@@ -3489,8 +3490,13 @@ type RequestGoneError* = object of CatchableError
   ## (running each `finally`) and sends nothing; with `answered` it is also
   ## logged, since work the handler meant to do was dropped.
   ##
+  ## An awaited `res.write(...)` or `res.drained()` (`s.drained()`) fails with it
+  ## too, always with `answered` false, once the client has left a response that
+  ## was still open: that ends a producer, which would otherwise go through its
+  ## whole source for nobody (#479).
+  ##
   ## Do not retry on it: a request that is over stays over, so every further
-  ## `req.blocking` raises it again.
+  ## call raises it again.
   answered*: bool
 
 const
@@ -3499,7 +3505,8 @@ const
   answeredMsg* = "the response was already complete at this req.blocking, so " &
     "its body was not run: do worker work before answering, or run it on a " &
     "thread of your own"
-    ## RequestGoneError's two messages. Internal: the adapters' failure log
+  cutOffMsg* = "the client left before the response was complete"
+    ## RequestGoneError's messages. Internal: the adapters' failure log
     ## recognises a detached task's error by them.
 
 type BlockingDefectError* = object of CatchableError
@@ -3906,6 +3913,19 @@ proc requestGone(req: Request): GoneWhy =
   # closed stays until the client has ended its side.
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
   if key in req.core.clientLefts: gwLeft else: gwAnswered
+
+proc cutOff*(res: Response): bool {.raises: [].} =
+  ## Internal, for the adapters: is this response over without having been completed
+  ## or aborted by the application? The client left, or vortex ended it (a timeout,
+  ## a shutdown). Loop thread only: false from any other.
+  if currentThreadId() != res.core.threadId: return false
+  if reqKey(res.fd, res.gen, res.stream, res.serial) in res.core.clientLefts:
+    return true
+  # Closing, but a worker's pin holds its state.
+  if res.ended: return false
+  if res.fd < 0: return res.core.h3slots[h3SlotOf(res.fd)].closeReq
+  let c = conn(res.core, res.fd, res.gen)
+  c != nil and c.closeRequested
 
 proc dispatchBlockingResult*[A, R](req: Request,
                                    box: BlockingResultBox[A, R]) {.raises: [].} =

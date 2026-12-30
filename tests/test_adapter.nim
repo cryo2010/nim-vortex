@@ -7,7 +7,7 @@
 # (onCompleted, pump, pendingOps) differ, so the full scenario matrix runs
 # against each backend.
 import std/[unittest, net, httpcore, strutils, os, osproc, posix, atomics,
-            exitprocs, monotimes, selectors, streams]
+            exitprocs, monotimes, selectors, streams, sets]
 import std/httpclient except Response
 import std/times except milliseconds        # chronos exports its own
 import vortex/[settings, server, routing]   # not `request`: its (sync) blocking
@@ -2294,11 +2294,13 @@ const
 var writersDone, writersHeard: Atomic[int]
 
 proc writer(res: Response, left: ref int) {.async.} =
-  ## Goes on after the client has left, too: each await comes back then.
-  for i in 1 .. writerChunks: await res.write(repeat('w', writerChunk))
-  dec left[]
-  if left[] == 0: res.finish()
-  writersDone.atomicInc
+  ## Each await comes back when the client leaves, too, and ends the writer.
+  try:
+    for i in 1 .. writerChunks: await res.write(repeat('w', writerChunk))
+  finally:
+    dec left[]
+    if left[] == 0: res.finish()
+    writersDone.atomicInc
 
 proc hWriters(req: Request, res: Response) {.async.} =
   res.sendHead(Http200, "application/octet-stream")
@@ -2738,6 +2740,128 @@ block:
       let gapMs = (done - eofNs) div 1_000_000
       echo "    sweep close to handler resume: ", gapMs, " ms"
       check gapMs < 300
+
+# --- a producer whose client has left (#479) ---------------------------------
+#
+# Each await completed at once on the dead response, so the loop that the README
+# recommends went through its whole source, at full speed and for nobody.
+
+const lastingChunks = 1_000_000          # 64 GB: only an error ends it in time
+var lastingBegun, lastingEnded, lastingGone, lastingErrors,
+  lastingLeft: Atomic[int]
+
+proc lasting(res: Response, how: string) {.async.} =
+  let chunk = repeat('l', 64 * 1024)
+  try:
+    case how
+    of "write":
+      res.sendHead(Http200, "application/octet-stream")
+      for i in 1 .. lastingChunks:
+        lastingBegun.atomicInc
+        await res.write(chunk)
+    of "drained":
+      res.sendHead(Http200, "application/octet-stream")
+      for i in 1 .. lastingChunks:
+        lastingBegun.atomicInc
+        if not res.write(chunk.toOpenArray(0, chunk.high)): await res.drained()
+    of "sse":
+      let s = res.sse()
+      for i in 1 .. lastingChunks:
+        lastingBegun.atomicInc
+        if not s.send(chunk): await s.drained()
+    of "slow":                             # not waiting when the client leaves
+      res.sendHead(Http200, "text/plain")
+      for i in 1 .. lastingChunks:
+        lastingBegun.atomicInc
+        await res.write("tick")
+        await sleepMs(50)
+    else:
+      res.stream(Http200, "text/csv"):
+        for i in 1 .. lastingChunks:
+          lastingBegun.atomicInc
+          await res.write(chunk)
+  except RequestGoneError as e:
+    if not e.answered: lastingGone.atomicInc
+    raise e
+  finally:
+    await sleepMs(1)                       # what cleans up may wait as well
+    lastingEnded.atomicInc
+
+proc hLasting(req: Request, res: Response) {.async.} =
+  await lasting(res, req.param("how"))
+proc hLastingTask(req: Request, res: Response) {.async.} =
+  detach lasting(res, req.param("how"))
+
+block:
+  let lastingRouter = newRouter()
+  lastingRouter.get("/own/:how", hLasting)
+  lastingRouter.get("/task/:how", hLastingTask)
+  var cfg = initVortexConfig(numThreads = 1)
+  cfg.onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} = lastingErrors.atomicInc
+  cfg.onComplete = proc (info: RequestInfo) {.gcsafe.} =
+    if info.outcome == RequestOutcome.ClientGone: lastingLeft.atomicInc
+
+  suite suiteName & " (a producer whose client has left, #479)":
+    setup:
+      var srv = newVortex(lastingRouter.toHandler, cfg).start(0)
+      for v in [addr lastingBegun, addr lastingEnded, addr lastingGone,
+                addr lastingErrors, addr lastingLeft]: v[].store(0)
+    teardown:
+      srv.close()
+
+    template checkEnded(n: int) =
+      check until(proc(): bool = lastingEnded.load == n, 8000)
+      check lastingGone.load == n
+      check lastingBegun.load < 20_000
+      check until(proc(): bool = lastingLeft.load == n, 3000)
+      check lastingErrors.load == 0
+
+    for whose in ["/own/", "/task/"]:
+      for how in ["write", "drained", "stream", "sse", "slow"]:
+        let path = whose & how
+        test "ends: " & path:
+          let log = captureStderr:
+            let s = connectTimeout(srv.port)
+            s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+            check until(proc(): bool = lastingBegun.load > 0, 3000)
+            sleep(100)
+            s.close()
+            checkEnded(1)
+            var c = newH2TestConn(srv.port)
+            for sid in [1'u32, 3]:         # one reset, one with its connection
+              let begun = lastingBegun.load
+              var f = ""
+              f.addRequest(sid, [(":method", "GET"), (":scheme", "http"),
+                                 (":path", path), (":authority", "x")])
+              c.sendAll(f)
+              check until(proc(): bool = lastingBegun.load > begun, 3000)
+              sleep(100)
+              if sid == 1:
+                c.sendRst(1)
+                checkEnded(2)
+            c.close()
+            checkEnded(3)
+          check "failed" notin log and "exited on error" notin log
+
+    when defined(ssl) and not defined(plainHttp):
+      test "ends: over HTTP/3":
+        let bin = findH3Curl()
+        if bin.len == 0: skip()
+        else:
+          let (cert, key) = makeCertPair("vortex_lasting_h3_")
+          defer: removeDir(cert.parentDir)
+          var cfg3 = cfg
+          cfg3.certFile = cert
+          cfg3.keyFile = key
+          var srv3 = newVortex(lastingRouter.toHandler, cfg3).start(0)
+          defer: srv3.close()
+          let p = startProcess(bin, args = ["-sk", "--http3-only", "-m", "1",
+            "-o", "/dev/null", "https://127.0.0.1:" & $srv3.port & "/own/write"])
+          discard p.waitForExit()
+          p.close()
+          check until(proc(): bool = lastingEnded.load == 1, 8000)
+          check lastingGone.load == 1
+          check lastingErrors.load == 0
 
 # --- an awaitable blocking call on a gone request (#433) ---------------------
 #

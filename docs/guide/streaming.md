@@ -148,6 +148,23 @@ proc download(req: Request, res: Response) {.async.} =
     for chunk in source: await res.write(chunk)   # backpressure handled per chunk
 ```
 
+Once the client has left, or vortex has ended the response over the handler's head (a
+timeout, a shutdown), `await res.write` and `await res.drained()` fail with
+`RequestGoneError`. Leave it alone: it unwinds the producer, so each `finally` runs and
+nothing goes on reading the source for nobody, and vortex takes it for the ordinary event
+it is. Nothing is answered or logged, [`onError`](/guide/observability#exceptions-onerror) does not hear of it,
+and `onComplete` reports that the client left. So
+
+- in a `try` around the writes, let it through or stop on it (`except RequestGoneError:
+  raise`, before `except CatchableError`), and do not blame the source for it;
+- in a producer that you start with chronos's `asyncSpawn`, catch it if you build with
+  `--panics:on`, which makes any error that escapes such a task end the process.
+
+The synchronous `res.write` and `s.send` of an event stream raise nothing: they return
+`false`, so ask `req.isAlive` or `s.alive`, or await `s.drained()` after a `false`. A
+response that you ended yourself (`res.finish`, `res.abort`) is no error either: a later
+write does nothing, and `res.ended` is true.
+
 The same block works synchronously (`discard res.write(...)` inside it).
 `res.stream` also takes lighter forms: `res.stream(contentType): ...` and
 `res.stream(): ...`, which defaults to `application/octet-stream` (pass a

@@ -77,7 +77,7 @@ with a space, a colon or a control character) or belongs to the server:
 | `res.stream(code = Http200, contentType, headers = []): body` | `template` | block form of a streamed response |
 | `res.sendHead(code, contentType = "", headers = [], contentLength = -1)` | `void` | begin a streamed response (see [Download](/guide/streaming#download)) |
 | `res.write(data)` | `bool` | append a streamed chunk (sync); `false` signals backpressure, a dead connection, or an (unsupported) call from off the loop thread |
-| `await res.write(chunk)` | `Future[void]` | append a chunk and await the drain (async adapter) |
+| `await res.write(chunk)` | `Future[void]` | append a chunk and await the drain (async adapter); fails with `RequestGoneError` once the client has left |
 | `res.finish()` | `void` | end a streamed response cleanly (emits `res.trailers`, if any) |
 | `res.abort()` | `void` | truncate a streamed response (error mid-body, or a client too slow to wait for), or a `res.sendFile` from the call on |
 | `res.trailers[name] = v` | `void` | set a response *trailer* emitted after the streamed body: the chunked trailer section on h1, a trailing `HEADERS` frame on h2 and h3. Same shape as `res.headers`; set before `res.finish` |

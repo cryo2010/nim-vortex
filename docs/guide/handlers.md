@@ -113,8 +113,9 @@ ways to get there, and the error's `answered` field tells them apart:
   work before answering, or run it on a thread of your own.
 
 A response that is still open (`sendHead`, then `req.blocking`, then `write`)
-may use it freely. Do not retry on `RequestGoneError`: a request that is over
-stays over, so every further call raises it again.
+may use it freely. An awaited `res.write` or `res.drained()` raises `RequestGoneError`
+as well, only when the client left. Do not retry on it: a request that is over stays
+over, so every further call raises it again.
 
 ```nim
 proc upload(req: Request, res: Response) {.async.} =

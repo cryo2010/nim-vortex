@@ -1331,7 +1331,7 @@ proc leaveHandover*() =
 
 proc ngEngineFree*() =
   ## Release everything this loop thread's h3 state owns. The two threadvar
-  ## seqs go with the engine: they are per-thread, so a process that starts and
+  ## buffers go with the engine: they are per-thread, so a process that starts and
   ## stops servers leaked gRecvBuf's 64 KiB (plus whatever gReady had grown to)
   ## per loop thread per cycle, which 25 cycles over 4 loops turned into 6 MiB
   ## with nothing to free it.

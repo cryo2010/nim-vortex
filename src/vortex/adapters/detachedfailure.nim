@@ -21,7 +21,7 @@
 import std/[monotimes, strutils]
 import ../oplog
 export failureSummary       # for the adapter suite
-from ../request import RequestGoneError, clientLeftMsg, answeredMsg
+from ../request import RequestGoneError, clientLeftMsg, answeredMsg, cutOffMsg
 
 # One line per loop thread and kind at most every `logSec`, with the running
 # count, so a task that fails on every request cannot flood the operator log;
@@ -47,7 +47,7 @@ proc due(t: var Tally): bool =
 
 proc raisedWith(e: ref Exception, msg: string): bool =
   ## `e` is a detached task's failure with exactly the RequestGoneError that
-  ## `req.blocking` raises with `msg` (#433). asyncCheck re-raises the task's own
+  ## vortex raises with `msg` (#433). asyncCheck re-raises the task's own
   ## error, with a traceback appended to its message. asyncSpawn raises a
   ## FutureDefect that keeps neither the error nor its type, only text, so there
   ## the error's name, its message and the text between them must all match.
@@ -74,7 +74,7 @@ proc noteDetachedFailure*(e: ref Exception) {.gcsafe.} =
   ## Report a detached task's failure the pump caught from a poll (#423),
   ## unless it only says that the client left (#433): traffic, not a fault.
   {.gcsafe.}:
-    if e.raisedWith(clientLeftMsg): return
+    if e.raisedWith(clientLeftMsg) or e.raisedWith(cutOffMsg): return
     if e.raisedWith(answeredMsg):
       noteDroppedWork()
       return

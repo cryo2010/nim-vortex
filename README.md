@@ -682,8 +682,9 @@ ways to get there, and the error's `answered` field tells them apart:
   work before answering, or run it on a thread of your own.
 
 A response that is still open (`sendHead`, then `req.blocking`, then `write`)
-may use it freely. Do not retry on `RequestGoneError`: a request that is over
-stays over, so every further call raises it again.
+may use it freely. An awaited `res.write` or `res.drained()` raises `RequestGoneError`
+as well, only when the client left. Do not retry on it: a request that is over stays
+over, so every further call raises it again.
 
 ```nim
 proc upload(req: Request, res: Response) {.async.} =
@@ -839,7 +840,7 @@ through a dead connection is a safe no-op.
 | `req.serveContent(res, body, contentType = "application/octet-stream", etag = "", lastModified = none(Time), cacheControl = "")` | `void` | serve an in-memory body with conditional requests (If-Match / If-Unmodified-Since → 412, If-None-Match / If-Modified-Since → 304, If-Range) and byte ranges (206, `multipart/byteranges`, 416); the `http.ServeContent` analog |
 | `res.sendHead(code, contentType = "", headers = [], contentLength = -1)` | `void` | begin a streamed response (see [Download](#download)) |
 | `res.write(data)` | `bool` | append a streamed chunk (sync); `false` signals backpressure, a dead connection, or an (unsupported) call from off the loop thread |
-| `await res.write(chunk)` | `Future[void]` | append a chunk and await the drain (async adapter) |
+| `await res.write(chunk)` | `Future[void]` | append a chunk and await the drain (async adapter); fails with `RequestGoneError` once the client has left |
 | `res.finish()` | `void` | end a streamed response cleanly (emits `res.trailers`, if any) |
 | `res.trailers[name] = v` | `void` | set a response *trailer* emitted after the streamed body: the chunked trailer section on h1, a trailing `HEADERS` frame on h2 and h3. Same shape as `res.headers`; set before `res.finish` |
 | `res.abort()` | `void` | truncate a streamed response (error mid-body, or a client too slow to wait for), or a `res.sendFile` from the call on |
@@ -1353,6 +1354,23 @@ proc download(req: Request, res: Response) {.async.} =
   res.stream(Http200, "text/csv"):
     for chunk in source: await res.write(chunk)   # backpressure handled per chunk
 ```
+
+Once the client has left, or vortex has ended the response over the handler's head (a
+timeout, a shutdown), `await res.write` and `await res.drained()` fail with
+`RequestGoneError`. Leave it alone: it unwinds the producer, so each `finally` runs and
+nothing goes on reading the source for nobody, and vortex takes it for the ordinary event
+it is. Nothing is answered or logged, [`onError`](#exceptions-onerror) does not hear of it,
+and `onComplete` reports that the client left. So
+
+- in a `try` around the writes, let it through or stop on it (`except RequestGoneError:
+  raise`, before `except CatchableError`), and do not blame the source for it;
+- in a producer that you start with chronos's `asyncSpawn`, catch it if you build with
+  `--panics:on`, which makes any error that escapes such a task end the process.
+
+The synchronous `res.write` and `s.send` of an event stream raise nothing: they return
+`false`, so ask `req.isAlive` or `s.alive`, or await `s.drained()` after a `false`. A
+response that you ended yourself (`res.finish`, `res.abort`) is no error either: a later
+write does nothing, and `res.ended` is true.
 
 The same block works synchronously (`discard res.write(...)` inside it).
 `res.stream` also takes lighter forms: `res.stream(contentType): ...` and

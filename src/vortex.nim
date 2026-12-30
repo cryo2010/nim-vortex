@@ -33,7 +33,7 @@ export lifecycle except RequestLife, newRequestLife, setTarget, setHead,
 export settings
 export request except dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
-                      clientLeftMsg, answeredMsg,  # internal; use req.blocking
+                      clientLeftMsg, answeredMsg, cutOffMsg, cutOff,  # internal
                       isStreamed, bodyUnclaimed, noteBodyDropped,  # internal
                       emitFileStart, applyFileStart, applyFileChunk,
                       fileChunkFailed,

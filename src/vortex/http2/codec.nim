@@ -2628,12 +2628,10 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # that (#335): charging every one of these tore working downloads down
       # with GOAWAY after ~1000 frames.
       #
-      # No h2ResumeProducers here, deliberately: this branch is the flood path,
-      # and the scan it would add is O(streams) on EVERY connection-level update
-      # including the dribbles. A producer parked on the connection write buffer
+      # No h2ResumeProducers here: a producer parked on the connection write buffer
       # is resumed by the socket drain (h2DrainResume) or by the scheduler pass
-      # the branch above runs; connection credit that unblocks nothing frees
-      # neither, so there is nothing here for the scan to find.
+      # the branch above runs. Connection credit that unblocks nothing frees
+      # neither.
       h2.noteIdleWindowUpdate(c)
       if c.state == csClosing: return
   elif fh.streamId in h2.streams:

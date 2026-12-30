@@ -384,6 +384,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 1.5 MB over HTTP/2 and HTTP/3: 1000 such streams, four connections' worth, were
   enough to use up the memory of a small host. There, files and ranges over
   128 KiB are streamed; it was 512 KiB. (#477)
+- `await res.write` and `await res.drained()` (`s.drained()` of an event stream) fail with
+  `RequestGoneError` once the client has left. That ends the producer, runs its `finally`
+  blocks, and is not logged or reported to `onError`. They completed at once, so the loop
+  that the README recommends went through the rest of its source at full speed, for
+  nobody: a hundred clients that left kept a core busy and other requests waiting for
+  seconds. Code that catches `CatchableError` around its writes sees this error now. A
+  response that the application has ended itself is no error, as before. (#479)
 - HTTP/2: a client that closes its sending side (a FIN, or a TLS `close_notify`) gets
   the answers to the requests that are still running, a worker's, an async handler's or
   a file, and then the connection is closed. They were dropped. One that has gone

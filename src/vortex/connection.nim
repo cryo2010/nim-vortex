@@ -3,7 +3,8 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[atomics, locks, options, uri, tables, json, hashes, monotimes]
+import std/[atomics, locks, options, uri, tables, json, hashes, monotimes,
+            sets, deques]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
@@ -729,15 +730,16 @@ type
     callDepth*: int           ## of `nested`
     laters*: seq[LaterCall]
     inLaters*: bool
-    clientLefts*: seq[ReqKey]
+    clientLefts*: HashSet[ReqKey]
       ## Requests whose client went away before the response was complete, the
-      ## last `clientLeftCap` of them (a ring; `clientLeftNext` is the next slot
-      ## to overwrite). Once a request's state is freed this is all that tells
-      ## that case from an answered request, whose dropped `req.blocking` work
-      ## must be reported (#433). Written only on such a teardown, so an
-      ## ordinary request never touches it. An entry pushed out reads as
-      ## answered: reported too often rather than not at all.
-    clientLeftNext*: int
+      ## last `clientLeftCap` of them (`clientLeftOrder`, oldest first). Once a
+      ## request's state is freed this is all that tells that case from an
+      ## answered request, whose dropped `req.blocking` work must be reported
+      ## (#433), and that tells a producer to stop (#479): so it has room for all
+      ## the clients that may leave a loop together. Written only on such a
+      ## teardown, so an ordinary request never touches it. An entry pushed out
+      ## reads as answered: reported too often rather than not at all.
+    clientLeftOrder*: Deque[ReqKey]
     events*: seq[RequestLife]
       ## Requests that are over (or whose client is, for `onDisconnect`), for the
       ## loop to report at the end of its pass
@@ -1199,15 +1201,15 @@ proc onOwnLoopThread(core: ptr LoopCore): bool {.inline.} =
   if pinThreadId == 0: pinThreadId = getThreadId()
   pinThreadId == core.threadId
 
-const clientLeftCap* = 1024               ## LoopCore.clientLefts: 16 KiB a loop
+const clientLeftCap* = 16 * 1024          ## LoopCore.clientLefts: 1 MiB a loop
 
 proc noteClientLeft*(core: ptr LoopCore, key: ReqKey) =
   ## The request `key` ends with its response incomplete (loop thread; called by
   ## each codec's teardown before it frees the request's state).
-  if core.clientLefts.len < clientLeftCap: core.clientLefts.add key
-  else:
-    core.clientLefts[core.clientLeftNext] = key
-    core.clientLeftNext = (core.clientLeftNext + 1) mod clientLeftCap
+  if core.clientLefts.containsOrIncl(key): return
+  core.clientLeftOrder.addLast key
+  if core.clientLeftOrder.len > clientLeftCap:
+    core.clientLefts.excl core.clientLeftOrder.popFirst()
 
 func reqKey*(fd: int32, gen: uint32, stream: uint32,
              serial: uint32): ReqKey {.inline.} =
