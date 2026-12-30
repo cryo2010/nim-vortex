@@ -403,6 +403,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer reaches the WebSocket that a later request opened on the same connection. The
   raise closed it with code 1011, and `req.acceptWebSocket`, which refuses then,
   returned a handle that wrote to it. (#518)
+- A WebSocket client that reads a large backlog slowly but steadily is no longer
+  closed for not answering a keepalive ping it has not got to. Over HTTP/1.1
+  `wsPongTimeout` counted from the moment the ping was queued, behind the backlog.
+  It now starts over for as long as the client takes output and the ping is still
+  behind it, also in the socket's send buffer, and there over HTTP/2 as well. A
+  client that takes nothing is closed as before. (#509)
 - Over HTTP/2 and HTTP/3 the messages a client had sent before its WebSocket was
   accepted, or while it was paused, were lost if the client's end arrived just after
   the accept or `ws.resumeReading`, before the event loop had got to them: it was

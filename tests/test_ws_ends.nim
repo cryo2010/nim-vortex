@@ -4,8 +4,8 @@
 ## up with (#469), that ends its side in ways it may or may not (#470, #487), or
 ## whose message is too big (#486); the handshakes that are refused (#488); and what
 ## a callback may do to its own socket; and what arrives before the handler accepts
-## (#493); and the keepalive of a client that cannot answer (#507). The conforming paths are in
-## test_websocket_*.nim and test_http2_websocket.nim.
+## (#493); and the keepalive of a client that cannot answer, or not yet (#507, #509).
+## The conforming paths are in test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
             posix]
@@ -24,6 +24,7 @@ type Kind = enum h1, h2, h3
 const
   message = 64 * 1024            ## maxWsMessageSize
   limit = 16 * 1024 * 1024       ## maxWsSendBacklog
+  download = 2_500_000           ## what "download" is answered with
   opText = 0x1
   opClose = 0x8
   opPing = 0x9
@@ -83,6 +84,7 @@ proc serve(req: Request) =
   ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
     handled.atomicInc
     if data == "big": ws.send(repeat('b', 200_000))
+    elif data == "download": ws.send(repeat('d', download))
     elif data == "pause":
       ws.pauseReading()
       paused.add ws
@@ -560,6 +562,51 @@ for kind in Kind:
       check p.closeCode == 1000
       check closedOnce()
       p.close()
+
+    if kind != h3:                   # there the client's acknowledgements tell
+      proc askSlowly(p: var Peer): Socket =
+        ## Have a download sent into small socket buffers and an open window.
+        result = if kind == h1: p.s else: p.c.sock
+        var small = 65536.cint
+        discard setsockopt(result.getFd, SOL_SOCKET, SO_RCVBUF, addr small, 4)
+        if kind == h2:
+          var f = ""
+          f.addWindowUpdate(0, 2 * download)
+          f.addWindowUpdate(1, 2 * download)
+          p.c.sendRaw(f)
+        p.send text("download")
+        result.setRecvTimeout(15_000)
+
+      test "a slow client is not closed for a ping it has not got to (#509)":
+        start()
+        var p = open(kind, quick = true)
+        let s = p.askSlowly()
+        var buf = newString(16384)
+        var got = 0
+        let t0 = getMonoTime()
+        while got < download:
+          let n = recv(s.getFd, addr buf[0], buf.len, cint(0))
+          if n <= 0: break
+          got += buf[0 ..< n].count('d')
+          sleep 60                         # some 250 KB a second, without a pause
+        check got == download
+        check (getMonoTime() - t0).inSeconds > ping + pong + 2
+        check closes.load == 0
+        # The ping is right behind it, and is answered in time.
+        p.buf = ""
+        p.send buildFrame(opPong, "")
+        p.send text("still here")
+        check p.sees("still here" in p.buf)
+        check closes.load == 0
+        p.close()
+
+      test "one that takes nothing is closed, with writeTimeout off too (#509)":
+        start()
+        var p = open(kind, quick = true)
+        discard p.askSlowly()
+        check until(proc (): bool = closes.load == 1, 30_000)
+        check code.load in [1006, 1011]
+        p.close()
 
     if kind == h2:
       test "a TCP half-close gets the answers and a close frame (#481)":

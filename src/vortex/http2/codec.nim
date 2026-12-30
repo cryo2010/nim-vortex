@@ -1006,14 +1006,15 @@ proc expectWsTail(h2: H2Conn, sid: uint32) {.raises: [].} =
   h2.streams.withValue(sid, st):
     if not st.endStreamSeen: h2.recordServerReset(sid, st.recvRemaining)
 
-proc h2WsHeld*(c: ptr Connection, w: WsConn): bool =
+proc h2WsHeld*(c: ptr Connection, w: WsConn, reads: bool): bool =
   ## Asked by the keepalive sweep: is output of this WebSocket queued behind other
   ## streams of the connection, rather than held back by its peer? Then its clocks
   ## must not run. The peer has left this stream's window open, and DATA has gone
-  ## out on the connection since the last sweep, so the turn will come.
+  ## out on the connection since the last sweep, or left the socket's buffer for the
+  ## peer (`reads`, wsReads), so the turn will come.
   let h2 = h2Conn(c)
   if h2 == nil: return false
-  let moved = c.outMoves != w.outSeen
+  let moved = reads or c.outMoves != w.outSeen
   w.outSeen = c.outMoves
   h2.streams.withValue(w.stream, st):
     result = moved and st.pendingBody.len > st.pendingPos and st.sendWindow > 0

@@ -115,6 +115,10 @@ type
     pingAt*: int64           ## nowSec of the sweep the wait for its answer counts
                              ## from; 0 = the next one
     closeAt*: int64          ## the same for a queued close the peer has to take
+    # Over TCP, as positions in the bytes written to the socket (StallClock.taken):
+    pingEnd: int64           ## where the last ping ends, once it has one
+    outGone: int64           ## how far the peer's host had acknowledged when last
+                             ## looked, see wsReads
     outSeen*: uint64         ## the connection's output count at the last sweep,
                              ## see h2WsHeld / h3WsHeld
     when defined(wsDeflate):
@@ -335,6 +339,21 @@ proc wsAppendPing*(c: ptr Connection) =
   ## Queue a keepalive ping frame (empty payload) on HTTP/1. Loop thread only.
   let w = WsConn(c.ws)
   put(c, w, dst): dst.appendFrame(opPing, "")
+  w.pingEnd = c.stall.taken + wsOwnBacklog(c, w)
+
+proc wsPingArriving*(w: WsConn): bool {.inline.} =
+  ## The ping had not reached the peer's host when wsReads last looked: it waits in
+  ## our buffers or the socket's, behind output the peer is to read first.
+  w.outGone < w.pingEnd
+
+proc wsReads*(c: ptr Connection, w: WsConn, unsent: int): bool =
+  ## Has the peer's host taken any output of the connection since this was last
+  ## asked? `unsent` bytes of what the socket accepted are in its send queue yet, -1
+  ## if the platform does not say: then what the socket took has to do. A slow client
+  ## may read from there for long after the last frame left us (#509).
+  let gone = c.stall.taken - max(0, unsent)
+  result = gone > w.outGone
+  if result: w.outGone = gone
 
 proc queuePong(c: ptr Connection, w: WsConn, payload: string) =
   put(c, w, dst): dst.appendFrame(opPong, payload)
@@ -358,6 +377,7 @@ proc wsOutputMoved*(c: ptr Connection, w: WsConn, n: int) =
   if w.pingQueued:
     w.pingAt = 0
     w.pingQueued = wsOwnBacklog(c, w) > 0
+    if not w.pingQueued and c != nil: w.pingEnd = c.stall.taken + c.pendingOut
   if w.pongAhead > 0:
     w.pongAhead = max(0, w.pongAhead - n)
     if w.pongAhead == 0 and w.pongHeld:

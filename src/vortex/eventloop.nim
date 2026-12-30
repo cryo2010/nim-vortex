@@ -3345,6 +3345,23 @@ proc processOutbox(loop: Loop) =
     if h3Touched and loop.udpFd >= 0:
       loop.h3Drive()             # flush unpinned conns, dispatch new work
 
+when defined(linux):
+  var TIOCOUTQ {.importc, header: "<sys/ioctl.h>".}: culong
+elif defined(macosx):
+  var SO_NWRITE {.importc, header: "<sys/socket.h>".}: cint
+
+proc unsentInKernel(fd: int32): int =
+  ## Bytes in the socket's send queue the peer has not acknowledged; -1 if the
+  ## platform does not say.
+  var n: cint = 0
+  when defined(linux):
+    if ioctl(cint(fd), TIOCOUTQ, addr n) == 0: return int(n)
+  elif defined(macosx):
+    var size = SockLen(sizeof(n))
+    if getsockopt(SocketHandle(fd), SOL_SOCKET, SO_NWRITE, addr n,
+                  addr size) == 0: return int(n)
+  -1
+
 proc sweepWsPing(loop: Loop, c: ptr Connection) =
   ## A WebSocket has been idle: send a keepalive ping and wait for any
   ## frame (pong or data) until the pong deadline, after which the peer is
@@ -3355,6 +3372,8 @@ proc sweepWsPing(loop: Loop, c: ptr Connection) =
   wsAppendPing(c)
   c.setDeadline(loop, dkWsPong)
   loop.flushOut(c)
+  if c.state == csActive and c.ws != nil:    # what is taken counts from here
+    discard wsReads(c, WsConn(c.ws), unsentInKernel(c.fd))
 
 const stallCreditGapSec = 2'i64
   ## A tick gap of at least this many seconds means the loop thread missed a
@@ -3415,23 +3434,6 @@ proc creditStall(loop: Loop, gap: int64) =
   # followed this stall has already stamped ngtcp2 with the full elapsed time. h3
   # keeps a stalled-on connection by widening the window and PINGing instead; see
   # ngNowNs in the ngtcp2 backend.
-
-when defined(linux):
-  var TIOCOUTQ {.importc, header: "<sys/ioctl.h>".}: culong
-elif defined(macosx):
-  var SO_NWRITE {.importc, header: "<sys/socket.h>".}: cint
-
-proc unsentInKernel(fd: int32): int =
-  ## Bytes in the socket's send queue the peer has not acknowledged; -1 if the
-  ## platform does not say.
-  var n: cint = 0
-  when defined(linux):
-    if ioctl(cint(fd), TIOCOUTQ, addr n) == 0: return int(n)
-  elif defined(macosx):
-    var size = SockLen(sizeof(n))
-    if getsockopt(SocketHandle(fd), SOL_SOCKET, SO_NWRITE, addr n,
-                  addr size) == 0: return int(n)
-  -1
 
 when not defined(plainHttp):
   proc sweepH3Stalls(loop: Loop) =
@@ -3565,6 +3567,14 @@ proc sweepTimeouts(loop: Loop) =
       # cannot be stopped and may well take long (#457).
       if c.rs.responded: c.deadline = 0
       elif c.totalPins > 0: c.setDeadline(loop, dkResponse)
+    if c.dlKind == dkWsPong and c.deadline != 0 and c.ws != nil:
+      # The time for the answer starts over as long as output moves and the ping is
+      # behind it: a slow client has that to read first. One that takes nothing is
+      # not helped by this (#509).
+      let w = WsConn(c.ws)
+      let arriving = w.wsPingArriving        # before wsReads looks again
+      if wsReads(c, w, unsentInKernel(c.fd)) and arriving:
+        c.setDeadline(loop, dkWsPong)
     if c.deadline == 0 or c.deadline > loop.core.nowSec:
       continue
     if c.dlKind == dkIdle and c.pendingOut > 0:
@@ -3621,7 +3631,12 @@ proc sweepWsIdle(loop: Loop) =
       continue
     if w.fd < 0: h3Touched = true
     var held = false
-    if c != nil: held = h2WsHeld(c, w)
+    # Only then is there a clock that this could stop.
+    let watched = c != nil and (w.pingSent or w.isClosing)
+    if c != nil:
+      let arriving = w.wsPingArriving        # as in sweepTimeouts
+      let reads = watched and wsReads(c, w, unsentInKernel(c.fd))
+      held = h2WsHeld(c, w, reads) or (reads and arriving)
     else:
       when not defined(plainHttp): held = h3WsHeld(w)
     try:
@@ -3631,6 +3646,8 @@ proc sweepWsIdle(loop: Loop) =
           when not defined(plainHttp): h3WsAbort(w)
       if c != nil and pendingOut(c) > 0:
         loop.flushOut(c)           # push the ping / close DATA to the socket
+      if w.pingSent and not watched and c != nil and c.state == csActive:
+        discard wsReads(c, w, unsentInKernel(c.fd))    # it counts from here
     except Exception as e:         # an onDrain raised: nothing guards the tick
       loop.reportCaught(c, e)
       if c != nil and c.state != csFree:
