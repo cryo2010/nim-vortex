@@ -47,6 +47,11 @@ when not defined(plainHttp):
     errors.atomicInc
   var srv = app.start(0, config = config)
   let port = int(srv.port)
+  # A client that leaves without acknowledging its last answer has that request
+  # reported much later, so only the tests that wait for the reports use `srv`.
+  config.onComplete = nil
+  var uncounted = app.start(0, config = config)
+  let uncountedPort = int(uncounted.port)
 
   let good = request("GET", "/")
   proc without(name: string): Fields = good.filterIt(it[0] != name)
@@ -91,12 +96,6 @@ when not defined(plainHttp):
     for v in [addr completed, addr others, addr errors, addr ends,
               addr cleanEnds, addr pieces]: v[].store 0
 
-  template eventually(cond: untyped): bool =
-    for _ in 1 .. 500:
-      if cond: break
-      sleep 10
-    cond
-
   template beside(bytes: string, code: int, fin = true) =
     ## Send `bytes` as a request next to a good one. It is reset with `code`; the
     ## other is answered and the connection stays.
@@ -112,8 +111,12 @@ when not defined(plainHttp):
       check c.finish(slow).body == "slow"
       check c.closed == -1
       check c.get("/").body == "ok"
+      # A response is complete once the client has acknowledged it, which this one
+      # does only while it is driven.
+      let told = c.waitFor(10, completed.load == 3 and others.load == 1)
+      checkpoint $completed.load & " completed, " & $others.load & " not"
+      check told
       c.close()
-      check eventually(completed.load == 3 and others.load == 1)
       check errors.load == 0
 
   suite "a malformed HTTP/3 request":
@@ -129,7 +132,7 @@ when not defined(plainHttp):
       beside(frame(0x21, "abc"), incomplete)      # a reserved frame
 
     test "in small pieces, the server reads the same":
-      let c = h3Connect(port)
+      let c = h3Connect(uncountedPort)
       let bytes = headers(request("POST", "/echo", {"content-length": "5"})) &
         frame(0x21, "skip") & data("he") & data("") & data("llo") &
         headers({"t": "1"})
@@ -158,7 +161,7 @@ when not defined(plainHttp):
 
     test "a streaming handler learns that its body is broken":
       zero()
-      let c = h3Connect(port)
+      let c = h3Connect(uncountedPort)
       let id = c.start(headers(request("POST", "/stream",
         {"content-length": "5"})) & data("12"), fin = false)
       check c.waitFor(5, pieces.load == 2)
@@ -176,7 +179,7 @@ when not defined(plainHttp):
                messageError)
 
     test "a body that goes on after an early answer":
-      let c = h3Connect(port)
+      let c = h3Connect(uncountedPort)
       let id = c.start(headers(request("POST", "/early",
         {"content-length": "3"})) & data("a"), fin = false)
       check c.waitFor(5, c.answer(id).ended)
@@ -195,7 +198,7 @@ when not defined(plainHttp):
                             "\x01\x05ab": 0x0106,             # cut short
                             frame(1, "\0\0\xff\xff\xff"): 0x0200}:   # QPACK
         checkpoint bytes.escape
-        let c = h3Connect(port)
+        let c = h3Connect(uncountedPort)
         discard c.start(bytes)
         check c.waitFor(5, c.closed != -1)
         check c.closed == code
@@ -212,7 +215,7 @@ when not defined(plainHttp):
                     "trailers", "0", "3", "", " ", "\x7f", "\x80\xff", "\"", "@",
                     "u=1", "u=9,,", "[::1]", "a\\b", "#", "/\xc3\xa9", "007"]
       var answered = 0
-      let c = h3Connect(port)
+      let c = h3Connect(uncountedPort)
       for round in 1 .. 1500:
         var f = good
         for _ in 0 ..< rng.rand(1 .. 3):
@@ -238,3 +241,4 @@ when not defined(plainHttp):
       c.close()
 
   srv.close()
+  uncounted.close()
