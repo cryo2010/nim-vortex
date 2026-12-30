@@ -1384,6 +1384,12 @@ proc isAlive*(ws: WebSocket): bool {.raises: [].} =
   withWsConn(ws, _, w):
     result = true
 
+proc closeDue*(ws: WebSocket): bool {.raises: [].} =
+  ## Internal, loop thread only: will an `onClose` set now run some day? Not on a
+  ## handle that was dead when it was accepted, nor once the close has been told.
+  withWsConn(ws, _, w):
+    result = not w.closeNotified
+
 proc subprotocol*(ws: WebSocket): string =
   ## The negotiated subprotocol, or "" if none was agreed. Loop-thread only
   ## (see onMessage=): off-loop it reports "" rather than resolving the WsConn

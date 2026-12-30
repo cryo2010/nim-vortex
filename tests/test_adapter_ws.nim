@@ -5,7 +5,7 @@
 ## conformance/h3websocket.
 
 import std/[unittest, net, os, strutils, atomics, monotimes, times]
-from std/posix import SHUT_WR
+from std/posix import SHUT_WR, setsockopt
 import vortex/[settings, server, routing]
 when defined(vortexChronos):
   import vortex/chronos
@@ -57,6 +57,22 @@ proc late(req: Request, res: Response) {.async.} =
   ws.messages(msg): ws.send(msg)
   discard ended.fetchAdd(1)
 
+var phase: Atomic[int]             ## 1: a handler of gap waits, 2: it may go on
+
+proc gap(req: Request, res: Response) {.async.} =
+  ## Waits for something before it accepts, or between that and its first message.
+  let early = req.path == "/early"
+  var ws: WebSocket
+  if early: ws = req.acceptWebSocket()
+  phase.store(1)
+  while phase.load != 2: await nap(5)
+  if not early: ws = req.acceptWebSocket()
+  for _ in 0 .. 1:                          # asked again it says the same
+    ws.messages(msg): discard got.fetchAdd(1)
+  ws.installWsReader()
+  let m = await ws.receive()
+  if m.closed: discard ended.fetchAdd(1)
+
 proc tally(req: Request, res: Response) {.async.} =
   ## Counts the messages, and the closes that arrived with their code.
   let ws = req.acceptWebSocket()
@@ -72,6 +88,8 @@ proc tally(req: Request, res: Response) {.async.} =
 
 var app = newRouter()
 app.ws("/late", late)
+app.ws("/gap", gap)
+app.ws("/early", gap)
 app.ws("/tally", tally)
 app.ws("/", handler)
 app.ws("/leave", handler)
@@ -250,6 +268,50 @@ suite backend & ": the ws.messages queue (#431)":
     fr = c.readFrames(3000, until = proc(fr: seq[Frame]): bool = fr.wsData(1).len > 0)
     check fr.wsData(1).len == 1
     c.close()
+    srv.close()
+
+  test "a client that leaves before the first ws.messages ends the handler (#520)":
+    let srv = start()
+    var n = 0
+    proc left(what: string) =
+      sleep(200)                            # the server has seen it go
+      phase.store(2)
+      inc n
+      checkpoint what
+      check until(proc(): bool = ended.load == n, 5000)
+    for path in ["/gap", "/early"]:
+      for reset in [false, true]:
+        phase.store(0)
+        let s = connectTimeout(srv.port)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+          "Connection: Upgrade\r\nSec-WebSocket-Key: " & wsTestKey & "\r\n" &
+          "Sec-WebSocket-Version: 13\r\n\r\n")
+        check until(proc(): bool = phase.load == 1)
+        if reset:
+          var hard = posix.TLinger(l_onoff: 1, l_linger: 0)
+          discard posix.setsockopt(s.getFd, posix.SOL_SOCKET, posix.SO_LINGER,
+                                   addr hard, posix.SockLen(sizeof(hard)))
+        s.close()
+        left("h1 " & path & (if reset: " reset" else: " closed"))
+      for how in ["stream reset", "connection closed", "close frame"]:
+        phase.store(0)
+        var c = newH2TestConn(srv.port)
+        c.openStream(1, path)
+        check until(proc(): bool = phase.load == 1)
+        case how
+        of "stream reset":
+          var f = ""
+          f.addRstStream(1, 8)
+          c.sendRaw(f)
+        of "connection closed": c.close()
+        else:
+          if path == "/early":              # before the accept it would be lost
+            var f = ""
+            f.addData(1, buildFrame(0x8, "\x03\xe8"))
+            c.sendRaw(f)
+          else: c.close()
+        left("h2 " & path & " " & how)
+        if how == "stream reset" or (how == "close frame" and path == "/early"): c.close()
     srv.close()
 
   test "what a client sends right before it closes the connection arrives (#432)":

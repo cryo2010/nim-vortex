@@ -711,6 +711,10 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
   try:
     let key = (ws.fd, ws.gen, ws.stream)
     if wsReaders.hasKey(key): return
+    # The client may have left while the handler awaited something, before it
+    # accepted or since. Nothing would ever feed a reader then, and the handler
+    # waited in `receive` for good (#520). `receive` without a reader is `closed`.
+    if not ws.closeDue: return
     let r = AwaitableReader[WsMessage](queue: initDeque[WsMessage]())
     wsReaders[key] = r
     # Reading pauses while the queue is over the limit. That cannot lock up: only
