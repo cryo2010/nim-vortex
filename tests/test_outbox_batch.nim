@@ -71,11 +71,6 @@ proc text(s: Socket): string =
   except CatchableError: discard
   result.setLen(max(0, n))
 
-proc recvByte(s: Socket): int =
-  ## What a raw read returns: 0 at the end, negative when nothing comes.
-  var buf: array[4096, char]
-  recv(s.getFd, addr buf[0], buf.len, cint(0))
-
 proc get(path: string): string = "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n"
 
 proc h2get(sid: uint32, path: string): string =
@@ -126,12 +121,14 @@ suite "a batch of worker results, one of which raises when applied":
         check fs.hasResponse(1)
         c.close()
         hold.close()
-        if bad != nil:
-          bad.setRecvTimeout(5000)             # the one that failed is closed
-          var last = 1
-          for _ in 0 ..< 4:
-            if last > 0: last = bad.recvByte
-          check last == 0
+        if bad != nil:                         # both of its requests are answered
+          var got = ""
+          while "500 Internal Server Error\r\n" notin got:
+            let more = bad.recvAvailable(5000)
+            if more.len == 0: break
+            got.add more
+          check got.count("HTTP/1.1 ") == 2
+          check "HTTP/1.1 500 " in got
           bad.close()
         else: bad2.close()
 

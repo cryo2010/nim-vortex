@@ -195,10 +195,10 @@ suite "onError over HTTP/1.1":
     defer: s.close()
     s.send(get("/posted") & get("/defect"))
     check one().msg == "secret"
-    try: s.send(get("/ok"))                # used to start the handler once more
-    except OSError: discard
+    s.send(get("/ok"))                # used to start the handler once more
     let r = s.recvUntilClose(4000)
-    check r.count("HTTP/1.1 ") == 2 and "posted" in r and r.endsWith(plain500)
+    check r.count("HTTP/1.1 ") == 3 and "posted" in r and r.endsWith("ok")
+    check r.count("HTTP/1.1 500") == 1 and r.count("HTTP/1.1 200") == 2
     check takeErrors(1, 300).len == 0
 
   test "WebSocket callbacks":

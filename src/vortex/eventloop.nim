@@ -1580,12 +1580,7 @@ proc startStreamingDispatch(loop: Loop, c: ptr Connection) =
       streamCall(c): loop.callHandler(req, response(req))
   except Exception:
     if c.state == csFree: return
-    if not c.rs.responded:
-      loop.respondError(c, Http500)
-    elif c.rs.respStreaming:
-      c.rs.respStreaming = false   # raised after sendHead: cut the response, as
-      c.closeAfterFlush = true     # processInput does for a buffered route
-      endH1(addr loop.core, c, RequestOutcome.Aborted)
+    req.failRequest()                # as processInput does for a buffered route
 
 proc processInput(loop: Loop, c: ptr Connection) =
   ## Parse and dispatch as many complete pipelined requests as the buffer
@@ -1748,16 +1743,10 @@ proc processInput(loop: Loop, c: ptr Connection) =
             loop.callHandler(req, response(req))
         except Exception:
           if c.state == csFree: return
-          if not c.rs.responded:
-            loop.respondError(c, Http500)
-            return
-          if c.rs.respStreaming:
-            # Raised after sendHead: the chunked body can't be terminated and
-            # the connection can't be reused, so close after flushing the
-            # partial response rather than parking it forever (below).
-            c.rs.respStreaming = false
-            c.closeAfterFlush = true
-            endH1(addr loop.core, c, RequestOutcome.Aborted)
+          # Like any response, so with what is in res.headers, and the connection
+          # goes on after it: as over HTTP/2 and HTTP/3 (#497). One that had
+          # begun is cut.
+          req.failRequest()
       # The handler's own flush freed the connection: it closed its WebSocket, or
       # a write found the client gone. Going on would mark the free slot closing
       # and close its fd number again, by now perhaps another connection's or the

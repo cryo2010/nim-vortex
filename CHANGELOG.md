@@ -471,6 +471,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
+- HTTP/1.1: the `500` for a handler that raises has what was set in `res.headers`,
+  such as CORS headers and a request id, and the security headers, and the connection
+  goes on after it. HTTP/2 and HTTP/3 did so already. (#497)
 - `setCookie` and `setSignedCookie` raise `ValueError` for a `;` or a control
   character in the name, value, path, domain or `sameSite`, and for an empty name or
   one with a `=` or whitespace. A value such as `a; Domain=evil.example` added
