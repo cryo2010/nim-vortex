@@ -1021,6 +1021,21 @@ proc h2WsFinalize(h2: H2Conn, c: ptr Connection, sid: uint32) =
   h2.expectWsTail(sid)
   h2.teardownStream(c, sid)
 
+proc takeWsOutput(h2: H2Conn, st: var H2Stream, w: WsConn) =
+  ## Move what the WebSocket produced to its stream's pending outbound, as far as it
+  ## goes there (wscodec.put).
+  if w.outBuf.len > 0:
+    compactPendingBody(st)               # reclaim the sent prefix first (#331)
+    st.pendingBody.add w.outBuf
+    w.outBuf.setLen 0
+  var chunk: string
+  if st.pendingBody.len == st.pendingPos and w.takeWaiting(chunk):
+    st.pendingBody = move chunk
+    st.pendingPos = 0
+  st.pendingIsLast = false
+  h2.syncSendState(st)                   # backlog grew (#339)
+  w.h2Pending = st.pendingBody.len - st.pendingPos
+
 proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## WebSocket post-emit bookkeeping after the scheduler pushed a frame for this
   ## stream: finalize on close, clear/fire onDrain backpressure, or RST a close
@@ -1028,11 +1043,12 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   if sid notin h2.streams or h2.streams[sid].ws == nil: return
   let w = WsConn(h2.streams[sid].ws)
   template st: H2Stream = h2.streams[sid]
-  let backlog = st.pendingBody.len - st.pendingPos
-  w.h2Pending = backlog
-  wsOutputMoved(w, backlog)
+  let before = w.h2Pending
+  w.h2Pending = st.pendingBody.len - st.pendingPos
+  wsOutputMoved(c, w, before - w.h2Pending)
+  h2.takeWsOutput(st, w)
   wsNoteBacklog(h2.core, c, w)
-  if backlog == 0:
+  if w.h2Pending == 0:
     if w.wantClose:
       h2WsFinalize(h2, c, sid)
     elif w.backedUp:
@@ -1268,15 +1284,7 @@ proc wsFlushH2(core: ptr LoopCore, c: ptr Connection,
   if h2 == nil or sid notin h2.streams:
     w.outBuf.setLen 0
     return
-  template st: H2Stream = h2.streams[sid]
-  if w.outBuf.len > 0:
-    compactPendingBody(st)               # reclaim the sent prefix first (#331)
-    st.pendingBody.add w.outBuf
-    w.outBuf.setLen 0
-    st.pendingIsLast = false
-    h2.syncSendState(st)                 # backlog grew (#339)
-    w.h2Pending = st.pendingBody.len - st.pendingPos
-    if st.sendWindow <= 0 or h2.connSendWindow <= 0: w.backedUp = true
+  h2.takeWsOutput(h2.streams[sid], w)
   h2.creditStream(c, sid, wsTakeCredit(w))
   h2.h2Enqueue(sid)
   h2.h2Schedule(c)

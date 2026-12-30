@@ -1109,6 +1109,7 @@ proc holdPipeline(loop: Loop, c: ptr Connection) =
 proc noteSocketTook(loop: Loop, c: ptr Connection, n: int) {.inline.} =
   ## `n` bytes of wbuf left for the socket.
   if c.stall.noteTaken(n): inc c.outMoves
+  if c.ws != nil: wsOutputMoved(c, WsConn(c.ws), n)
   if c.ending.len > 0: releaseEnding(addr loop.core, c)
   if c.pipeHeld and c.pendingOut == 0: loop.queueTurn(c)
 
@@ -1204,6 +1205,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         return
     c.wbuf.setLen(0)
     c.wpos = 0
+    if c.ws != nil and WsConn(c.ws).takeWaiting(c.wbuf): continue
     if not c.sslReadWantsWrite or c.readParked:
       # No-op once already disarmed, so looping is free. Held while the SSL
       # layer owes a write-driven SSL_read retry: that retry is what flushes

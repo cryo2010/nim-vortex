@@ -1,5 +1,5 @@
 ## How a WebSocket ends, and what a client can make one hold, the same over HTTP/1.1,
-## HTTP/2 and HTTP/3: the client that never reads (#483). The conforming paths are in
+## HTTP/2 and HTTP/3: the client that never reads (#483, #484). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
@@ -319,6 +319,46 @@ for kind in Kind:
           check p.reset < 1000                 # the connection is still there
       check handled.load == n
       check closes.load == 1
+      p.close()
+
+    test "pings are answered, but not kept for it one by one (#484)":
+      start()
+      var p = open(kind)
+      const pings = 120_000
+      p.send text("big") & text("big") & text("big")   # it is behind
+      check p.sees(handled.load == 3) or kind == h3
+      var burst = ""
+      if kind == h1:
+        var small = 65536.cint
+        discard setsockopt(p.s.getFd, SOL_SOCKET, SO_RCVBUF, addr small, 4)
+      # 16 MB: more than the socket buffers in between take.
+      for i in 1 .. pings: burst.add buildFrame(opPing, align($i, 125))
+      p.send burst
+      p.send text("done")
+      check p.sees("done" in p.texts, 40)
+      var pongs: seq[int]
+      for f in p.frames:
+        if f.op == opPong: pongs.add parseInt(f.payload.strip)
+      check pongs.len > 0
+      for i in 1 ..< pongs.len: check pongs[i] > pongs[i - 1]
+      if kind == h2: check pongs.len < 1000  # its window was shut all the while
+      elif kind == h1: check pongs.len < pings div 2
+      # The latest is answered in any case (RFC 6455 5.5.3).
+      check pongs[^1] == pings or p.sees(
+        p.frames[^1].op == opPong and p.frames[^1].payload.strip == $pings)
+      p.close()
+
+  suite "messages, " & $kind:
+    test "a backlog of all sizes arrives in order":
+      start()
+      var p = open(kind)
+      p.send text("number 1000")
+      check p.sees(p.texts.len == 1000)
+      for i, t in p.texts:
+        if t != $i & " " & repeat('n', if i mod 7 == 0: 5000 else: i mod 200):
+          check "message " & $i == t
+          break
+      check closes.load == 0
       p.close()
 
 when not defined(plainHttp): secure.close()

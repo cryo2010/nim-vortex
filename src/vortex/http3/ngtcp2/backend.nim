@@ -1600,14 +1600,20 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   # The client stopped reading this stream: its frames go nowhere, and a close
   # has nothing to wait for.
   let shut = vqStreamWriteShut(conn.vq, int64(sid)) != 0
-  let queued = w.h2Pending + w.outBuf.len
-  if w.outBuf.len > 0:
-    if not shut:
+  template left: int =
+    if shut: 0 else: int(vqStreamBacklog(conn.vq, int64(sid)))
+  template push(data: string) =
+    if not shut and data.len > 0:
       discard vqStreamWrite(conn.vq, int64(sid),
-                            cast[ptr uint8](addr w.outBuf[0]), csize_t(w.outBuf.len))
-    w.outBuf.setLen 0
-  let backlog = if shut: 0 else: int(vqStreamBacklog(conn.vq, int64(sid)))
-  if backlog < queued: wsOutputMoved(w, backlog)
+                            cast[ptr uint8](addr data[0]), csize_t(data.len))
+  let queued = w.h2Pending
+  w.h2Pending = left
+  if w.h2Pending < queued: wsOutputMoved(c, w, queued - w.h2Pending)
+  push w.outBuf
+  w.outBuf.setLen 0
+  var chunk: string
+  while left < wsTransportMax and w.takeWaiting(chunk): push chunk
+  let backlog = left
   w.h2Pending = backlog
   if backlog > 0: w.backedUp = true
   wsNoteBacklog(core, nil, w)

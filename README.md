@@ -1671,7 +1671,8 @@ A client that falls more than `maxWsSendBacklog` bytes behind (64 MiB by default
 setting, and what was queued is freed. There is no close frame, as it would have to
 wait behind bytes the client does not take; on HTTP/2 and HTTP/3 only that stream
 is reset. Set the limit to what one slow client may cost you, but above the largest
-message or burst you send at once.
+message or burst you send at once. The pings of a client that is behind get one
+answer, to the latest of them.
 
 `ws.close` waits for the client to read what is queued, however slowly it does. To end
 a WebSocket without waiting, call `ws.abort()`, on its own or some time after

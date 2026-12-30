@@ -431,6 +431,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could be left connected over HTTP/2 and HTTP/3 although `onClose` had run, with
   all it sent buffered until the server ran out of memory. Once a WebSocket is over,
   on any protocol, nothing of it is read, kept or answered. (#483)
+- A client that sent pings and did not read could fill the server's memory with the
+  answers, which `maxWsSendBacklog` did not count. One that is behind has a single
+  pong waiting, for its latest ping. A full send backlog also takes about what it
+  holds and no longer several times that. (#484)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a

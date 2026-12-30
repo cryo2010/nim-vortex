@@ -76,7 +76,7 @@ suite "WebSocket idle sweep (h2/h3)":
       check wsSweepIdle(addr core, nil, w) == wsKeep
       core.nowSec = 102
       check wsSweepIdle(addr core, nil, w) == wsKeep
-      wsOutputMoved(w, 1)                    # some of it left (as a flush notes)
+      wsOutputMoved(nil, w, 1)               # some of it left (as a flush notes)
       for t in 104 .. 107:                   # counts from the sweep at 104
         core.nowSec = t
         check wsSweepIdle(addr core, nil, w) == wsKeep
