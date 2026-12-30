@@ -251,6 +251,12 @@ template withServer*(handler, srvVar, body: untyped) =
   mixin initVortexConfig
   withServer(handler, initVortexConfig(), srvVar, body)
 
+template waitUntil*(cond: untyped, ms = 20_000): bool =
+  ## Poll `cond`; false if it did not hold within `ms`.
+  let t0 = epochTime()
+  while not (cond) and (epochTime() - t0) * 1000 < float(ms): sleep(1)
+  cond
+
 proc fillUnread*(s: Socket, request: string, served, backlog: var Atomic[int]): int =
   ## Repeat a request, one at a time and without reading the answers, until the
   ## kernels are full and an answer stays behind in the server; how many it took.

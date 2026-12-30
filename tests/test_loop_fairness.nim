@@ -189,7 +189,7 @@ template underFlood(open, repeated: string, body: untyped) =
   var srv {.inject.} = serve()
   var t: Thread[Flood]
   createThread(t, flood, Flood(port: srv.port, opening: open, piece: repeated))
-  while not flooding.load: sleep(1)
+  check waitUntil(flooding.load)
   sleep(200)
   body
   stop.store(true)
@@ -293,7 +293,7 @@ suite "one client's work is spread over turns, and none of it is lost (#478)":
     var batch = ""
     for i in 0 ..< 100: batch.addRequest(uint32(2 * i + 1), h2Request("GET", "/slow"))
     c.sendAll(batch)
-    while calls.load == 0: sleep(1)
+    check waitUntil(calls.load > 0)
     check ask(srv.port) in 1 .. 50
     let frames = c.readFrames(10_000, until = proc (f: seq[Frame]): bool =
       f.count(ftHeaders) == 100)
@@ -306,7 +306,7 @@ suite "one client's work is spread over turns, and none of it is lost (#478)":
     let s = openWs(srv.port, "/ws").sock
     s.send(messages())
     discard shutdown(s.getFd, SHUT_WR)
-    while calls.load == 0: sleep(1)
+    check waitUntil(calls.load > 0)
     check ask(srv.port) in 1 .. n div 2
     checkEchoes(s.recvUntilClose(20_000))
     s.close()
@@ -319,7 +319,7 @@ suite "one client's work is spread over turns, and none of it is lost (#478)":
     var batch = ""
     batch.addData(1, messages(), endStream = true)
     c.sendAll(batch)
-    while calls.load == 0: sleep(1)
+    check waitUntil(calls.load > 0)
     check ask(srv.port) in 1 .. n div 2
     checkEchoes(c.streamData(1, (proc (acc: string): bool =
       parseFrames(acc)[0].len >= n), tries = 2 * n))
@@ -383,7 +383,7 @@ suite "a producer whose client keeps up lets the others have a turn (#502)":
     var srv = serve()
     let s = connectTimeout(srv.port, 10_000)
     s.send("GET /ticks HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-    while calls.load == 0: sleep(1)
+    check waitUntil(calls.load > 0)
     check ask(srv.port) in 1 .. ticks div 2
     check s.recvUntilClose(20_000).count('t') >= 100 * ticks
     check calls.load == ticks
@@ -397,7 +397,7 @@ suite "a producer whose client keeps up lets the others have a turn (#502)":
     batch.addWindowUpdate(0, 1 shl 20)
     for i in 0 ..< 3: batch.addRequest(uint32(2 * i + 1), h2Request("GET", "/ticks"))
     c.sendAll(batch)
-    while calls.load == 0: sleep(1)
+    check waitUntil(calls.load > 0)
     check ask(srv.port) in 1 .. ticks div 2
     var got = 0
     for f in c.readFrames(20_000, until = (proc (f: seq[Frame]): bool =

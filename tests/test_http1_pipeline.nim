@@ -246,13 +246,13 @@ suite "a client that pipelines and does not read costs one response (#453)":
     var srv = serve()
     let other = connectTimeout(srv.port, 20_000)
     other.send(get("/nap"))
-    while calls.load == 0: sleep(1)
+    check waitUntil(calls.load > 0)
     let s = connectTimeout(srv.port, 20_000)
     s.send(get("/later") & get("/").repeat(1500))      # all there when the nap ends
-    while calls.load < 2: sleep(5)
+    check waitUntil(calls.load >= 2)
     check held(srv.port).input <= 16 * 1024
     check ask(srv.port, "/answer") == "ok"
-    while calls.load < 1502: sleep(5)
+    check waitUntil(calls.load >= 1502)
     s.close()
     other.close()
     srv.close()
@@ -261,13 +261,13 @@ suite "a client that pipelines and does not read costs one response (#453)":
     var srv = serve()
     let s = smallWindow(srv.port)
     s.send(get("/later"))
-    while calls.load == 0: sleep(5)
+    check waitUntil(calls.load > 0)
     let sent = s.flood(get("/").repeat(1000), 64 * 1024 * 1024)
     check sent < 64 * 1024 * 1024
     check held(srv.port).input <= 16 * 1024
     check ask(srv.port, "/answer") == "ok"
     check "later" in s.recvAvailable(20_000) & s.recvAvailable(500)
-    while calls.load < 1000: sleep(5)      # and the ones behind it have their turn
+    check waitUntil(calls.load >= 1000)      # and the ones behind it have their turn
     s.close()
     srv.close()
 
@@ -290,7 +290,7 @@ suite "pipelined requests that had to wait (#453)":
     var srv = serve()
     let s = connectTimeout(srv.port, 20_000)
     s.send(get("/slow").repeat(300))
-    while calls.load == 0: sleep(1)
+    check waitUntil(calls.load > 0)
     check ask(srv.port, "/") == "ok"
     check calls.load < 150
     s.close()
@@ -336,7 +336,7 @@ suite "pipelined requests that had to wait (#453)":
     var srv = serve()
     let s = connectTimeout(srv.port, 20_000)
     s.send(get("/later", upgrade) & buildFrame(0x1, "a".repeat(100)).repeat(1000))
-    while calls.load == 0: sleep(5)
+    check waitUntil(calls.load > 0)
     sleep(200)
     check ask(srv.port, "/accept") == "ok"
     var n = 0
