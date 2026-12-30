@@ -163,6 +163,12 @@ type
     csClosing,   ## flush pending output, then close
     csDraining   ## half-closed; read and discard peer bytes, then close
 
+  WriteShare* = object
+    ## What a response or a WebSocket has written in one pass of the loop: noteWrite,
+    ## shareSpent.
+    pass: uint32              ## LoopCore.pass
+    cost: int
+
   StallClock* = object
     ## How long a multiplexed (h2, h3) peer has kept us from sending what we owe
     ## it (stallExpired). Only bytes the peer takes move it, never the frames it
@@ -271,8 +277,7 @@ type
     respEnc*: string          ## "gzip"/"br" for respComp (empty = none)
     waitSince*: int64         ## HTTP/2 and 3: nowSec of the sweep from which
                               ## responseTimeout counts (unanswered); 0 = the next
-    writePass*: uint32        ## the pass (LoopCore.pass) that `writeCost` is of
-    writeCost*: int           ## what res.write took in it, see turnSpent
+    writes*: WriteShare       ## by res.write, see turnSpent
     onRespDrain*: RespDrain   ## who waits for the response to drain; nil = nobody
     drainKickQueued*: bool    ## this carrier's key is already on
                               ## LoopCore.drainKicks, so a burst of onDrain
@@ -1486,6 +1491,19 @@ const respHighWater* = 64 * 1024
   ## per-connection wbuf and per-stream pendingBody backlog ~4x (streamdownload
   ## RSS). Well above one segment batch, so streaming throughput is unaffected.
 
+proc noteWrite*(core: ptr LoopCore, s: var WriteShare, n: int) =
+  const perWrite = 4096          # so that sixteen small ones are enough, too
+  if s.pass != core.pass: s = WriteShare(pass: core.pass)
+  s.cost += n + perWrite
+
+proc shareSpent*(core: ptr LoopCore, s: WriteShare): bool =
+  ## Has this producer written its share of this pass of the loop (#502)? A client
+  ## that reads fast never lets a backlog build up, so a producer that stops only for
+  ## that would write all it has in one go. Time ends the share, as in turnOver, but
+  ## not before the producer has written a fair amount itself: a broadcast that takes
+  ## long because of its many clients must not make each of them look slow.
+  s.pass == core.pass and s.cost >= respHighWater and core.turnOver
+
 proc stallExpired*(s: var StallClock, now, limit: int64,
                    owesResponse, owesWs: bool): bool =
   ## Asked by the sweep, about once a second: has the peer held back what we owe
@@ -1962,7 +1980,7 @@ proc resetRequest*(rs: var RequestState) =
   rs.respComp = nil           # frees the streaming codec state (=destroy)
   rs.respEnc = ""
   rs.onRespDrain = nil
-  rs.writeCost = 0
+  rs.writes = default(WriteShare)
   rs.drainKickQueued = false  # a kick still queued for the old request finds
                               # no callback; a new registration queues afresh
   rs.reqStreaming = false

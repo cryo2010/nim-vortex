@@ -86,12 +86,15 @@ proc raises() {.gcsafe.} =
 proc answers(res: Response, body: string): proc () {.gcsafe.} =
   result = proc () {.gcsafe.} = res.send(Http200, body)
 
-proc fill(res: Response) =
-  ## More than a peer that does not read will take. Linux may buffer megabytes
-  ## for it, unless told not to.
+proc limitBuffer(fd: int32) =
+  ## Linux may buffer megabytes for a peer that does not read, unless told not to.
   var size = cint(8192)
-  doAssert setsockopt(SocketHandle(res.fd), SOL_SOCKET, SO_SNDBUF, addr size,
+  doAssert setsockopt(SocketHandle(fd), SOL_SOCKET, SO_SNDBUF, addr size,
                       SockLen(sizeof size)) == 0
+
+proc fill(res: Response) =
+  ## More than a peer that does not read will take.
+  res.fd.limitBuffer()
   res.sendHead(Http200, "text/plain")
   discard res.write('f'.repeat(2_000_000))
 
@@ -272,7 +275,10 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   of "room": rooms.add req.acceptWebSocket()
   of "fill":
     for ws in rooms:
-      while ws.bufferedAmount == 0: ws.send('f'.repeat(16_000))
+      if ws.stream == 0:
+        ws.fd.limitBuffer()
+        ws.send('f'.repeat(2_000_000))
+      else: ws.send('f'.repeat(100_000))        # HTTP/2: more than its window
     res.send(Http200, "full")
   of "after":
     lines.add "after " & part[2]

@@ -354,6 +354,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A WebSocket producer that sends until `ws.bufferedAmount` passes a mark and goes on
+  from `ws.onDrain` no longer holds its loop thread when the client reads fast. No
+  backlog ever built up then, so it sent all it had, and one with an endless source
+  never stopped, while every other connection of the loop waited. Once a WebSocket has
+  kept the loop busy for its share of the time (about 2 ms), `bufferedAmount` counts
+  what it sends until its next turn, which `onDrain` announces. No message is held
+  back, and `maxWsSendBacklog` counts real backlog only. (#505)
 - `ws.onDrain` is called after every backlog that `ws.bufferedAmount` has reported.
   It was only if the socket had refused bytes, while `bufferedAmount` also counts
   frames that wait for the end of the batch (below 64 KiB, HTTP/1.1) or that another

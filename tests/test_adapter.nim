@@ -2936,6 +2936,33 @@ block:
           ).count("tick") == keepsUpWrites
         c.close()
 
+    test "other connections get their turn: a ws.messages loop (#505)":
+      var srv = newVortex(keepsUpRouter.toHandler,
+                          initVortexConfig(numThreads = 1)).start(0)
+      defer: srv.close()
+      template probe() =
+        check until(proc(): bool = keepsUpDone.load > 0, 5000)
+        let other = connectTimeout(srv.port, 5000)
+        other.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        let r = other.readHttpResponse(5000)
+        check r.ok and parseInt(r.body) in 1 .. keepsUpWrites div 2
+        other.close()
+      keepsUpDone.store(0)
+      let s = openWs(srv.port, "/ws").sock
+      s.sendText("5000 100 1")
+      probe()
+      check s.recvUntilClose(20_000).count('t') == 100 * keepsUpWrites
+      s.close()
+      keepsUpDone.store(0)
+      var c = newH2TestConn(srv.port)
+      check c.extendedConnect(1, "/ws") == "200"
+      c.sendData(1, buildFrame(1, "5000 100 1"))
+      probe()
+      check c.streamData(1, (proc (acc: string): bool =
+        acc.count('t') == 100 * keepsUpWrites), tries = 2 * keepsUpWrites
+        ).count('t') == 100 * keepsUpWrites
+      c.close()
+
     # The pump holds the flush, so a task saw a backlog that then left in one go.
     for mark in [1, 32_000, 100_000]:
       test "a task that waits for a WebSocket to drain goes on: " & $mark & " (#506)":

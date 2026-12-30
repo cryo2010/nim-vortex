@@ -512,6 +512,28 @@ template during(what: Proto, cmd: string, body: untyped) =
   srv.close()
   checkpoint $what
 
+suite "a WebSocket producer whose client keeps up lets the others have a turn (#505)":
+  for what in h1 .. (when defined(plainHttp): h2 else: h3):
+    test "a slow source: " & $what:
+      during what, "feed 100000 2000 1 600":
+        while calls.load == 0: sleep(1)
+        when not defined(plainHttp):
+          if what == h3:
+            let probe = connectTls(srv.port)
+            probe.send(get("/"))
+            let got = probe.recvSome()
+            check parseInt(got[got.find("\r\n\r\n") + 4 .. ^1]) in 1 .. 300
+            probe.close()
+        if what != h3: check ask(srv.port) in 1 .. 300
+      check code.load == 4000
+      check bytes.load == 600 * 2000
+
+    if what != h3:             # where nothing leaves before the end of the turn
+      test "a burst over maxWsSendBacklog reaches a client that keeps up: " & $what:
+        during what, "burst 0 65536 1 384": discard       # 24 MB, the limit is 8
+        check code.load == 4000
+        check bytes.load == 24 shl 20
+
 suite "a WebSocket producer that stops for a backlog goes on (#506)":
   # However small its mark is, from wherever it sends, and in order: the loop calls
   # onDrain, never a send of the producer's own.

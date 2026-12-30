@@ -57,6 +57,8 @@ type
     onDrain*: WsDrainCb       ## fired when the write backlog empties
     backedUp*: bool          ## the socket refused bytes; onDrain owes a call
     told: bool               ## `bufferedAmount` reported some, the same
+    writes: WriteShare       ## by `send` and `ping`
+    late: int                ## bytes sent once the share was spent, see noteSend
     frag: string             ## reassembly buffer for a fragmented message
     fragOp: WsOpcode         ## opcode of the message being assembled
     fragging: bool
@@ -1056,12 +1058,13 @@ proc wsEmptied*(core: ptr LoopCore, w: WsConn) =
     w.told = true
     wsQueueDue(core, w)
 
-proc wsTurnDue*(w: WsConn): bool = w.told and not w.failDue
+proc wsTurnDue*(w: WsConn): bool = (w.told or w.late > 0) and not w.failDue
 
 proc wsNextTurn*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
-  ## Called by the loop, in a turn of its own: onDrain is called if it is due. Never
-  ## from inside a `send`: a producer that goes on from onDrain would run within
-  ## itself, and send out of order.
+  ## Called by the loop, in a turn of its own: what was sent late counts no more, and
+  ## onDrain is called if it is due. Never from inside a `send`: a producer that goes
+  ## on from onDrain would run within itself, and send out of order.
+  w.late = 0
   if w.told and wsOwnBacklog(c, w) == 0:
     w.told = false
     callWsDrain(core, w)
@@ -1159,6 +1162,20 @@ template withWsConn(ws: WebSocket; c, w, offThread, body: untyped) =
   if w == nil: return
   body
 
+proc noteSend(core: ptr LoopCore, w: WsConn, n: int) =
+  ## Called for each message, before it goes out. Once this WebSocket has had its
+  ## share of the pass, what it sends counts as backlog until its next turn, though
+  ## the client may have it already: the only thing a producer stops for is
+  ## `bufferedAmount`, and one whose client keeps up never saw it grow and held the
+  ## loop (#505). Nothing is held back for that, so it delays no message, and it
+  ## does not count towards maxWsSendBacklog. The first message of a pass is never
+  ## late, whatever its size.
+  let size = n + 2                       # an empty one counts, too
+  if core.shareSpent(w.writes):
+    w.late += size
+    wsQueueDue(core, w)
+  core.noteWrite(w.writes, size)
+
 proc sendFrame(ws: WebSocket, op: WsOpcode,
                data: openArray[char]) {.raises: [].} =
   # Declared {.raises: [].} (the flushHook proc pointer otherwise gives an
@@ -1190,11 +1207,13 @@ proc sendFrame(ws: WebSocket, op: WsOpcode,
             # silently or emitting a frame the peer can't decode (R13).
             ws.close(1011)
             return
+          noteSend(ws.core, w, comp.len)
           put(c, w, dst): dst.appendFrame(op, comp, rsv1 = true)
           w.flush(ws.core, c, w)
           if ws.core.hooks.flushHook != nil:
             ws.core.hooks.flushHook(ws.core.loopPtr, ws.fd, ws.gen)
           return
+      noteSend(ws.core, w, data.len)
       put(c, w, dst): dst.appendFrame(op, data)
       w.flush(ws.core, c, w)
       if ws.core.hooks.flushHook != nil:
@@ -1287,6 +1306,11 @@ proc bufferedAmount*(ws: WebSocket): int {.raises: [].} =
   ## slow consumer (browser WebSocket.bufferedAmount). For HTTP/2 and HTTP/3
   ## this is the stream's send backlog. 0 if the WebSocket is gone.
   ##
+  ## A sender that has kept the event loop busy for its share of the time (2 ms or
+  ## so) sees it grow however fast the client reads: what it sends from then on
+  ## counts until its next turn, which `onDrain` tells it of. So one that stops at a
+  ## mark and goes on from there lets other connections have their turn (#505).
+  ##
   ## Any thread may read it, and frames other threads sent count from the moment
   ## `send` returns. Off the loop thread it is the state as of the loop's last
   ## write, so it can lag a little. Above `maxWsSendBacklog` the client is dropped:
@@ -1296,7 +1320,8 @@ proc bufferedAmount*(ws: WebSocket): int {.raises: [].} =
     return ws.core.outbox.wsQueuedBytes(key, onLoop = false)
   let (c, w) = wsConnOf(ws)
   if w != nil:
-    result = wsOwnBacklog(c, w) + ws.core.outbox.wsQueuedBytes(key, onLoop = true)
+    result = max(wsOwnBacklog(c, w), w.late) +
+             ws.core.outbox.wsQueuedBytes(key, onLoop = true)
     if result > 0: w.told = true
 
 proc pauseReading*(ws: WebSocket) {.raises: [].} =

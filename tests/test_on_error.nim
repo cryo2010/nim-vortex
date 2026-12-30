@@ -70,9 +70,8 @@ proc app(): Router =
       raise newException(ValueError, "secret in ws.onDrain")
     for i in 1 .. 50: ws.send(repeat('d', 60_000))
     ws.loop.post(ws, proc (ws: WebSocket) {.nimcall, gcsafe.} =
-      for i in 1 .. 3000:                        # one of these empties the backlog
+      for i in 1 .. 1000:                        # one of these empties the backlog
         ws.send("x")
-        if ws.bufferedAmount == 0: break
         sleep 1))
   # One raise each, with nothing else to fail after it (#455).
   r.get("/slow", proc (req: Request, res: Response) {.gcsafe.} =

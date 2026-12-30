@@ -2737,26 +2737,16 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
 
 proc turnSpent*(res: Response): bool {.raises: [].} =
   ## Internal, also for the adapters: has this response written its share of this
-  ## pass of the loop (#502)? A client that reads fast never lets a backlog build
-  ## up, so a producer that stops only for that would write all it has in one go.
-  ## Time ends the share, as in turnOver, but not before the response has written a
-  ## fair amount itself: a broadcast that takes long because of its many clients
-  ## must not make each of them look slow.
+  ## pass of the loop (shareSpent)?
   try:
     let rs = reqState(res)
-    rs != nil and rs.writePass == res.core.pass and
-      rs.writeCost >= respHighWater and res.core.turnOver
+    rs != nil and res.core.shareSpent(rs.writes)
   except Exception: false
 
 proc noteWrite(res: Response, n: int) {.raises: [].} =
-  const perWrite = 4096          # so that sixteen small ones are enough, too
   try:
     let rs = reqState(res)
-    if rs == nil: return
-    if rs.writePass != res.core.pass:
-      rs.writePass = res.core.pass
-      rs.writeCost = 0
-    rs.writeCost += n + perWrite
+    if rs != nil: res.core.noteWrite(rs.writes, n)
   except Exception: discard
 
 proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =

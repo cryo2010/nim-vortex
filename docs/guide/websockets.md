@@ -136,6 +136,26 @@ Any thread may read `ws.bufferedAmount`, and it counts what other threads have
 sent from the moment `ws.send` returns, so a publisher on its own thread can skip
 or disconnect the slow ones itself.
 
+```nim
+proc pump(ws: WebSocket) {.gcsafe.} =
+  while ws.isAlive and hasMore():
+    ws.send(next())
+    if ws.bufferedAmount > 1024 * 1024:   # behind: go on once it is sent
+      ws.onDrain = pump
+      return
+  ws.onDrain = nil
+```
+
+This also lets the other connections of the event loop have their turn when the client
+reads so fast that nothing is ever left to send. A WebSocket that has kept the loop
+busy for its share of the time, about 2 ms, sees `ws.bufferedAmount` count what it
+sends from then on, and `ws.onDrain` fires on the next pass. The messages go out all
+the same, and they do not count towards `maxWsSendBacklog`. The turn lasts until the
+mark is reached, so choose a low one if each message takes long to make. `ws.onDrain`
+is never called inside a `ws.send`, but by the loop afterwards. An application that
+drops slow clients should measure them once per pass of the loop, say in a timer, and
+not in the middle of a long burst to one of them.
+
 A client that falls more than `maxWsSendBacklog` bytes behind (64 MiB by default,
 0 for no limit) is dropped: `onClose` gets code 1006 with a reason that names the
 setting, and what was queued is freed. There is no close frame, as it would have to
