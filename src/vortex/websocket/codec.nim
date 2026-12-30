@@ -398,14 +398,18 @@ proc wsFlushLater*(core: ptr LoopCore, w: WsConn) =
   w.flushDue = true
   wsQueueDue(core, w)
 
+proc wsQueuePump(core: ptr LoopCore, w: WsConn) =
+  ## Have the loop go on with what is buffered.
+  w.resumeDue = true
+  wsQueueDue(core, w)
+
 proc wsPumpLater*(core: ptr LoopCore, c: ptr Connection) =
   ## An HTTP/1 WebSocket was accepted outside the dispatch: what the client sent
   ## behind its request is here already, or held back in the kernel until the request
   ## was answered. No event is to come for either.
   if c.rlen > 0 or c.readParked or c.peerHalfClosed:
     let w = WsConn(c.ws)
-    w.resumeDue = true
-    wsQueueDue(core, w)
+    wsQueuePump(core, w)
 
 proc wsHandOver*(core: ptr LoopCore, w: WsConn, early: sink string, fin: bool,
                  uncredited: int) =
@@ -417,8 +421,7 @@ proc wsHandOver*(core: ptr LoopCore, w: WsConn, early: sink string, fin: bool,
   w.uncredited = uncredited
   w.peerFin = fin
   if fin or w.inBuf.len > 0:
-    w.resumeDue = true
-    wsQueueDue(core, w)
+    wsQueuePump(core, w)
 
 proc wsOverLimit*(core: ptr LoopCore, c: ptr Connection, w: WsConn): bool =
   ## Is the client too far behind to keep (maxWsSendBacklog)?
@@ -911,8 +914,7 @@ proc wsFeed*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
       w.inBuf.setLen(left)
       w.inPos = 0
   if w.cut and not w.pinnedByWorker:       # else the end of the worker's task does it
-    w.resumeDue = true
-    wsQueueDue(core, w)
+    wsQueuePump(core, w)
   if w.peerFin and not w.readPaused and not w.cut and not w.pinnedByWorker:
     w.peerFin = false
     concludePeer(c, w)
@@ -1398,8 +1400,7 @@ proc resumeReading*(ws: WebSocket) {.raises: [].} =
   withWsConn(ws, _, w):
     if w.readPaused:
       w.readPaused = false
-      w.resumeDue = true
-      wsQueueDue(ws.core, w)
+      wsQueuePump(ws.core, w)
 
 proc wsReadHeld*(c: ptr Connection): bool {.inline.} =
   ## Is `c` an HTTP/1.1 WebSocket whose reading is paused, or that is over?
