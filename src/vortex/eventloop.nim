@@ -1405,7 +1405,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
   let h2 = h2Conn(c)
   c.inputLeft = h2Feed(c)
   if not c.inputLeft: h2NoteHead(c, loop.core.nowSec)
-  while h2.ready.len > 0 and c.state != csClosing:
+  while h2.ready.len > 0 and c.state notin {csClosing, csFree}:
     let sid = h2.ready.popFirst()
     # Rapid Reset: a stream can be RST in the same read batch after it was
     # queued as ready. Skip it so the handler (and any blocking: worker
@@ -1867,6 +1867,7 @@ proc endHalfClosed(loop: Loop, c: ptr Connection, wrote: bool) =
     if c.inputPausePins > 0: return    # there may be more requests, see releasePin
     let owed = wrote or c.pendingOut > 0
     h2PeerDone(c)
+    if c.h2 == nil or c.closeRequested: return    # its callbacks closed it (#481)
     if h2AllDone(c) and not owed:
       loop.closeConn(c)                # as for an idle HTTP/1 connection below
     else: loop.flushOut(c)             # which closes it after the last response

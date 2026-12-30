@@ -403,6 +403,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer reaches the WebSocket that a later request opened on the same connection. The
   raise closed it with code 1011, and `req.acceptWebSocket`, which refuses then,
   returned a handle that wrote to it. (#518)
+- An HTTP/2 client that closed its connection could crash the server, if a callback
+  that ended one of its streams (`onClose` of a WebSocket, the last call of a body
+  sink) wrote to another stream of that connection, as a chat room does. The write
+  found the client gone and closed the connection, and the code that was going
+  through its streams went on with it. (#481)
 - Over HTTP/2 and HTTP/3 a client that ended its side of a WebSocket, and waited for
   the answer of a `ws.blocking:` body that ran for longer than `wsPingInterval` +
   `wsPongTimeout`, was pinged and closed with 1011 in place of the answer: it can
