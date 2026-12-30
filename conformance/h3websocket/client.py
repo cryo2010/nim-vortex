@@ -55,6 +55,11 @@ def parse_ws(buf: bytearray):
                 break
             ln = (buf[pos + 2] << 8) | buf[pos + 3]
             hdr = 4
+        elif ln == 127:
+            if pos + 10 > len(buf):
+                break
+            ln = int.from_bytes(buf[pos + 2:pos + 10], "big")
+            hdr = 10
         if pos + hdr + ln > len(buf):
             break
         frames.append((b0 & 0x0f, bytes(buf[pos + hdr:pos + hdr + ln])))
@@ -824,13 +829,13 @@ async def run_send_backlog(host, port):
 
 
 async def run_raise(host, port):
-    """A callback or handler that raises ends its own connection, and only that.
+    """A handler that raises costs its own request, a callback its WebSocket (1011).
 
     While the loop is held, one client's request and then another's arrive, so both
-    are in the batch the server takes next. The first raises: its connection is
-    closed, as over HTTP/1.1 and HTTP/2, and the second client gets its answer. A
-    raise in a message that arrives on its own, or that a pause in reading held back,
-    closes the connection too, and that message is not delivered again.
+    are in the batch the server takes next. The first raises: its request, or for a
+    message its WebSocket, is over, and the second client gets its answer. A raise in a message that arrives on its own, or
+    that a pause in reading held back, closes the WebSocket too, and that message is
+    not delivered again.
     """
     async with client_ctx(host, port) as holder:
         assert await holder.open_ws("server", "/") == "200"
@@ -848,18 +853,26 @@ async def run_raise(host, port):
                     opening = asyncio.ensure_future(bad.open_ws(
                         "server", "/", pipelined=ws_frame(OP_TEXT, b"boom")))
                 else:
-                    bad.get("server", "/defect" if case == "handler" else "/predicate")
+                    failed = bad.get(
+                        "server", "/defect" if case == "handler" else "/predicate")
                 await asyncio.sleep(0.1)
                 sid = other.get("server", "/big")
-                await asyncio.wait_for(bad.terminated.wait(), timeout=5)
+                if case == "message":
+                    assert await opening == "200"
+                    assert await bad.recv_ws() == [(OP_CLOSE, b"\x03\xf3")]
+                else:
+                    for _ in range(100):
+                        if failed in bad._ended or failed in bad._resets:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert failed in bad._ended or failed in bad._resets, case
+                assert not bad.terminated.is_set(), case
                 for _ in range(100):
                     if sid in other._ended:
                         break
                     await asyncio.sleep(0.05)
                 assert len(other._by_stream.get(sid, b"")) == 200_000, \
                     f"{case}: the other client's request was lost"
-                if case == "message":
-                    opening.cancel()
         assert await booms() == b"1"
 
         for count, before in ((b"2", b""), (b"3", ws_frame(OP_TEXT, b"pause"))):
@@ -867,21 +880,16 @@ async def run_raise(host, port):
                 assert await bad.open_ws("server", "/") == "200"
                 bad.send_raw(before + ws_frame(OP_TEXT, b"boom"))
                 bad.send_ws(OP_TEXT, b"hello")
-                await asyncio.wait_for(bad.terminated.wait(), timeout=5)
+                assert await bad.recv_ws() == [(OP_CLOSE, b"\x03\xf3")]
+                assert await bad.open_ws("server", "/") == "200"
             assert await booms() == count
         # An onDrain that raises costs its WebSocket, not the connection (#430).
         assert await holder.open_ws("server", "/") == "200"
-        sid = holder._sid
         holder.send_ws(OP_TEXT, b"drip")
-        for _ in range(100):
-            if sid in holder._resets:
-                break
-            await asyncio.sleep(0.05)
-        assert holder._resets.get(sid) == H3_REQUEST_CANCELLED, holder._resets
+        frames = await holder.recv_ws(want=2)
+        assert frames[-1] == (OP_CLOSE, b"\x03\xf3"), frames[-1][0]
         assert await holder.open_ws("server", "/") == "200"
-        holder.send_ws(OP_TEXT, b"why?")
-        assert b"aborted" in (await holder.recv_ws())[-1][1]
-    print("a raise closes its own connection and no other OK")
+    print("a raise ends its own WebSocket or request and no other OK")
 
 
 async def run_drain_loops(host, port, clients=12):

@@ -141,6 +141,27 @@ suite backend & ": the ws.messages queue (#431)":
     s.close()
     srv.close()
 
+  test "h1: no limit, and one that every message passes (#469)":
+    for limit in [0, 1]:
+      checkpoint $limit
+      const some = 3000
+      let srv = start(limit = limit)
+      let s = openWs(srv.port, timeoutMs = 20_000).sock
+      var all = ""
+      for i in 0 ..< some: all.add buildFrame(0x1, numbered(i))
+      var th: Thread[(Socket, string)]
+      createThread(th, proc (a: (Socket, string)) {.thread.} =
+        (try: a[0].send(a[1]) except CatchableError: discard), (s, all))
+      check until(proc(): bool = held.load == 1)
+      gate.store(true)
+      check until(proc(): bool = got.load == some, 30_000)
+      check disorder.load == 0
+      joinThread th
+      s.sendText("echo")
+      check s.recvFrame().payload == "echo"
+      s.close()
+      srv.close()
+
   test "h1: messages without a payload count as well":
     let srv = start(limit = 10_000)
     let s = openWs(srv.port, timeoutMs = 20_000).sock

@@ -3,7 +3,8 @@
 ## sending when the server closes (#468), that sends more than the application keeps
 ## up with (#469), that ends its side in ways it may or may not (#470, #487), or
 ## whose message is too big (#486); the handshakes that are refused (#488); and what
-## arrives before the handler accepts (#493). The conforming paths are in
+## a callback may do to its own socket; and what arrives before the handler accepts
+## (#493). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
@@ -559,6 +560,38 @@ for kind in Kind:
         check status(asking("websocket", "GET")) == 0    # malformed: a reset
         check status(asking("websocket")) == 200
 
+  suite "a callback acts on its own socket, " & $kind:
+    for where in ["onMessage", "onDrain", "onClose"]:
+      for what in ["close", "abort", "close, abort", "send", "raise"]:
+        test where & ": " & what:
+          start()
+          var p = open(kind, "/" & where & "/" & what)
+          var other = open(kind)               # a sibling is not touched
+          if where == "onClose": p.send buildFrame(opClose, "\x03\xe8")
+          else: p.send text("go")
+          if where == "onDrain": sleep 300     # a client that keeps up has no backlog
+          if what == "send" and where != "onClose":
+            check p.sees("from the callback" in p.texts)
+            check closes.load == 0
+          else:
+            check p.sees(p.ended or p.reset >= 0)
+            let want = if where == "onClose": 1000
+                       elif what == "raise": 1011
+                       elif "abort" in what: 0
+                       else: 4001
+            if what == "close, abort":        # the frame may have left already
+              check p.closeCode in [want, 4001]
+            else: check p.closeCode == want
+            check closedOnce()
+            # Nor does this client answer a close.
+            check code.load == (if want in [1000, 1011]: want else: 1006)
+            for t in p.texts: check t != "after the end"
+          check errors.load == (if what == "raise": 1 else: 0)
+          other.send text("still here")
+          check other.sees(other.texts == @["still here"])
+          p.close()
+          other.close()
+
 suite "the HTTP/1.1 handshake (#488)":
   proc answer(lines: openArray[string], version = "1.1", verb = "GET"): string =
     let s = connectTimeout(plain.port, 10_000)
@@ -602,6 +635,23 @@ suite "the HTTP/1.1 handshake (#488)":
       check answer([up, conn, "Sec-WebSocket-Key: " & k, v13]) == "426"
     check answer([up, conn, key, other, v13]) == "426"
     check answer([up, conn, v13]) == "426"
+
+when not defined(plainHttp):
+  suite "reloadTls":
+    test "sockets that are open go on, over new certificates too":
+      start()
+      var p = open(h3)
+      p.send text("before")
+      check p.sees(p.texts == @["before"])
+      for i in 0 ..< 3: check secure.reloadTls()
+      p.send text("after")
+      check p.sees(p.texts == @["before", "after"])
+      var q = open(h3)
+      q.send text("new")
+      check q.sees(q.texts == @["new"])
+      check closes.load == 0
+      p.close()
+      q.close()
 
 when not defined(plainHttp): secure.close()
 plain.close()
