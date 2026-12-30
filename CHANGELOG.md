@@ -572,9 +572,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it for the life of the process. (#489)
 - What a handler shares under a lock is no longer walked by the cycle collectors of
   other loops, which take no lock. (#489)
-- Not covered, and now described in "What handlers share" in the guide, with what to do:
-  a plain `ref object` that handlers copy (`-d:gcAtomicArc`), and closures and refs
-  that handlers store in shared state while the server runs (one state per loop, or
+- Not covered, and now described in "What handlers share" in the guide, with what to
+  do: a plain `ref object` that handlers copy (`--mm:atomicArc`, or `-d:gcAtomicArc`
+  after `--mm:orc`: Nim 2.4 drops one before it, #489), and closures and refs that
+  handlers store in shared state while the server runs (one state per loop, or
   `--mm:atomicArc`). `--mm:arc`, where nothing can be done, gives a warning, and
   `--mm:orc` on a 32 bit target is an error: use `--mm:atomicArc`. (#489)
 - `router.toHandler` and `router.streamPredicate` return the same closure each time

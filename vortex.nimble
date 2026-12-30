@@ -182,7 +182,10 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
             "test_adapter_closures",
             "test_adapter_loops",
             "test_adapter_ws"]:
-    exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
+    # After --mm:orc: Nim 2.4 resets it there, a define in a .nims file too (#489).
+    let define = if t == "test_shared_refs": "-d:gcAtomicArc " else: ""
+    exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc " & define &
+         "--threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"
 

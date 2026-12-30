@@ -6,6 +6,10 @@ import std/[unittest, atomics]
 import vortex
 import ./drainhelper
 
+when defined(gcOrc) and not defined(gcAtomicArc):
+  # The .nims file has it, but Nim 2.4 resets it at an --mm:orc on the command line.
+  {.error: "this suite needs -d:gcAtomicArc after --mm:orc (#489)".}
+
 type
   StoreObj = object
     name: string

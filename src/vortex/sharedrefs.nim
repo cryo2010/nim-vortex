@@ -37,8 +37,8 @@
 ##   another copies has an ordinary count (docs/guide/handlers.md says what to do).
 ## - A ref that ORC does not trace, because its type cannot be part of a cycle (a plain
 ##   `ref object` of strings, say). The walk cannot find those. Reading through one is
-##   fine; a handler that copies one needs `-d:gcAtomicArc`, which makes the count of
-##   exactly those refs atomic.
+##   fine; a handler that copies one needs `--mm:atomicArc`, or `-d:gcAtomicArc` after
+##   `--mm:orc`, which makes the count of exactly those refs atomic.
 ## - A collection on a thread that never called `guardThread`, one of the application's
 ##   own that copies closures it got from a handler.
 ##
@@ -51,6 +51,15 @@ when defined(gcArc) and not defined(gcAtomicArc):
   {.warning: "vortex: --mm:arc does not count references atomically, so closures " &
              "that run on several event loops can corrupt memory. Use --mm:orc, " &
              "or --mm:atomicArc.".}
+
+when defined(gcOrc) and not defined(gcAtomicArc):
+  # Nim 2.4 forgets the define when an --mm:orc comes after it (#489). That a .nims
+  # file had it cannot be seen here.
+  import std/[compilesettings, strutils]
+  const commandLine = querySetting(SingleValueSetting.commandLine).normalize
+  when "-d:gcatomicarc" in commandLine or "-define:gcatomicarc" in commandLine:
+    {.warning: "vortex: -d:gcAtomicArc has no effect, for this Nim resets it at the " &
+               "--mm:orc that follows. Put it after --mm:orc, or use --mm:atomicArc.".}
 
 when defined(gcOrc) and sizeof(int) < 8:
   {.error: "vortex: with --mm:orc the event loops need 64 bit reference counts. Use " &

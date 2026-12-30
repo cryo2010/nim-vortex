@@ -27,9 +27,12 @@ proc greet(name: string): RequestHandler =       # one `name` for all loops
   passing it to an `{.async.}` proc, which keeps its arguments) changes its reference
   count, which Nim does not do atomically. vortex takes care of the refs that Nim's
   cycle collector can find: closures, and types that can be part of a cycle. For any
-  other type, a plain `ref object` of strings, say, build with `-d:gcAtomicArc`,
-  which with `--mm:orc` makes the counts of exactly those refs atomic. An inheritable
-  type that is marked `{.acyclic.}` has neither: leave the mark out.
+  other type, a plain `ref object` of strings, say, build with `--mm:atomicArc`, which
+  makes every count atomic. If you need the cycle collector, `-d:gcAtomicArc` with
+  `--mm:orc` does it for exactly those refs, except for an inheritable type that is
+  marked `{.acyclic.}`: leave the mark out. The define must come **after** `--mm:orc`
+  on the command line. Nim 2.4 silently drops one that comes before, or that is in a
+  `.nims` file while `--mm:orc` is on the command line.
 - **vortex can only take care of what is there when the first server that uses it
   starts.** A closure or `ref` that is put into shared state later (a list of
   subscribers, a cache of objects) has an ordinary count. Two loops that copy it can
@@ -52,15 +55,16 @@ For such state there are two ways:
 - Build with `--mm:atomicArc`, where every count is atomic. It has no cycle collector,
   so a cycle that your code makes and does not break is never freed.
 
-What handlers, middleware and hooks capture stays for the life of the process, since a
-reference to it may have gone anywhere. A destructor does not close a captured file or
-database: close it yourself after `close`. (With Nim 2.2, also drop what handlers gave
-to a thread of your own before `close`, or build with `-d:useMalloc`: its allocator
-can crash when it frees what a thread that has ended made.) To start the same application again costs
-nothing; a program that builds a new one for each start keeps the closures of all. Two
-servers may share an application. What they do not share is best made in a proc for
-each: the closures in one proc have all its captured variables in common, and those
-that are set after the first of the servers started are "later" as above.
+What handlers, middleware and hooks capture stays for the life of the process, since
+a reference to it may have gone anywhere. A destructor does not close a captured
+file or database: close it yourself after `close`. (With Nim 2.2, also drop what
+handlers gave to a thread of your own before `close`, or build with `-d:useMalloc`:
+its allocator can crash when it frees what a thread that has ended made.) To start
+the same application again costs nothing; a program that builds a new one for each
+start keeps the closures of all. Two servers may share an application. What they do
+not share is best made in a proc for each: the closures in one proc have all its
+captured variables in common, and those that are set after the first of the servers
+started are "later" as above.
 
 ## Blocking work
 

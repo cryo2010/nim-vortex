@@ -417,6 +417,20 @@ when defined(gcOrc):
       check "Use --mm:atomicArc on this 32 bit target" in build("orc")
       check "Error" notin build("atomicArc")
 
+    test "a define that Nim resets is reported (#489)":
+      const file = currentSourcePath.parentDir.parentDir / "src/vortex/sharedrefs.nim"
+      let probe = getTempDir() / "vortex_probe_" & $getCurrentProcessId() & ".nim"
+      writeFile probe, "when defined(gcAtomicArc): {.hint: \"IN EFFECT\".}\n"
+      defer: removeFile probe
+      proc build(flags, file: string): string =
+        execCmdEx("nim check --threads:on " & flags & " " & quoteShell(file))[0]
+      for flags in ["--mm:orc -d:gcAtomicArc", "-d:gcAtomicArc --mm:orc",
+                    "--mm:orc --define:gc_atomicArc", "--define:gc_atomicArc --mm:orc"]:
+        checkpoint flags
+        check ("-d:gcAtomicArc has no effect" in build(flags, file)) ==
+              ("IN EFFECT" notin build(flags, probe))
+      check "has no effect" notin build("--mm:orc", file)
+
     test "a collection that finds another thread's mark frees nothing in use":
       var make = factory(canary(alive))
       share([slot make])
