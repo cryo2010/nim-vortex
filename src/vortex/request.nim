@@ -4391,6 +4391,7 @@ proc acceptWebSocket*(req: Request,
   if c.awaitingResponse:
     # The dispatch returned without an answer, and here it is.
     c.awaitingResponse = false
+    wsPumpLater(req.core, c)
     flushHandshake(req)
 
 type

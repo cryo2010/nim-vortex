@@ -14,9 +14,16 @@ proc bgSend(ws: WebSocket) {.thread.} =
   sleep(60)
   ws.send("from-thread")
 
+type Later = ref object
+  req: Request
+var later {.threadvar.}: Later    ## an upgrade accepted from another request's handler
+
 proc handler(req: Request, res: Response) {.gcsafe.} =
-  if req.isWebSocketUpgrade:
-    let ws = req.acceptWebSocket()
+  if req.path == "/later":
+    later = Later(req: req)
+  elif req.isWebSocketUpgrade or req.path == "/accept":
+    let ws = (if req.path == "/accept": later.req else: req).acceptWebSocket()
+    if req.path == "/accept": res.send(Http200, "accepted")
     ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       if data == "spawn":
         createThread(bgThread, bgSend, ws)      # send from a different thread
@@ -136,6 +143,27 @@ withServer(RequestHandler(handler),
       for i in 0 ..< burstFrames:
         check frames[i].op == 0x1
         check frames[i].payload == "msg-" & $i
+
+    test "frames sent right behind the handshake are answered (#532)":
+      for (path, count) in [("/", 1), ("/", 500), ("/later", 1), ("/later", 500)]:
+        # As a client does that does not wait for the 101. Nothing follows them.
+        let s = connectTimeout(port, 10_000)
+        defer: s.close()
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+               "Connection: Upgrade\r\nSec-WebSocket-Key: " & wsTestKey & "\r\n" &
+               "Sec-WebSocket-Version: 13\r\n\r\n" &
+               buildFrame(0x1, "x".repeat(60)).repeat(count))
+        if path == "/later":
+          sleep(200)
+          check rawExchange(port, "GET /accept HTTP/1.1\r\nHost: x\r\n" &
+            "Connection: close\r\n\r\n").endsWith("accepted")
+        var got = ""
+        while got.count("x".repeat(60)) < count:
+          let more = s.recvAvailable(10_000)
+          if more.len == 0: break
+          got.add more
+        check "101 Switching" in got
+        check got.count("x".repeat(60)) == count
 
     test "a close pipelined behind data still flushes the batch (#333)":
       # The close arrives in the same read batch as the data frames, so the

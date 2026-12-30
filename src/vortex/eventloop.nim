@@ -1713,7 +1713,9 @@ proc processInput(loop: Loop, c: ptr Connection) =
         return
       if c.ws != nil:
         # Handler upgraded to WebSocket: the 101 is queued; the loop
-        # flushes it and all further bytes flow through wsInput.
+        # flushes it and all further bytes flow through wsInput. So do the frames
+        # that came with the request: no readable event may follow for them.
+        if c.rlen > 0: loop.processInput(c)
         return
       if c.closeAfterFlush:
         c.state = csClosing

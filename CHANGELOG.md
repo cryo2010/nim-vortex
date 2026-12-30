@@ -409,6 +409,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ws.onDrain` that raises closes its WebSocket with 1011 as well, instead of cutting
   it, and so does a handler that raises after `acceptWebSocket`. A `router.ws` handler
   that raises before it accepts is answered `500`; it was not answered at all. (#455)
+- HTTP/1.1: WebSocket frames that a client sends right behind its handshake, before it
+  has the 101, are handled at once. They waited until it sent more. (#532)
 - HTTP/1.1: requests that a client pipelined before it closed its sending side (`nc -N`,
   a TLS `close_notify`) are all answered. Those behind one that was answered later, by a
   worker, an async handler or `sendFile`, were dropped. (#462)

@@ -252,6 +252,15 @@ proc wsQueueDue(core: ptr LoopCore, w: WsConn) =
   w.due = true
   core.wsDue.add w
 
+proc wsPumpLater*(core: ptr LoopCore, c: ptr Connection) =
+  ## An HTTP/1 WebSocket was accepted outside the dispatch: what the client sent
+  ## behind its request is here already, or held back in the kernel until the request
+  ## was answered. No event is to come for either.
+  if c.rlen > 0 or c.readParked:
+    let w = WsConn(c.ws)
+    w.resumeDue = true
+    wsQueueDue(core, w)
+
 proc wsOverLimit*(core: ptr LoopCore, c: ptr Connection, w: WsConn): bool =
   ## Is the client too far behind to keep (maxWsSendBacklog)?
   let limit = core.config.maxWsSendBacklog
