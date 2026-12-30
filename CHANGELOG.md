@@ -385,6 +385,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `PRIORITY_UPDATE` for an HTTP/3 request that is open or finished, as browsers
   send when a page changes what it needs first, no longer closes the connection.
   (#464)
+- A `Defect` raised by a handler, and any exception raised by an `onBody` sink, a
+  WebSocket's `onMessage` or a `streamRoute` predicate, costs that request only: a
+  `500`, or a cut response if one had begun, close code 1011 for the WebSocket, and a
+  request the predicate did not pick. It used to close the whole connection, without a
+  response on HTTP/1.1 and with every other request on HTTP/2 and HTTP/3. A
+  `ws.onDrain` that raises closes its WebSocket with 1011 as well, instead of cutting
+  it, and so does a handler that raises after `acceptWebSocket`. A `router.ws` handler
+  that raises before it accepts is answered `500`; it was not answered at all. (#455)
 - When the server is done with a callback of a request or a WebSocket and frees it, a
   Defect raised by the destructor of something it captured is reported to `onError`. It
   could end the event loop: when the client of an `onDisconnect` left, or after an
@@ -495,17 +503,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `res.sendFile`, `staticHandler` and `req.serveContent` no longer send the
   configured `Cache-Control` with a 412 or 416, which allowed a cache to keep the
   error and answer later requests for the file with it. (#428)
-- A `res.onDrain` callback that raises cuts its response on every protocol, and a
-  `ws.onDrain` its WebSocket. Unless the bytes it waited for had just left over
-  HTTP/1.1, the client was left waiting for the rest until a timeout. (#430)
+- A `res.onDrain` callback that raises cuts its response on every protocol.
+  Unless the bytes it waited for had just left over HTTP/1.1, the client was left
+  waiting for the rest until a timeout. (#430)
 - On Linux, a graceful shutdown of a server with several loops no longer holds up
   HTTP/3 responses in flight. The first loop to finish closed its UDP socket, which
   moved the clients of the others to a loop that did not know them; they waited for
   the end of `shutdownGrace` and were cut. (#437)
-- Over HTTP/3, a handler that raises a `Defect`, or a WebSocket callback, body sink
-  or `streamRoute` predicate that raises, closes its own connection, as over
-  HTTP/1.1 and HTTP/2. It used to stay open with the request unanswered, and other
-  requests that had arrived with it could go unanswered too. (#430)
 - A ref moved to a worker with `req.blocking(isolate(...))`, or returned or raised
   by an awaited `req.blocking`, no longer corrupts memory. With `--mm:orc` a value
   whose type can form cycles crashed the server after some hundreds of requests.

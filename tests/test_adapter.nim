@@ -2181,6 +2181,61 @@ block:
         " ms"
       check took < 0.2
 
+# --- a raise costs its own request only (#455) ------------------------------
+
+proc hEagerDefect(req: Request, res: Response) {.async.} =
+  ## chronos lets this one out of the call; asyncdispatch fails the future.
+  raise newException(IndexDefect, "secret before an await")
+
+proc hWsEarly(req: Request, res: Response) {.async.} =
+  await sleepMs(1)
+  raise newException(ValueError, "secret before the accept")
+
+proc hSlow(req: Request, res: Response) {.async.} =
+  await sleepMs(400)
+  res.send(Http200, "slow")
+
+block:
+  let oneRouter = newRouter()
+  oneRouter.get("/defect", hEagerDefect)
+  oneRouter.post("/defect", hEagerDefect, streaming = true)
+  oneRouter.ws("/ws-early", hWsEarly)
+  oneRouter.get("/slow", hSlow)
+
+  suite suiteName & " (a raise costs its own request only, #455)":
+    test "a Defect before the first await, and a WebSocket handler that never accepted":
+      var srv = newVortex(oneRouter.toHandler, initVortexConfig(numThreads = 1,
+        onError = recordError, onComplete = record),
+        oneRouter.streamPredicate).start(0)
+      defer: srv.close()
+      for head in ["GET /defect HTTP/1.1\r\nHost: x\r\n",
+                   "POST /defect HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n",
+                   "GET /ws-early HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+                   "Connection: Upgrade\r\nSec-WebSocket-Key: " & wsTestKey &
+                   "\r\nSec-WebSocket-Version: 13\r\n"]:
+        checkpoint head
+        let s = connectTimeout(srv.port, 4000)
+        s.send(head & "\r\n")
+        check s.readHttpResponse(4000).head.startsWith("HTTP/1.1 500")
+        s.close()
+        check takeErrors(1).len == 1
+        check take1().status == 500
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      for (sid, meth, path) in [(1'u32, "GET", "/slow"), (3'u32, "GET", "/defect"),
+                                (5'u32, "POST", "/defect")]:
+        f.addRequest(sid, [(":method", meth), (":scheme", "http"),
+          (":path", path), (":authority", "x")], endStream = meth == "GET")
+      c.sendAll(f)
+      check c.extendedConnect(7, "/ws-early") == "500"
+      check c.streamData(1, proc (acc: string): bool = acc.len > 0) == "slow"
+      for sid in [3'u32, 5, 7]:
+        check c.streamData(sid, proc (acc: string): bool = acc.len > 0) ==
+              "500 Internal Server Error"
+      c.close()
+      check takeErrors(3).len == 3
+      check take(4).len == 4
+
 # --- a Defect past an await (#423) -------------------------------------------
 #
 # chronos's async transform does not catch a Defect (not even under

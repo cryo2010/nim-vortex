@@ -440,7 +440,10 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
         if chunk.len > 0: r.feed(toStr(chunk))
         if last: r.markEof(""), manualAck = true, prompt = false)
       bodyReaders[k] = r       # after onBody, which takes over from a reader here
-      let fut = h(req, res)
+      let fut = try: h(req, res)
+                except Exception:      # chronos: a Defect before the first await
+                  bodyReaders.del(k)
+                  raise
       onCompleted(fut):
         # unpark before dropping: if the handler unwound while a read was still
         # parked, the tally would otherwise keep counting a reader nobody holds.
@@ -482,7 +485,10 @@ proc wsToHandler*(inner: AsyncRequestHandler): RequestHandler =
     {.gcsafe.}:
       let ws = WebSocket(core: req.core, fd: req.fd,
                          gen: req.gen, stream: req.stream)
-      watchWs(ws, h(req, res))
+      let fut = h(req, res)
+      watchWs(ws, fut)
+      onCompleted(fut):                # failed before it accepted: still a request
+        if fut.failed and not response(req).responded: complete(req, failed = true)
 
 proc wsGuarded(inner: AsyncRequestHandler): RequestHandler =
   ## Both legs of `Router.ws`: the handler runs only for a request that really

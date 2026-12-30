@@ -1653,7 +1653,7 @@ message or burst you send at once.
 a WebSocket without waiting, call `ws.abort()`, on its own or some time after
 `ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may. If the
 client's close frame came first, `onClose` has run with the client's code and does
-not run again. An `onDrain` that raises ends its WebSocket the same way.
+not run again.
 
 In the other direction, `ws.messages` and `ws.receive` hold at most
 `maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is
@@ -1751,7 +1751,8 @@ saw. A request that ends without a response has `status` 0.
 
 Every exception application code lets escape is written to stderr as one line,
 and the client gets a plain `500 Internal Server Error` (or a cut response, if
-one had begun) that says nothing of the cause:
+one had begun) that says nothing of the cause. That holds for a `Defect` too (with
+the default `--panics:off`), and other requests of the connection go on:
 
 ```
 vortex: GET /users/42 failed: ValueError: no such user
@@ -1773,6 +1774,7 @@ let config = initVortexConfig(
   peer address and headers. Most of it is empty for a WebSocket callback, and
   for a request that was already over. The status, duration and outcome are for
   `onComplete` to tell.
+- A WebSocket whose `onMessage` or `onDrain` raises is closed with code 1011.
 - The hook runs where the exception was caught: on a loop thread, or on a worker
   thread for a `blocking:` body. Guard what the threads share, and do not block a
   loop thread.

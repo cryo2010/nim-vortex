@@ -86,6 +86,7 @@ type
                              ## wsReleaseStreamPin.
     readPaused*: bool        ## ws.pauseReading: dispatch no frame
     resumeDue*: bool         ## it was lifted: the loop pumps what is buffered
+    failDue*: bool           ## onDrain raised: the loop closes it (wsFail)
     peerFin: bool            ## the peer ended its side while frames were held
     uncredited*: int         ## h2/h3: bytes received while reading was paused, not
                              ## yet returned to the stream's window (wsTakeCredit)
@@ -408,6 +409,14 @@ proc failClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   w.wantClose = true
   notifyClose(core, c, w, code, "")
 
+proc wsFail*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
+  ## A callback of this WebSocket raised: it will not go on with what it was doing,
+  ## so the WebSocket is closed (1011), and nothing else on its connection (#455).
+  if w.ended: return                     # by the callback: `c` may be gone
+  if c != nil and w.flush == wsFlushH1:
+    c.lingerClose = true                 # the peer may be sending (see goingAway)
+  failClose(core, c, w, 1011)
+
 proc validUtf8(s: openArray[char]): bool =
   ## Strict UTF-8 per RFC 3629: rejects overlong forms, surrogate code
   ## points (U+D800..U+DFFF), values above U+10FFFF, and truncated
@@ -464,8 +473,14 @@ proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     let kind = if op == opBinary: WsKind.Binary else: WsKind.Text
     var cb = w.onMessage          # as in notifyClose
     defer: core.letGo cb
-    cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
-       payload, kind)
+    forgetReported()
+    try:
+      cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
+         payload, kind)
+    except Exception as e:
+      reportWsError(core, w.fd, w.stream, e)
+      wsFail(core, c, w)
+      return false
   true
 
 proc dispatchMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
@@ -857,10 +872,8 @@ proc wsMarkAborted*(w: WsConn) =
   w.overflow = true
 
 proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
-  ## One that raises will not go on with what it was sending, so the WebSocket is
-  ## aborted, as `res.onDrain`'s response is, and not the other requests of the
-  ## connection. By the loop, as this may be inside a `ws.send` that emptied the
-  ## backlog.
+  ## One that raises has its WebSocket closed (wsFail). By the loop, as this may be
+  ## inside a `ws.send` that emptied the backlog.
   if w.onDrain == nil: return
   noteDrainFire(core)             # #421
   forgetReported()
@@ -870,7 +883,7 @@ proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
     except Exception as e:
       reportWsError(core, w.fd, w.stream, e)
       if not w.ended:
-        wsMarkAborted(w)
+        w.failDue = true
         wsQueueDue(core, w)
     core.letGo cb
 

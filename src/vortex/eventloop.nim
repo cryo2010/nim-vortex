@@ -1325,7 +1325,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     try:
       {.gcsafe.}:
         loop.callHandler(req, response(req))
-    except CatchableError:
+    except Exception:
       applyResponse(addr loop.core, c, sid, 500, "text/plain", [],
                     "500 Internal Server Error")
     # A freshly-accepted RFC 8441 WebSocket may hold frames the client
@@ -1531,7 +1531,7 @@ proc startStreamingDispatch(loop: Loop, c: ptr Connection) =
   try:
     {.gcsafe.}:
       streamCall(c): loop.callHandler(req, response(req))
-  except CatchableError:
+  except Exception:
     if c.state == csFree: return
     if not c.rs.responded:
       loop.respondError(c, Http500)
@@ -1687,7 +1687,7 @@ proc processInput(loop: Loop, c: ptr Connection) =
         try:
           {.gcsafe.}:
             loop.callHandler(req, response(req))
-        except CatchableError:
+        except Exception:
           if c.state == csFree: return
           if not c.rs.responded:
             loop.respondError(c, Http500)
@@ -2616,7 +2616,7 @@ when not defined(plainHttp):
           try:
             {.gcsafe.}:
               loop.callHandler(req, response(req))
-          except CatchableError:
+          except Exception:
             h3Apply(addr loop.core, h3SlotFd(slot), gen, uint32(sid),
                     500, "text/plain", [], "500 Internal Server Error")
           # A freshly-accepted RFC 9220 WebSocket may hold frames the client
@@ -2996,8 +2996,8 @@ proc releaseBatchFlushes(loop: Loop): bool {.discardable.} =
 
 proc driveWsDue(loop: Loop) =
   ## Settle what a `send`, a flush or a `resumeReading` left to the loop (see
-  ## wsQueueDue): drop the WebSockets that are too far behind, and go on with those
-  ## whose reading was resumed.
+  ## wsQueueDue): drop the WebSockets that are too far behind, close those whose
+  ## onDrain raised, and go on with those whose reading was resumed.
   if loop.core.wsDue.len == 0: return
   for r in takeDue(addr loop.core):
     let w = WsConn(r)
@@ -3007,6 +3007,12 @@ proc driveWsDue(loop: Loop) =
       continue
     try:
       if wsOverLimit(addr loop.core, c, w): loop.dropSlowWs(c, w)
+      elif w.failDue:
+        w.failDue = false
+        wsFail(addr loop.core, c, w)
+        w.flush(addr loop.core, c, w)
+        if c != nil: loop.flushOut(c)
+        else: loop.h3FlushPending = true
       elif w.resumeDue and not w.readPaused:
         w.resumeDue = false
         if c == nil:

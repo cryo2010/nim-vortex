@@ -124,9 +124,10 @@ withServer(rt.toHandler, initVortexConfig(numThreads = 1),
       check r.head.startsWith("HTTP/1.1 201") and r.body == "stored"
       check runs.load == 1
 
-    test "a Defect closes the connection, and does not run the block again":
-      let s = post("/defect", "Content-Length: 6", "abc")
-      check s.finish("def") == ""
+    test "a Defect: 500 as well, the block does not run again":
+      let raw = post("/defect", "Content-Length: 6", "abc").finish("def")
+      check raw.startsWith("HTTP/1.1 500")
+      check raw.count("HTTP/1.1 ") == 1
       check pong()
       check runs.load == 1
 
@@ -157,8 +158,9 @@ withServer(rt.toHandler, initVortexConfig(numThreads = 1),
 
   suite "a raise in a sync req.stream block over HTTP/2 (#440)":
     test "before a response: 500, the block does not run again":
-      for split in [true, false]:
-        let fs = h2Upload("/first", split)
+      for (path, split) in [("/first", true), ("/first", false),
+                            ("/defect", true), ("/defect", false)]:
+        let fs = h2Upload(path, split)
         check fs.status(1) == "500"
         check fs.status(3) == "200"
         check runs.load == 1
@@ -192,7 +194,7 @@ when not defined(plainHttp):
                      certFile = certFile, keyFile = keyFile),
                    rt.streamPredicate, srv3):
           let base = "https://localhost:" & $srv3.port
-          for path in ["/first", "/last"]:
+          for path in ["/first", "/last", "/defect"]:
             for body in ["-d abc", "--data-binary @" & up]:
               runs.store(0)
               let (output, _) = h3curl(bin,

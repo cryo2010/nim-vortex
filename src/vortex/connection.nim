@@ -827,15 +827,6 @@ func h3SlotOf*(fd: int32): int {.inline.} =
   ## h3SlotFd). Callers must bounds/gen-check the slot; only valid for fd < 0.
   int(-fd) - 2
 
-proc callStreamRoute*(core: ptr LoopCore, fd: int32, gen: uint32,
-                      stream: uint32): bool {.inline.} =
-  ## Invoke the streaming predicate from its raw (proc, env) pair -- exactly how
-  ## the compiler calls a closure -- without touching any refcount. See
-  ## RawClosure. Only call when hasStreamRoute(core).
-  cast[proc (core: ptr LoopCore, fd: int32, gen: uint32, stream: uint32,
-             env: pointer): bool {.nimcall, gcsafe.}](
-    core.streamRouteRaw.prc)(core, fd, gen, stream, core.streamRouteRaw.env)
-
 proc isDraining*(shared: ptr ServerShared): bool {.inline.} =
   ## Any thread. False for a server that was never started.
   shared != nil and shared.stop.load(moAcquire) != ord(slRun)
@@ -1476,7 +1467,7 @@ proc callSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
   core.nested:
     noteDrainFire(core)                  # a teardown callback runs (#421)
     try: cb(toOpenArray("", 0, -1), true)
-    except Exception: discard            # reported by attachSink
+    except Exception: discard            # attachSink's do not raise
     core.letGo cb
 
 proc callDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
@@ -1521,6 +1512,21 @@ proc reportWsError*(core: ptr LoopCore, fd: int32, stream: uint32,
                   elif stream != 0: HttpProtocol.Http2
                   else: HttpProtocol.Http11
   reportError(core, info, e, "a WebSocket callback")
+
+proc callStreamRoute*(core: ptr LoopCore, fd: int32, gen: uint32,
+                      stream: uint32): bool {.gcsafe, raises: [].} =
+  ## Invoke the streaming predicate from its raw (proc, env) pair -- exactly how
+  ## the compiler calls a closure -- without touching any refcount. See
+  ## RawClosure. Only call when hasStreamRoute(core).
+  ##
+  ## One that raises has not picked the request, which is served as a buffered one:
+  ## the parser that asks has no request to give up yet, only a connection (#455).
+  forgetReported()
+  try:
+    result = cast[proc (core: ptr LoopCore, fd: int32, gen: uint32,
+                        stream: uint32, env: pointer): bool {.nimcall, gcsafe.}](
+      core.streamRouteRaw.prc)(core, fd, gen, stream, core.streamRouteRaw.env)
+  except Exception as e: core.reportError(RequestInfo(), e, "the streamRoute predicate")
 
 proc noteDelivered*(s: var StallClock, queued: int) =
   ## `queued` bytes of what the socket accepted are still in its send queue. A

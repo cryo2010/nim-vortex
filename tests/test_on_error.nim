@@ -5,7 +5,8 @@
 
 import std/[unittest, net, os, strutils, httpcore, times, sugar]
 import vortex
-import ./helper, ./wsclient, ./hooklog
+import vortex/http2/frames
+import ./helper, ./wsclient, ./h2client, ./hooklog
 
 const plain500 = "500 Internal Server Error"
 
@@ -73,6 +74,35 @@ proc app(): Router =
         ws.send("x")
         if ws.bufferedAmount == 0: break
         sleep 1))
+  # One raise each, with nothing else to fail after it (#455).
+  r.get("/slow", proc (req: Request, res: Response) {.gcsafe.} =
+    req.blocking:
+      sleep 700
+      res.send(Http200, "slow"))
+  r.post("/sink-later", proc (req: Request, res: Response) {.gcsafe.} =
+    var calls = 0
+    req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      inc calls
+      if chunk == "b": raise newException(IndexDefect, "secret, call " & $calls)),
+    streaming = true)
+  r.post("/sugar-later", proc (req: Request, res: Response) {.gcsafe.} =
+    var calls = 0
+    req.stream(chunk, last):
+      inc calls
+      if chunk == "b": raise newException(IndexDefect, "secret, call " & $calls),
+    streaming = true)
+  for meth in [HttpGet, HttpConnect]:
+    r.addRoute(meth, "/ws-defect", proc (req: Request, res: Response) {.gcsafe.} =
+      let ws = req.acceptWebSocket()
+      if req.header("x-raise") == "accept": raise newException(IndexDefect, "secret")
+      ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+        raise newException(IndexDefect, "secret"))
+    r.addRoute(meth, "/ws-drain-defect", proc (req: Request, res: Response) {.gcsafe.} =
+      let ws = req.acceptWebSocket()
+      ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
+        raise newException(IndexDefect, "secret")
+      ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+        for i in 1 .. 400: ws.send(repeat('d', 60_000), WsKind.Binary))
   r.get("/posted", proc (req: Request, res: Response) {.gcsafe.} =
     req.loop.post(res, proc (res: Response) {.nimcall, gcsafe.} =
       res.send(Http200, "posted")))
@@ -147,12 +177,11 @@ suite "onError over HTTP/1.1":
       check e.info.httpMethod.len > 0
       let began = epochTime()
       let r = s.recvUntilClose(4000)
-      if "/sugar" in req: check r.startsWith("HTTP/1.1 500")
+      if "POST" in req: check r.startsWith("HTTP/1.1 500")
       else:
         check epochTime() - began < 3           # closed, not left waiting for more
         check not r.endsWith("0\r\n\r\n")        # nor ended as if complete
       s.close()
-      discard takeErrors(1, 100)             # a sink hears of its end too
 
   test "an onDrain callback that a slow client leads to":
     for path in ["/drain-later", "/sse-drain"]:
@@ -169,7 +198,7 @@ suite "onError over HTTP/1.1":
     try: s.send(get("/ok"))                # used to start the handler once more
     except OSError: discard
     let r = s.recvUntilClose(4000)
-    check r.count("HTTP/1.1 ") == 1 and r.endsWith("posted")
+    check r.count("HTTP/1.1 ") == 2 and "posted" in r and r.endsWith(plain500)
     check takeErrors(1, 300).len == 0
 
   test "WebSocket callbacks":
@@ -264,6 +293,108 @@ suite "onError: the rest":
       check h2curl("-m 5 " & u & args)[1] notin [0, 28]        # 28: timed out
       check one().msg == "secret in onDrain"
 
+const wsClose1011 = "\x03\xF3"
+
+suite "a raise costs one request, not its connection (#455)":
+  setup:
+    var cfg = config(recordError)
+    cfg.onComplete = record
+    let srv = app().start(0, config = cfg)
+  teardown:
+    srv.close()
+    check takeErrors(0).len == 0
+    discard take(0)
+
+  proc req(meth, path: string): seq[(string, string)] =
+    @[(":method", meth), (":scheme", "http"), (":path", path), (":authority", "x")]
+
+  proc status(fs: seq[Frame], sid: uint32): string =
+    for (n, v) in decodeHeaders(fs.headerPayload(sid)):
+      if n == ":status": return v
+
+  test "HTTP/1.1: a Defect in a sync handler is a 500":
+    let r = rawExchange(srv.port, get("/defect"))
+    check r.startsWith("HTTP/1.1 500") and r.endsWith(plain500)
+    check one().msg == "secret"
+    check take1().status == 500
+
+  test "HTTP/1.1: a sink or a req.stream block, on a later chunk":
+    for path in ["/sink-later", "/sugar-later"]:
+      let s = connectTimeout(srv.port)
+      s.send(get(path, "POST", "Transfer-Encoding: chunked\r\n") & "1\r\na\r\n")
+      sleep 100
+      s.send("1\r\nb\r\n")
+      let r = s.recvUntilClose(4000)
+      check r.startsWith("HTTP/1.1 500") and r.count("HTTP/1.1 ") == 1
+      s.close()
+      check one().msg == "secret, call 2"
+      check take1().status == 500
+
+  test "HTTP/2: the other streams go on":
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, req("GET", "/slow"))
+    f.addRequest(3, req("GET", "/defect"))
+    f.addRequest(5, req("POST", "/sink-later"), endStream = false)
+    f.addRequest(7, req("POST", "/sugar-later"), endStream = false)
+    for sid in [5'u32, 7]: f.addData(sid, "a")
+    c.sendAll(f)
+    sleep 100
+    f = ""
+    for sid in [5'u32, 7]:
+      f.addData(sid, "b")
+      f.addData(sid, "c", endStream = true)
+    c.sendAll(f)
+    let fs = c.readFrames(8000, until = proc (fs: seq[Frame]): bool =
+      fs.hasResponse(1) or fs.goawayError >= 0)
+    check fs.goawayError == -1
+    check fs.status(1) == "200"
+    for sid in [3'u32, 5, 7]: check fs.status(sid) == "500"
+    c.close()
+    check takeErrors(3).len == 3
+    check take(4).len == 4
+
+  test "WebSocket callbacks over HTTP/1.1: closed with 1011":
+    for (path, extra) in [("/ws-defect", ""), ("/ws-defect", "X-Raise: accept\r\n"),
+                          ("/ws-drain-defect", "")]:
+      checkpoint path & " " & extra
+      let (s, _) = openWs(srv.port, path, extra, timeoutMs = 8000)
+      if extra == "": s.sendText("x")
+      if path == "/ws-drain-defect": sleep 300     # until the socket is full
+      var last: WsFrame
+      while last.op != 8: last = s.recvFrame
+      check last.payload == wsClose1011
+      s.close()
+      check one().msg == "secret"
+
+  test "WebSocket callbacks over HTTP/2: closed with 1011, the other streams go on":
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, req("GET", "/slow"))
+    c.sendAll(f)
+    check c.extendedConnect(3, "/ws-defect") == "200"
+    c.sendData(3, buildFrame(1, "x"))
+    check c.extendedConnect(5, "/ws-defect", [("x-raise", "accept")]) == "200"
+    for sid in [3'u32, 5]:
+      let frames = parseFrames(c.streamData(sid, firstWsFrame))[0]
+      check frames.len == 1 and frames[0].op == 8 and
+            frames[0].payload == wsClose1011
+    check c.streamData(1, proc (acc: string): bool = acc.len > 0) == "slow"
+    c.close()
+    check takeErrors(2).len == 2
+
+  test "a streamRoute predicate: the request is served as a buffered one":
+    let odd = newVortex(proc (req: Request, res: Response) {.gcsafe.} =
+      res.send(Http200, "got " & req.body), config(recordError),
+      streamWhen(proc (req: Request): bool {.gcsafe.} =
+        if req.path == "/odd": raise newException(IndexDefect, "secret"))).start(0)
+    defer: odd.close()
+    check h2curl("http://127.0.0.1:" & $odd.port & "/odd -d abc")[0] == "got abc"
+    check one().msg == "secret"
+    check rawExchange(odd.port, get("/odd", "POST", "Content-Length: 3\r\n" &
+      "Connection: close\r\n") & "abc").endsWith("got abc")
+    check one().msg == "secret"
+
 let h3 = findH3Curl()
 if h3.len == 0 or defined(plainHttp):
   echo "SKIP: no HTTP/3-capable curl or no TLS (h3 half of the suite)"
@@ -284,6 +415,22 @@ else:
         check (e.info.httpMethod, e.info.path, e.info.route, e.info.protocol) ==
               ("GET", path, route, HttpProtocol.Http3)
 
+    test "the other requests of the connection go on (#455)":
+      let (cert, key) = makeCertPair("vortex_onerror_h3_")
+      defer: removeDir(cert.parentDir)
+      var cfg = config(recordError)
+      cfg.certFile = cert
+      cfg.keyFile = key
+      let srv = app().start(0, config = cfg)
+      defer: srv.close()
+      let u = "https://127.0.0.1:" & $srv.port
+      # /ok opens the connection the two at once then share.
+      let (o, rc) = h3curl(h3, "-w ' %{num_connects};' " & u & "/ok --next -sk " &
+        "--http3-only -Z -w ' %{num_connects};' " & u & "/slow " & u & "/defect")
+      check rc == 0
+      check o.startsWith("ok 1;") and "slow 0;" in o and plain500 & " 0;" in o
+      check one().msg == "secret"
+
     test "a raise leaves no request without an answer":
       let (cert, key) = makeCertPair("vortex_onerror_h3_")
       defer: removeDir(cert.parentDir)
@@ -299,10 +446,7 @@ else:
                           ("/sink -d abc", "secret in a sink")]:
         checkpoint args
         let (outp, rc) = h3curl(h3, u & args)
-        if "/sink" in args and rc == 0:              # the body came with the head,
-          check outp == plain500                     # so the handler raised
-        else: check rc notin [0, 28]                 # 28: timed out
-        let got = takeErrors(1)
-        check got.len > 0 and got[0].msg == msg      # a sink hears of its end too
-        discard takeErrors(1, 100)
+        if "rain" in args: check rc notin [0, 28]    # cut; 28: timed out
+        else: check outp == plain500
+        check one().msg == msg
         check h3curl(h3, u & "/ok")[0] == "ok"

@@ -1255,6 +1255,13 @@ proc reportError*(req: Request, e: ref Exception) {.raises: [].} =
   except Exception: discard            # the error matters more than its request
   req.core.reportError(info, e)
 
+proc closeAccepted(req: Request) {.raises: [].} =
+  ## The handler raised after `acceptWebSocket`: there is no response to answer 500
+  ## with, and nobody will close the WebSocket, so it ends as after a raise in one of
+  ## its callbacks (#455).
+  let ws = WebSocket(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream)
+  if ws.isAlive: ws.close(1011)
+
 proc handlerRaised*(req: Request, e: ref Exception) {.raises: [].} =
   ## Internal: a handler let `e` escape, and so ended its request itself: no
   ## onDisconnect after it (#431).
@@ -1263,6 +1270,7 @@ proc handlerRaised*(req: Request, e: ref Exception) {.raises: [].} =
     let rs = reqState(req)
     if rs != nil: dropGone(req.core, rs[])
   except CatchableError: discard
+  req.closeAccepted()
 
 # --- responding -------------------------------------------------------------
 
@@ -2112,6 +2120,7 @@ proc endDeclinedBody*(req: Request) {.raises: [].} =
   req.core.endSink(c.rs.onBodyCb)
 
 proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
+proc failRequest*(req: Request) {.gcsafe.}
 
 proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
              {.gcsafe.}, manualAck = false) =
@@ -2152,6 +2161,11 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## body: unless some of it is here, `cb` gets the end at once, with
   ## `req.bodyComplete` false.
   ##
+  ## If `cb` raises, a Defect too, the request is answered `500`, like that of a
+  ## handler that raises, or a streamed response already in progress is aborted.
+  ## `cb` is not called again: the rest of the body is discarded, and there is no
+  ## `last` call. Other requests of the connection go on.
+  ##
   ## Callbacks may end or write to other requests, whose callbacks then run inside
   ## this one, up to a fixed depth; past that they run once it has returned. So do not
   ## poll the async dispatcher (`waitFor`) in a callback until another was made.
@@ -2163,12 +2177,15 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
   ## handler, which may refuse the upload without reading it (#428).
   if currentThreadId() != req.core.threadId: return
   let sink = cb
+  var failed = false
   let cb: BodyCb = proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+    if failed: return
     forgetReported()
     try: sink(chunk, last)
-    except Exception as e:
-      req.reportError(e)             # whoever called may only contain it (#430)
-      raise
+    except Exception as e:           # contained here: the callers are codecs, which
+      failed = true                  # could only give up the connection (#455)
+      req.reportError(e)
+      req.failRequest()
   var replaced: BodyCb              # freed last: a destructor of what it captured
                                     # may answer a request, this one included
   var rs = reqState(req)
@@ -3059,9 +3076,11 @@ template stream*(res: Response, contentType: string, body: untyped) =
 template stream*(res: Response, body: untyped) =
   res.stream(Http200, "application/octet-stream", [], body)
 
-proc failSink*(req: Request) =
-  ## Internal: a `req.stream` block raised. Answer 500, or cut the streamed
-  ## response already in progress; a response already complete stands.
+proc failRequest*(req: Request) =
+  ## Internal: application code raised while it served `req`. Answer 500, or cut
+  ## the streamed response already in progress; a response already complete stands.
+  ## Loop thread only.
+  req.closeAccepted()
   let res = response(req)
   if res.responded: res.abort()
   else: res.send(Http500, "500 Internal Server Error")
@@ -3073,8 +3092,8 @@ template stream*(req: Request, chunk, last, body: untyped) =
   ## consumes one). Sugar over `req.onBody`; use in a handler dispatched for a
   ## streaming route.
   ##
-  ## If `body` raises, the request is answered `500`, like any handler that
-  ## raises, or a streamed response already in progress is aborted (mirroring
+  ## If `body` raises, a Defect too, the request is answered `500`, like any handler
+  ## that raises, or a streamed response already in progress is aborted (mirroring
   ## `res.stream`). Either way `body` does not run again: the rest of the upload
   ## is discarded, and there is no `last` call, so release what the block holds
   ## before letting an exception out of it.
@@ -3087,20 +3106,7 @@ template stream*(req: Request, chunk, last, body: untyped) =
   ##     if last:
   ##       if req.bodyComplete: res.send(Http200, "stored\n")
   ##       else: sink.discard()
-  block:
-    let capturedReq = req
-    var failed = false
-    capturedReq.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} =
-      if failed: return
-      try:
-        body
-      except CatchableError as e:
-        failed = true
-        reportError(capturedReq, e)
-        failSink(capturedReq)
-      except Defect:
-        failed = true        # the loop closes the connection, as for a handler
-        raise)
+  req.onBody(proc(chunk: openArray[char], last: bool) {.gcsafe.} = body)
 
 # --- the client going away (#431) ---------------------------------------------
 

@@ -345,9 +345,10 @@ proc h3GracefulClose*(conn: H3Conn, code = 0'u64) {.gcsafe.}
 proc h3StreamAbort*(conn: H3Conn, sid: uint64) {.gcsafe.}
 
 proc h3Fail*(conn: H3Conn) =
-  ## A handler or callback of this connection raised past its own handling: close
-  ## the connection, as over HTTP/1.1 and HTTP/2. Until that is on the wire,
-  ## nothing more of what the client sends reaches the application.
+  ## Something raised past the handling of what the application lets escape, which
+  ## costs one request (#455): close the connection, as over HTTP/1.1 and HTTP/2.
+  ## Until that is on the wire, nothing more of what the client sends reaches the
+  ## application.
   conn.failed = true
   h3GracefulClose(conn, 0x0102)                # H3_INTERNAL_ERROR
 
@@ -546,10 +547,9 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   if usid > h3c.lastStreamId: h3c.lastStreamId = usid
   # Streaming route or ws-connect dispatch on headers; body flows via onBody.
   if not st.isWsConnect and hasStreamRoute(h3c.core):
-    containing(h3c, usid):
-      st.rs.reqStreaming = callStreamRoute(h3c.core, h3SlotFd(h3c.slot),
-        h3c.core.h3slots[h3c.slot].gen, uint32(sid))
-    if h3c.failed: return
+    let streaming = callStreamRoute(h3c.core, h3SlotFd(h3c.slot),
+      h3c.core.h3slots[h3c.slot].gen, uint32(sid))
+    st.rs.reqStreaming = streaming       # st, a table lookup, after the user code
   if not st.isWsConnect:
     if (st.rs.bodyLimit.isSome or not st.rs.reqStreaming) and
         st.contentLength > int64(st.rs.bodyCap(gMaxBody)):

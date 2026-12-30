@@ -37,7 +37,7 @@ export request except dispatchBlockingData, dispatchBlockingResult,
                       isStreamed, bodyUnclaimed, noteBodyDropped,  # internal
                       emitFileStart, applyFileStart, applyFileChunk,
                       fileChunkFailed,
-                      failSink, attachSink, promptBody, BodySink, noteRoute, reportError,
+                      failRequest, attachSink, promptBody, BodySink, noteRoute, reportError,
                       handlerRaised, setBodyLimit
 export server
 export routing
