@@ -116,7 +116,8 @@ method compress*(s: ZstdStream, data: openArray[char], last: bool): string
 proc zstdDecode*(data: openArray[char], maxOut: int): DecodeResult =
   ## `tooLarge` distinguishes an over-cap body (-> 413) from a corrupt one. A zstd
   ## body may have several frames (RFC 8878 3), whose contents follow each other;
-  ## `maxOut` bounds them together. Anything else after a frame is corrupt (#459).
+  ## `maxOut` bounds them together, `maxParts` their number. Anything else after a
+  ## frame is corrupt (#459).
   if maxOut <= 0: return (false, false, "")
   let dctx = zstdCreateDCtx()
   if dctx == nil: return (false, false, "")
@@ -124,6 +125,7 @@ proc zstdDecode*(data: openArray[char], maxOut: int): DecodeResult =
   var input = ZstdInBuffer(
     src: (if data.len > 0: unsafeAddr data[0] else: nil),
     size: csize_t(data.len), pos: 0)
+  var framesLeft = maxParts(maxOut) - 1
   boundedInflate(data.len, maxOut,
     proc(dst: ptr uint8, cap: int): tuple[produced: int, state: InflateState] =
       var output = ZstdOutBuffer(dst: dst, size: csize_t(cap), pos: 0)
@@ -136,6 +138,9 @@ proc zstdDecode*(data: openArray[char], maxOut: int): DecodeResult =
                       elif output.pos < output.size: infError      # truncated
                       else: infMore
           return (int(output.pos), state)
+        if rc == 0:
+          if framesLeft == 0: return (0, infError)
+          dec framesLeft
         # On to the next frame, or the rest of this one, while that reads anything:
         # an empty frame needs no room, so it must not count as going over the cap.
         if rc != 0 and input.pos == before: return (int(output.pos), infMore))

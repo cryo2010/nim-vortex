@@ -102,7 +102,8 @@ const inflateAutoWindowBits = cint(15 + 32)   # auto-detect gzip/zlib headers
 proc gunzip*(data: openArray[char], maxOut: int): DecodeResult =
   ## `tooLarge` distinguishes an over-cap body (-> 413) from a corrupt one. A gzip
   ## body may have several members (RFC 1952 2.2), whose contents follow each other;
-  ## `maxOut` bounds them together. Anything else after a member is corrupt (#459).
+  ## `maxOut` bounds them together, `maxParts` their number. Anything else after a
+  ## member is corrupt (#459).
   if maxOut <= 0: return (false, false, "")
   var strm: ZStream
   if inflateInit2(addr strm, inflateAutoWindowBits, zlibVersion(),
@@ -112,6 +113,7 @@ proc gunzip*(data: openArray[char], maxOut: int): DecodeResult =
   if data.len > 0:
     strm.nextIn = cast[ptr uint8](unsafeAddr data[0])
   strm.availIn = cuint(data.len)
+  var membersLeft = maxParts(maxOut) - 1
   boundedInflate(data.len, maxOut,
     proc(dst: ptr uint8, cap: int): tuple[produced: int, state: InflateState] =
       strm.nextOut = dst
@@ -120,6 +122,8 @@ proc gunzip*(data: openArray[char], maxOut: int): DecodeResult =
       # The next member is started here, not in the next step: one that is empty
       # needs no room, so it must not count as going over the cap.
       while rc == zStreamEnd and strm.availIn > 0 and strm.nextIn[] == 0x1f:
+        if membersLeft == 0: return (0, infError)
+        dec membersLeft
         discard inflateReset(addr strm)
         rc = inflate(addr strm, zNoFlush)
       let produced = cap - int(strm.availOut)

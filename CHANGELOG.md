@@ -375,6 +375,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS and the BSDs: a client that closed its sending side after a pipeline of
   requests, and then reset the connection just while its last request was in line,
   went unnoticed. The connection stayed open until that request was answered. (#519)
+- A compressed request body (`decompressRequest`) may have 1000 gzip members or zstd
+  frames, and one more for every 16 KiB of `maxBodySize`; past that it is answered `400`.
+  A body of hundreds of thousands of empty ones held an event loop for a tenth of a
+  second. Files that were joined, and `bgzip`'s with a member for each 64 KiB, stay far
+  below that. (#459)
 - `req.form` and `req.files` read the rest of a multipart body again for each part whose
   delimiter follows a bare LF, so that a body of 1 MB made for it held an event loop for
   most of a minute, and one of 8 MB for an hour. Parts now take time in proportion to

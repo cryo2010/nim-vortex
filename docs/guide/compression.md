@@ -22,6 +22,7 @@ The **inbound** direction is opt-in with `config.decompressRequest`: a request
 whose `Content-Encoding` is `gzip`, `br`, or `zstd` is transparently decoded into `req.body`,
 a gzip body of several members and a zstd one of several frames included. A body that does not
 decode, or has anything after its end, is answered `400`; one larger than `maxBodySize` decoded, `413`.
+It may have 1000 members or frames, and one more for every 16 KiB of `maxBodySize` (1512 by default), or it is answered `400`.
 Streaming routes (`streaming = true`) are not decoded: `req.onBody`, `req.stream` and
 `req.read` give the encoded bytes, with `Content-Encoding` still in the request headers,
 so the handler decodes them and bounds the decoded size itself.

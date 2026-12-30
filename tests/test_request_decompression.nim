@@ -11,7 +11,7 @@ when not defined(httpGzip) and not defined(httpBrotli) and not defined(httpZstd)
   echo "SKIP: request decompression needs -d:httpGzip, -d:httpBrotli and/or -d:httpZstd"
   quit 0
 
-import std/[unittest, os, osproc, strutils, httpcore, net, monotimes, times]
+import std/[unittest, os, osproc, strutils, httpcore, net]
 import vortex/[settings, request, server, routing]
 import ./helper
 when defined(httpGzip): import vortex/gzip
@@ -119,15 +119,25 @@ suite "request-body decompression":
         writeFile(tmp / "bombs", pack(half).repeat(500))
         check post(false, enc, tmp / "bombs")[0] == 413
 
-      test "a body of tiny " & enc & " members takes linear time (#459)":
+      test "the number of " & enc & " members is bounded (#459)":
+        const most = 1000 + maxBody div (16 * 1024)
         for one in [pack(""), pack("x")]:
-          let n = maxBody div one.len
-          writeFile(tmp / "tiny", one.repeat(n))
-          let t0 = getMonoTime()
-          let (status, body) = post(false, enc, tmp / "tiny")
-          check status == 200
-          check body.len == (if one == pack(""): 0 else: n)
-          check getMonoTime() - t0 < initDuration(seconds = 10)
+          for (n, want) in {most: 200, most + 1: 400, maxBody div one.len: 400}:
+            checkpoint $n & " of " & $one.len & " bytes"
+            writeFile(tmp / "tiny", one.repeat(n))
+            for h2 in [false, true]:
+              let (status, body) = post(h2, enc, tmp / "tiny")
+              check status == want
+              if want == 200: check body.len == (if one == pack(""): 0 else: n)
+
+      test "a " & enc & " body in blocks of 64 KiB, as bgzip makes them (#459)":
+        var blocks, whole = ""
+        for i in 0 ..< maxBody div (64 * 1024):
+          let part = repeat(char(ord('a') + i mod 26), 64 * 1024)
+          blocks.add pack(part)
+          whole.add part
+        writeFile(tmp / "blocks", blocks & pack(""))
+        check post(false, enc, tmp / "blocks") == (200, whole)
 
   test "a route's own maxBodySize bounds the decoded size over HTTP/3 (#429)":
     let h3 = findH3Curl()
