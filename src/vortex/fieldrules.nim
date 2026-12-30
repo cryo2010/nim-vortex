@@ -34,20 +34,18 @@ func isLowerAscii*(s: string): bool =
     if c in 'A'..'Z': return false
   true
 
+const badValueBytes = {'\x00' .. '\x08', '\x0a' .. '\x1f', '\x7f'}
+
 func validFieldValue*(val: string): bool =
-  ## RFC 9113 8.2.1 / RFC 9114 4.1.2: no field (pseudo or regular) may carry
-  ## NUL, CR, or LF in its value -- a header-injection / smuggling vector if
-  ## reflected or proxied to h1. The strict h1 parser rejects these bytes
-  ## outright. A value that starts or ends with SP or HTAB is also malformed.
+  ## RFC 9110 5.5: no field (pseudo or regular) may carry a control byte other
+  ## than HTAB in its value -- CR, LF and NUL are a header-injection / smuggling
+  ## vector if reflected or proxied to h1, whose parser rejects them all too.
+  ## Bytes from 0x80 are fine (UTF-8, obs-text). A value that starts or ends with
+  ## SP or HTAB is also malformed (RFC 9113 8.2.1 / RFC 9114 4.1.2).
   for ch in val:
-    let b = uint8(ch)
-    if b == 0x00'u8 or b == 0x0a'u8 or b == 0x0d'u8: return false
-  if val.len > 0:
-    let f = uint8(val[0])
-    let l = uint8(val[^1])
-    if f == 0x20'u8 or f == 0x09'u8 or l == 0x20'u8 or l == 0x09'u8:
-      return false                             # leading/trailing SP/HTAB (#240.7)
-  true
+    if ch in badValueBytes: return false
+  val.len == 0 or
+    (val[0] notin {' ', '\t'} and val[^1] notin {' ', '\t'})     # (#240.7)
 
 func isKnownMethod*(m: string): bool =
   ## An exact-match check against the HTTP methods this server can route
@@ -149,10 +147,34 @@ func validTrailerField*(name, val: string): bool =
   ## The forbidden set is forbiddenResponseTrailerField's, the one the outbound
   ## trailer writers share, so content-length is rejected here too: storing it
   ## would let a handler that logs or relays req.trailers emit a second
-  ## Content-Length for the same message (#238).
-  name.len > 0 and name[0] != ':' and
+  ## Content-Length for the same message (#238). So is Host, which would name a
+  ## second target (and which nghttp3 may refuse, see classifyRequestHead).
+  name.len > 0 and name != "host" and
     validFieldName(name) and validFieldValue(val) and
     not forbiddenResponseTrailerField(name)
+
+const
+  authorityChars = {'0'..'9', 'A'..'Z', 'a'..'z', '-', '.', '_', '~', '%', '!',
+                    '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '[', ']'}
+    ## RFC 3986 3.2.2 and 3.2.3: a host and port, with no userinfo (RFC 9113
+    ## 8.3.1 / RFC 9114 4.3.1).
+  schemeChars = {'0'..'9', 'A'..'Z', 'a'..'z', '+', '-', '.'}
+
+func validAuthority(s: string): bool =
+  for ch in s:
+    if ch notin authorityChars: return false
+  s.len > 0
+
+func validScheme(s: string): bool =
+  for ch in s:
+    if ch notin schemeChars: return false
+  s.len > 0 and s[0] in {'A'..'Z', 'a'..'z'}
+
+func validPath(path, meth: string): bool =
+  ## RFC 9113 8.3.1 / RFC 9114 4.3.1: the path starts with `/`, or is `*` for
+  ## OPTIONS. Control bytes are caught by validFieldValue.
+  if path == "*": return meth == "OPTIONS"
+  path.len > 0 and path[0] == '/' and ' ' notin path
 
 type RequestHeadClass* = enum
   rhInvalid    ## malformed: reject the request / reset the stream
@@ -165,9 +187,13 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
   ## Validate a decoded h2/h3 request field list (RFC 9113 8.3 / RFC 9114
   ## 4.3): pseudo-header dedup and ordering (none after a regular field),
   ## unknown pseudo names, field name/value byte validation, the
-  ## authority-or-Host rule for http(s) schemes (RFC 9113 8.3.1), and
+  ## authority-or-Host rule (RFC 9113 8.3.1), connection-specific fields, and
   ## Extended CONNECT classification. Extracts the pseudo-header values into
   ## the out-params. Pure (no live connection), so it is unit-testable.
+  ##
+  ## On HTTP/3 this runs ahead of nghttp3, to which a malformed request is an
+  ## error of the whole connection. So it must refuse all that nghttp3 refuses
+  ## (nghttp3_http.c), or one bad request ends its neighbours again (#465).
   var seenMethod, seenPath, seenScheme, seenAuthority, seenProtocol = false
   var hasHost = false
   var pseudoDone = false
@@ -188,6 +214,7 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
         seenScheme = true; scheme = val
       of ":authority":
         if seenAuthority: return rhInvalid
+        if not validAuthority(val): return rhInvalid
         seenAuthority = true; authority = val
       of ":protocol":                          # RFC 8441 Extended CONNECT
         if seenProtocol: return rhInvalid
@@ -196,12 +223,18 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
     else:
       pseudoDone = true
       if not validFieldName(name): return rhInvalid
-      if name == "host": hasHost = true
+      if name == "host":
+        if hasHost or not validAuthority(val): return rhInvalid
+        hasHost = true
+      # RFC 9113 8.2.2 / RFC 9114 4.2: connection-specific fields.
+      if isForbiddenResponseField(name) or name == "te" and val != "trailers":
+        return rhInvalid
   # An Extended CONNECT websocket carries :protocol plus a full
   # :scheme/:path/:authority (unlike a plain CONNECT, which omits them and
   # we do not support).
   if meth == "CONNECT" and protocol == "websocket":
-    if path.len == 0 or scheme.len == 0 or not seenAuthority: return rhInvalid
+    if not validPath(path, meth) or not validScheme(scheme) or
+        not seenAuthority: return rhInvalid
     return rhWebSocket
   if seenProtocol: return rhInvalid            # :protocol only for a ws-connect
   if meth == "CONNECT":
@@ -213,9 +246,8 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
     # (#240.5).
     return rhInvalid
   if not isKnownMethod(meth): return rhInvalid  # no silent GET fallback (#240.4)
-  if path.len == 0 or scheme.len == 0: return rhInvalid
-  # RFC 9113 8.3.1 / RFC 9110 7.2: an http(s) request needs a target
-  # authority, from :authority or a Host field.
-  if (scheme == "http" or scheme == "https") and not seenAuthority and
-      not hasHost: return rhInvalid
+  if not validPath(path, meth) or not validScheme(scheme): return rhInvalid
+  # RFC 9113 8.3.1 / RFC 9110 7.2: a request needs a target authority, from
+  # :authority or a Host field.
+  if not seenAuthority and not hasHost: return rhInvalid
   rhRequest

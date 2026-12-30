@@ -354,6 +354,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: a malformed request (a pseudo-header that is missing or sent twice, a
+  connection-specific field, a body that does not match its content-length, bad
+  trailers) resets its own stream with `H3_MESSAGE_ERROR`, as over HTTP/2. It closed
+  the connection, and every other request on it was lost. A stream that the client
+  opens and abandons before it sends a frame is forgotten, and one that arrives after
+  the final GOAWAY is refused with `H3_REQUEST_REJECTED`; it was left unanswered.
+  (#465)
+- HTTP/2 and HTTP/3 refuse as malformed a request with control characters in a field
+  value, more than one `host`, userinfo or other characters that do not belong in
+  `:authority`, a `:path` that does not start with `/` (or is not `*` for `OPTIONS`),
+  or a `host` trailer. (#465)
 - A `PRIORITY_UPDATE` for an HTTP/3 request that is open or finished, as browsers
   send when a page changes what it needs first, no longer closes the connection.
   (#464)

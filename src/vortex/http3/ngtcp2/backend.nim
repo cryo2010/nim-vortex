@@ -40,6 +40,7 @@ type
 
   OnAccept = proc(user: pointer, conn: ptr VqConn, peerIp: cstring): pointer {.cdecl.}
   OnHeaders = proc(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.cdecl.}
+  OnMalformed = proc(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.}
   OnBody = proc(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.cdecl.}
   OnStream = proc(user, connUd: pointer, sid: int64) {.cdecl.}
   OnStreamClose = proc(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.}
@@ -50,6 +51,7 @@ type
   VqCallbacks {.importc, header: "vq_ngtcp2.h", bycopy.} = object
     on_accept: OnAccept
     on_headers: OnHeaders
+    on_malformed: OnMalformed
     on_body: OnBody
     on_stream_end: OnStream
     on_stream_close: OnStreamClose
@@ -179,8 +181,8 @@ type
                              ## credit: it must never be dispatched (#237)
     refused: bool            ## answered 413: the rest of the body is dropped and
                              ## the handler, if not started, never is
-    contentLength: int64     ## declared content-length (-1 = absent); reconciled
-                             ## against bodyReceived at stream end (#257)
+    contentLength: int64     ## declared content-length (-1 = absent). The shim
+                             ## holds the body to it, see cbMalformed
     bodyReceived: int64      ## cumulative DATA payload bytes received
     respDeclaredLen: int64   ## Content-Length this streamed RESPONSE declared
                              ## (-1 = none); set by h3SendHead
@@ -461,13 +463,33 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
 
 proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome)
 
-proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.cdecl.} =
-  let h3c = cast[H3Conn](connUd)
-  let usid = uint64(sid)
+proc openStream(h3c: H3Conn, usid: uint64) =
   if usid notin h3c.streams:
     h3c.streams[usid] = H3Stream(id: usid, contentLength: -1,
                                  respDeclaredLen: -1)
     beginLife(h3c.core, h3c.streams[usid].rs, HttpProtocol.Http3, h3c.remoteAddr)
+
+proc rejectHead(h3c: H3Conn, usid: uint64) =
+  ## A malformed request head: an error of its stream (RFC 9114 4.1.2).
+  endLife(h3c.core, h3c.streams[usid].rs, RequestOutcome.Aborted)
+  vqStreamReset(h3c.vq, int64(usid), 0x010e)     # H3_MESSAGE_ERROR
+  h3c.streams.del(usid)
+
+proc cbMalformed(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
+  ## The shim found what cbHeaders cannot see: a body that does not match its
+  ## content-length (RFC 9110 8.6), at the frame that goes past it or at the end,
+  ## or a request that ended before its head. The stream may be on the ready
+  ## list already: `rejected` makes the dispatcher skip it (#237).
+  let h3c = cast[H3Conn](connUd)
+  let usid = uint64(sid)
+  h3c.openStream(usid)
+  if not h3c.streams[usid].rejected and not h3c.streams[usid].refused:
+    rejectStream(h3c, usid, appErr)
+
+proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.cdecl.} =
+  let h3c = cast[H3Conn](connUd)
+  let usid = uint64(sid)
+  h3c.openStream(usid)
   template st: H3Stream = h3c.streams[usid]
   if st.headersDone:
     # A header block after the request head is the trailer section (RFC 9114
@@ -502,25 +524,22 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   st.rs.life.setHead(st.headers)
   case classifyH3Headers(st.headers)
   of h3hInvalid:
-    endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-    vqStreamReset(h3c.vq, sid, 0x010e)   # H3_MESSAGE_ERROR
-    h3c.streams.del(usid)
+    rejectHead(h3c, usid)
     return
   of h3hWebSocket: st.isWsConnect = true
   of h3hRequest: discard
   for (name, val) in st.headers:
     if name == ":method": st.isHead = val == "HEAD"
     elif name == "content-length":
-      # RFC 9110 8.6 grammar (1*DIGIT), non-negative, no duplicate-with-different
-      # value; the Nim side owns this (nghttp3 may reconcile length but not the
-      # digits-only grammar / duplicate rule) so a mis-parsed length can't smuggle
-      # when the request is proxied (#257). Shared grammar (fieldrules, also h1/h2).
+      # RFC 9110 8.6 grammar (1*DIGIT), so a mis-parsed length can't smuggle when
+      # the request is proxied (#257). Shared (fieldrules, also h1/h2). A second
+      # one and a value no QUIC stream can hold would fail nghttp3.
       var cl: int64
-      case parseContentLength(val, st.contentLength, cl)
-      of clOk: st.contentLength = cl
-      else:
-        endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-        vqStreamReset(h3c.vq, sid, 0x010e); h3c.streams.del(usid); return
+      if st.contentLength >= 0 or
+          parseContentLength(val, -1, cl) != clOk or cl >= 1'i64 shl 62:
+        rejectHead(h3c, usid)
+        return
+      st.contentLength = cl
   st.headersDone = true
   st.bodyAt = h3c.core.nowSec
   if usid > h3c.lastStreamId: h3c.lastStreamId = usid
@@ -661,30 +680,13 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
   let old = st.body.len
   st.body.setLen(old + int(len))
   if len > 0: copyMem(addr st.body[old], data, int(len))
-  st.bodyReceived += int64(len)   # for content-length reconciliation (#257)
+  st.bodyReceived += int64(len)
   if st.rs.reqStreaming:
     # Track received-but-uncredited body bytes so a stream that tears down with
     # bytes the handler never read (or a manualAck consumer stopped early)
     # returns them to the connection window at teardown (see creditRemainder);
     # deliverBody's auto-ack and h3AckBody decrement this as they credit.
     st.uncredited += int(len)
-    if st.contentLength >= 0 and st.bodyReceived > st.contentLength:
-      # Already past the declared content-length: malformed now, not only at
-      # cbStreamEnd. A streaming route relays each chunk as it arrives, so an
-      # end-of-stream-only check lets the excess bytes reach an h1 upstream
-      # under the declared length before the reset (request smuggling), the h3
-      # twin of the h2 guard in http2/codec.nim (#237). Reset and let
-      # cbStreamClose clean up; creditRemainder returns these uncredited bytes
-      # to the connection window, so nothing leaks.
-      #
-      # Mark the stream rejected so the dispatcher skips the entry cbEndHeaders
-      # already queued on the ready list: head, body and FIN can all arrive in
-      # one read batch, in which case this runs before the handler exists and
-      # only the flag stops it running afterwards. Drop what was buffered too --
-      # the sink does not exist yet on that path, so the bytes would otherwise
-      # sit in st.body until cbStreamClose.
-      rejectStream(h3c, usid, 0x010e)          # H3_MESSAGE_ERROR
-      return
     containing(h3c, usid): deliverBody(h3c, usid, false)
   elif len > 0 and h3c.vq != nil:
     # Buffered request body (#220): nghttp3_conn_read_stream does not credit
@@ -720,15 +722,6 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
   if st.ws != nil:
     let w = WsConn(st.ws)
     containing(h3c, usid): wsPeerClosed(h3c.core, nil, w)
-  elif st.contentLength >= 0 and st.bodyReceived != st.contentLength:
-    # Declared content-length disagrees with the DATA received: malformed request
-    # (RFC 9110 8.6). Reset the stream; cbStreamClose delivers EOF to a suspended
-    # handler and cleans up (#257). Do not dispatch/deliver a clean completion:
-    # a streaming route was queued on the ready list back in cbEndHeaders and
-    # the handler has not necessarily run yet (everything up to the FIN can
-    # arrive in one read batch), so flag the stream and let the dispatcher drop
-    # the queued entry (#237).
-    rejectStream(h3c, usid, 0x010e)            # H3_MESSAGE_ERROR
   elif st.rs.reqStreaming:
     st.rs.bodyEnded = true
     containing(h3c, usid): deliverBody(h3c, usid, true)
@@ -1039,7 +1032,8 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   gMaxStreams = maxStreams
   var cfg: VqConfig
   cfg.user = core
-  cfg.cb = VqCallbacks(on_accept: cbAccept, on_headers: cbHeaders, on_body: cbBody,
+  cfg.cb = VqCallbacks(on_accept: cbAccept, on_headers: cbHeaders,
+    on_malformed: cbMalformed, on_body: cbBody,
     on_stream_end: cbStreamEnd, on_stream_close: cbStreamClose,
     on_stream_writable: cbStreamWritable, on_stream_sent: cbStreamSent,
     on_conn_close: cbConnClose, on_send: cbSend)

@@ -62,6 +62,13 @@ typedef struct {
   void (*on_headers)(void *user, void *conn_ud, int64_t stream_id,
                      VqHeader *hdrs, size_t n);
 
+  /* The request is not well-formed in a way on_headers cannot see (its body does
+   * not match its content-length, or it ends before its header section): the
+   * stream is reset with app_error when this returns. on_headers may not have
+   * been called for it. */
+  void (*on_malformed)(void *user, void *conn_ud, int64_t stream_id,
+                       uint64_t app_error);
+
   /* A DATA chunk (request body). data borrowed for the call. */
   void (*on_body)(void *user, void *conn_ud, int64_t stream_id,
                   uint8_t *data, size_t len);

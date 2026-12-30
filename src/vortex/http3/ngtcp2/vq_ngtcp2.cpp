@@ -70,6 +70,7 @@ constexpr size_t kMaxUdpPayload = 1452;   // conservative IPv4 path MTU
 // peer sends us, costing throughput on a large-MTU path.
 constexpr size_t kMaxRecvUdpPayload = 65527;
 constexpr size_t kScidLen = 18;           // our connection-id length
+constexpr size_t kQpackTable = 4096;      // dynamic table we let a client use
 
 // unique_ptr deleters for the C OpenSSL handles the shim owns. Scoped locals
 // (loadKey/loadCertChain/makeCtx) then free on every path, and the Engine's
@@ -136,6 +137,39 @@ struct Body {
   size_t backlog() const { return static_cast<size_t>(end - handed); }
 };
 
+// A QUIC variable-length integer (RFC 9000 16) that may arrive in pieces.
+struct Varint {
+  uint64_t v = 0;
+  int left = -1;              // bytes still to come, -1 before the first
+  bool feed(uint8_t b) {      // true when `b` completes it
+    if (left < 0) {
+      left = (1 << (b >> 6)) - 1;
+      v = b & 0x3f;
+    } else {
+      v = v << 8 | b;
+      --left;
+    }
+    if (left > 0) return false;
+    left = -1;
+    return true;
+  }
+};
+
+constexpr uint64_t kFrameData = 0x00, kFrameHeaders = 0x01;   // RFC 9114 7.2
+
+// What a request stream has sent so far, followed ahead of nghttp3 so that a
+// request it would reject never reaches it (see feedRequest).
+struct RequestReader {
+  enum At { kType, kLength, kHeaders, kOther } at = kType;
+  enum Part { kHead, kBody, kDone } part = kHead;
+  Varint num;
+  uint64_t type = 0, left = 0;   // the current frame, and its bytes to come
+  std::string section;           // the HEADERS payload that has arrived
+  uint64_t declared = 0, body = 0;   // content-length and DATA bytes
+  bool hasLength = false;
+  bool connect = false;
+};
+
 struct Stream {
   int64_t id = -1;
   Body body;
@@ -156,9 +190,9 @@ struct Stream {
                               // ours: its close stays a reset for the budget
   bool headDone = false;      // the request's header section is complete
   int64_t headAt = 0;         // when a sweep first saw it was not (seconds)
-  // request header accumulation (owned copies; borrowed to on_headers)
-  std::vector<std::string> hdrStore;
-  std::vector<VqHeader> hdrs;
+  bool dropped = false;       // reset or stopped by us: what the client still
+                              // sends on it is not read
+  RequestReader rd;
   void *conn_ud = nullptr;    // vortex per-conn context (cached for callbacks)
 };
 
@@ -169,6 +203,12 @@ struct Conn {
   Engine *engine = nullptr;
   ngtcp2_conn *conn = nullptr;
   nghttp3_conn *h3 = nullptr;
+  // A second decoder of the client's field sections, see feedRequest.
+  nghttp3_qpack_decoder *qdec = nullptr;
+  nghttp3_qpack_stream_context *qctx = nullptr;
+  std::unordered_map<int64_t, Varint> uniTypes;   // streams whose type is not
+                                                  // complete yet
+  int64_t encoderStream = -1;         // the client's QPACK encoder stream
   SSL *ssl = nullptr;
   ngtcp2_crypto_ossl_ctx *ossl = nullptr;
   void *conn_ud = nullptr;            // vortex h3-slot handle (from on_accept)
@@ -206,6 +246,8 @@ struct Conn {
   // destructors (streams etc.) run afterwards, as before.
   ~Conn() {
     if (h3) nghttp3_conn_del(h3);
+    nghttp3_qpack_stream_context_del(qctx);
+    nghttp3_qpack_decoder_del(qdec);
     if (conn) ngtcp2_conn_del(conn);
     if (ossl) ngtcp2_crypto_ossl_ctx_del(ossl);
     if (ssl) {
@@ -340,47 +382,6 @@ int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t final_size,
 
 // --- nghttp3 callbacks ------------------------------------------------------
 
-int h3BeginHeaders(nghttp3_conn *, int64_t stream_id, void *cud, void *sud) {
-  auto *c = static_cast<Conn *>(cud);
-  if (Stream *s = c->stream(stream_id)) {
-    s->hdrStore.clear();
-    s->hdrs.clear();
-  }
-  return 0;
-}
-
-int h3RecvHeader(nghttp3_conn *, int64_t stream_id, int32_t, nghttp3_rcbuf *name,
-                 nghttp3_rcbuf *value, uint8_t, void *cud, void *) {
-  auto *c = static_cast<Conn *>(cud);
-  Stream *s = c->stream(stream_id);
-  if (!s) return 0;
-  nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
-  nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
-  s->hdrStore.emplace_back(reinterpret_cast<char *>(n.base), n.len);
-  s->hdrStore.emplace_back(reinterpret_cast<char *>(v.base), v.len);
-  return 0;
-}
-
-int h3EndHeaders(nghttp3_conn *, int64_t stream_id, int, void *cud, void *) {
-  auto *c = static_cast<Conn *>(cud);
-  Stream *s = c->stream(stream_id);
-  if (!s) return 0;
-  s->headDone = true;
-  // hdrStore holds [name,value,...]; build the borrowed VqHeader view now that
-  // the backing strings will not move (no further push during the callback).
-  s->hdrs.clear();
-  for (size_t i = 0; i + 1 < s->hdrStore.size(); i += 2) {
-    s->hdrs.push_back(VqHeader{s->hdrStore[i].data(), s->hdrStore[i].size(),
-                               s->hdrStore[i + 1].data(),
-                               s->hdrStore[i + 1].size()});
-  }
-  auto &cb = c->engine->cfg.cb;
-  if (cb.on_headers)
-    cb.on_headers(c->engine->cfg.user, c->conn_ud, stream_id,
-                  s->hdrs.data(), s->hdrs.size());
-  return 0;
-}
-
 int h3RecvData(nghttp3_conn *, int64_t stream_id, const uint8_t *data,
                size_t datalen, void *cud, void *) {
   auto *c = static_cast<Conn *>(cud);
@@ -439,6 +440,15 @@ int h3AckedStreamData(nghttp3_conn *, int64_t stream_id, uint64_t datalen,
   return 0;
 }
 
+// nghttp3 will not take this request: it came after our final GOAWAY. Tell the
+// client, which may then send it elsewhere (RFC 9114 5.2).
+int h3RejectStream(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code,
+                   void *cud, void *) {
+  vq_stream_reset(reinterpret_cast<VqConn *>(static_cast<Conn *>(cud)),
+                  stream_id, app_error_code);
+  return 0;
+}
+
 // nghttp3 response body source: hand the next un-handed run, EOF at fin.
 nghttp3_ssize h3ReadData(nghttp3_conn *, int64_t stream_id, nghttp3_vec *vec,
                          size_t, uint32_t *pflags, void *cud, void *) {
@@ -465,7 +475,7 @@ int setupHttpConn(Conn *c) {
   nghttp3_settings settings;
   nghttp3_settings_default(&settings);
   settings.qpack_blocked_streams = 0;
-  settings.qpack_max_dtable_capacity = 4096;
+  settings.qpack_max_dtable_capacity = kQpackTable;
   settings.enable_connect_protocol = 1;   // RFC 9220 WebSockets over HTTP/3
   // Advertise the configured header-section limit (#253). Without this nghttp3
   // leaves it unlimited, so the operator's max_field_section_size is silently
@@ -480,20 +490,15 @@ int setupHttpConn(Conn *c) {
       h3StreamClose,       // stream_close
       h3RecvData,          // recv_data
       h3DeferredConsume,   // deferred_consume
-      h3BeginHeaders,      // begin_headers
-      h3RecvHeader,        // recv_header
-      h3EndHeaders,        // end_headers
-      // A request's trailer section reuses the header callbacks (same
-      // signatures): begin clears the field store, recv appends, end delivers
-      // via on_headers. vortex's cbHeaders routes a post-head block into
-      // req.trailers (it keys off headersDone), so request trailers over h3 are
-      // surfaced like h1/h2 -- without these nghttp3 would drop them.
-      h3BeginHeaders,      // begin_trailers
-      h3RecvHeader,        // recv_trailer
-      h3EndHeaders,        // end_trailers
-      nullptr,             // stop_sending
+      nullptr,             // begin_headers: feedRequest reads field sections
+      nullptr,             // recv_header
+      nullptr,             // end_headers
+      nullptr,             // begin_trailers
+      nullptr,             // recv_trailer
+      nullptr,             // end_trailers
+      nullptr,             // stop_sending: h3RejectStream does both
       h3EndStream,         // end_stream
-      nullptr,             // reset_stream
+      h3RejectStream,      // reset_stream
       nullptr,             // shutdown
       nullptr,             // recv_settings
       nullptr,             // recv_origin
@@ -503,7 +508,10 @@ int setupHttpConn(Conn *c) {
 
   // The server's control + QPACK encoder/decoder unidirectional streams need 3
   // uni streams; ngtcp2 grants them via the peer's initial_max_streams_uni.
-  if (nghttp3_conn_server_new(&c->h3, &cbs, &settings, nullptr, c) != 0)
+  if (nghttp3_conn_server_new(&c->h3, &cbs, &settings, nullptr, c) != 0 ||
+      nghttp3_qpack_decoder_new(&c->qdec, kQpackTable, 0,
+                                nghttp3_mem_default()) != 0 ||
+      nghttp3_qpack_stream_context_new(&c->qctx, 0, nghttp3_mem_default()) != 0)
     return -1;
 
   int64_t ctrl = -1, enc = -1, dec = -1;
@@ -557,34 +565,286 @@ int cbStreamOpen(ngtcp2_conn *, int64_t stream_id, void *user_data) {
     if (c->h3)
       nghttp3_conn_set_stream_user_data(c->h3, stream_id,
                                         c->streams[stream_id].get());
+  } else {
+    c->uniTypes[stream_id] = Varint{};
   }
   return 0;
 }
 
-int cbRecvStreamData(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
+// --- reading requests -------------------------------------------------------
+//
+// To nghttp3 a malformed request is a connection error like any other: after it
+// nothing but nghttp3_conn_del may be called, and every other request on the
+// connection was lost with it. RFC 9114 4.1.2 makes it an error of the stream
+// alone, as HTTP/2 does (#465). So a request's frames are followed here first.
+// A field section is held back until it is complete, decoded, and given to
+// on_headers, which judges it by the rules shared with HTTP/2; then nghttp3 gets
+// its bytes. What on_headers refuses, and a body that does not match its
+// content-length, never reach nghttp3: the stream is reset and nghttp3 told to
+// forget it. Everything that is an error of the connection (frames that are cut
+// short or out of place, QPACK that does not decode) is left to nghttp3.
+//
+// Decoding needs the client's dynamic table, hence the decoder of our own, fed
+// with the same encoder stream. What it would write to its decoder stream is
+// dropped, as nghttp3 acknowledges the section when it reads it.
+
+// Give the client credit for `n` bytes that were read. A stream that was reset
+// needs none, but the connection does.
+void creditRead(Conn *c, int64_t stream_id, uint64_t n) {
+  if (!n || !c->conn) return;
+  ngtcp2_conn_extend_max_stream_offset(c->conn, stream_id, n);
+  ngtcp2_conn_extend_max_offset(c->conn, n);
+}
+
+// Hand bytes to nghttp3. Returns how many of them were framing, which nobody
+// else gives credit for, or < 0 with the connection failed.
+//
+// On an HTTP/3/QPACK protocol error, failConn deletes the now-poisoned
+// nghttp3_conn and schedules the close with the application error code (RFC
+// 9114/9204). The callback then returns CALLBACK_FAILURE (instead of 0), which
+// makes ngtcp2_conn_read_pkt abandon the remaining frames of this packet and the
+// packets coalesced behind it, rather than driving more callbacks from the same
+// datagram (#362). vq_engine_recv turns that error into the terminal
+// CONNECTION_CLOSE, keeping the h3 ccerr failConn just set.
+nghttp3_ssize toNghttp3(Conn *c, int64_t stream_id, const uint8_t *p, size_t n,
+                        int fin) {
+  nghttp3_ssize took = nghttp3_conn_read_stream(c->h3, stream_id, p, n, fin);
+  if (took < 0) failConn(c, static_cast<int>(took));
+  return took;
+}
+
+// Nothing more of this request is read: we reset it, or are about to.
+int dropRequest(Conn *c, Stream *s) {
+  s->dropped = true;
+  std::string().swap(s->rd.section);
+  // Tells the client's QPACK encoder that the section is not acknowledged.
+  if (int rv = nghttp3_conn_shutdown_stream_read(c->h3, s->id); rv != 0) {
+    failConn(c, rv);
+    return rv;
+  }
+  return 0;
+}
+
+int refuseRequest(Conn *c, Stream *s, uint64_t app_error) {
+  auto &cb = c->engine->cfg.cb;
+  if (cb.on_malformed)
+    cb.on_malformed(c->engine->cfg.user, c->conn_ud, s->id, app_error);
+  vq_stream_reset(reinterpret_cast<VqConn *>(c), s->id, app_error);
+  return dropRequest(c, s);
+}
+
+// Decode the complete field section `p`, `n` into `store` (name, value, name,
+// ...). Returns 0, or the nghttp3 error that ends the connection.
+int decodeSection(Conn *c, const uint8_t *p, size_t n,
+                  std::vector<std::string> &store) {
+  nghttp3_qpack_stream_context_reset(c->qctx);
+  for (;;) {
+    nghttp3_qpack_nv nv;
+    uint8_t flags = 0;
+    nghttp3_ssize took = nghttp3_qpack_decoder_read_request(
+        c->qdec, c->qctx, &nv, &flags, p, n, 1);
+    if (took < 0) return static_cast<int>(took);
+    p += took;
+    n -= static_cast<size_t>(took);
+    if (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
+      nghttp3_vec k = nghttp3_rcbuf_get_buf(nv.name);
+      nghttp3_vec v = nghttp3_rcbuf_get_buf(nv.value);
+      store.emplace_back(reinterpret_cast<char *>(k.base), k.len);
+      store.emplace_back(reinterpret_cast<char *>(v.base), v.len);
+      nghttp3_rcbuf_decref(nv.name);
+      nghttp3_rcbuf_decref(nv.value);
+    }
+    if (flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) return 0;
+    // It needs table entries that have not arrived. We allow no stream to wait
+    // for them (qpack_blocked_streams).
+    if (flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED || took == 0)
+      return NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED;
+  }
+}
+
+// The acknowledgements our own decoder produced: nghttp3 sends its own.
+void discardDecoderStream(Conn *c) {
+  size_t n = nghttp3_qpack_decoder_get_decoder_streamlen(c->qdec);
+  if (n == 0) return;
+  std::vector<uint8_t> out(n);
+  nghttp3_buf buf{out.data(), out.data() + n, out.data(), out.data()};
+  nghttp3_qpack_decoder_write_decoder(c->qdec, &buf);
+}
+
+// A HEADERS frame is complete. Returns 0 if reading goes on, unless the stream
+// was dropped; nonzero with the connection failed.
+int feedSection(Conn *c, Stream *s, const uint8_t *p, size_t n) {
+  RequestReader &rd = s->rd;
+  const int64_t id = s->id;
+  std::vector<std::string> store;
+  if (n > 0) {
+    int rv = decodeSection(c, p, n, store);
+    discardDecoderStream(c);
+    if (rv != 0) {
+      failConn(c, rv);
+      return rv;
+    }
+  }
+  std::vector<VqHeader> hdrs;
+  hdrs.reserve(store.size() / 2);
+  for (size_t i = 0; i + 1 < store.size(); i += 2) {
+    hdrs.push_back(VqHeader{store[i].data(), store[i].size(),
+                            store[i + 1].data(), store[i + 1].size()});
+    if (rd.part != RequestReader::kHead) continue;
+    if (store[i] == ":method") rd.connect = store[i + 1] == "CONNECT";
+    if (store[i] == "content-length") {
+      rd.hasLength = true;
+      rd.declared = strtoull(store[i + 1].c_str(), nullptr, 10);
+    }
+  }
+  if (rd.connect) rd.hasLength = false;     // a tunnel has no body
+  s->headDone = true;
+  rd.part = rd.part == RequestReader::kHead ? RequestReader::kBody
+                                            : RequestReader::kDone;
+  auto &cb = c->engine->cfg.cb;
+  if (cb.on_headers)
+    cb.on_headers(c->engine->cfg.user, c->conn_ud, id, hdrs.data(), hdrs.size());
+  if (!c->h3) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (s->dropped) return dropRequest(c, s);
+  return n > 0 && toNghttp3(c, id, p, n, 0) < 0 ? -1 : 0;
+}
+
+// Read `n` more bytes of a request. Returns 0, or nonzero with the connection
+// failed. All of them are credited, but for the payload of DATA frames that
+// on_body got.
+int feedRequest(Conn *c, Stream *s, const uint8_t *p, size_t n, int fin) {
+  using R = RequestReader;
+  R &rd = s->rd;
+  const uint8_t *end = p + n;
+  const uint8_t *from = p;          // nghttp3 has what is before
+  auto pass = [&](const uint8_t *to, int last) {
+    if (to == from && !last) return 0;
+    nghttp3_ssize took =
+        toNghttp3(c, s->id, from, static_cast<size_t>(to - from), last);
+    if (took < 0) return -1;
+    creditRead(c, s->id, static_cast<uint64_t>(took));
+    from = to;
+    return 0;
+  };
+  auto refuse = [&](uint64_t app_error) {
+    creditRead(c, s->id, static_cast<uint64_t>(end - from));
+    return refuseRequest(c, s, app_error);
+  };
+  auto rest = [&] {                 // reset meanwhile
+    creditRead(c, s->id, static_cast<uint64_t>(end - from));
+    return 0;
+  };
+  while (p != end) {
+    if (rd.at == R::kType) {
+      if (!rd.num.feed(*p++)) continue;
+      rd.type = rd.num.v;
+      rd.at = R::kLength;
+    } else if (rd.at == R::kLength) {
+      if (!rd.num.feed(*p++)) continue;
+      rd.left = rd.num.v;
+      // Trailers after trailers, or in a tunnel: nghttp3 fails the connection.
+      const bool section = rd.type == kFrameHeaders &&
+                           rd.part != R::kDone &&
+                           !(rd.connect && rd.part == R::kBody);
+      if (section) {
+        if (rd.left == 0 && rd.part == R::kHead)
+          return refuse(NGHTTP3_H3_MESSAGE_ERROR);
+        if (pass(p, 0) != 0) return -1;
+        if (s->dropped) return rest();
+        rd.at = R::kHeaders;
+        if (rd.left > 0) continue;
+        rd.at = R::kType;
+        if (feedSection(c, s, p, 0) != 0) return -1;
+        if (s->dropped) return rest();
+        continue;
+      }
+      if (rd.type == kFrameData && rd.part == R::kBody && rd.hasLength) {
+        if (rd.left > rd.declared - rd.body)
+          return refuse(NGHTTP3_H3_MESSAGE_ERROR);
+        rd.body += rd.left;
+      }
+      rd.at = rd.left > 0 ? R::kOther : R::kType;
+    } else {
+      const size_t take = static_cast<size_t>(
+          std::min<uint64_t>(rd.left, static_cast<uint64_t>(end - p)));
+      rd.left -= take;
+      p += take;
+      if (rd.at == R::kOther) {
+        if (rd.left == 0) rd.at = R::kType;
+        continue;
+      }
+      const uint8_t *part = from;
+      from = p;
+      creditRead(c, s->id, take);
+      if (rd.left > 0 || !rd.section.empty())
+        rd.section.append(reinterpret_cast<const char *>(part), take);
+      if (rd.left > 0) continue;
+      rd.at = R::kType;
+      const std::string held = std::move(rd.section);
+      rd.section.clear();
+      const int rv = held.empty()
+          ? feedSection(c, s, part, take)
+          : feedSection(c, s, reinterpret_cast<const uint8_t *>(held.data()),
+                        held.size());
+      if (rv != 0) return -1;
+      if (s->dropped) return rest();
+    }
+  }
+  if (fin && rd.at == R::kType && rd.num.left < 0) {     // between two frames
+    if (rd.part == R::kHead) {
+      if (pass(end, 0) != 0) return -1;       // a frame may be out of place
+      return refuse(NGHTTP3_H3_REQUEST_INCOMPLETE);
+    }
+    if (rd.hasLength && rd.body != rd.declared)
+      return refuse(NGHTTP3_H3_MESSAGE_ERROR);
+  }
+  return pass(end, fin);
+}
+
+// Follow the client's unidirectional streams to its QPACK encoder stream, and
+// keep our own decoder's table in step with nghttp3's.
+int feedOwnDecoder(Conn *c, int64_t stream_id, const uint8_t *p, size_t n) {
+  if (stream_id != c->encoderStream) {
+    auto it = c->uniTypes.find(stream_id);
+    if (it == c->uniTypes.end()) return 0;
+    for (;;) {
+      if (n == 0) return 0;
+      --n;
+      if (it->second.feed(*p++)) break;
+    }
+    const uint64_t type = it->second.v;
+    c->uniTypes.erase(it);
+    if (type != 0x02) return 0;             // RFC 9204 4.2
+    c->encoderStream = stream_id;
+  }
+  if (n == 0) return 0;
+  nghttp3_ssize rv = nghttp3_qpack_decoder_read_encoder(c->qdec, p, n);
+  if (rv < 0) {
+    failConn(c, static_cast<int>(rv));
+    return -1;
+  }
+  discardDecoderStream(c);
+  return 0;
+}
+
+int cbRecvStreamData(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
                      uint64_t, const uint8_t *data, size_t datalen,
                      void *user_data, void *) {
   auto *c = static_cast<Conn *>(user_data);
   int fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) ? 1 : 0;
   if (!c->h3) return 0;
-  nghttp3_ssize n =
-      nghttp3_conn_read_stream(c->h3, stream_id, data, datalen, fin);
-  if (n < 0) {
-    // nghttp3 detected an HTTP/3/QPACK protocol error: close the connection
-    // with the corresponding application error code (RFC 9114/9204), not a
-    // generic transport failure. failConn deletes the now-poisoned
-    // nghttp3_conn, and returning CALLBACK_FAILURE (instead of 0) makes
-    // ngtcp2_conn_read_pkt abandon the remaining frames of this packet and the
-    // packets coalesced behind it, rather than driving more callbacks from the
-    // same datagram (#362). vq_engine_recv turns that error into the terminal
-    // CONNECTION_CLOSE, keeping the h3 ccerr failConn just set.
-    failConn(c, static_cast<int>(n));
-    return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (Stream *s = c->stream(stream_id)) {
+    if (s->dropped) {
+      creditRead(c, stream_id, datalen);
+      return 0;
+    }
+    return feedRequest(c, s, data, datalen, fin) == 0
+               ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
   }
-  // nghttp3 tells us via deferred_consume how much QPACK-blocked data it kept;
-  // the bytes it did consume are extended here.
-  ngtcp2_conn_extend_max_stream_offset(conn, stream_id, static_cast<uint64_t>(n));
-  ngtcp2_conn_extend_max_offset(conn, static_cast<uint64_t>(n));
+  nghttp3_ssize took = toNghttp3(c, stream_id, data, datalen, fin);
+  if (took < 0 || feedOwnDecoder(c, stream_id, data, datalen) != 0)
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  creditRead(c, stream_id, static_cast<uint64_t>(took));
   return 0;
 }
 
@@ -595,6 +855,10 @@ int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
   const Stream *cs = c->stream(stream_id);
   const bool ours = cs && (cs->stopSent || cs->cut);
   if (c->h3) nghttp3_conn_close_stream(c->h3, stream_id, app_error_code);
+  // nghttp3 never saw a stream that ended before its first frame header.
+  if (cs && c->stream(stream_id))
+    h3StreamClose(nullptr, stream_id, app_error_code, c, nullptr);
+  c->uniTypes.erase(stream_id);
   // Grant the client one more bidi stream to replace the finished request one,
   // via a MAX_STREAMS frame. Without this the peer is capped forever at the
   // initial budget (each request is a fresh bidi stream) and stalls after it.
@@ -2334,7 +2598,7 @@ int vq_stream_write_shut(VqConn *conn, int64_t stream_id) {
 
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
-  if (Stream *s = c->stream(stream_id)) s->writeShut = true;
+  if (Stream *s = c->stream(stream_id)) s->writeShut = s->dropped = true;
   if (c->conn) ngtcp2_conn_shutdown_stream(c->conn, 0, stream_id, app_error);
 }
 
@@ -2381,7 +2645,7 @@ int vq_stream_stop_sending(VqConn *conn, int64_t stream_id) {
     }
     return rv;
   }
-  s->stopSent = true;
+  s->stopSent = s->dropped = true;
   return 1;
 }
 
@@ -2414,7 +2678,7 @@ int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held) {
     vq_stream_cut(conn, id, NGHTTP3_H3_REQUEST_REJECTED);
     if (Stream *s = c->stream(id)) {
       s->headDone = true;           // seen to; it stays until the client lets go
-      std::vector<std::string>().swap(s->hdrStore);
+      std::string().swap(s->rd.section);
     }
   }
   return result;

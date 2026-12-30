@@ -1989,21 +1989,12 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       h2.streamError(c, sid, errProtocol)
       return
     st.isWsConnect = klass == rhWebSocket
-    # h2-local concerns: header-list size accounting, connection-specific
-    # field bans (RFC 9113 8.2.2), and content-length capture.
+    # h2-local concerns: header-list size accounting and content-length capture.
     var listSize = 0
     for (name, val) in fields:
       listSize += name.len + val.len + 32
       if name[0] == ':': continue        # pseudo-headers validated above
       case name
-      of "connection", "proxy-connection", "keep-alive",
-         "transfer-encoding", "upgrade":
-        h2.streamError(c, sid, errProtocol)
-        return
-      of "te":
-        if val != "trailers":
-          h2.streamError(c, sid, errProtocol)
-          return
       of "priority":
         parsePriorityField(val, st.urgency, st.incremental)  # RFC 9218 request signal
       of "content-length":
