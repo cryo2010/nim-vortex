@@ -191,12 +191,12 @@ the next pass of the loop. A drain wait
 registered without a preceding `false` (`await res.drained()` after every
 write, or a `res.onDrain` from a timer) is fine too. On HTTP/2 it fires when
 a socket drain or `WINDOW_UPDATE` leaves both caps under the mark, as after a
-`false`, or on the next loop pass if nothing is queued at all; on HTTP/1.1 once
-the write buffer is empty, and on HTTP/3 once the stream's unsent backlog is
-empty. `drained()` completes at once when nothing is queued, except that after such a
+`false`, or on the next loop pass if nothing is queued at all; on HTTP/3 the same
+for the stream's unsent backlog, as the client acknowledges data; on HTTP/1.1 once
+the write buffer is empty. `drained()` completes at once when nothing is queued, except that after such a
 share of the loop's time it completes on the next pass. So a
 flush-before-finish loop (`while res.bufferedAmount > 0: await res.drained()`)
-can take several turns on HTTP/2, one per drain event, and simply parks while
+can take several turns on HTTP/2 and HTTP/3, one per drain event, and simply parks while
 the peer reads nothing. Chunk size is
 purely a memory / callback trade-off (a 1 MiB chunk retains more per stream
 and earns fewer drain callbacks than a 64 KiB one), and no chunk size can

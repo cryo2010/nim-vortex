@@ -994,9 +994,13 @@ proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
       try: w.flush(h3c.core, nil, w)
       except Exception as e: reportWsError(h3c.core, w.fd, w.stream, e)
       if usid notin h3c.streams: return
-    if st.rs.onRespDrain != nil and vqStreamBacklog(h3c.vq, sid) == 0:
+    # Under the mark is enough, as over HTTP/2: a producer that is resumed only once
+    # nothing is left has the client wait for each chunk it makes (#517). (Not so
+    # for runDrainKicks, which would spin.)
+    if st.rs.onRespDrain != nil and
+        int(vqStreamBacklog(h3c.vq, sid)) < respHighWater:
       # One-shot: clear the callback before firing. nghttp3's acked_stream_data
-      # can fire on_stream_writable more than once while the backlog is 0 (before
+      # can fire on_stream_writable more than once below the mark (before
       # the drain callback has queued and written the next chunk); re-firing would
       # dispatch the next file read twice (two workers reading the same offset ->
       # duplicate bytes past Content-Length -> the client aborts the stream). The

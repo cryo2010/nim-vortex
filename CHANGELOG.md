@@ -357,6 +357,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Streamed responses over HTTP/3 are as fast again as they were: a producer that waited
+  for `res.onDrain` or `res.drained()` was resumed only once nothing was left to send,
+  so that the connection ran dry before each write, at up to half the speed. It is now
+  resumed below the backpressure mark of 64 KiB, as over HTTP/2. (#517)
 - `--mm:refc`, and every other memory manager without destructors, is refused at compile
   time. Such a program compiled, and in a release build crashed at its first requests:
   the collector freed connection tables that the event loops still used. Use `--mm:orc`,

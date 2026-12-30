@@ -114,6 +114,17 @@ when not defined(plainHttp):
       d.close()
       srv.close()
 
+    test "onDrain fires below the mark, not only once all has left (#517)":
+      # Else the client waits for the producer after each write.
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+      let c = h3Connect(int(srv.port), window = 270_000)
+      discard c.start(headers(request("GET", "/push")))
+      check c.waitFor(5, c.get("/push/state").body.startsWith("1 "))
+      check parseInt(c.get("/push/state").body[2 .. ^1]) in 30_000 .. 30_100
+      c.close()
+      srv.close()
+
   suite "HTTP/3 client that moves":
     test "five times in a row, each time with a new connection id (#474)":
       var srv = app.start(0, config = initVortexConfig(

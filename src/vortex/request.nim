@@ -2992,8 +2992,8 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## The rule per protocol: on HTTP/2, once both the stream backlog and the
   ## connection write buffer are under the mark (a socket drain or WINDOW_UPDATE
   ## moved bytes), or, with nothing queued at all, on the next loop pass; on
-  ## HTTP/1.1 once the write buffer is empty; on HTTP/3 once the stream's unsent
-  ## backlog is empty. Register after a `write` that returned false (the usual
+  ## HTTP/3 the same for the stream's unsent backlog, as the client acknowledges
+  ## data; on HTTP/1.1 once the write buffer is empty. Register after a `write` that returned false (the usual
   ## pattern), or at any other time, before or after `sendHead` (#403).
   ##
   ## It never fires from inside this call, so a producer may re-register from
