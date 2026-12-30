@@ -18,6 +18,7 @@ import std/json
 import vortex/lifecycle
 import vortex/settings
 import vortex/request
+import vortex/clientjson
 import vortex/server
 import vortex/routing
 import vortex/cors
@@ -42,6 +43,7 @@ export request except closeDue, dispatchBlockingData, dispatchBlockingResult,
                       handlerRaised, setBodyLimit,
                       withPending, codingFor, codedHeaders,
                       cutStreamed, ownsConnection, dropRanges
+export clientjson
 export server
 export routing
 export cors

@@ -16,6 +16,7 @@
 
 import std/[os, posix, json, strutils, algorithm, locks, hashes]
 import ./content, ./fsutil
+from vortex/clientjson import parseClientJson
 
 type
   ManifestInfo* = object
@@ -181,7 +182,7 @@ proc parseDescriptor(n: JsonNode, what: string): Descriptor =
 
 proc parseManifest(body, mediaType: string): Manifest =
   ## Raises ValueError with the reason the manifest is refused for.
-  let n = try: parseJson(body)
+  let n = try: parseClientJson(body)
           except CatchableError: raise newException(ValueError, "not valid JSON")
   if n.kind != JObject: raise newException(ValueError, "not a JSON object")
   if n{"schemaVersion"}.getInt != 2:

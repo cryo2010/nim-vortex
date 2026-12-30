@@ -458,6 +458,15 @@ var cfg = initVortexConfig(
   maxBodySize = 4 * 1024 * 1024)  # caps the DECODED size too (bomb defense)
 ```
 
+Read what clients send with `req.json`, or with `parseClientJson` where it comes another
+way (WebSocket messages, a body you collected). The keys of an object go into a hash table,
+and the hash of Nim's standard library has no secret, so that anybody can make keys that
+all collide: 200 KB of them take `parseJson` up to a quarter of a second, 2 MB many seconds.
+The two raise `JsonParsingError` instead. The same goes for a `Table` or `HashSet` that you
+fill with values from clients: bound their number. `req.query` is such a table too, and
+bounded by `maxHeaderSize`: at 16 KiB the worst query takes some milliseconds, at 64 KiB
+sixteen times that, so think of it before you raise the limit.
+
 ## Rate limiting
 
 `rateLimit(key, ratePerSec, burst): bool` is a per-client token bucket. Call it

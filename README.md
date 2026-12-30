@@ -762,7 +762,7 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.trailers[name]` | `string` | one request *trailer* (a field sent after a chunked/streamed body), case-insensitive; "" if absent. `name in req.trailers` and iteration too. Same view shape as `req.headers`; empty until the body has fully arrived. h1/h2/h3 |
 | `req.cookies[name]` | `string` | one request cookie, first match; "" if absent. `for v in req.cookies.all(name)` yields every value. Case-sensitive; see [Cookies](#cookies) |
 | `req.body` | `string` | request body (decompressed if `decompressRequest`) |
-| `req.json` | `JsonNode` | body parsed as JSON, cached per request; empty body is `{}`; raises `JsonParsingError` on malformed input |
+| `req.json` | `JsonNode` | body parsed as JSON, cached per request; empty body is `{}`; raises `JsonParsingError` on malformed input, and on an object whose keys were picked to collide in a hash table |
 | `req.form` | `FormFields` | form fields from an `application/x-www-form-urlencoded` body *or* the text parts of `multipart/form-data` (decoded, `+` is a space); indexed like `req.headers` — `[]` is the first value ("" if absent), `in` tests presence, iterate for all (first wins on a repeat). Empty for other content types; uploaded files are on `req.files` |
 | `req.files` | `UploadedFiles` | uploaded files of a `multipart/form-data` body, keyed by form field name; `req.files["avatar"]` is the first `UploadedFile` (`.filename` / `.contentType` / `.content`) and raises `KeyError` if absent (check `"avatar" in req.files` first), with `in` and iteration |
 | `req.mediaType` | `string` | Content-Type media type without parameters (`"application/json"`); "" if absent |
@@ -1668,6 +1668,9 @@ echoed and readable via `ws.subprotocol` ("" if none).
 browser ends the connection with 1007 on text that is not, and gets the same message
 again if it reconnects and resumes. JSON does not help, as `std/json` passes invalid
 bytes on. Check data from elsewhere where it comes in, or send it as `WsKind.Binary`.
+
+Read JSON that a client sent with `parseClientJson(msg)`. It is `parseJson`, but refuses an
+object whose keys were picked to collide in a hash table, which take seconds to read.
 
 For blocking work in response to a message (a sync DB query, file IO), use
 `ws.blocking:` to run it on the same worker pool that backs the HTTP `blocking:`.

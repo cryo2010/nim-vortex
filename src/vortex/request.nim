@@ -17,6 +17,7 @@ import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
 from ./oplog import opLog
 import ./multipart
+import ./clientjson
 import ./clientcert
 export clientcert
 export multipart          # MultipartForm/MultipartFile + field/file accessors
@@ -1040,7 +1041,7 @@ proc query*(req: Request): Table[string, string] =
 
 template lazyJson(store: untyped, raw: string): JsonNode =
   if not store.jsonCached:
-    store.cachedJson = if raw.len == 0: newJObject() else: parseJson(raw)
+    store.cachedJson = if raw.len == 0: newJObject() else: parseClientJson(raw)
     store.jsonCached = true
   store.cachedJson
 
@@ -1048,12 +1049,13 @@ proc json*(req: Request): JsonNode =
   ## The request body parsed as JSON, cached per request so repeated field
   ## access (`req.json["a"]`, `req.json["b"]`) parses once. An empty body is
   ## treated as `{}`. Raises `JsonParsingError` on a malformed body (catch it
-  ## to answer 400; a future middleware can do this globally). Call it on the
+  ## to answer 400; a future middleware can do this globally), and on one whose
+  ## keys were picked to collide (see `parseClientJson`). Call it on the
   ## loop thread, not inside `blocking:`. Off the loop thread with no request
   ## snapshot the body reads "" (#413), so this is `{}` (#420).
   let snap = snapOf(req)
   if snap != nil:
-    return (if snap.body.len == 0: newJObject() else: parseJson(snap.body))
+    return (if snap.body.len == 0: newJObject() else: parseClientJson(snap.body))
   if req.offLoopNoSnap: return newJObject()
   let raw = req.body
   let rs = reqState(req)

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `parseClientJson(text)` is new public API: `parseJson` for text from clients that does
+  not come through `req.json`, such as WebSocket messages. It refuses an object whose
+  keys were picked to collide in a hash table. (#522)
 - `ws.abort()` is new public API: it ends a WebSocket without waiting for a client
   that is behind, by dropping what is queued, before or after `ws.close`. `onClose`
   gets code 1006. (#431)
@@ -379,6 +382,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS and the BSDs: a client that closed its sending side after a pipeline of
   requests, and then reset the connection just while its last request was in line,
   went unnoticed. The connection stayed open until that request was answered. (#519)
+- `req.json` raises `JsonParsingError` for an object with keys that were picked to
+  collide in a hash table. Each was compared with all before it, so that a body of 200 KB
+  held an event loop for a quarter of a second, and one twice as long four times that.
+  Keys that nobody made for this are never refused, however many they are and whatever
+  they look like. (#522)
 - A compressed request body (`decompressRequest`) may have 1000 gzip members or zstd
   frames, and one more for every 16 KiB of `maxBodySize`; past that it is answered `400`.
   A body of hundreds of thousands of empty ones held an event loop for a tenth of a
