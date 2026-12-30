@@ -448,6 +448,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the answer of a `ws.blocking:` body that ran for longer than `wsPingInterval` +
   `wsPongTimeout`, was pinged and closed with 1011 in place of the answer: it can
   send no pong any more. The keepalive leaves it alone now, as over HTTP/1.1. (#507)
+- An error of an HTTP/3 connection could be found while nghttp3 was calling the
+  application, for one when a request was refused or answered before its body had
+  arrived. The connection's state was freed at once and then still used (use after
+  free), which a client could bring about. It is freed once nghttp3 has returned. And
+  a client that does not take the server's QPACK decoder stream has the connection
+  closed with `H3_EXCESSIVE_LOAD` once too much waits there. (#512)
 - A client that closed its HTTP/3 connection could end the server process, if a
   `blocking:` body still ran for that connection and one of its WebSocket requests was
   accepted after the close. Whatever a handler does with a request or response of such

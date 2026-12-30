@@ -62,4 +62,43 @@ int vq_test_malformed_h3(void) {
   return result;   // ~Conn tolerates h3 == nullptr (no double nghttp3_conn_del)
 }
 
+// 0 if a connection that fails while nghttp3 calls back (#512) is gone for every
+// other caller at once, but freed only when nghttp3 has returned.
+int vq_test_failed_in_callback(void) {
+  static Conn *conn;
+  static int seen;
+  seen = 0;
+  Engine e;
+  Conn c;
+  conn = &c;
+  c.engine = &e;
+  e.cfg.cb.on_body = [](void *, void *, int64_t, uint8_t *, size_t) {
+    failConn(conn, NGHTTP3_ERR_QPACK_FATAL);
+    if (conn->h3) seen |= 1;                 // still in use by others
+    if (!conn->h3Failed) seen |= 2;          // freed under nghttp3
+    // Nothing of this reaches nghttp3.
+    vq_stream_stop_sending(reinterpret_cast<VqConn *>(conn), 0);
+    vq_stream_write(reinterpret_cast<VqConn *>(conn), 0, nullptr, 0);
+  };
+  nghttp3_settings settings;
+  nghttp3_settings_default(&settings);
+  nghttp3_callbacks cbs{};
+  cbs.recv_data = h3RecvData;
+  if (nghttp3_conn_server_new(&c.h3, &cbs, &settings, nullptr, &c) != 0 ||
+      nghttp3_qpack_decoder_new(&c.qdec, 0, 0, nghttp3_mem_default()) != 0 ||
+      nghttp3_qpack_stream_context_new(&c.qctx, 0, nghttp3_mem_default()) != 0)
+    return -1;
+  nghttp3_conn_set_max_client_streams_bidi(c.h3, 1);
+  c.streams[0] = std::make_unique<Stream>();
+  c.streams[0]->id = 0;
+  // GET https://a/, then two DATA frames of a byte each
+  const uint8_t bytes[] = {0x01, 0x08, 0, 0, 0xd1, 0xd7, 0xc1, 0x50, 1, 'a',
+                           0x00, 0x01, 'x', 0x00, 0x01, 'y'};
+  if (cbRecvStreamData(nullptr, 0, 0, 0, bytes, sizeof bytes, &c, nullptr) !=
+      NGTCP2_ERR_CALLBACK_FAILURE) seen |= 4;
+  if (!c.wantClose) seen |= 8;               // on_body was never called
+  if (c.h3 || c.h3Failed) seen |= 16;        // not freed at all
+  return seen;
+}
+
 }  // extern "C"

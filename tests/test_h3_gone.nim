@@ -8,6 +8,19 @@ import ./helper
 when not defined(plainHttp):
   import ./h3client
 
+  # A use of freed memory by nghttp3 is to end the program: have glibc, or macOS's
+  # guard malloc, unmap what is freed. They read this as a program starts.
+  const guards =
+    when defined(macosx): @[("DYLD_INSERT_LIBRARIES", "/usr/lib/libgmalloc.dylib")]
+    elif defined(linux): @[("MALLOC_MMAP_THRESHOLD_", "512"),
+                           ("MALLOC_MMAP_MAX_", "60000")]
+    else: newSeq[(string, string)]()
+  if guards.len > 0 and getEnv("NIM_SANITIZE") == "" and
+      getEnv(guards[0][0]) == "":
+    for (name, value) in guards: putEnv(name, value)
+    let args = allocCStringArray(@[getAppFilename()] & commandLineParams())
+    discard execv(args[0], args)
+
   let certs = makeCertPair("vortex_h3_gone_")
   const limit = 64 * 1024
 
@@ -63,6 +76,17 @@ when not defined(plainHttp):
     kept.setLen 0
     res.send(Http200, report))
 
+  proc early(req: Request, res: Response) {.gcsafe.} =
+    req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      if chunk.len > 0: res.send(Http200, "early"))
+  app.post("/early", early, streaming = true)
+  proc onAck(req: Request, res: Response) {.gcsafe.} =
+    ## Ends its response when the first part was acknowledged.
+    res.sendHead(Http200, "text/plain")
+    for _ in 1 .. 4: discard res.write(repeat('a', 100_000))
+    res.onDrain(proc (res: Response) {.gcsafe.} = res.finish())
+  app.post("/onack", onAck, streaming = true)
+
   template eventually(cond: untyped): bool =
     for _ in 1 .. 1000:
       if cond: break
@@ -116,4 +140,57 @@ when not defined(plainHttp):
       release.store true
       c.close()
       d.close()
+      srv.close()
+
+  suite "an HTTP/3 connection that fails inside a callback (#512)":
+    # The client takes nothing on the server's QPACK decoder stream, where each
+    # request that the server stops reading adds a few bytes. That is bounded: at
+    # 2000 by nghttp3 1.18, which failed the connection from inside a callback when
+    # the next request was stopped there, and a little later by the server.
+    proc fill(c: H3Raw) =
+      var size = 0
+      while size <= 2000:
+        let id = c.start(headers(request("POST", "/",
+          {"content-length": "99999999"})), fin = false)
+        if c.finish(id).status != 413: break
+        size += (if id < 63: 1 elif id < 191: 2 else: 3)
+
+    template failsBy(what: untyped) =
+      var srv = start()
+      for _ in 1 .. 3:
+        let c {.inject.} = h3Connect(int(srv.port), uniWindow = 0)
+        c.fill()
+        check c.closed == -1
+        what
+        c.settle 100
+        c.fill()
+        check c.waitFor(10, c.closed != -1)
+        check c.closed == 0x107                  # H3_EXCESSIVE_LOAD
+        c.close()
+        let d = h3Connect(int(srv.port))
+        check d.get("/").body == "ok"
+        d.close()
+      srv.close()
+
+    test "a body over its limit":
+      failsBy: discard c.start(headers(request("POST", "/")) &
+                               data(repeat('x', limit + 5000)) & data("y"), fin = false)
+
+    test "a body sink that answers early":
+      failsBy:
+        let id = c.start(headers(request("POST", "/early")), fin = false)
+        c.settle 100                             # its handler has run
+        c.send(id, data("x") & data("y"))
+
+    test "an onDrain that ends the response":
+      failsBy: discard c.start(headers(request("POST", "/onack")), fin = false)
+
+    test "a client that takes them is not bounded":
+      var srv = start()
+      let c = h3Connect(int(srv.port))
+      c.fill()
+      c.fill()
+      check c.get("/").body == "ok"
+      check c.closed == -1
+      c.close()
       srv.close()

@@ -195,6 +195,7 @@ struct Stream {
   int64_t headAt = 0;         // when a sweep first saw it was not (seconds)
   bool dropped = false;       // reset or stopped by us: what the client still
                               // sends on it is not read
+  bool cancelled = false;     // see cancelSection
   RequestReader rd;
   void *conn_ud = nullptr;    // vortex per-conn context (cached for callbacks)
 };
@@ -205,13 +206,18 @@ struct Conn {
   ngtcp2_crypto_conn_ref conn_ref{};  // must be first for SSL app-data get_conn
   Engine *engine = nullptr;
   ngtcp2_conn *conn = nullptr;
-  nghttp3_conn *h3 = nullptr;
+  nghttp3_conn *h3 = nullptr;         // null once it has failed (failConn)
+  nghttp3_conn *h3Failed = nullptr;   // what it was, while a call into it runs
+  int h3Calls = 0;                    // such calls, see H3Call
   // A second decoder of the client's field sections, see feedRequest.
   nghttp3_qpack_decoder *qdec = nullptr;
   nghttp3_qpack_stream_context *qctx = nullptr;
   std::unordered_map<int64_t, Varint> uniTypes;   // streams whose type is not
                                                   // complete yet
   int64_t encoderStream = -1;         // the client's QPACK encoder stream
+  int64_t decoderStream = -1;         // our QPACK decoder stream
+  uint64_t cancelBytes = 0;           // written to it by cancelSection, and not
+                                      // sent yet
   SSL *ssl = nullptr;
   ngtcp2_crypto_ossl_ctx *ossl = nullptr;
   void *conn_ud = nullptr;            // vortex h3-slot handle (from on_accept)
@@ -400,15 +406,73 @@ ngtcp2_conn *getConnFromRef(ngtcp2_crypto_conn_ref *ref) {
 // response submitted from the Nim side before the next pump reaps the conn.
 // Every nghttp3 call site is guarded by `if (c->h3)`, so a null h3 turns them
 // all into no-ops, and ~Conn skips the (already done) nghttp3_conn_del.
+//
+// It can fail under a call into it that is not over: nghttp3 calls back with DATA
+// or an acknowledgement, the application answers, and that takes us into nghttp3
+// again. The delete then waits for the outermost call to return (#512).
 void failConn(Conn *c, int nghttp3_rv) {
   if (c->h3) {
-    nghttp3_conn_del(c->h3);
+    if (c->h3Calls > 0) c->h3Failed = c->h3;
+    else nghttp3_conn_del(c->h3);
     c->h3 = nullptr;
   }
   if (c->wantClose || c->closed) return;
   ngtcp2_ccerr_set_application_error(
       &c->ccerr, nghttp3_err_infer_quic_app_error_code(nghttp3_rv), nullptr, 0);
   c->wantClose = true;
+}
+
+// Held around each call into nghttp3 that may call back. Afterwards c->h3 may be
+// null. (The ngtcp2_conn needs none of this: only vq_engine_pump frees a Conn, and
+// the event loop calls that, never a callback.)
+struct H3Call {
+  Conn *c;
+  explicit H3Call(Conn *conn) : c(conn) { ++c->h3Calls; }
+  ~H3Call() {
+    if (--c->h3Calls > 0 || !c->h3Failed) return;
+    nghttp3_conn_del(c->h3Failed);
+    c->h3Failed = nullptr;
+  }
+  H3Call(const H3Call &) = delete;
+  H3Call &operator=(const H3Call &) = delete;
+};
+
+// What a callback of nghttp3 returns: whether that is to go on.
+int h3GoOn(Conn *c) { return c->h3 ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE; }
+
+// The bytes a number takes after two bits of something else (RFC 9204 4.1.1).
+uint64_t prefixed6Len(uint64_t v) {
+  uint64_t n = 1;
+  if (v < 63) return n;
+  for (v -= 63, ++n; v >= 128; v >>= 7) ++n;
+  return n;
+}
+
+// Tell the client's QPACK encoder that no more field sections of stream `s` are
+// read (RFC 9204 4.4.2), and nghttp3 to forget what it has of it. 0, or nonzero with
+// the connection failed.
+//
+// That is a few bytes on our decoder stream for every request that is refused, or
+// answered before its end. A client that grants no window there never lets them go,
+// and how many nghttp3 keeps depends on its version, so they are bounded here
+// (#512): with eight bytes waiting for each stream that may be open at once, two
+// or three times what they take, the client does not want them.
+int cancelSection(Conn *c, Stream *s) {
+  if (s->cancelled || !c->h3) return 0;
+  s->cancelled = true;
+  if (int rv = nghttp3_conn_shutdown_stream_read(c->h3, s->id); rv != 0) {
+    failConn(c, rv);
+    return rv;
+  }
+  c->cancelBytes += prefixed6Len(static_cast<uint64_t>(s->id));
+  const uint64_t streams =
+      std::max<uint64_t>(c->engine->cfg.max_concurrent_streams, 100);
+  if (c->cancelBytes > 8 * streams && !c->wantClose && !c->closed) {
+    ngtcp2_ccerr_set_application_error(&c->ccerr, NGHTTP3_H3_EXCESSIVE_LOAD,
+                                       nullptr, 0);
+    c->wantClose = true;
+  }
+  return 0;
 }
 
 uint64_t Conn::fieldSectionLimit() const {
@@ -474,7 +538,7 @@ int h3RecvData(nghttp3_conn *, int64_t stream_id, const uint8_t *data,
   if (cb.on_body)
     cb.on_body(c->engine->cfg.user, c->conn_ud, stream_id,
                const_cast<uint8_t *>(data), datalen);
-  return 0;
+  return h3GoOn(c);
 }
 
 int h3EndStream(nghttp3_conn *, int64_t stream_id, void *cud, void *) {
@@ -482,7 +546,7 @@ int h3EndStream(nghttp3_conn *, int64_t stream_id, void *cud, void *) {
   auto &cb = c->engine->cfg.cb;
   if (cb.on_stream_end)
     cb.on_stream_end(c->engine->cfg.user, c->conn_ud, stream_id);
-  return 0;
+  return h3GoOn(c);
 }
 
 int h3StreamClose(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code,
@@ -522,7 +586,7 @@ int h3AckedStreamData(nghttp3_conn *, int64_t stream_id, uint64_t datalen,
     if (cb.on_stream_writable)
       cb.on_stream_writable(c->engine->cfg.user, c->conn_ud, stream_id);
   }
-  return 0;
+  return h3GoOn(c);
 }
 
 // nghttp3 will not take this request: it came after our final GOAWAY. Tell the
@@ -605,7 +669,11 @@ int setupHttpConn(Conn *c) {
   if (ngtcp2_conn_open_uni_stream(c->conn, &dec, nullptr) != 0) return -1;
   if (nghttp3_conn_bind_control_stream(c->h3, ctrl) != 0) return -1;
   if (nghttp3_conn_bind_qpack_streams(c->h3, enc, dec) != 0) return -1;
+  c->decoderStream = dec;
   nghttp3_conn_set_max_client_streams_bidi(c->h3, c->maxStreams);
+  // It bounds by this what waits for the QPACK decoder stream, see cancelSection.
+  nghttp3_conn_set_max_concurrent_streams(
+      c->h3, static_cast<size_t>(c->engine->cfg.max_concurrent_streams));
   return 0;
 }
 
@@ -693,7 +761,13 @@ void creditRead(Conn *c, int64_t stream_id, uint64_t n) {
 // CONNECTION_CLOSE, keeping the h3 ccerr failConn just set.
 nghttp3_ssize toNghttp3(Conn *c, int64_t stream_id, const uint8_t *p, size_t n,
                         int fin) {
-  nghttp3_ssize took = nghttp3_conn_read_stream(c->h3, stream_id, p, n, fin);
+  if (!c->h3) return NGHTTP3_ERR_CALLBACK_FAILURE;
+  nghttp3_ssize took;
+  {
+    H3Call call(c);
+    took = nghttp3_conn_read_stream(c->h3, stream_id, p, n, fin);
+  }
+  if (!c->h3) return NGHTTP3_ERR_CALLBACK_FAILURE;     // a callback's doing
   if (took < 0) failConn(c, static_cast<int>(took));
   return took;
 }
@@ -702,12 +776,8 @@ nghttp3_ssize toNghttp3(Conn *c, int64_t stream_id, const uint8_t *p, size_t n,
 int dropRequest(Conn *c, Stream *s) {
   s->dropped = true;
   std::string().swap(s->rd.section);
-  // Tells the client's QPACK encoder that the section is not acknowledged.
-  if (int rv = nghttp3_conn_shutdown_stream_read(c->h3, s->id); rv != 0) {
-    failConn(c, rv);
-    return rv;
-  }
-  return 0;
+  if (!c->h3) return NGHTTP3_ERR_CALLBACK_FAILURE;       // failed in on_malformed
+  return cancelSection(c, s);
 }
 
 int refuseRequest(Conn *c, Stream *s, uint64_t app_error) {
@@ -997,7 +1067,13 @@ int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
   // Read before nghttp3_conn_close_stream: its stream_close callback erases it.
   const Stream *cs = c->stream(stream_id);
   const bool ours = cs && (cs->stopSent || cs->cut);
-  if (c->h3) nghttp3_conn_close_stream(c->h3, stream_id, app_error_code);
+  if (c->h3) {
+    {
+      H3Call call(c);
+      nghttp3_conn_close_stream(c->h3, stream_id, app_error_code);
+    }
+    if (!c->h3) return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
   // nghttp3 never saw a stream that ended before its first frame header.
   if (cs && c->stream(stream_id))
     h3StreamClose(nullptr, stream_id, app_error_code, c, nullptr);
@@ -1069,8 +1145,11 @@ int cbRecvStopSending(ngtcp2_conn *, int64_t stream_id, uint64_t,
 int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t,
                             uint64_t datalen, void *user_data, void *) {
   auto *c = static_cast<Conn *>(user_data);
-  if (c->h3) nghttp3_conn_add_ack_offset(c->h3, stream_id, datalen);
-  return 0;
+  if (!c->h3) return 0;
+  H3Call call(c);
+  const int rv = nghttp3_conn_add_ack_offset(c->h3, stream_id, datalen);
+  if (rv != 0 && c->h3) failConn(c, rv);
+  return c->h3 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
 }
 
 // The peer extended this stream's flow-control window. writeConn blocks a stream
@@ -1550,6 +1629,8 @@ void takeTurn(Conn *c, int64_t sid) {
 void noteWritten(Conn *c, int64_t sid, const nghttp3_vec *vec, nghttp3_ssize n,
                  int fin, ngtcp2_ssize taken) {
   if (taken > 0) takeTurn(c, sid);
+  if (sid == c->decoderStream && taken > 0)
+    c->cancelBytes -= std::min(c->cancelBytes, static_cast<uint64_t>(taken));
   if (sid & 3) return;                  // not a request stream
   Stream *s = c->stream(sid);
   size_t offered = 0;
@@ -2887,21 +2968,14 @@ int vq_stream_stop_sending(VqConn *conn, int64_t stream_id) {
   auto *c = reinterpret_cast<Conn *>(conn);
   Stream *s = c->stream(stream_id);
   if (!s || s->stopSent || s->peerReset || !c->conn) return 0;
-  // nghttp3 marks the read side shut (and cancels the stream on the QPACK
-  // decoder stream, RFC 9204 4.4.2); ngtcp2 queues STOP_SENDING and from now
+  // nghttp3 marks the read side shut; ngtcp2 queues STOP_SENDING and from now
   // on discards the stream's DATA, crediting MAX_DATA for it on receipt. Both
   // return 0 for a stream they no longer know, so a non-zero return is a real
   // failure (NOMEM, or nghttp3's QPACK_FATAL decoder-stream overflow) and is
   // surfaced the way the receive path surfaces one: failConn for nghttp3 (its
   // connection is undefined after an error, #362), a CONNECTION_CLOSE carrying
   // the mapped transport error for ngtcp2.
-  if (c->h3) {
-    int rv = nghttp3_conn_shutdown_stream_read(c->h3, stream_id);
-    if (rv != 0) {
-      failConn(c, rv);
-      return rv;
-    }
-  }
+  if (int rv = cancelSection(c, s); rv != 0) return rv;
   int rv = ngtcp2_conn_shutdown_stream_read(c->conn, 0, stream_id,
                                             NGHTTP3_H3_NO_ERROR);
   if (rv != 0) {
