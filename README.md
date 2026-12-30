@@ -298,7 +298,7 @@ Vortex supports gzip, brotli and zstd compression for requests and responses whe
 
 An eligible response is compressed with the best encoding `Accept-Encoding` offers, 
 adding `Content-Encoding` + `Vary: Accept-Encoding`. Negotiation honors q-values (`gzip;q=0` opts out);
-on a tie the server prefers **br**, then **zstd**, then **gzip**. A `blocking:` body negotiates from its own request, but a kept `Response` answered from a worker or a thread your application owns has no request to read `Accept-Encoding` from, so it negotiates nothing and goes out as identity.
+on a tie the server prefers **br**, then **zstd**, then **gzip**. A range (`206`) is never compressed. A `blocking:` body negotiates from its own request, but a kept `Response` answered from a worker or a thread your application owns has no request to read `Accept-Encoding` from, so it negotiates nothing and goes out as identity.
 
 The **inbound** direction is opt-in with `config.decompressRequest`: a request
 whose `Content-Encoding` is `gzip`, `br`, or `zstd` is transparently decoded into `req.body`,

@@ -1589,9 +1589,13 @@ when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
       t.startsWith("image/svg+xml") or t.startsWith("application/wasm") or
       ("+json" in t) or ("+xml" in t)
 
-  proc hasContentEncoding(headers: openArray[(string, string)]): bool =
+  proc encodingSettled(headers: openArray[(string, string)]): bool =
+    ## The body must go out as it is: it is encoded already, or it is a range of
+    ## the unencoded content, which a client puts together with other ranges
+    ## (RFC 9110 14.4, #476).
     for (n, _) in headers:
-      if cmpIgnoreCase(n, "content-encoding") == 0: return true
+      if cmpIgnoreCase(n, "content-encoding") == 0 or
+          cmpIgnoreCase(n, "content-range") == 0: return true
     false
 
   proc chooseEncoding(req: Request): string =
@@ -1621,7 +1625,7 @@ when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
     ## The encoding to stream a sendHead body with, or "" for identity. Same
     ## eligibility as send() minus the size threshold (the length is unknown).
     if not res.core.config.compress or not compressibleType(contentType) or
-        hasContentEncoding(headers):
+        encodingSettled(headers):
       return ""
     chooseEncoding(res.request)
 
@@ -1664,7 +1668,7 @@ proc sendBody(res: Response, code: HttpCode, body: openArray[char],
   let writeCt = if ctHdr.len > 0: "" else: defaultCt    # skip if headers have it
   when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
     if res.core.config.compress and body.len >= compressMinSize and
-        compressibleType(effCt) and not hasContentEncoding(headers):
+        compressibleType(effCt) and not encodingSettled(headers):
       let enc = chooseEncoding(res.request)
       var packed = ""
       when defined(httpBrotli):

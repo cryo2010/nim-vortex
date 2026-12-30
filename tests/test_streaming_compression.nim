@@ -36,6 +36,8 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     for _ in 0 ..< nChunks:
       discard res.write(chunkText)
     res.finish()
+  of "/content":
+    req.serveContent(res, chunkText.repeat(100), "text/plain")
   of "/fixed":
     # A declared length (file-serving shape): negotiated compression drops it,
     # so a GET is chunked and a HEAD takes the no-length path (#410).
@@ -62,6 +64,7 @@ let r = newRouter()
 r.get("/assets/*", staticHandler(assetDir))
 r.get("/stream", RequestHandler(handler))
 r.get("/fixed", RequestHandler(handler))
+r.get("/content", RequestHandler(handler))
 var srv = newVortex(r.toHandler(),
   initVortexConfig(numThreads = 1, workerThreads = 2, compress = true)).start(0)
 let base = "http://127.0.0.1:" & $srv.port
@@ -142,6 +145,24 @@ when defined(httpGzip):
         s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
         let r = s.readHttpResponse()
         check r.ok and r.body == expected
+
+  suite "a range is never compressed (#476)":
+    for h2 in [false, true]:
+      for (path, whole) in [("/assets/small.txt", smallText),
+                            ("/assets/large.txt", largeText),
+                            ("/content", smallText)]:
+        test (if h2: "HTTP/2 " else: "HTTP/1.1 ") & path:
+          let last = whole.len - 2               # large.txt: a streamed one
+          let (outp, rc) = execCmdEx(curlBin & " -s " &
+            (if h2: "--http2-prior-knowledge " else: "") &
+            "-H 'Accept-Encoding: gzip, br' -r 1-" & $last & " -D - -o " &
+            (tmp / "body.bin") & " " & base & path)
+          check rc == 0
+          let head = outp.toLowerAscii
+          check " 206" in head
+          check "content-encoding" notin head
+          check "content-length: " & $last in head
+          check readFile(tmp / "body.bin") == whole[1 .. last]
 
   suite "HEAD of a file has the headers of the GET (#476)":
     proc headOf(h2: bool, args, path: string): seq[string] =
