@@ -51,14 +51,17 @@ proc greetAll() {.async.} =
     for f in all: await f
   greeted.atomicInc
 
+const loops = when defined(gcArc) and not defined(gcAtomicArc): 1 else: 8
+  ## The counts of --mm:arc are not atomic: vortex warns that several loops race there.
+
 suite suiteName & "handlers made by a proc":
   test "what they capture lives while every loop runs coroutines over it":
     proc once() =
-      let srv = nhsasync.newVortex(greeter(), initVortexConfig(numThreads = 8)).start(0)
+      let srv = nhsasync.newVortex(greeter(), initVortexConfig(numThreads = loops)).start(0)
       for loop in srv.loops:
         loop.post(proc () {.nimcall, gcsafe.} =
           {.gcsafe.}: detach greetAll())
-      check until(proc (): bool = greeted.load == 8, 120_000)
+      check until(proc (): bool = greeted.load == loops, 120_000)
       let s = connectTimeout(srv.port, 5000)
       s.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
       check s.readHttpResponse(5000).body == "hello"
