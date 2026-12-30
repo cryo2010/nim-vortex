@@ -3078,8 +3078,8 @@ template stream*(res: Response, body: untyped) =
 
 proc failRequest*(req: Request) =
   ## Internal: application code raised while it served `req`. Answer 500, or cut
-  ## the streamed response already in progress; a response already complete stands.
-  ## Loop thread only.
+  ## the streamed response already in progress, which nobody will finish (#456); a
+  ## response already complete stands. Loop thread only.
   req.closeAccepted()
   let res = response(req)
   if res.responded: res.abort()

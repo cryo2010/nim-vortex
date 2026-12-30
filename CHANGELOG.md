@@ -385,6 +385,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `PRIORITY_UPDATE` for an HTTP/3 request that is open or finished, as browsers
   send when a page changes what it needs first, no longer closes the connection.
   (#464)
+- HTTP/2 and HTTP/3: a handler that raises after `res.sendHead` has its stream reset
+  (`INTERNAL_ERROR`), as HTTP/1.1 cuts the response. The stream stayed open for good,
+  sync and async handlers alike: enough of them used up the connection, and one held
+  a graceful shutdown for the whole grace. (#456)
 - A `Defect` raised by a handler, and any exception raised by an `onBody` sink, a
   WebSocket's `onMessage` or a `streamRoute` predicate, costs that request only: a
   `500`, or a cut response if one had begun, close code 1011 for the WebSocket, and a

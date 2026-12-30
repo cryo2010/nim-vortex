@@ -73,14 +73,9 @@ installAsync = proc (core: ptr LoopCore) {.nimcall, gcsafe.} = ensurePump(core)
   # and the tasks posted to it.
 
 proc complete(req: Request, failed: bool) {.gcsafe.} =
-  ## 500 on failure, then flush/resume the connection (send is a no-op
-  ## if the body already answered).
-  if failed:
-    response(req).send(Http500, "500 Internal Server Error")
-    # An HTTP/1 response left open by the failure is cut, as the kick below cuts
-    # one whose request has fully arrived. With the body still arriving that kick
-    # does nothing, and the connection would wait for a finish that never comes.
-    if req.fd >= 0 and req.stream == 0: response(req).abort()
+  ## 500 on failure, or the end of a response left open by it, which nobody else
+  ## would finish (#456); then flush/resume the connection.
+  if failed: req.failRequest()
   if req.core.hooks.kick != nil:
     req.core.hooks.kick(req.core.loopPtr, req.fd, req.gen, req.stream,
                         req.serial)
@@ -117,8 +112,7 @@ proc watch(req: Request, fut: Future[void]) =
     # queue and the kick.
     if fut.failed:
       req.reportFailure(fut)
-      response(req).send(Http500, "500 Internal Server Error")
-      if req.fd >= 0 and req.stream == 0: response(req).abort()   # see complete
+      req.failRequest()
     return
   let watched = fut
   let target = req

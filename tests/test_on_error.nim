@@ -354,6 +354,24 @@ suite "a raise costs one request, not its connection (#455)":
     check takeErrors(3).len == 3
     check take(4).len == 4
 
+  test "HTTP/2: a raise after sendHead resets the stream (#456)":
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, req("GET", "/late"))
+    c.sendAll(f)
+    let fs = c.readFrames(8000, until = proc (fs: seq[Frame]): bool =
+      fs.rstError(1) >= 0 or fs.goawayError >= 0)
+    check fs.status(1) == "200"
+    check fs.rstError(1) == int(errInternal)
+    check one().msg == "secret"
+    check $take1().outcome == "aborted"
+    f = ""
+    f.addRequest(3, req("GET", "/ok"))
+    c.sendAll(f)
+    check c.readFrames(8000, until = proc (fs: seq[Frame]): bool =
+      fs.hasResponse(3)).status(3) == "200"
+    c.close()
+
   test "WebSocket callbacks over HTTP/1.1: closed with 1011":
     for (path, extra) in [("/ws-defect", ""), ("/ws-defect", "X-Raise: accept\r\n"),
                           ("/ws-drain-defect", "")]:
@@ -428,7 +446,10 @@ else:
       let (o, rc) = h3curl(h3, "-w ' %{num_connects};' " & u & "/ok --next -sk " &
         "--http3-only -Z -w ' %{num_connects};' " & u & "/slow " & u & "/defect")
       check rc == 0
-      check o.startsWith("ok 1;") and "slow 0;" in o and plain500 & " 0;" in o
+      checkpoint o
+      # One transfer's text may come between another's body and its count.
+      check "ok" in o and "slow" in o and plain500 in o
+      check o.count(" 1;") == 1 and o.count(" 0;") == 2
       check one().msg == "secret"
 
     test "a raise leaves no request without an answer":
@@ -440,13 +461,13 @@ else:
       let srv = app().start(0, config = cfg)
       defer: srv.close()
       let u = "https://127.0.0.1:" & $srv.port
-      for (args, msg) in [("/defect", "secret"), ("/drain", "secret in onDrain"),
+      for (args, msg) in [("/defect", "secret"), ("/late", "secret"), ("/drain", "secret in onDrain"),
                           ("/drain-later", "secret in onDrain"),
                           ("/sse-drain", "secret in onDrain"),
                           ("/sink -d abc", "secret in a sink")]:
         checkpoint args
         let (outp, rc) = h3curl(h3, u & args)
-        if "rain" in args: check rc notin [0, 28]    # cut; 28: timed out
+        if "rain" in args or args == "/late": check rc notin [0, 28]    # cut; 28: timed out
         else: check outp == plain500
         check one().msg == msg
         check h3curl(h3, u & "/ok")[0] == "ok"

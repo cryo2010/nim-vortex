@@ -1325,9 +1325,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     try:
       {.gcsafe.}:
         loop.callHandler(req, response(req))
-    except Exception:
-      applyResponse(addr loop.core, c, sid, 500, "text/plain", [],
-                    "500 Internal Server Error")
+    except Exception: req.failRequest()
     # A freshly-accepted RFC 8441 WebSocket may hold frames the client
     # pipelined with the CONNECT handshake (buffered during accept). Pump them
     # now that the handler has installed onMessage; deliver a deferred
@@ -2616,9 +2614,7 @@ when not defined(plainHttp):
           try:
             {.gcsafe.}:
               loop.callHandler(req, response(req))
-          except Exception:
-            h3Apply(addr loop.core, h3SlotFd(slot), gen, uint32(sid),
-                    500, "text/plain", [], "500 Internal Server Error")
+          except Exception: req.failRequest()
           # A freshly-accepted RFC 9220 WebSocket may hold frames the client
           # pipelined with the Extended CONNECT handshake (they arrived before the
           # handler ran and were seeded into the WsConn by h3WsAccept). Pump them

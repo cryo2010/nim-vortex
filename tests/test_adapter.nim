@@ -2191,6 +2191,23 @@ proc hWsEarly(req: Request, res: Response) {.async.} =
   await sleepMs(1)
   raise newException(ValueError, "secret before the accept")
 
+proc hMidNow(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "text/plain")
+  discard syncreq.write(res, "part")
+  raise newException(ValueError, "secret with the response open")
+
+proc hMidLater(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "text/plain")
+  await res.write("part")
+  await sleepMs(1)
+  raise newException(ValueError, "secret with the response open")
+
+proc hWsAccepted(req: Request, res: Response) {.async.} =
+  ## Registered with `get`, whose failures are an HTTP request's.
+  discard req.acceptWebSocket()
+  await sleepMs(1)
+  raise newException(ValueError, "secret after the accept")
+
 proc hSlow(req: Request, res: Response) {.async.} =
   await sleepMs(400)
   res.send(Http200, "slow")
@@ -2201,6 +2218,9 @@ block:
   oneRouter.post("/defect", hEagerDefect, streaming = true)
   oneRouter.ws("/ws-early", hWsEarly)
   oneRouter.get("/slow", hSlow)
+  oneRouter.get("/mid-now", hMidNow)
+  oneRouter.get("/mid-later", hMidLater)
+  oneRouter.get("/ws-accepted", hWsAccepted)
 
   suite suiteName & " (a raise costs its own request only, #455)":
     test "a Defect before the first await, and a WebSocket handler that never accepted":
@@ -2235,6 +2255,33 @@ block:
       c.close()
       check takeErrors(3).len == 3
       check take(4).len == 4
+
+    test "a raise after sendHead resets the stream, or cuts the response (#456)":
+      var srv = newVortex(oneRouter.toHandler, initVortexConfig(numThreads = 1,
+        onError = recordError, onComplete = record),
+        oneRouter.streamPredicate).start(0)
+      defer: srv.close()
+      for path in ["/mid-now", "/mid-later"]:
+        checkpoint path
+        let raw = rawExchange(srv.port, "GET " & path &
+                              " HTTP/1.1\r\nHost: x\r\n\r\n", 5000)
+        check raw.startsWith("HTTP/1.1 200") and raw.endsWith("4\r\npart\r\n")
+        var c = newH2TestConn(srv.port)
+        var f = ""
+        f.addRequest(1, [(":method", "GET"), (":scheme", "http"),
+                         (":path", path), (":authority", "x")])
+        c.sendAll(f)
+        let fs = c.readFrames(5000, until = proc (fs: seq[Frame]): bool =
+          fs.rstError(1) >= 0)
+        check fs.rstError(1) == int(errInternal)
+        c.close()
+        check takeErrors(2).len == 2
+        for i in take(2): check $i.outcome == "aborted"
+      let s = openWs(srv.port, "/ws-accepted", timeoutMs = 5000).sock
+      check s.recvFrame().payload == "\x03\xF3"            # 1011
+      s.close()
+      check takeErrors(1).len == 1
+      discard take(1)
 
 # --- a Defect past an await (#423) -------------------------------------------
 #
