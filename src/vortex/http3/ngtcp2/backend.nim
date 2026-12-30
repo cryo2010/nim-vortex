@@ -901,7 +901,7 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
     if connSpent or st.uncredited.spent(gStreamWindow):
       st.bodyAt = now + 1                  # it may end any time before the next look
     elif acked > st.ackedSeen: st.bodyAt = now
-    elif now - st.bodyAt >= limit: late.add sid
+    elif now - st.bodyAt > limit: late.add sid
     st.ackedSeen = max(st.ackedSeen, acked)
   for sid in late:
     if conn.vq == nil or sid notin conn.streams: continue     # a callback's doing

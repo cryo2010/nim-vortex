@@ -3,7 +3,7 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[atomics, locks, options, uri, tables, json, hashes]
+import std/[atomics, locks, options, uri, tables, json, hashes, monotimes]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
@@ -680,7 +680,8 @@ type
     secHeaders*: seq[(string, string)]  ## OWASP baseline injected on responses
                                         ## when settings.securityHeaders is set
                                         ## (loop-thread only, precomputed once)
-    nowSec*: int64            ## coarse monotonic seconds, updated per tick
+    nowSec*: int64            ## coarse monotonic seconds, as of the event being
+                              ## handled. A timeout that starts now: deadlineIn
     wsDue*: seq[RootRef]      ## WebSockets the loop has to look at once no user
                               ## code is on the stack: see wsQueueDue
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
@@ -1219,6 +1220,39 @@ proc conn*(core: ptr LoopCore, fd: int32, gen: uint32): ptr Connection =
   result = core.conns.at(int(fd))
   if result.gen != gen or result.state == csFree: return nil
 
+# --- the clock --------------------------------------------------------------
+
+when defined(linux):
+  const clockMonotonicCoarse = posix.ClockId(6)
+    ## CLOCK_MONOTONIC_COARSE (Linux 2.6.32+, stable kernel ABI value 6): a
+    ## cheaper, vDSO-served monotonic clock. Only whole seconds are needed, so
+    ## its coarser (~jiffy) resolution is irrelevant; this avoids the finer
+    ## CLOCK_MONOTONIC read getMonoTime() does. Hardcoding the value (vs importing
+    ## the C macro) keeps it independent of feature-test macros. Falls back to
+    ## getMonoTime if the call ever fails.
+  proc monoSec*(): int64 {.inline.} =
+    var ts: posix.Timespec
+    if posix.clock_gettime(clockMonotonicCoarse, ts) == 0:
+      return int64(clong(ts.tv_sec))
+    getMonoTime().ticks div 1_000_000_000
+else:
+  proc monoSec*(): int64 {.inline.} =
+    getMonoTime().ticks div 1_000_000_000
+
+func satAdd*(a, b: int): int {.inline.} =
+  ## a + b for non-negative operands, high(int) instead of an OverflowDefect: a
+  ## configured limit of high(int) is a valid "no limit".
+  if a > high(int) - b: high(int) else: a + b
+
+proc deadlineIn*(secs: int): int64 {.inline.} =
+  ## The LoopCore.nowSec at which a timeout of `secs` seconds that starts now is
+  ## over. Every deadline comes from here. The clock counts whole seconds, and the
+  ## current one has partly gone by, so one is added: a timeout is never early, and
+  ## up to about two seconds late. Read afresh, as `nowSec` may be older than the
+  ## handler that ran since. (One that is kept as its start, `at`, is over once
+  ## `nowSec - at > secs`, for the same reason.)
+  satAdd(satAdd(int(monoSec()), secs), 1)
+
 # --- typed pin accounting ---------------------------------------------------
 
 func total*(ps: PinSet): int32 {.inline.} =
@@ -1687,11 +1721,6 @@ proc releaseFlushHold*(c: ptr Connection): bool {.inline.} =
   ## resumes a WebSocket read batch) collapse to one flush, by the outermost.
   if c.flushHold > 0: dec c.flushHold
   c.flushHold == 0
-
-func satAdd*(a, b: int): int {.inline.} =
-  ## a + b for non-negative operands, high(int) instead of an OverflowDefect: a
-  ## configured limit of high(int) is a valid "no limit".
-  if a > high(int) - b: high(int) else: a + b
 
 proc endedEarly*(c: ptr Connection): bool {.inline.} =
   ## HTTP/1: the response is over while request body bytes are still to come. The

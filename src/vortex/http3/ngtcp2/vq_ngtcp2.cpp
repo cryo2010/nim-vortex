@@ -2735,7 +2735,7 @@ int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held) {
     if (s->headDone) continue;
     if (held) s->headAt = now + 1;
     else if (!s->headAt) s->headAt = now;
-    if (now - s->headAt >= limit) late.push_back(id);
+    if (now - s->headAt > limit) late.push_back(id);
     else result |= VQ_HEADS_PENDING;
   }
   for (int64_t id : late) {

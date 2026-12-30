@@ -138,6 +138,9 @@ blasting (`tests/test_h3_udp_flood.nim` asserts it, with a 5 s bound).
 
 ### Timeouts
 
+In seconds, on a clock that counts whole ones: a timeout is never early, and up to
+about two seconds late.
+
 | Setting | Default | Purpose |
 |---------|---------|---------|
 | `headerTimeout` | 10 s | First byte to end of headers (slowloris); 0 disables. A total, on every protocol: bytes that arrive meanwhile do not extend it. HTTP/2 counts it for each header block, and the connection is closed, since nothing else can arrive on it before the block ends. HTTP/3 counts it for each request stream, also one with nothing on it yet, and resets that stream (`H3_REQUEST_REJECTED`), or closes the connection if it carries nothing else. Not counted: time in which the server itself does not read the connection or withholds the client's credit |

@@ -165,6 +165,7 @@ type
                                  # object, or by server.pinHandlers.
     shared: ptr ServerShared     # the server's stop flag
     lastWallSec: int64
+    sweptSec: int64              # the second of the last timeout sweep, see tick
     pumpCap: int                 # adapter-suggested selector timeout cap
     adapterFd: int               # the async adapter's dispatcher selector fd,
                                  # registered for Read once it exists (#419);
@@ -292,23 +293,6 @@ proc acceptDrops*(): AcceptDrops =
   # for the listener to be re-armed -- so it stays out of the sum even though it
   # shares the counter array and the rate-limited log line (#388).
   result.total = result.cap + result.tls + result.register
-
-when defined(linux):
-  const clockMonotonicCoarse = ClockId(6)
-    ## CLOCK_MONOTONIC_COARSE (Linux 2.6.32+, stable kernel ABI value 6): a
-    ## cheaper, vDSO-served monotonic clock. tick() only needs whole seconds, so
-    ## its coarser (~jiffy) resolution is irrelevant; this avoids the finer
-    ## CLOCK_MONOTONIC read getMonoTime() does on every loop iteration. Hardcoding
-    ## the value (vs importing the C macro) keeps it independent of feature-test
-    ## macros. Falls back to getMonoTime if the call ever fails.
-  proc monoSec(): int64 {.inline.} =
-    var ts: Timespec
-    if clock_gettime(clockMonotonicCoarse, ts) == 0:
-      return int64(clong(ts.tv_sec))
-    getMonoTime().ticks div 1_000_000_000
-else:
-  proc monoSec(): int64 {.inline.} =
-    getMonoTime().ticks div 1_000_000_000
 
 proc callHandler(loop: Loop, req: Request, res: Response) {.inline.} =
   ## Invoke the request handler from its raw (proc, env) pair. This is exactly
@@ -531,6 +515,7 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
   result.core.config.trustedProxies = settings.trustedProxies
   result.core.config.maxDecompressedBody = settings.maxBodySize
   result.core.nowSec = monoSec()
+  result.sweptSec = result.core.nowSec
   result.core.pool = pool
   result.core.loopPtr = cast[pointer](result)
   # The connection table starts at one block, which covers the common fd range
@@ -595,19 +580,22 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
 
 const drainTimeoutSec = 5    # bound on how long a lingering close waits
 
+proc timeoutOf(loop: Loop, kind: DeadlineKind): int =
+  ## Its seconds, 0 = off.
+  case kind
+  of dkHeader: loop.settings.headerTimeout
+  of dkBody: loop.settings.bodyTimeout
+  of dkIdle: loop.settings.keepAliveTimeout
+  of dkResponse: loop.settings.responseTimeout
+  of dkDrain: drainTimeoutSec
+  of dkWsPing: loop.settings.wsPingInterval
+  of dkWsPong: loop.settings.wsPongTimeout
+  of dkNone: 0
+
 proc setDeadline(c: ptr Connection, loop: Loop, kind: DeadlineKind) =
   c.dlKind = kind
-  let secs =
-    case kind
-    of dkHeader: loop.settings.headerTimeout
-    of dkBody: loop.settings.bodyTimeout
-    of dkIdle: loop.settings.keepAliveTimeout
-    of dkResponse: loop.settings.responseTimeout
-    of dkDrain: drainTimeoutSec
-    of dkWsPing: loop.settings.wsPingInterval
-    of dkWsPong: loop.settings.wsPongTimeout
-    of dkNone: 0
-  c.deadline = if secs > 0: satAdd(int(loop.core.nowSec), secs) else: 0
+  let secs = loop.timeoutOf(kind)
+  c.deadline = if secs > 0: deadlineIn(secs) else: 0
 
 const
   streamBodyHighWater = 1024 * 1024
@@ -992,7 +980,7 @@ proc armWriteDeadline(loop: Loop, c: ptr Connection, progress: bool) {.inline.} 
   # writability (an SSL_write that must consume TLS input first): that must not
   # watch the socket for writability, but it must still be reaped.
   if loop.settings.writeTimeout > 0 and (progress or c.writeDeadline == 0):
-    c.writeDeadline = satAdd(int(loop.core.nowSec), loop.settings.writeTimeout)
+    c.writeDeadline = deadlineIn(loop.settings.writeTimeout)
     c.writeQueued = 0
 
 proc armWrite(loop: Loop, c: ptr Connection, progress = false) =
@@ -3167,15 +3155,15 @@ proc sweepWsPing(loop: Loop, c: ptr Connection) =
 const stallCreditGapSec = 2'i64
   ## A tick gap of at least this many seconds means the loop thread missed a
   ## whole second of sweeps it owed, i.e. it did not run -- see creditStall. One
-  ## second of slack is normal (the selector waits up to 1 s, and nowSec is
-  ## refreshed at the *end* of an iteration), so only a larger gap counts.
+  ## second of slack is normal (the selector waits up to 1 s, and the tick is at
+  ## the *end* of an iteration), so only a larger gap counts.
 
 proc creditStall(loop: Loop, gap: int64) =
   ## The loop thread went `gap` seconds without a tick: it was descheduled (an
   ## oversubscribed host, which is the common case), or one dispatch blocked it.
   ##
   ## Every deadline here is an absolute monotonic stamp (setDeadline), and
-  ## sweepTimeouts only runs when nowSec changes, so without this the first sweep
+  ## sweepTimeouts only runs once a second, so without this the first sweep
   ## after a stall fires *every* deadline that fell inside the gap, all in one
   ## pass -- and it fires them at peers that did nothing wrong. Worse, the phase a
   ## connection happens to be in decides what the peer sees: a connection still
@@ -3198,8 +3186,12 @@ proc creditStall(loop: Loop, gap: int64) =
   ## the time the server was unable to serve anyone at all.
   for c in loop.core.conns.slots:
     if c.state == csFree: continue
-    if c.deadline != 0: c.deadline += gap
-    if c.writeDeadline != 0: c.writeDeadline += gap
+    # At most a whole timeout from now: one may have been set since the stall.
+    if c.deadline != 0:
+      c.deadline = min(c.deadline + gap, deadlineIn(loop.timeoutOf(c.dlKind)))
+    if c.writeDeadline != 0:
+      c.writeDeadline = min(c.writeDeadline + gap,
+                            deadlineIn(loop.settings.writeTimeout))
     c.stall.credit(gap)
     h2CreditStall(c, gap)
     if c.h2 != nil and h2Conn(c).headAt != 0: h2Conn(c).headAt += gap
@@ -3292,7 +3284,7 @@ proc noteWriteDrain(loop: Loop, c: ptr Connection) =
   let queued = unsentInKernel(c.fd)
   if queued < 0: return                    # unknown: only the socket's word then
   if c.writeQueued > queued + 1:
-    c.writeDeadline = satAdd(int(loop.core.nowSec), loop.settings.writeTimeout)
+    c.writeDeadline = deadlineIn(loop.settings.writeTimeout)
   c.writeQueued = queued + 1
 
 proc sweepTimeouts(loop: Loop) =
@@ -3309,7 +3301,7 @@ proc sweepTimeouts(loop: Loop) =
         h2Conn(c).headAt != 0:
       if c.inputPausePins > 0:
         h2Conn(c).headAt = loop.core.nowSec + 1    # the rest of it may be here, unread
-      elif loop.core.nowSec - h2Conn(c).headAt >= loop.settings.headerTimeout:
+      elif loop.core.nowSec - h2Conn(c).headAt > loop.settings.headerTimeout:
         loop.closeWithGoaway(c, errNoError)
         continue
     if c.h2 != nil and c.state == csActive and loop.settings.responseTimeout > 0 and
@@ -3475,9 +3467,10 @@ proc applyQuicReload(loop: Loop) =
 
 proc tick(loop: Loop) =
   let now = monoSec()
-  if now > loop.core.nowSec:
-    let gap = now - loop.core.nowSec
-    loop.core.nowSec = now
+  loop.core.nowSec = now
+  if now > loop.sweptSec:
+    let gap = now - loop.sweptSec
+    loop.sweptSec = now
     loop.refreshDate()
     if gap >= stallCreditGapSec:
       # We did not run for `gap` seconds; only the last of them is time the
@@ -3614,7 +3607,7 @@ proc beginDrain(loop: Loop) =
       if slot.totalPins == 0 and slot.conn != nil:
         h3Goaway(H3Conn(slot.conn))   # RFC 9114 GOAWAY
   let grace = max(0, loop.settings.shutdownGrace)
-  loop.drainDeadline = satAdd(int(loop.core.nowSec), int(grace))
+  loop.drainDeadline = if grace > 0: deadlineIn(grace) else: loop.core.nowSec
 
 proc monoMs(): int64 = getMonoTime().ticks div 1_000_000
 
@@ -3750,7 +3743,7 @@ proc asyncDrained(loop: Loop): bool =
                 loop.core.hooks.pendingHook()
   if not watched and loop.core.pendingBlockingResults == 0: return true
   if loop.asyncDrainDeadline == 0:
-    loop.asyncDrainDeadline = loop.core.nowSec + 3
+    loop.asyncDrainDeadline = deadlineIn(3)
     return false
   loop.core.nowSec >= loop.asyncDrainDeadline
 
@@ -3991,6 +3984,7 @@ proc run*(loop: Loop) =
     var quicWork = false
     for i in 0 ..< n:
       let key = keys[i]
+      loop.core.nowSec = monoSec()   # the wait, or the handler before, took time
       if key.fd == loop.wakeFd:
         # A worker's push or a stop request (#418) wrote the outbox's wakeup
         # descriptor. Empty it first (it is level-triggered and would read

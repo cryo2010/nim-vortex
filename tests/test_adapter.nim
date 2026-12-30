@@ -4370,9 +4370,9 @@ block:
             closedAfter = epochTime() - t0
             break
         # The drain deadline is 5 s on a whole-second clock, armed at the send:
-        # closed 4 to 5 s in. Re-armed by the late kick it was 6.5 s or more.
+        # closed 5 to 6 s in. Re-armed by the late kick it would be 7.5 s or more.
         check closedAfter > 0
-        check closedAfter < 6.0
+        check closedAfter < 7.0
   removeDir(tlsCert.parentDir)
 
 # The same #408 scenario over HTTP/3, against curl reading at a trickle so QUIC

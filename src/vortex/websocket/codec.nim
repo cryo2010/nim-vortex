@@ -150,7 +150,7 @@ proc armWsPing*(core: ptr LoopCore, c: ptr Connection) =
   ## rests until they are not (the loop's unparkReads comes back here).
   if core.config.wsPingInterval > 0 and not c.readParked:
     c.dlKind = dkWsPing
-    c.deadline = satAdd(int(core.nowSec), int(core.config.wsPingInterval))
+    c.deadline = deadlineIn(core.config.wsPingInterval)
   else:
     c.dlKind = dkNone
     c.deadline = 0
@@ -834,7 +834,7 @@ proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     if core.nowSec - w.pingAt > int64(core.config.wsPongTimeout):
       failClose(core, c, w, 1011)            # no reply: peer is gone
       if w.flush != nil: w.flush(core, c, w) # push the close / conclude the stream
-  elif core.nowSec - w.lastRx >= int64(core.config.wsPingInterval):
+  elif core.nowSec - w.lastRx > int64(core.config.wsPingInterval):
     wsOut(c, w)[].appendFrame(opPing, "")
     w.pingSent = true
     w.pingQueued = true

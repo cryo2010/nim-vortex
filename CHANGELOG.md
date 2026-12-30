@@ -409,6 +409,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ws.onDrain` that raises closes its WebSocket with 1011 as well, instead of cutting
   it, and so does a handler that raises after `acceptWebSocket`. A `router.ws` handler
   that raises before it accepts is answered `500`; it was not answered at all. (#455)
+- No timeout ends anything early. The loop counts whole seconds, and `responseTimeout`,
+  `headerTimeout`, `bodyTimeout`, `keepAliveTimeout`, `writeTimeout`, `wsPingInterval`,
+  `wsPongTimeout` and `shutdownGrace` could be up to a second or so short: with
+  `responseTimeout = 1` a handler that answered after 300 ms could get a 503. They are
+  now up to about two seconds late instead. (#458)
 - When the server is done with a callback of a request or a WebSocket and frees it, a
   Defect raised by the destructor of something it captured is reported to `onError`. It
   could end the event loop: when the client of an `onDisconnect` left, or after an
