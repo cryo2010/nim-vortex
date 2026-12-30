@@ -809,9 +809,9 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
   # instead of stranding it forever (#232 analog, #250). Contain Exception (not
   # just CatchableError) so an unannotated user callback cannot unwind across the
   # C++ boundary.
+  noteIfClientLeft(h3c, usid, st)
   h3c.core.keep reqKey(h3SlotFd(h3c.slot), h3c.core.h3slots[h3c.slot].gen,
                        uint32(usid), 0)
-  noteIfClientLeft(h3c, usid, st)
   endCut(h3c, usid, st, outcome)
   let w = if st.ws != nil: WsConn(st.ws) else: nil
   st.ws = nil
@@ -1559,9 +1559,9 @@ proc h3Free*(conn: H3Conn) =
   var drainCbs: seq[(uint32, RespDrain)]
   h3EndAll(conn, RequestOutcome.Aborted)      # the client's close ended them already
   for sid, st in conn.streams.mpairs:
+    noteIfClientLeft(conn, sid, st)
     conn.core.keep reqKey(h3SlotFd(conn.slot),
                           conn.core.h3slots[conn.slot].gen, uint32(sid), 0)
-    noteIfClientLeft(conn, sid, st)
     if st.ws != nil:
       wss.add WsConn(st.ws); st.ws = nil
     if st.rs.onBodyCb != nil:

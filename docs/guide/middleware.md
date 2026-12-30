@@ -41,7 +41,10 @@ handler needs wrapping first: `logging(requireAuth(toHandler(handler)))`.
 
 The request stays readable for as long as its handler runs, also after the response
 was sent, in an `{.async.}` handler as in middleware behind `next`. Only `req.body`
-reads empty after an `await` during which the client left before it was answered.
+reads empty after an `await` during which the client left before the response was
+complete. After an `await` a request that is over can also read as empty altogether, if
+the event loop keeps a lot for such handlers already (16 MiB, or 4 MiB for clients that
+left): copy first what you cannot do without.
 Around an async handler, `next` returns at its first `await` that has to wait: to log
 what became of a request use [`onComplete`](/guide/observability).
 

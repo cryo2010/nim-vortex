@@ -3,9 +3,10 @@
 ## the handler raises behind its response. On HTTP/2 the stream, and the request
 ## with it, was gone once the response was sent. Run with `-d:vortexChronos` too.
 
-import std/[unittest, net, httpcore, strutils, locks, os, tables]
+import std/[unittest, net, httpcore, strutils, locks, os, tables, atomics]
 import vortex/[settings, server, routing, lifecycle]
 import vortex/request except blocking
+from vortex/connection import keptLeftMax, keptAnsweredMax
 from std/posix import TLinger, SOL_SOCKET, SO_LINGER, setsockopt, SockLen
 when defined(vortexChronos):
   import vortex/adapters/chronos
@@ -87,6 +88,36 @@ proc left(req: Request, res: Response) {.async.} =
   while req.isAlive: await sleepAsync(20)
   note "left " & $req.method & " " & req.path & " id=" & req.param("id") &
     " body=" & req.body
+proc half(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "text/plain")
+  discard res.write("ok")
+  while req.isAlive: await sleepAsync(20)
+  note "left " & $req.method & " " & req.path & " id=" & req.param("id") &
+    " body=" & req.body
+var
+  gate: Atomic[bool]                        # /gated and /answered wait for it
+  waiting, readable, unread: Atomic[int]    # how many wait, and what they then find
+proc gated(req: Request) {.async.} =
+  waiting.atomicInc
+  while not gate.load: await sleepAsync(20)
+  if req.path.len > 0 and (req.body.len > 0 or req.header("x-big").len > 0):
+    readable.atomicInc
+  elif req.path.len == 0 and req.body.len == 0 and req.header("x-big").len == 0:
+    unread.atomicInc
+  waiting.atomicDec
+proc answerThenWait(req: Request, res: Response) {.async.} =
+  res.send(Http200, "ok")
+  await req.gated
+proc onlyWait(req: Request, res: Response) {.async.} =
+  await req.gated
+  res.send(Http200, "ok")
+proc tellKept(req: Request, res: Response) {.gcsafe.} =
+  let core = req.core
+  res.send(Http200, $core.kept.len & " " & $core.keptLeft & " " & $core.keptAnswered)
+app.post("/half/{id}", half)
+app.post("/gated", onlyWait)
+app.post("/answered", answerThenWait)
+app.get("/kept", tellKept)
 app.post("/store/{id}", store)
 app.post("/stored/{id}", readStored)
 app.post("/sink/{id}", sink, streaming = true)
@@ -98,7 +129,8 @@ app.post("/raising/{id}", raising)
 app.post("/late/{id}", late)
 app.post("/late-raising/{id}", lateRaising)
 
-var config = initVortexConfig(numThreads = 1, workerThreads = 1)
+var config = initVortexConfig(numThreads = 1, workerThreads = 1,
+                              maxBodySize = 32 * 1024 * 1024)
 config.onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
   var a = ""
   for (n, v) in info.headers:
@@ -182,16 +214,20 @@ for (name, exchange) in exchanges:
       exchange.expect("POST", "/store/7", "abc", @[])
       exchange.expect("POST", "/stored/8", "abc", @["stored ''"])
 
+proc reset(s: Socket) =
+  ## End the connection at once: a FIN alone may be from a client that waits.
+  var hard = TLinger(l_onoff: 1, l_linger: 0)
+  discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr hard,
+                     SockLen(sizeof(hard)))
+  s.close()
+
 suite "a request whose client left (#492)":
   test "it stays readable, but for its body":
     forget()
     let s = connectTimeout(srv.port, 5000)
     s.send("POST /late/left/7 HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
     check until(proc (): bool = noted().len == 1)
-    var hard = TLinger(l_onoff: 1, l_linger: 0)     # a reset, as a FIN alone may
-    discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr hard,   # be a client
-                       SockLen(sizeof(hard)))                       # that waits
-    s.close()
+    s.reset()
     check until(proc (): bool = noted().len == 2)
     var c = newH2TestConn(srv.port)
     var f = ""
@@ -205,6 +241,117 @@ suite "a request whose client left (#492)":
     c.close()
     let want = "left POST /late/left/7 id=7 body="
     check noted() == @["here", want, "here", want]
+
+  test "nor is its body kept if it leaves in the middle of the response (#492)":
+    let want = @["left POST /half/7 id=7 body="]
+    template left(name: string, response: untyped) =
+      checkpoint name
+      forget()
+      response
+      check until(proc (): bool = noted().len == 1)
+      check noted() == want
+    left "h1":
+      let s = connectTimeout(srv.port, 5000)
+      s.send("POST /half/7 HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
+      check s.recv(12, 5000) == "HTTP/1.1 200"
+      s.reset()
+    left "h2":
+      h2("POST", "/half/7", "abc", proc () = discard)
+    when not defined(plainHttp):
+      left "h3":
+        let c = h3Connect(int(tls.port))
+        let id = c.start(headers(request("POST", "/half/7")) & data("abc"))
+        check c.waitFor(10, c.answer(id).body == "ok")
+        c.send(c.control, data("not here"))     # an error that ends the connection
+        check c.waitFor(10, c.closed != -1)
+        c.close()
+
+proc kept(): tuple[entries, left, answered: int] =
+  let s = connectTimeout(srv.port, 5000)
+  defer: s.close()
+  s.send("GET /kept HTTP/1.1\r\nHost: x\r\n\r\n")
+  let n = s.readHttpResponse().body.splitWhitespace
+  (parseInt(n[0]), parseInt(n[1]), parseInt(n[2]))
+
+proc post(path, body: string) =
+  let s = connectTimeout(srv.port, 5000)
+  defer: s.close()
+  s.send("POST " & path & " HTTP/1.1\r\nHost: x\r\nContent-Length: " &
+         $body.len & "\r\n\r\n" & body)
+  check "200" in s.readHttpResponse().head
+
+proc release() =
+  ## Let every handler that waits go on; nothing is left of their requests.
+  gate.store true
+  check until(proc (): bool = waiting.load == 0, 20_000)
+  check until(proc (): bool = kept() == (0, 0, 0))
+  gate.store false
+
+suite "what is kept of requests that are over is bounded (#492)":
+  const
+    clients = 3
+    streams = 200
+    requests = clients * streams              # their fields: 7 MB
+  proc leaveOpen() =
+    ## Many requests to a slow handler, by clients that then leave.
+    waiting.store 0; readable.store 0; unread.store 0
+    for _ in 1 .. clients:
+      let before = waiting.load
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      for i in 0 ..< streams:
+        f.addRequest(uint32(2 * i + 1), {":method": "POST", ":scheme": "http",
+          ":authority": "x", ":path": "/gated", "x-big": repeat('b', 12_000)},
+          endStream = true)
+      c.sendRaw(f)
+      check until(proc (): bool = waiting.load == before + streams, 20_000)
+      c.close()
+
+  test "the fields of requests whose client left":
+    leaveOpen()
+    check until(proc (): bool = kept().entries * 12_000 > keptLeftMax div 2, 20_000)
+    let now = kept()
+    check now.left <= keptLeftMax
+    check now.left > now.entries * 12_000
+    check now.answered == 0
+    # They do not take the room of a request that was answered.
+    forget()
+    post("/late/7?q=1", "abc")
+    check until(proc (): bool = noted().len == 1)
+    check "body=abc" in noted()[0]
+    release()
+    check readable.load == now.entries
+    check unread.load == requests - now.entries      # and none reads in part
+
+  test "answered requests, the body included":
+    waiting.store 0; readable.store 0; unread.store 0
+    let body = repeat('a', 1024 * 1024)
+    for _ in 1 .. 24: post("/answered", body)
+    check until(proc (): bool = waiting.load == 24)
+    let now = kept()
+    check now.answered in keptAnsweredMax div 2 .. keptAnsweredMax
+    check now.answered > now.entries * body.len
+    # Middleware on the stack finds its request all the same.
+    forget()
+    let long = repeat('m', 2 * body.len)
+    post("/plain/7?q=1", long)
+    check until(proc (): bool = noted().len == 1)
+    check ("body=" & long) in noted()[0]
+    check kept() == now
+    release()
+    check readable.load == now.entries
+    check unread.load == 24 - now.entries
+
+  test "one alone is kept whatever its size":
+    waiting.store 0; readable.store 0; unread.store 0
+    post("/answered", repeat('a', keptAnsweredMax + 1))
+    check until(proc (): bool = waiting.load == 1)
+    check kept().entries == 1
+    release()
+    check readable.load == 1
+
+  test "a server that closes does not wait for them":
+    leaveOpen()                    # these handlers never end
 
 srv.close()
 when not defined(plainHttp):

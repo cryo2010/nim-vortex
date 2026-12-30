@@ -247,7 +247,7 @@ template reqState(req: Request): ptr RequestState =
 template reqState(res: Response): ptr RequestState =
   reqStateOf(res.core, res.fd, res.gen, res.stream, res.serial)
 
-type KeptRequest = ref object of RootObj
+type KeptRequest = ref object of KeptEntry
   ## An entry of LoopCore.kept.
   snap: ReqSnapshot
 
@@ -3677,22 +3677,39 @@ proc takeHead(req: Request, snap: var ReqSnapshot, whole: bool) =
       let st = h2Stream(c, req.stream)
       if st != nil: take st
 
+proc bytesHeld(s: string): int {.inline.} =
+  if s.capacity > 0: s.capacity + 32 else: 0      # and the allocator's part
+
+proc bytesHeld(fields: seq[(string, string)]): int =
+  result = fields.capacity * sizeof((string, string))
+  for (n, v) in fields: result += n.bytesHeld + v.bytesHeld
+
+proc bytesHeld(snap: ReqSnapshot): int =
+  ## What it really takes. Many short fields come to a multiple of their characters.
+  sizeof(ReqSnapshot) + 128 + snap.headers.bytesHeld + snap.trailers.bytesHeld +
+    snap.respHeaders.bytesHeld + snap.params.bytesHeld + snap.body.bytesHeld +
+    snap.target.bytesHeld + snap.remoteAddr.bytesHeld +
+    snap.clientCertDer.bytesHeld + snap.route.bytesHeld
+
 keepRequest = proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
                                                        raises: [].} =
-  ## The body goes along if the request was answered. One that a client gives up on
-  ## is not kept for it, or a peer could pile up bodies by leaving again and again.
+  ## The body goes along if the response is complete. One that a client gives up on,
+  ## before the response or in the middle of it, is not kept for it, or a peer could
+  ## pile up bodies by leaving again and again. How much is kept at all: `putKept`.
   let req = Request(core: core, fd: key[0], gen: key[1], stream: key[2],
                     serial: key[3])
   let kept = KeptRequest()
   try:
     let rs = reqState(req)
     if rs == nil: return
-    let whole = rs.responded
+    let whole = req.answered(rs) and key notin core.clientLefts
     if key[2] == 0 and key[0] >= 0: kept.snap = snapshotRequest(req, body = whole)
     else:
       kept.snap = snapshotRequest(req, copy = false)
       req.takeHead(kept.snap, whole)
-    core.kept[key] = kept
+    kept.left = not whole
+    kept.cost = kept.snap.bytesHeld
+    core.putKept(key, kept)
   except Exception: discard
 
 type PoolSaturatedError* = object of CatchableError

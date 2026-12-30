@@ -375,6 +375,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS and the BSDs: a client that closed its sending side after a pipeline of
   requests, and then reset the connection just while its last request was in line,
   went unnoticed. The connection stayed open until that request was answered. (#519)
+- What an event loop keeps of requests that are over, for async handlers that go on
+  (#492), is bounded. Clients that opened requests on a slow route and left, again and
+  again, made a server hold the header fields of all of them, 15 KB for a few bytes
+  sent over HTTP/2, until those handlers ended: 1.5 MB of traffic for 860 MB. A loop
+  now keeps up to 16 MiB of answered requests and 4 MiB of requests whose client left;
+  one past that reads as empty. A body was also kept for a client that left in the
+  middle of a response, and is not any more. (#492)
 - A client that left while an `onDrain` callback was sending could leave its event
   loop unable to hear of new connections (macOS and the BSDs), until the socket's
   number was used again: the flush that had called the callback went on with the

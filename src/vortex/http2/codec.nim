@@ -592,7 +592,6 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
   var w: WsConn = nil
   var bodyCb: BodyCb = nil
   var drainCb: RespDrain = nil
-  h2.core.keep reqKey(c.fd, c.gen, sid, 0)
   h2.streams.withValue(sid, st):
     if not st.endStreamSeen:
       # Closed with the client still sending: its in-flight frames may race this
@@ -605,6 +604,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
       h2.bufferedBytes -= st.bufferedCounted
       st.bufferedCounted = 0
     noteIfClientLeft(h2, c, sid, st[])
+    h2.core.keep reqKey(c.fd, c.gen, sid, 0)      # knows by that what to keep
     endLife(h2.core, st.rs, outcome)
     w = detachWs(h2, st[])
     bodyCb = st.rs.onBodyCb
@@ -1597,8 +1597,8 @@ proc h2NotifyClosed*(c: ptr Connection) =
       drainCbs.add (sid, move st.rs.onRespDrain)
       st.drainTold = true
   for sid, st in h2.streams.mpairs:
-    h2.core.keep reqKey(c.fd, c.gen, sid, 0)
     noteIfClientLeft(h2, c, sid, st)
+    h2.core.keep reqKey(c.fd, c.gen, sid, 0)
     if st.rs.onBodyCb != nil:
       bodyCbs.add move st.rs.onBodyCb
     takeDrain(sid, st)

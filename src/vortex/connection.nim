@@ -16,6 +16,12 @@ type
   PathParams* = seq[(string, string)]
     ## Route parameters captured by the router; exposed as req.params.
 
+  KeptEntry* = ref object of RootObj
+    ## An entry of LoopCore.kept; request.nim adds what it holds.
+    cost*: int                ## the memory it takes, in bytes
+    left*: bool               ## its client went away before the response was complete
+    counted: bool             ## in keptAnswered or keptLeft
+
   ReqKey* = (int32, uint32, uint32, uint32)
     ## Identifies an in-flight request/stream: (fd, generation, stream id,
     ## request serial). HTTP/1 uses stream 0 and the connection's per-request
@@ -759,8 +765,10 @@ type
       ## The requests whose handler, or body sink, is on the stack.
     awaited: Table[ReqKey, int]
       ## Those whose async handler is suspended, with the number of such futures.
-    kept*: Table[ReqKey, RootRef]
+    kept*: Table[ReqKey, KeptEntry]
       ## What is left of a request that ended before its handler did: see `keep`.
+    keptAnswered*, keptLeft*: int
+      ## Bytes of `kept` that count towards keptAnsweredMax and keptLeftMax.
     events*: seq[RequestLife]
       ## Requests that are over (or whose client is, for `onDisconnect`), for the
       ## loop to report at the end of its pass
@@ -1571,6 +1579,15 @@ proc reportError*(core: ptr LoopCore, info: RequestInfo, e: ref Exception,
 # may go on after that: middleware logs the request, an async handler awaits
 # something more, either may raise. So what they can ask of the request is set
 # aside where it ends, if its handler still runs, until that is done.
+#
+# Such a request counts towards no other limit: its stream and its connection are
+# gone, and its client can open the next. What waits for async handlers is therefore
+# bounded per loop (#492). Requests that the client gave up on have a bound of their
+# own, so they cannot take the room of the answered ones.
+
+const
+  keptAnsweredMax* = 16 * 1024 * 1024     ## body included
+  keptLeftMax* = 4 * 1024 * 1024          ## these are kept without their body
 
 var keepRequest*: proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
                                                            raises: [].}
@@ -1580,6 +1597,23 @@ var keepRequest*: proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
 proc handlersRun*(core: ptr LoopCore): bool {.inline.} =
   ## Internal, for `keep`: is there a handler that is not done yet?
   core.running.len > 0 or core.awaited.len > 0
+
+proc count(core: ptr LoopCore, entry: KeptEntry): bool =
+  ## Whether there is room for `entry`. One alone always has it, or a body as large
+  ## as `maxBodySize` allows could be too large to keep.
+  let (held, most) = if entry.left: (addr core.keptLeft, keptLeftMax)
+                     else: (addr core.keptAnswered, keptAnsweredMax)
+  result = held[] == 0 or held[] + entry.cost <= most
+  if result:
+    held[] += entry.cost
+    entry.counted = true
+
+proc putKept*(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
+  ## Internal, for `keepRequest`. Without room for it the request reads as empty from
+  ## now on. While its handler is on the stack there is no need to ask: a loop has
+  ## only so many of those, and middleware that logs has to find its request.
+  if key in core.running or core.count(entry): core.kept[key] = entry
+  else: core.awaited.del key           # nothing to let go of when it is done
 
 proc keepIfHandled*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
   ## Internal, for `keep`.
@@ -1591,8 +1625,18 @@ template keep*(core: ptr LoopCore, key: ReqKey) =
   if core.handlersRun: core.keepIfHandled(key)
 
 proc release(core: ptr LoopCore, key: ReqKey) =
-  if core.kept.len > 0 and key notin core.running and key notin core.awaited:
-    core.kept.del key
+  if core.kept.len == 0 or key in core.running: return
+  let entry = core.kept.getOrDefault(key)
+  if entry == nil: return
+  if key in core.awaited:
+    if not entry.counted and not core.count(entry):
+      core.kept.del key
+      core.awaited.del key
+    return
+  if entry.counted:
+    if entry.left: core.keptLeft -= entry.cost
+    else: core.keptAnswered -= entry.cost
+  core.kept.del key
 
 proc startRunning*(core: ptr LoopCore, key: ReqKey) {.inline.} =
   ## Internal, for `handling`.
