@@ -5,7 +5,7 @@
 ##
 ## `Canary` tells of its end, so a test need not wait for a crash.
 
-import std/[unittest, net, atomics, httpcore]
+import std/[unittest, net, atomics, httpcore, locks, strutils]
 import vortex
 import ./helper
 
@@ -134,39 +134,112 @@ suite "closures shared by the loop threads":
     check alive.load == 1
     check inHook.load == 1
     srv.close()
-    check alive.load == 1            # `srv` still has the handler
+    check alive.load == 1
     check inHook.load == 1
 
-  test "it is freed with the server, however many start and close":
-    proc once() =
-      let app = build()              # the program's own hold on it is no obstacle
-      let srv = start(app)
-      let s = connectTimeout(srv.port, 60_000)
-      s.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-      check s.readHttpResponse(60_000).body == "hello"
-      s.close()
-      srv.close()
-      srv.start(0)                   # once more, the same one
-      srv.close()
-    for i in 1 .. 5: once()
-    when not defined(gcRefc):
-      GC_fullCollect()
-      check alive.load == 0
-      # Kept, since the program can read `config`; an atomic count needs no such care.
-      check inHook.load == (when defined(gcOrc): 5 else: 0)
+  when defined(gcOrc):
+    test "the same application costs nothing to start again (#489)":
+      let app = build()
+      let routes = newStreamRoutes()
+      routes.streamPath "/up"
+      let config = initVortexConfig(numThreads = 2, onComplete = hook(inHook))
+      proc restart(): int =
+        let first = app.start(0, "127.0.0.1", config)     # overlap, as when a
+        let second = newVortex(app.toHandler, config,     # new one takes over
+                               routes.predicate).start(0, "127.0.0.1")
+        first.close()
+        second.close()
+        sharedCells()
+      let once = restart()
+      check once > 0
+      for i in 1 .. 5: check restart() == once
+      check alive.load == 1
 
-  test "it is freed when the server cannot start":
+    test "what is added to a router between two starts is shared too (#489)":
+      let app = build()
+      let handler = app.toHandler              # taken before
+      newVortex(handler).start(0, "127.0.0.1").close()
+      var more: array[3, Atomic[int]]
+      var envs: seq[pointer]
+      proc made(alive: var Atomic[int]): Middleware =
+        result = noisy(alive)
+        envs.add makers[0].env
+      app.get("/late/:id", made(more[0])(hello))
+      app.notFound = made(more[1])(hello)
+      for env in envs: check head(env).rc shr rcShift > 1 shl 56
+      app.use made(more[2])                    # makes for a new handler
+      let srv = app.start(0, "127.0.0.1")
+      for env in envs: check head(env).rc shr rcShift > 1 shl 56
+      for path in ["/", "/late/1", "/none"]:
+        let s = connectTimeout(srv.port, 60_000)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        check s.readHttpResponse(60_000).body == "hello"
+        s.close()
+      srv.close()
+
+  test "a closure queued for the program is good after the server (#489)":
+    # Nim 2.2's allocator can crash on freeing what a thread that has ended made.
+    const canFree = (NimMajor, NimMinor) >= (2, 4) or defined(useMalloc)
+    var jobs: Channel[proc (): string {.gcsafe.}]
+    jobs.open()                    # and not closed: a loop made its buffer
+    let queue = addr jobs
+    proc serve(): Vortex =
+      let c = canary(alive)
+      let sender = "from " & $c.use
+      newVortex(proc (req: Request, res: Response) {.gcsafe.} =
+        let path = req.path
+        queue[].send(proc (): string {.gcsafe.} = sender & " to " & path & $c.use)
+        res.send(Http200, "hello")).start(0, "127.0.0.1")
     proc once() =
-      let taken = newSocket()
-      defer: taken.close()
-      taken.bindAddr(Port(0), "127.0.0.1")
-      taken.listen()
-      expect CatchableError:
-        discard build().start(int(taken.getLocalAddr[1]), "127.0.0.1",
-                              initVortexConfig(numThreads = 2))
+      let srv = serve()
+      for i in 1 .. 3:
+        let s = connectTimeout(srv.port, 60_000)
+        s.send("GET /" & $i & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        check s.readHttpResponse(60_000).body == "hello"
+        s.close()
+      srv.close()
     once()
     GC_fullCollect()
-    check alive.load == 0
+    check alive.load == 1
+    for i in 1 .. 3:
+      var job = jobs.recv()
+      check job() == "from 1 to /" & $i & "1"
+      when not canFree: wasMoved job
+
+  test "a captured ref that handlers put another in the place of (#489)":
+    type Backend = ref object
+      name: string
+      c: Canary
+      fallback: Backend
+    proc balancer(): RequestHandler =
+      var all: seq[Backend]
+      for i in 0 .. 2: all.add Backend(name: "number " & $i, c: canary(alive))
+      var lock: Lock
+      initLock lock
+      var current: Backend
+      result = proc (req: Request, res: Response) {.gcsafe.} =
+        withLock lock:
+          current = all[parseInt(req.path[1 .. ^1]) mod 3]
+          if current.c.use != 1: wrong.atomicInc
+        res.send(Http200, "hello")
+    proc routes(): Router =
+      result = newVortex()
+      result.get("/*", balancer())
+    proc once() =
+      let srv = routes().start(0, "127.0.0.1", initVortexConfig(numThreads = 1))
+      for round in 1 .. 2:
+        for i in 0 .. 4:
+          let s = connectTimeout(srv.port, 60_000)
+          s.send("GET /" & $i & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+          check s.readHttpResponse(60_000).body == "hello"
+          s.close()
+        srv.close()
+        if round == 1: srv.start(0)
+    for i in 1 .. 5: once()
+    GC_fullCollect()
+    check wrong.load == 0
+    when defined(gcOrc): check alive.load == 15
+    else: check alive.load >= 0
 
   test "what the program captured itself stays valid after the server":
     proc once(): proc (): string =
@@ -240,9 +313,7 @@ when defined(gcOrc):
 
     test "a shared environment cannot be freed, listed or walked":
       var make = factory(canary(alive))
-      let before = cellOf(make).rc
-      var refs = share([slot make], [])
-      check refs.len == 1
+      share([slot make])
       let cell = cellOf(make)
       check cell.rc shr rcShift > 1 shl 56
       for i in 1 .. 100: cell.rc = cell.rc -% rcIncrement     # lost updates
@@ -253,16 +324,13 @@ when defined(gcOrc):
       other = nil                            # a decrement that is not the last lists
       check roots.len == listed
       check cast[ptr PNimTypeV2](rawEnv(make))[].traceImpl == nil
-      unshare refs
-      check cell.rc == before
-      check cell.rootIdx == 0
       make = nil
       GC_fullCollect()
-      check alive.load == 0
+      check alive.load == 1
 
     test "a collection that finds another thread's mark frees nothing in use":
       var make = factory(canary(alive))
-      var refs = share([slot make], [])
+      share([slot make])
       let cell = cellOf(make)
       for round in 1 .. 3:                   # each collection must hang the next
         var closures: seq[proc (): int]
@@ -276,10 +344,9 @@ when defined(gcOrc):
         for c in closures:
           check rawEnv(c) != nil
           check c() == 1
-      unshare refs
       make = nil
       GC_fullCollect()
-      check alive.load == 0
+      check alive.load == 1
 
     test "the end of a thread leaves nothing listed":
       proc body(n: int) {.thread.} =

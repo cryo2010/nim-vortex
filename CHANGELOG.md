@@ -568,12 +568,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer corrupts memory. All event loops share what it captured, and changed its
   reference count without atomics, so plain load on a server with more than one loop,
   the default, crashed it within a minute. `start` now makes everything that Nim's
-  cycle collector can reach from the application's closures safe to share. A plain `ref object` that handlers copy still needs the new
-  `-d:gcAtomicArc` build flag; see "What handlers share" in the guide. A build with
-  `--mm:arc`, where nothing can be done, gives a warning: use `--mm:orc`, or
-  `--mm:atomicArc`. (#489)
-- A router is freed with the server that used it. It was kept for good, so a program
-  that started servers over and over grew. (#489)
+  cycle collector can reach from the application's closures safe to share, and keeps
+  it for the life of the process. (#489)
+- A plain `ref object` that handlers copy still needs the new `-d:gcAtomicArc` build
+  flag; see "What handlers share" in the guide. A build with `--mm:arc`, where nothing
+  can be done, gives a warning: use `--mm:orc`, or `--mm:atomicArc`. (#489)
+- `router.toHandler` and `router.streamPredicate` return the same closure each time
+  instead of a new one, unless middleware was added in between. A middleware is called
+  once to wrap the handler, not once per call of `toHandler` or `start`. (#489)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a

@@ -992,12 +992,13 @@ proc greet(name: string): RequestHandler =       # one `name` for all loops
   which with `--mm:orc` makes the counts of exactly those refs atomic. An inheritable
   type that is marked `{.acyclic.}` has neither: leave the mark out.
 
-What handlers and middleware capture is freed when the server has closed and is
-dropped. It stays for the life of the process if the program itself refers to it as
-the server starts (the captured variables of a proc that has not returned), if two
-servers shared it, or if `onComplete`, `onError` or `notFound` captured it. This
-matters only to a program that starts servers over and over: let it build each
-application in a proc that returns the router, and call `start` outside of that proc.
+What handlers, middleware and hooks capture stays for the life of the process, since a
+reference to it may have gone anywhere. A destructor does not close a captured file or
+database: close it yourself after `close`. (With Nim 2.2, also drop what handlers gave
+to a thread of your own before `close`, or build with `-d:useMalloc`: its allocator
+can crash when it frees what a thread that has ended made.) To start the same application again costs
+nothing; a program that builds a new one for each start keeps the closures of all. Two
+servers may share an application.
 
 ### Middleware
 

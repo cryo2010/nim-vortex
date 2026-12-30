@@ -195,7 +195,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_route_body_limit.nim` | A route's own `maxBodySize` (#429): raised, lowered and zero limits over h1, h2 and h3, declared and chunked, buffered and streaming, all 413; the server-wide limit; connection credit after a refusal; a body that waits for a late `onBody` |
 | `test_router_patterns.nim` | Route patterns (#429): multi-segment captures anywhere in a path, precedence between literal, one-segment and multi-segment matches, per-route capture names, patterns refused at registration, and a lookup built to backtrack that must stay cheap |
 | `test_router_mount.nim` | Mounting a child router under a path prefix: `:params` carry over, child middleware scoped to its routes |
-| `test_shared_closures.nim` | Closures that application closures make on every loop: what they capture outlives the load and is freed with the server, and the parts of Nim's ORC that `src/vortex/sharedrefs.nim` relies on (#489) |
+| `test_shared_closures.nim` | Closures that application closures make on every loop: what they capture outlives the load, the server and a restart, and the parts of Nim's ORC that `src/vortex/sharedrefs.nim` relies on (#489) |
 | `test_adapter_closures.nim` | The same for coroutines, on either async adapter (#489) |
 | `test_shared_refs.nim` | A captured plain ref that every loop copies, built with `-d:gcAtomicArc` (#489) |
 | `test_router_race.nim` | Concurrent route-trie traversal against a multi-threaded server (the race itself only shows under `nimble testrace` / TSan) |

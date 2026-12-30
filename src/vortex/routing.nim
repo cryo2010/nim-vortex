@@ -63,8 +63,11 @@ type
     root: RouteNode
     entries: seq[RouteEntry]  ## every route, in registration order
     failSlots: int            ## how many nodes have a failSlot
-    notFound*: RequestHandler ## default: plain 404
+    notFound: RequestHandler  ## default: plain 404
     middleware: seq[Middleware]
+    made: RequestHandler      ## `toHandler`'s last result, with so many middleware
+    madeOf: int
+    predicate: StreamRouteCb  ## and that of `streamPredicate`
 
   RouteConflictError* = object of CatchableError
     ## Raised at registration when the same (method, path) is registered twice
@@ -86,6 +89,14 @@ proc newRouter*(): Router =
   Router(root: RouteNode(), notFound: defaultNotFound)
 
 walkThrough(newRouter())
+walkThrough(RouteNode())
+
+proc notFound*(router: Router): RequestHandler = router.notFound
+  ## What answers a request that no route matches. Default: a plain 404.
+
+proc `notFound=`*(router: Router, handler: RequestHandler) =
+  router.notFound = handler
+  shareAdded(router)
 
 type SegmentKind = enum skExact, skParam, skRest
 
@@ -193,6 +204,7 @@ proc addRoute*(router: Router, meth: HttpMethod, path: string,
   node.hasRoute = true
   router.entries.add RouteEntry(meth: meth, path: path, handler: handler,
                                 streaming: streaming, maxBodySize: maxBodySize)
+  shareAdded(router)
 
 proc use*(r: Router, mw: Middleware) =
   ## Register a middleware. Middleware run in registration order (the first
@@ -202,6 +214,7 @@ proc use*(r: Router, mw: Middleware) =
   ## middleware that reads `req.body` is only meaningful for buffered routes
   ## (a `stream` route has no body yet when it is dispatched).
   r.middleware.add mw
+  shareAdded(r)
 
 proc use*(parent: Router, prefix: string, child: Router) =
   ## Mount `child`'s routes under `prefix`: `parent.use("/users", userRouter)`
@@ -215,7 +228,6 @@ proc use*(parent: Router, prefix: string, child: Router) =
     result = h                                   # no child middleware -> unchanged
     for i in countdown(child.middleware.high, 0):
       result = child.middleware[i](result)
-  keepShared(child)
   let entries = child.entries
   for e in entries:
     parent.addRoute(e.meth, prefix & "/" & e.path, wrap(e.handler), e.streaming,
@@ -390,15 +402,17 @@ proc toHandler*(router: Router): RequestHandler =
   ## Adapt a router into the server's RequestHandler, which keeps the router
   ## alive. It is shared read-only across loop threads while a server runs. Any
   ## middleware registered with `use` is folded around the route dispatch here
-  ## (first registered = outermost).
-  keepShared(router)                     # the middleware, by what they return
-  keepShared(rawEnv(router.notFound))
+  ## (first registered = outermost), once: a later call returns the same handler,
+  ## unless middleware was added.
+  if router.made != nil and router.madeOf == router.middleware.len: return router.made
   let r = router
   var h: RequestHandler = proc (req: Request, res: Response) {.gcsafe.} =
     {.gcsafe.}:
       r.route(req, res)
   for i in countdown(r.middleware.high, 0):
     h = r.middleware[i](h)
+  r.made = h                   # kept, since what a server used is never freed
+  r.madeOf = r.middleware.len
   h
 
 proc hasStreamRoutes*(router: Router): bool =
@@ -416,8 +430,9 @@ proc streamPredicate*(router: Router): StreamRouteCb =
     for e in router.entries:
       if e.streaming or e.maxBodySize >= 0: break needed
     return nil
+  if router.predicate != nil: return router.predicate
   let r = router
-  proc (core: ptr LoopCore, fd: int32, gen: uint32,
+  r.predicate = proc (core: ptr LoopCore, fd: int32, gen: uint32,
         stream: uint32): bool {.gcsafe.} =
     {.gcsafe.}:
       let req = requestFor(core, fd, gen, stream)   # live serial (#407)
@@ -428,3 +443,4 @@ proc streamPredicate*(router: Router): StreamRouteCb =
       if route.handler == nil: return false # a 405 or an automatic OPTIONS
       if route.maxBodySize >= 0: setBodyLimit(req, route.maxBodySize)
       route.streaming
+  r.predicate

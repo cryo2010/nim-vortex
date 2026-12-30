@@ -67,4 +67,5 @@ suite suiteName & "handlers made by a proc":
       srv.close()
     once()
     when defined(gcOrc): GC_fullCollect()
-    check gone.load == 1
+    # Kept for good, see sharedrefs.nim; an atomic count needs no such care.
+    check gone.load == (when defined(gcOrc): 0 else: 1)
