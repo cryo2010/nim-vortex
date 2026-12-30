@@ -448,6 +448,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the answer of a `ws.blocking:` body that ran for longer than `wsPingInterval` +
   `wsPongTimeout`, was pinged and closed with 1011 in place of the answer: it can
   send no pong any more. The keepalive leaves it alone now, as over HTTP/1.1. (#507)
+- An HTTP/3 client that resets its control stream or a QPACK stream has the connection
+  closed with `H3_CLOSED_CRITICAL_STREAM`, as RFC 9114 asks. It was ignored. (#516)
 - A worker that waits for `ws.bufferedAmount` to go down is no longer held up when an
   HTTP/3 client leaves while a `blocking:` body runs for its connection. If that body
   was the one waiting, it never ended. (#515)

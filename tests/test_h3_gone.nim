@@ -215,3 +215,29 @@ when not defined(plainHttp):
       check c.closed == -1
       c.close()
       srv.close()
+
+  suite "HTTP/3 streams that last as long as the connection (#516)":
+    test "a client that resets its control stream has the connection closed":
+      var srv = start()
+      let c = h3Connect(int(srv.port))
+      check c.get("/").body == "ok"
+      c.abandon(c.control)
+      check c.waitFor(10, c.closed != -1)
+      check c.closed == 0x104                    # H3_CLOSED_CRITICAL_STREAM
+      c.close()
+      srv.close()
+
+    test "one that resets a request, or a stream of no known type, does not":
+      var srv = start()
+      let c = h3Connect(int(srv.port))
+      let other = c.openUni()
+      c.send(other, "\x21abc")
+      let open = c.start(headers(request("POST", "/")), fin = false)
+      c.settle 100
+      c.abandon(other)
+      c.abandon(open)
+      c.settle 200
+      check c.get("/").body == "ok"
+      check c.closed == -1
+      c.close()
+      srv.close()

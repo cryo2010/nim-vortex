@@ -1069,10 +1069,14 @@ int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
   const Stream *cs = c->stream(stream_id);
   const bool ours = cs && (cs->stopSent || cs->cut);
   if (c->h3) {
+    int rv;
     {
       H3Call call(c);
-      nghttp3_conn_close_stream(c->h3, stream_id, app_error_code);
+      rv = nghttp3_conn_close_stream(c->h3, stream_id, app_error_code);
     }
+    // The control and QPACK streams last as long as the connection, on both sides
+    // (RFC 9114 6.2.1, RFC 9204 4.2): the client may not reset one (#516).
+    if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) failConn(c, rv);
     if (!c->h3) return NGTCP2_ERR_CALLBACK_FAILURE;
   }
   // nghttp3 never saw a stream that ended before its first frame header.
