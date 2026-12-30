@@ -562,6 +562,28 @@ async def run_malformed(host, port):
         print("malformed request reset with H3_MESSAGE_ERROR OK")
 
 
+async def run_refused_uploads(host, port):
+    """A 413 on an upload whose handler is running frees the stream but not the
+    handler, so it counts toward maxResetStreams, 1 here."""
+    async with client_ctx(host, port) as client:
+        client._http = H3Connection(client._quic)
+        for n in range(2):
+            assert client._quic._close_event is None, f"closed after {n} uploads"
+            sid = client._quic.get_next_available_stream_id()
+            client._http.send_headers(sid, [
+                (b":method", b"POST"), (b":scheme", b"https"),
+                (b":authority", b"server"), (b":path", b"/limited")])
+            client.transmit()
+            await asyncio.sleep(0.3)
+            client._http.send_data(sid, b"x" * 11, end_stream=False)
+            client.transmit()
+            await asyncio.sleep(0.5)
+        event = client._quic._close_event
+        assert event is not None and event.error_code == 0x107, \
+            f"two refused uploads: {event}"
+        print("uploads refused while their handler runs are counted OK")
+
+
 async def run_bad_trailers(host, port):
     """Uploads reset for a malformed trailer section leave no reservation behind.
 
@@ -1041,6 +1063,7 @@ async def run(host, port):
     await run_stalled_upload(host, port)
     await run_unaccepted(host, port)
     await run_malformed(host, port)
+    await run_refused_uploads(host, port)
     await run_bad_trailers(host, port)
     await run_stalled_headers(host, port)
     await run_pinned_reader(host, port)

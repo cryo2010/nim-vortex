@@ -126,4 +126,27 @@ int vq_test_failed_in_callback(void) {
   return seen;
 }
 
+// 0 if a stream we cut is ours, and stays so when it is cut again, but not one that
+// the client had reset or stopped reading before.
+int vq_test_cut_h3(void) {
+  Engine e;
+  Conn c;
+  c.engine = &e;
+  for (int64_t id : {0, 4, 8}) {
+    c.streams[id] = std::make_unique<Stream>();
+    c.streams[id]->id = id;
+  }
+  c.streams[4]->peerReset = true;
+  c.streams[8]->writeShut = true;
+  int result = 0;
+  for (int turn = 0; turn < 2; turn++) {
+    for (int64_t id : {0, 4, 8})
+      vq_stream_cut(reinterpret_cast<VqConn *>(&c), id, 0x10c);
+    if (!c.streams[0]->cut) result |= 1;
+    if (c.streams[4]->cut) result |= 2;
+    if (c.streams[8]->cut) result |= 4;
+  }
+  return result;
+}
+
 }  // extern "C"

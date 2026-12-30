@@ -35,7 +35,7 @@
 ##
 ## `maxResetStreams` is 1: the stalled responses the server cuts, two on one
 ## connection, must not count toward it, nor must the requests it ends because
-## they stand still.
+## they stand still. Uploads to "/limited" that go over its limit must.
 
 import std/[os, strutils]
 import vortex/[settings, server, routing]
@@ -191,6 +191,7 @@ when isMainModule:
   rt.get("/big", big)
   rt.post("/big", big, streaming = true)
   rt.post("/upload", upload, streaming = true)
+  rt.post("/limited", never, streaming = true, maxBodySize = 10)
   rt.get("/huge", big)
   rt.get("/hog", hog)
   # HTTP/3 over QUIC on UDP 4433; a throwaway self-signed cert (the client

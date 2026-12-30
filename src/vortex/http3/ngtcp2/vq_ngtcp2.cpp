@@ -181,8 +181,8 @@ struct Stream {
   bool everBlocked = false;   // nghttp3 stream currently blocked in ngtcp2
   bool stopSent = false;      // we sent STOP_SENDING(H3_NO_ERROR) after a
                               // complete response (#404): not a reset-class close
-  bool cut = false;           // we gave up on a response the client would not
-                              // take (vq_stream_cut): not the client's reset
+  bool cut = false;           // we gave up on it for reasons of our own
+                              // (vq_stream_cut): not the client's reset
   bool writeShut = false;     // the peer sent STOP_SENDING (or we reset the
                               // stream): nothing more is delivered on it
   bool tunnel = false;        // an accepted WebSocket, see Conn::ackedTunnel
@@ -242,8 +242,8 @@ struct Conn {
   uint64_t ackedTunnel = 0;           // the same for WebSocket streams
   std::vector<int64_t> tunnelsBehind; // WebSocket streams that have had their
                                       // turn, see takeTurn. Only open ones
-  uint64_t reset_count = 0;           // client request streams closed via reset
-                                      // (rapid-reset budget, #251)
+  uint64_t reset_count = 0;           // requests the client gave up or had us
+                                      // give up (rapid-reset budget, #251)
   ngtcp2_ccerr ccerr{};               // application error for the close
 
   Stream *stream(int64_t id) {
@@ -1080,6 +1080,17 @@ int cbRecvStreamData(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
   return 0;
 }
 
+// One more against the rapid-reset budget. Only sets the connection to close: it may
+// be in use further up the stack.
+void noteReset(Conn *c) {
+  const uint64_t max = c->engine->cfg.max_reset_streams;
+  if (max > 0 && ++c->reset_count > max && !c->wantClose && !c->closed) {
+    ngtcp2_ccerr_set_application_error(&c->ccerr, 0x0107 /*H3_EXCESSIVE_LOAD*/,
+                                       nullptr, 0);
+    c->wantClose = true;
+  }
+}
+
 int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
                   uint64_t app_error_code, void *user_data, void *) {
   auto *c = static_cast<Conn *>(user_data);
@@ -1112,19 +1123,16 @@ int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
   // line rate. Count reset-class closes -- an app error code was set, i.e. the
   // stream did not complete cleanly -- on client bidi streams, and tear the
   // connection down with H3_EXCESSIVE_LOAD (0x0107) once they exceed the budget.
+  // That includes our resets of what the client got wrong (CVE-2025-8671).
   // A stream we stopped ourselves after answering it in full (#404) carries an
-  // app error code too, but it is a completed request, not a reset. Nor is a
-  // stalled response we cut: that takes bodyTimeout each, so it is not rapid,
-  // and a page that pauses downloads would lose its connection in the end.
-  if (c->engine->cfg.max_reset_streams > 0 && (stream_id & 0x03) == 0 &&
-      (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && !ours) {
-    if (++c->reset_count > c->engine->cfg.max_reset_streams &&
-        !c->wantClose && !c->closed) {
-      ngtcp2_ccerr_set_application_error(&c->ccerr, 0x0107 /*H3_EXCESSIVE_LOAD*/,
-                                         nullptr, 0);
-      c->wantClose = true;
-    }
-  }
+  // app error code too, but it is a completed request, not a reset. (Where that
+  // answer was a 413 to a running handler, vq_conn_note_reset counted it.) Nor is
+  // one we cut: a stalled response takes bodyTimeout each, so it is not rapid,
+  // and a page that pauses downloads would lose its connection in the end; and a
+  // response the application aborts is not the client's doing.
+  if ((stream_id & 0x03) == 0 &&
+      (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && !ours)
+    noteReset(c);
   return 0;
 }
 
@@ -2991,9 +2999,14 @@ void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
 }
 
 void vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error) {
-  auto *c = reinterpret_cast<Conn *>(conn);
+  Stream *s = reinterpret_cast<Conn *>(conn)->stream(stream_id);
+  // Before the reset, which sets writeShut itself.
+  if (s && !s->peerReset && !s->writeShut) s->cut = true;
   vq_stream_reset(conn, stream_id, app_error);
-  if (Stream *s = c->stream(stream_id)) s->cut = !s->peerReset;
+}
+
+void vq_conn_note_reset(VqConn *conn) {
+  noteReset(reinterpret_cast<Conn *>(conn));
 }
 
 int vq_stream_stop_sending(VqConn *conn, int64_t stream_id) {

@@ -30,6 +30,8 @@ when not defined(plainHttp):
 
   proc vqTestFailedInCallback(): cint {.importc: "vq_test_failed_in_callback", cdecl.}
 
+  proc vqTestCutH3(): cint {.importc: "vq_test_cut_h3", cdecl.}
+
   # Bits reported by the harness.
   const
     bitReported = 1      ## the callback told ngtcp2 the read failed
@@ -68,3 +70,7 @@ when not defined(plainHttp):
 
     test "one that fails inside a callback is freed after it (#512)":
       check vqTestFailedInCallback() == 0
+
+    test "a stream the client had given up is not one that we cut":
+      # Its close counts towards maxResetStreams.
+      check vqTestCutH3() == 0

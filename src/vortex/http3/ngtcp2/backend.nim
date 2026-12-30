@@ -143,6 +143,7 @@ proc vqStreamWindow(conn: ptr VqConn, sid: int64): uint64 {.importc: "vq_stream_
 proc vqStreamWriteShut(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_write_shut".}
 proc vqStreamReset(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_reset".}
 proc vqStreamCut(conn: ptr VqConn, sid: int64, appErr: uint64) {.importc: "vq_stream_cut".}
+proc vqConnNoteReset(conn: ptr VqConn) {.importc: "vq_conn_note_reset".}
 proc vqStreamConsume(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_consume".}
 proc vqStreamExtend(conn: ptr VqConn, sid: int64, n: csize_t) {.importc: "vq_stream_extend".}
 proc vqStreamStopSending(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_stop_sending".}
@@ -486,11 +487,16 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   if st.rs.respStreaming:
     rejectStream(h3c, usid, 0x010c)              # H3_REQUEST_CANCELLED
     return
+  # The 413 frees the slot while the handler may run on, as a reset does. The shim
+  # counts resets at the stream's close, but takes this for a request that is
+  # complete. It counts even if the handler is only about to start.
+  let served = st.dispatched and not st.rs.responded
   st.refused = true
   h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)
   st.bufferedCounted = 0
   st.body.setLen(0)
   h3c.answerOver(usid, Http413)
+  if served and h3c.vq != nil: vqConnNoteReset(h3c.vq)
 
 proc h3SweepUnanswered*(h3c: H3Conn, held: HeldWork, now, limit: int64): bool =
   ## h3 twin of h2SweepUnanswered.
@@ -1493,7 +1499,7 @@ proc h3StreamAbort*(conn: H3Conn, sid: uint64) =
   conn.streams[sid].rs.respStreaming = false
   var drainCb = move conn.streams[sid].rs.onRespDrain
   endCut(conn, sid, conn.streams[sid], RequestOutcome.Aborted)
-  vqStreamReset(conn.vq, int64(sid), 0x0102)   # H3_INTERNAL_ERROR
+  vqStreamCut(conn.vq, int64(sid), 0x0102)     # H3_INTERNAL_ERROR
   conn.fireEndedDrain(sid, drainCb)
 
 proc h3StreamFinish*(conn: H3Conn, sid: uint64,
@@ -1698,7 +1704,7 @@ proc h3WsAbort*(w: WsConn) =
   noteIfClientLeft(conn, sid, conn.streams[sid])
   conn.streams[sid].ws = nil
   conn.streams[sid].wsFinished = true
-  vqStreamReset(conn.vq, int64(sid), 0x010c)          # H3_REQUEST_CANCELLED
+  vqStreamCut(conn.vq, int64(sid), 0x010c)            # H3_REQUEST_CANCELLED
   wsStreamClosed(conn.core, nil, w)
 
 proc h3WsAccept*(core: ptr LoopCore, conn: H3Conn, sid: uint64, fd: int32,
