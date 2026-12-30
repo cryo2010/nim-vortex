@@ -354,6 +354,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Header and trailer fields from the application follow one rule on every protocol,
+  wherever they are passed: a control character in a value becomes a space, spaces at
+  its ends are dropped, and a field is left out if its name is not a valid one or
+  belongs to the server (`Content-Length`, `Transfer-Encoding`, `Connection`, ...).
+  Over HTTP/2 and HTTP/3 any name and value went out as it was, line breaks, a second
+  `content-length` and over HTTP/2 a `:status` included; over HTTP/1.1 only CR and LF
+  were removed, which joined the lines of a value. (#467)
 - HTTP/2 and HTTP/3: a request whose headers or trailers are over `maxHeaderSize` is
   reset at once (`ENHANCE_YOUR_CALM`, `H3_EXCESSIVE_LOAD`) and its connection goes on.
   Over HTTP/3 the limit was announced but not applied: from the default 16 KiB up to

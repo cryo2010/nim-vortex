@@ -39,6 +39,15 @@ Two helpers build header pairs to pass in `res.send`'s `headers`:
 `securityHeaders(...)` (OWASP baseline, see [Security](/guide/security)) and
 `setCookie(...)` (see [Cookies](/guide/cookies)).
 
+Header fields can be built from user input or relayed from an upstream: wherever
+you pass one (`send`, `sendHead`, `res.headers`, trailers, early hints, a cookie, a
+content type), it cannot end its line or stand for another, on any protocol. A
+control character in a value, line breaks included, becomes a space, and spaces at
+the ends are dropped. A field is left out if its name is not a valid one (empty, or
+with a space, a colon or a control character) or belongs to the server:
+`Content-Length` (pass `contentLength` to `sendHead`), `Transfer-Encoding`,
+`Connection`, `Keep-Alive`, `Proxy-Connection`, `Upgrade` and `TE`.
+
 ## Reference
 
 ### Buffered responses

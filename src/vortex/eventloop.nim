@@ -32,6 +32,7 @@ else:
   import std/[net, nativesockets, posix]
 import ./settings
 import ./connection
+from ./fieldrules import wireValue
 import ./lifecycle
 import ./oplog
 import ./request
@@ -506,7 +507,7 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
     adapterFd: -1)
   result.core.streamRouteRaw = streamRoute
   result.limits.stopAtHead = hasStreamRoute(result.corePtr)
-  result.core.serverHeader = settings.serverHeader
+  result.core.serverHeader = wireValue(settings.serverHeader)
   if settings.securityHeaders:
     # OWASP Secure Headers baseline auto-injected on every response (skipping any
     # a handler set). CSP is deliberately excluded -- a forced content-security

@@ -4,6 +4,8 @@
 ## machine instead of drifting mirrors (a divergence here is a smuggling
 ## vector: bytes one protocol accepts that another would reject).
 
+from std/strutils import strip
+
 const tokenDelims* = {'"', '(', ')', ',', '/', ':', ';', '<', '=', '>',
                       '?', '@', '[', '\\', ']', '{', '}'}
   ## RFC 9110 5.6.2 token separators: bytes that may not appear in a field
@@ -97,40 +99,54 @@ func parseContentLength*(val: openArray[char], prev: int64,
   value = v
   clOk
 
-func isForbiddenResponseField*(name: string, trailer = false): bool =
-  ## The connection-specific / hop-by-hop field names an h2 or h3 endpoint MUST
-  ## NOT generate on a response (RFC 9113 8.2.2 / RFC 9114 4.2): a strict client
-  ## treats a response carrying one as malformed and cancels the stream, so
-  ## h1-portable handler code would break on h2/h3. In a trailer section `te` is
-  ## additionally forbidden. Case-insensitive and allocation-free, so callers may
-  ## pass an original- or lower-cased name. Deliberately excludes content-length:
-  ## the h1 codec forbids that separately as a framing concern, because h1
-  ## (unlike h2/h3) generates Content-Length itself. Shared by the h1/h2/h3
-  ## codecs so this smuggling-relevant set cannot drift between them.
+func isConnectionField(name: string): bool =
+  ## The connection-specific field names (RFC 9113 8.2.2 / RFC 9114 4.2). `te` is
+  ## one too, but a request may carry it with the value `trailers`.
   eqIgnoreAsciiCase(name, "connection") or
   eqIgnoreAsciiCase(name, "proxy-connection") or
   eqIgnoreAsciiCase(name, "keep-alive") or
   eqIgnoreAsciiCase(name, "transfer-encoding") or
-  eqIgnoreAsciiCase(name, "upgrade") or
-  (trailer and eqIgnoreAsciiCase(name, "te"))
+  eqIgnoreAsciiCase(name, "upgrade")
 
-func forbiddenResponseTrailerField*(name: string): bool =
-  ## The field names a RESPONSE trailer section must never carry, on any
-  ## protocol: the connection-specific / hop-by-hop set (which in a trailer
-  ## section includes `te`, forbidden on a response outright by RFC 9113 8.2.2 /
-  ## RFC 9114 4.2) plus content-length, which RFC 9110 6.5.1 forbids generating
-  ## in a trailer section -- it is framing the recipient has already acted on, so
-  ## a second, later value is a smuggling primitive for an intermediary deciding
-  ## which of the two to believe. Case-insensitive and allocation-free.
-  ##
-  ## isForbiddenResponseField deliberately excludes content-length (see there)
-  ## because on the response head h1 generates it and the h1 codec forbids it
-  ## separately as a framing concern. A trailer section is neither case, which is
-  ## why this is its own predicate; it is also the one the h1 chunked trailer
-  ## writer, the h2 trailing HEADERS and the h3 trailer submission all share, so
-  ## the three cannot drop different sets (#238).
-  isForbiddenResponseField(name, trailer = true) or
+func isFramingField(name: string): bool =
+  ## The fields that say how a message is framed or the connection is used. A
+  ## response carries only those the server itself generates: a second, different
+  ## one is a smuggling primitive, and over HTTP/2 and HTTP/3 a client treats a
+  ## response with a connection-specific one as malformed. No trailer section may
+  ## have any of them (RFC 9110 6.5.1).
+  isConnectionField(name) or eqIgnoreAsciiCase(name, "te") or
     eqIgnoreAsciiCase(name, "content-length")
+
+# --- the fields an application sends ---------------------------------------
+#
+# One rule for every place that takes header fields from the application (send,
+# sendHead, res.headers, trailers, informational responses, a content type), on
+# every protocol (#467). What a handler passes may be user input or an upstream's
+# answer, so it can neither end the field it is in nor stand for another:
+#
+# - A field whose name is not a token (RFC 9110 5.6.2) is left out, as is a
+#   pseudo-header and one that frames the message. There is no name to mend it to
+#   that the application meant.
+# - In a value, each control byte becomes a space and spaces and tabs at the ends
+#   go, as RFC 9110 5.5 has it for CR, LF and NUL. So a value written over several
+#   lines, such as a long Content-Security-Policy, means what it did. Tabs inside
+#   and all bytes from 0x80 (UTF-8) stay.
+
+func sendableField*(name: string): bool =
+  ## May a response, or its trailer section, have a field of this name from the
+  ## application? Case-insensitive and allocation-free.
+  for ch in name:
+    if ch <= ' ' or ch >= '\x7f' or ch in tokenDelims: return false
+  name.len > 0 and not isFramingField(name)
+
+func wireValue*(val: string): string =
+  ## `val` as it may go out. To save the copy, a caller on the hot path first asks
+  ## validFieldValue, which holds for nearly all.
+  if validFieldValue(val): return val
+  result = val
+  for ch in result.mitems:
+    if ch in badValueBytes: ch = ' '
+  result = result.strip(chars = {' ', '\t'})
 
 func validTrailerField*(name, val: string): bool =
   ## Whether a decoded h2/h3 request trailer field may be stored in req.trailers.
@@ -144,14 +160,14 @@ func validTrailerField*(name, val: string): bool =
   ## fields) from the trailer section rather than rejecting the message, a
   ## stricter but lenient model, so it keeps its own list.
   ##
-  ## The forbidden set is forbiddenResponseTrailerField's, the one the outbound
-  ## trailer writers share, so content-length is rejected here too: storing it
+  ## The forbidden set is the one the outbound trailer writers share
+  ## (sendableField), so content-length is rejected here too: storing it
   ## would let a handler that logs or relays req.trailers emit a second
   ## Content-Length for the same message (#238). So is Host, which would name a
   ## second target (and which nghttp3 may refuse, see classifyRequestHead).
   name.len > 0 and name != "host" and
     validFieldName(name) and validFieldValue(val) and
-    not forbiddenResponseTrailerField(name)
+    not isFramingField(name)
 
 const
   authorityChars = {'0'..'9', 'A'..'Z', 'a'..'z', '-', '.', '_', '~', '%', '!',
@@ -227,7 +243,7 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
         if hasHost or not validAuthority(val): return rhInvalid
         hasHost = true
       # RFC 9113 8.2.2 / RFC 9114 4.2: connection-specific fields.
-      if isForbiddenResponseField(name) or name == "te" and val != "trailers":
+      if isConnectionField(name) or name == "te" and val != "trailers":
         return rhInvalid
   # An Extended CONNECT websocket carries :protocol plus a full
   # :scheme/:path/:authority (unlike a plain CONNECT, which omits them and

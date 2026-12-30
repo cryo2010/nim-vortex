@@ -6,37 +6,20 @@
 import std/httpcore
 from std/strutils import cmpIgnoreCase
 from ../connection import bodilessStatus
-from ../fieldrules import eqIgnoreAsciiCase, hasField, isForbiddenResponseField,
-  forbiddenResponseTrailerField
+from ../fieldrules import hasField, sendableField, validFieldValue, wireValue
 
-proc addField*(wbuf: var string, s: string) =
-  ## Append a handler-supplied header name or value with CR and LF removed,
-  ## so reflected user input can never inject a header or split the response
-  ## (RFC 9110 5.5). The common (clean) case bulk-copies; only a value that
-  ## actually contains CR/LF pays the per-byte strip.
-  var clean = true
-  for ch in s:
-    if ch == '\r' or ch == '\n':
-      clean = false
-      break
-  if clean:
-    wbuf.add s
-  else:
-    for ch in s:
-      if ch != '\r' and ch != '\n':
-        wbuf.add ch
+proc addValue(wbuf: var string, val: string) =
+  if validFieldValue(val): wbuf.add val
+  else: wbuf.add wireValue(val)
 
-proc connSpecificField*(name: string): bool =
-  ## True for a hop-by-hop / framing field name a handler must NOT set on an h1
-  ## response (RFC 9110 7.6.1 / 9112 6.1): the codec generates Content-Length and
-  ## Connection itself, so echoing a handler-supplied one produces conflicting
-  ## framing (a second Content-Length, or Transfer-Encoding alongside it) that a
-  ## downstream intermediary reads as request/response smuggling. Content-Type is
-  ## NOT in this set (it is carried separately). The connection-specific set is
-  ## shared with h2/h3 (fieldrules.isForbiddenResponseField); h1 adds
-  ## content-length, which it (unlike h2/h3) generates itself.
-  ## Case-insensitive compare without allocating a lowercased copy per header.
-  isForbiddenResponseField(name) or eqIgnoreAsciiCase(name, "content-length")
+proc addField*(wbuf: var string, name, val: string) =
+  ## Append a header or trailer line the application supplied, by the rule that all
+  ## protocols share (fieldrules.sendableField).
+  if not sendableField(name): return
+  wbuf.add name
+  wbuf.add ": "
+  wbuf.addValue val
+  wbuf.add "\r\n"
 
 const weekdayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -121,7 +104,7 @@ proc appendResponse*(wbuf: var string, code: HttpCode,
     wbuf.add "\r\n"
   if contentType.len > 0 and not bodiless:
     wbuf.add "Content-Type: "
-    wbuf.addField contentType
+    wbuf.addValue contentType
     wbuf.add "\r\n"
   if not bodiless:
     wbuf.add "Content-Length: "
@@ -136,22 +119,12 @@ proc appendResponse*(wbuf: var string, code: HttpCode,
     wbuf.add "Alt-Svc: "
     wbuf.add altSvc
     wbuf.add "\r\n"
-  for (name, val) in extraHeaders:
-    if connSpecificField(name): continue    # never echo handler framing headers
-    wbuf.addField name
-    wbuf.add ": "
-    wbuf.addField val
-    wbuf.add "\r\n"
+  for (name, val) in extraHeaders: wbuf.addField(name, val)
   for (name, val) in secHeaders:
-    if connSpecificField(name): continue
     var shadowed = false                     # a handler header of the same name wins
     for (hn, _) in extraHeaders:
       if cmpIgnoreCase(hn, name) == 0: shadowed = true; break
-    if shadowed: continue
-    wbuf.addField name
-    wbuf.add ": "
-    wbuf.addField val
-    wbuf.add "\r\n"
+    if not shadowed: wbuf.addField(name, val)
   wbuf.add "\r\n"
   if body.len > 0 and not skipBody and not bodiless:
     let oldLen = wbuf.len
@@ -208,7 +181,7 @@ proc appendStreamHead*(wbuf: var string, code: HttpCode,
     wbuf.add "\r\n"
   if contentType.len > 0:
     wbuf.add "Content-Type: "
-    wbuf.addField contentType
+    wbuf.addValue contentType
     wbuf.add "\r\n"
   if chunked:
     wbuf.add "Transfer-Encoding: chunked\r\n"
@@ -225,12 +198,7 @@ proc appendStreamHead*(wbuf: var string, code: HttpCode,
     wbuf.add "Alt-Svc: "
     wbuf.add altSvc
     wbuf.add "\r\n"
-  for (name, val) in extraHeaders:
-    if connSpecificField(name): continue    # never echo handler framing headers
-    wbuf.addField name
-    wbuf.add ": "
-    wbuf.addField val
-    wbuf.add "\r\n"
+  for (name, val) in extraHeaders: wbuf.addField(name, val)
   wbuf.add "\r\n"
 
 proc appendChunk*(wbuf: var string, data: openArray[char]) =
@@ -248,15 +216,5 @@ proc appendLastChunk*(wbuf: var string,
                       trailers: openArray[(string, string)] = []) =
   ## Terminate a chunked body: the zero-length chunk plus optional trailers.
   wbuf.add "0\r\n"
-  for (name, val) in trailers:
-    # Never echo a handler-supplied framing field into the trailer section. The
-    # set is the one h2 and h3 drop from their trailer sections too
-    # (fieldrules.forbiddenResponseTrailerField): connSpecificField plus `te`,
-    # which RFC 9113 8.2.2 forbids on a response and 6.5.1 forbids in a trailer
-    # section on any protocol (#238).
-    if forbiddenResponseTrailerField(name): continue
-    wbuf.addField name
-    wbuf.add ": "
-    wbuf.addField val
-    wbuf.add "\r\n"
+  for (name, val) in trailers: wbuf.addField(name, val)
   wbuf.add "\r\n"

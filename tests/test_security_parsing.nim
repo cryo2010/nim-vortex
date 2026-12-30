@@ -138,23 +138,15 @@ suite "response header injection should be prevented":
     check "\r\nSet-Cookie" notin resp       # not emitted as its own header line
     check resp.count("\r\n\r\n") == 1       # exactly one header/body boundary
 
-  test "CRLF in a header name is stripped into one token":
-    let resp = serialize([("X-A\r\nInjected", "v")])
-    check "X-AInjected: v" in resp          # CR/LF removed, name joined
-    check "\r\nInjected" notin resp          # no injected header line
+  test "a header with CRLF in its name is left out":
+    let resp = serialize([("X-A\r\nInjected", "v"), ("X-B", "v")])
+    check "Injected" notin resp
+    check "\r\nX-B: v\r\n" in resp
 
   test "CRLF in the content-type cannot inject a header":
     let resp = serialize([], contentType = "text/html\r\nSet-Cookie: evil=1")
     check "\r\nSet-Cookie" notin resp       # not emitted as its own header line
     check resp.count("\r\n\r\n") == 1
-
-  test "addField strips CR and LF but keeps other bytes":
-    var s = ""
-    s.addField("safe-value")
-    check s == "safe-value"
-    s.setLen(0)
-    s.addField("a\r\nb\rc\nd")
-    check s == "abcd"
 
 proc encodeInt7(buf: var string, value: int, firstByte: uint8) =
   ## HPACK integer with a 7-bit prefix, for building raw string lengths.

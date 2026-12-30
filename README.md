@@ -1013,6 +1013,15 @@ the write silently. Under `--panics:on` (with assertions on) that assertion
 aborts the process instead of answering 500, the same as the SSE stream's
 loop-thread check.
 
+Header fields can be built from user input or relayed from an upstream: wherever
+you pass one (`send`, `sendHead`, `res.headers`, trailers, early hints, a cookie, a
+content type), it cannot end its line or stand for another, on any protocol. A
+control character in a value, line breaks included, becomes a space, and spaces at
+the ends are dropped. A field is left out if its name is not a valid one (empty, or
+with a space, a colon or a control character) or belongs to the server:
+`Content-Length` (pass `contentLength` to `sendHead`), `Transfer-Encoding`,
+`Connection`, `Keep-Alive`, `Proxy-Connection`, `Upgrade` and `TE`.
+
 #### CORS
 
 `cors(...)` is a bundled middleware for Cross-Origin Resource Sharing. It adds

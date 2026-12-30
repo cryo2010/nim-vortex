@@ -201,6 +201,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_content.nim` | `req.form` (application/x-www-form-urlencoded) and content negotiation (`req.accepts` / `acceptsLanguage`) |
 | `test_multipart.nim` | multipart/form-data (RFC 7578): pure parser plus `req.form` / `req.files` end-to-end with a real curl `-F` upload |
 | `test_response_headers.nim` | `res.headers` pending headers (middleware/handler) merged into the eventual send; the send call's headers win per name |
+| `test_response_fields.nim` | Header names and values from the application that are not well-formed, wherever one can be passed, over h1, h2 and h3 (#467) |
 | `test_early_hints.nim` | 103 Early Hints (`res.earlyHints` / `res.informational`) before the final response, over HTTP/1.1 and HTTP/2 |
 | `test_trailers.nim` | Request trailers (`req.trailers`) over h1 chunked framing and an h2 trailing HEADERS frame, plus the framing fields a `res.trailers` section must never carry on either (delivery: `test_streaming.nim`) |
 

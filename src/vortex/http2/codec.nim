@@ -781,45 +781,19 @@ func isWindowDribble(inc, window: int, waiting: bool): bool {.inline.} =
 
 # --- response serialization ------------------------------------------------
 
-proc encodeExtraHeader(hb: var string, name, val: string) =
-  ## Encode one handler-supplied response header, dropping the connection-
-  ## specific fields RFC 9113 8.2.2 forbids an h2 endpoint from generating
-  ## (connection, keep-alive, transfer-encoding, upgrade, proxy-connection). A
-  ## strict client (nghttp2-based, browsers) treats a response carrying them as
-  ## malformed and cancels the stream, so h1-portable handler code would break on
-  ## h2. The inbound direction is already filtered; this closes the outbound gap
-  ## (#240.3). Names are lowercased to h2 wire form regardless.
-  ##
-  ## The forbidden-set check is allocation-free (eqIgnoreAsciiCase), and the
-  ## `toLowerAscii` copy is taken only when the name is not already lowercase --
-  ## an h2-aware handler using lowercase names then pays no per-header alloc.
-  if isForbiddenResponseField(name):             # shared set (fieldrules), also h1/h3
-    return
-  if isLowerAscii(name): encodeHeader(hb, name, val)
-  else: encodeHeader(hb, name.toLowerAscii, val)
+proc encodeValue(hb: var string, name, val: string) =
+  if validFieldValue(val): encodeHeader(hb, name, val)
+  else: encodeHeader(hb, name, wireValue(val))
 
-proc encodeTrailerField(hb: var string, name, val: string) =
-  ## Encode one handler-supplied response TRAILER field. A trailer section drops
-  ## more than a header section does: the shared predicate
-  ## (fieldrules.forbiddenResponseTrailerField, also h1's chunked trailer writer
-  ## and h3's trailer submission) adds `te`, which RFC 9113 8.2.2 forbids on a
-  ## response at all, and content-length, which RFC 9110 6.5.1 forbids generating
-  ## in a trailer section: framing the client has already acted on, and a
-  ## primitive for an intermediary that believes the later value. Dropping them
-  ## matters most where a handler relays an upstream's trailers verbatim.
-  ##
-  ## A pseudo-header name, a non-token name and a CR/LF/NUL (or edge-whitespace)
-  ## value go the same way, as they already do on h3 (#257): HPACK carries them
-  ## with no complaint, so it is a relay re-serializing the trailer section to h1
-  ## that would see a split response. Names go out lowercase, as HPACK requires.
-  if name.len == 0 or name[0] == ':': return
-  if forbiddenResponseTrailerField(name): return
-  if not validFieldValue(val): return
-  if isLowerAscii(name):
-    if validFieldName(name): encodeHeader(hb, name, val)
-  else:
-    let ln = name.toLowerAscii
-    if validFieldName(ln): encodeHeader(hb, ln, val)
+proc encodeField(hb: var string, name, val: string) =
+  ## Encode one header or trailer field the application supplied, by the rule that
+  ## all protocols share (fieldrules.sendableField). HPACK would carry anything,
+  ## and a relay that writes the section out as HTTP/1.1 would then see a split
+  ## response. Names go out lowercase; the copy for that is only made for a name
+  ## that is not.
+  if not sendableField(name): return
+  if isLowerAscii(name): hb.encodeValue(name, val)
+  else: hb.encodeValue(name.toLowerAscii, val)
 
 proc emitTableSizeUpdate(h2: H2Conn, hb: var string) =
   ## Prepend a pending HPACK dynamic-table-size-update instruction (RFC 7541
@@ -862,7 +836,7 @@ proc emitTrailers(h2: H2Conn, c: ptr Connection, sid: uint32) =
   var hb = ""
   h2.emitTableSizeUpdate(hb)
   for (name, val) in st.respTrailers:
-    encodeTrailerField(hb, name, val)
+    encodeField(hb, name, val)
   emitHeaderBlock(h2, c, sid, hb, flagEndStream)
   h2.completeStream(c, sid)
 
@@ -1335,10 +1309,9 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
                  extraHeaders: openArray[(string, string)], altSvc = "",
                  contentLength: int64 = -1) =
   ## Send a streamed response's HEADERS (no END_STREAM) and open the body.
-  ## Subsequent bytes flow via h2StreamWrite/h2StreamFinish. `contentLength` is
-  ## the length the caller already declared in `extraHeaders` (-1 = none); it is
-  ## not encoded here, only remembered, so h2StreamFinish can reconcile it
-  ## against what the body actually wrote (#345).
+  ## Subsequent bytes flow via h2StreamWrite/h2StreamFinish. `contentLength`, if it
+  ## is not -1, is declared, and h2StreamFinish reconciles it against what the body
+  ## actually wrote (#345).
   let h2 = h2Conn(c)
   if h2 == nil or sid notin h2.streams or h2.streams[sid].rs.responded: return
   template st: H2Stream = h2.streams[sid]
@@ -1358,11 +1331,13 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
   if not hasField(extraHeaders, "date"):
     encodeHeader(hb, "date", dateStr)
   if contentType.len > 0:
-    encodeHeader(hb, "content-type", contentType)
+    hb.encodeValue("content-type", contentType)
+  if contentLength >= 0:
+    encodeHeader(hb, "content-length", $contentLength)
   if altSvc.len > 0:
     encodeHeader(hb, "alt-svc", altSvc)
   for (name, val) in extraHeaders:
-    encodeExtraHeader(hb, name, val)
+    encodeField(hb, name, val)
   emitHeaderBlock(h2, c, sid, hb, if st.isHead: flagEndStream else: 0'u8)
   if st.isHead:
     h2.completeStream(c, sid)
@@ -1695,18 +1670,18 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   if not hasField(extraHeaders, "date"):
     encodeHeader(hb, "date", dateStr)
   if contentType.len > 0 and not bodiless:
-    encodeHeader(hb, "content-type", contentType)
+    hb.encodeValue("content-type", contentType)
   if not bodiless:
     encodeHeader(hb, "content-length", $body.len)
   if altSvc.len > 0:
     encodeHeader(hb, "alt-svc", altSvc)
   for (name, val) in extraHeaders:
-    encodeExtraHeader(hb, name, val)
+    encodeField(hb, name, val)
   for (name, val) in secHeaders:               # OWASP baseline; app header wins
     var shadowed = false
     for (hn, _) in extraHeaders:
       if cmpIgnoreCase(hn, name) == 0: shadowed = true; break
-    if not shadowed: encodeExtraHeader(hb, name, val)
+    if not shadowed: encodeField(hb, name, val)
   let noBody = body.len == 0 or skipBody or bodiless
   emitHeaderBlock(h2, c, sid, hb, if noBody: flagEndStream else: 0'u8)
   if noBody:
@@ -1747,7 +1722,7 @@ proc h2SendInformational*(c: ptr Connection, code: int, sid: uint32,
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, code)
   for (name, val) in headers:
-    encodeExtraHeader(hb, name, val)
+    encodeField(hb, name, val)
   emitHeaderBlock(h2, c, sid, hb)                        # no END_STREAM (1xx)
 
 # --- receive-window replenishment (batched WINDOW_UPDATE) -------------------

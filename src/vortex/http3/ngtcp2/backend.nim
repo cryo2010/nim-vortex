@@ -1232,8 +1232,13 @@ proc toVq(hdrs: seq[(string, string)]): seq[VqHeader] =
     result[i] = VqHeader(name: n.cstring, name_len: csize_t(n.len),
                          value: v.cstring, value_len: csize_t(v.len))
 
+proc addField(hdrs: var seq[(string, string)], name, val: string) =
+  ## A header or trailer field the application supplied, by the rule that all
+  ## protocols share (fieldrules.sendableField). Names are lowercase on the wire.
+  if sendableField(name): hdrs.add (name.toLowerAscii, wireValue(val))
+
 proc buildRespHeaders(core: ptr LoopCore, code: int, contentType: string,
-                      extra: openArray[(string, string)], bodyLen: int,
+                      extra: openArray[(string, string)], bodyLen: int64,
                       isHead, bodiless: bool,
                       secHeaders: openArray[(string, string)] = []):
                       seq[(string, string)] =
@@ -1242,23 +1247,15 @@ proc buildRespHeaders(core: ptr LoopCore, code: int, contentType: string,
   if core.serverHeader.len > 0 and not hasField(extra, "server"):
     result.add ("server", core.serverHeader)
   if not hasField(extra, "date"): result.add ("date", core.dateStr)
-  if contentType.len > 0 and not bodiless: result.add ("content-type", contentType)
+  if contentType.len > 0 and not bodiless:
+    result.add ("content-type", wireValue(contentType))
   if not bodiless and bodyLen >= 0: result.add ("content-length", $bodyLen)
-  for (name, val) in extra:
-    let ln = name.toLowerAscii
-    # RFC 9114 4.2: an h3 endpoint MUST NOT generate connection-specific fields;
-    # drop them (and any stray handler pseudo-header) rather than QPACK-encode a
-    # response a strict client would cancel (#257). Shared set (fieldrules), also h1/h2.
-    if isForbiddenResponseField(ln): continue
-    if ln.len == 0 or ln[0] != ':': result.add (ln, val)
+  for (name, val) in extra: result.addField(name, val)
   for (name, val) in secHeaders:               # OWASP baseline; app header wins
     var shadowed = false
     for (hn, _) in extra:
       if cmpIgnoreCase(hn, name) == 0: shadowed = true; break
-    if shadowed: continue
-    let ln = name.toLowerAscii
-    if isForbiddenResponseField(ln): continue
-    if ln.len == 0 or ln[0] != ':': result.add (ln, val)
+    if not shadowed: result.addField(name, val)
 
 proc stopIfRequestOpen(conn: H3Conn, sid: uint64) =
   ## The response on `sid` is complete (FIN submitted) while the client has not
@@ -1300,10 +1297,9 @@ proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
 proc h3SendHead*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
                  contentType: string, extraHeaders: openArray[(string, string)],
                  contentLength: int64 = -1) =
-  ## Send a streamed response's HEADERS and open the body. `contentLength` is the
-  ## length the caller already declared in `extraHeaders` (-1 = none); it is not
-  ## encoded here, only remembered, so h3StreamFinish can reconcile it against
-  ## what the body actually wrote (#345).
+  ## Send a streamed response's HEADERS and open the body. `contentLength`, if it is
+  ## not -1, is declared, and h3StreamFinish reconciles it against what the body
+  ## actually wrote (#345).
   if conn.vq == nil or sid notin conn.streams or conn.streams[sid].rs.responded: return
   template st: H3Stream = conn.streams[sid]
   st.rs.responded = true
@@ -1312,7 +1308,7 @@ proc h3SendHead*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
   st.respDeclaredLen = contentLength
   st.respBodyWritten = 0
   let hdrs = buildRespHeaders(core, code, contentType, extraHeaders,
-                              bodyLen = -1, st.isHead, bodiless = false)
+                              contentLength, st.isHead, bodiless = false)
   var nv = toVq(hdrs)
   vqSubmitHead(conn.vq, int64(sid), cint(code), addr nv[0], csize_t(nv.len))
   if st.isHead:
@@ -1359,23 +1355,10 @@ proc h3StreamFinish*(conn: H3Conn, sid: uint64,
   conn.streams[sid].rs.respStreaming = false
   var drainCb = move conn.streams[sid].rs.onRespDrain
   # Submit any trailer fields before the FIN so nghttp3 keeps the stream open for
-  # the trailing HEADERS (RFC 9114 4.1). Names must be lowercase on the wire.
+  # the trailing HEADERS (RFC 9114 4.1).
   if trailers.len > 0:
-    # Validate handler-supplied response trailers before submission: drop a
-    # pseudo-header or non-token name, or a value with CR/LF/NUL, so a handler
-    # concatenating untrusted data into a trailer can't split the response on an
-    # h1 relay (#257). The forbidden set is the one h1's chunked trailer writer
-    # and h2's trailing HEADERS share (fieldrules.forbiddenResponseTrailerField):
-    # the connection-specific fields plus `te`, and content-length, which RFC
-    # 9110 6.5.1 forbids generating in a trailer section (#238). Build the wire
-    # list from only the accepted entries.
     var lower: seq[(string, string)]
-    for (name, val) in trailers:
-      let ln = name.toLowerAscii
-      if ln.len == 0 or ln[0] == ':' or not validFieldName(ln) or
-          not validFieldValue(val): continue
-      if forbiddenResponseTrailerField(ln): continue
-      lower.add (ln, val)
+    for (name, val) in trailers: lower.addField(name, val)
     if lower.len > 0:
       var tv = newSeq[VqHeader](lower.len)
       for i in 0 ..< lower.len:

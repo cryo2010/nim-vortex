@@ -11,6 +11,7 @@
 
 import std/[httpcore, strutils, uri, tables, json, options, typetraits, macros, times]
 import ./connection
+from ./fieldrules import wireValue
 import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
 import ./multipart
@@ -1839,15 +1840,7 @@ proc informational*(res: Response, code: HttpCode,
   else:
     if c.rs.responded: return
     var s = "HTTP/1.1 " & $code & "\r\n"
-    for (n, v) in headers:
-      # Sanitize like the final-response path (addField strips CR/LF): a 1xx head
-      # built by raw concatenation would let a user-influenced Link/hint value
-      # inject headers / split the response (#244). Drop framing fields too.
-      if h1codec.connSpecificField(n): continue
-      s.addField n
-      s.add ": "
-      s.addField v
-      s.add "\r\n"
+    for (n, v) in headers: s.addField(n, v)
     s.add "\r\n"
     c.wbuf.add s
   # Flush now so the hint is on the wire before the handler does its work.
@@ -1954,7 +1947,7 @@ proc serveContent*(req: Request, res: Response, body: openArray[char],
   var mp = ""
   for (s, e) in ranges:
     mp.add "\r\n--" & boundary & "\r\n"
-    mp.add "Content-Type: " & contentType & "\r\n"
+    mp.add "Content-Type: " & wireValue(contentType) & "\r\n"
     mp.add "Content-Range: bytes " & $s & "-" & $e & "/" & $size & "\r\n\r\n"
     let rlen = int(e - s + 1)
     let old = mp.len
@@ -2446,9 +2439,7 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
         hdrs.add ("content-encoding", enc)
         hdrs.add ("vary", "accept-encoding")
     let effLen = if enc.len > 0: -1 else: contentLength
-    if effLen >= 0 and (res.fd < 0 or res.stream != 0):
-      hdrs.add ("content-length", $effLen)   # h2/h3: informational header
-    # h2/h3 also carry effLen out of band, so the codec can reconcile it against
+    # h2/h3 get effLen as well, so the codec can reconcile what it declared against
     # the body the producer actually writes and reset the stream on a mismatch --
     # what finish() does for HTTP/1 below (#248), generalized to all three (#345).
     if res.fd < 0:
