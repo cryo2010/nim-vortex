@@ -15,9 +15,10 @@
 ##   it to zero;
 ## - sets `rootIdx` to a place in the list of possible cycles, so ORC takes the cell for
 ##   listed, and no thread lists it. (Above zero: Nim 2.4 has another use for the rest);
-## - replaces the type of an environment (or another object that carries its type) by
-##   a copy without a trace hook. A collector stops there, and does not walk what the
-##   handlers share, a table under a lock, say, while another thread changes it.
+## - puts a hook before the trace proc of the cell's type, if the object carries that
+##   (an environment does), which lets no collector into
+##   a shared cell. What handlers share, a table under a lock, say, is changed by one
+##   thread while another collects.
 ##
 ## A shared cell stays so for the life of the process. A count that has lost updates
 ## says nothing, and only the handlers know what they made of a reference: gave it to
@@ -68,16 +69,23 @@ when defined(gcOrc):
       ## sum of a few million of them may wrap round to a small number.
 
   type
+    TypeMap = object
+      ## Open addressing, at most half full. Read without the lock.
+      mask: int
+      smaller: ptr TypeMap          ## what it replaced: a thread may still read that
+      entries: UncheckedArray[tuple[desc: PNimTypeV2, tracer: pointer]]
+
     Registry = object
-      guard: Lock                   ## of the rest
-      opaque: Table[PNimTypeV2, PNimTypeV2]   ## a type's copy without trace hook
+      guard: Lock                   ## of the rest, `typed` for writing
+      tracers: Table[PNimTypeV2, pointer]  ## the trace procs of the types with a hook
+      typed: ptr TypeMap            ## the same for the hook
       own: HashSet[PNimTypeV2]      ## see `walkThrough`
       kept: seq[pointer]            ## what was shared first, for leak checkers
       cells: int                    ## how many are shared
 
   let reg = createShared(Registry)
-    ## On the heap, so that it outlives the module's variables: at the
-    ## program's exit there may still be cells that carry one of the type copies.
+    ## On the heap, so that it outlives the module's variables: hooks may still run at
+    ## the program's exit.
   initLock reg.guard
 
   # --- the thread's list of possible cycles -----------------------------------
@@ -157,14 +165,55 @@ void AnnotateBenignRaceSized(const char*, int, const volatile void*, unsigned lo
 
   proc isShared(cell: Cell): bool {.inline.} = cell.rc shr rcShift > lasting div 2
 
-  proc withoutTrace(desc: PNimTypeV2): PNimTypeV2 =
-    result = reg.opaque.getOrDefault(desc)
-    if result == nil:
-      result = createShared(TNimTypeV2)
-      result[] = desc[]
-      result.traceImpl = nil
-      result.flags = result.flags or acyclicFlag
-      reg.opaque[desc] = result
+  # --- the hook before trace procs ---------------------------------------------
+
+  proc slotOf(m: ptr TypeMap, desc: PNimTypeV2): int =
+    ## Where `desc` is, or where it belongs.
+    result = (cast[int](desc) shr 4) and m.mask
+    while true:
+      let there = atomicLoadN(addr m.entries[result].desc, ATOMIC_ACQUIRE)
+      if there == desc or there == nil: return
+      result = (result + 1) and m.mask
+
+  {.push stackTrace: off.}
+  proc typedHook(p, env: pointer) {.nimcall, gcsafe, raises: [].} =
+    ## For every type whose objects carry it.
+    if head(p).isShared: return
+    var tracer: pointer
+    while tracer == nil:            # nil: this thread saw the hook before the entry
+      let m = atomicLoadN(addr reg.typed, ATOMIC_ACQUIRE)
+      tracer = m.entries[m.slotOf(typeOf(p))].tracer
+    cast[TraceProc](tracer)(p, env)
+
+  {.pop.}
+
+  proc addTyped(desc: PNimTypeV2, tracer: pointer) =
+    proc put(m: ptr TypeMap, desc: PNimTypeV2, tracer: pointer) =
+      let i = m.slotOf(desc)
+      m.entries[i].tracer = tracer
+      atomicStoreN(addr m.entries[i].desc, desc, ATOMIC_RELEASE)
+    if reg.typed == nil or 2 * reg.tracers.len > reg.typed.mask:
+      let len = if reg.typed == nil: 64 else: 2 * (reg.typed.mask + 1)
+      let bigger = cast[ptr TypeMap](allocShared0(
+        sizeof(TypeMap) + len * sizeof(reg.typed.entries[0])))
+      bigger.mask = len - 1
+      bigger.smaller = reg.typed
+      if reg.typed != nil:
+        for i in 0 .. reg.typed.mask:
+          let (desc, tracer) = reg.typed.entries[i]
+          if desc != nil: bigger.put(desc, tracer)
+      atomicStoreN(addr reg.typed, bigger, ATOMIC_RELEASE)
+    reg.typed.put(desc, tracer)
+
+  proc hookType(desc: PNimTypeV2, p: pointer) =
+    ## Keep collectors out of the shared objects of a type, of which `p` is one.
+    if typeOf(p) != desc or desc.traceImpl == nil or desc in reg.tracers: return
+    let tracer = cast[pointer](desc.traceImpl)
+    addTyped(desc, tracer)
+    reg.tracers[desc] = tracer
+    let word = cast[ptr pointer](addr desc.traceImpl)
+    benignRace(word, csize_t(sizeof(pointer)))   # a collector may read it, old or new
+    atomicStoreN(word, cast[pointer](typedHook), ATOMIC_RELEASE)
 
   # --- the walk ------------------------------------------------------------------
 
@@ -179,13 +228,14 @@ void AnnotateBenignRaceSized(const char*, int, const volatile void*, unsigned lo
       let cell = head(p)
       let known = cell.isShared
       if known and (desc notin reg.own or again.containsOrIncl(cell)): continue
-      trace(cell, desc, j)
+      hookType(desc, p)
+      let tracer = reg.tracers.getOrDefault(desc, cast[pointer](desc.traceImpl))
+      if tracer != nil: cast[TraceProc](tracer)(p, addr j)
       if known: continue
       benignRace(addr cell.rc, csize_t(sizeof(cell.rc)))
       cell.rc = cell.rc +% lasting *% rcIncrement
       cell.rootIdx = 1
       inc reg.cells
-      if typeOf(p) == desc: typeOf(p) = withoutTrace(desc)
 
   proc prepare() =
     if not guarded:

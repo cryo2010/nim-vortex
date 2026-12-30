@@ -197,6 +197,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_router_mount.nim` | Mounting a child router under a path prefix: `:params` carry over, child middleware scoped to its routes |
 | `test_shared_closures.nim` | Closures that application closures make on every loop: what they capture outlives the load, the server and a restart, and the parts of Nim's ORC that `src/vortex/sharedrefs.nim` relies on (#489) |
 | `test_adapter_closures.nim` | The same for coroutines, on either async adapter (#489) |
+| `test_shared_vtables.nim` | Methods of a captured object, built with `--experimental:vtables` (#489) |
 | `test_shared_refs.nim` | A captured plain ref that every loop copies, built with `-d:gcAtomicArc` (#489) |
 | `test_router_race.nim` | Concurrent route-trie traversal against a multi-threaded server (the race itself only shows under `nimble testrace` / TSan) |
 | `test_app_entry.nim` | `newVortex()` app entry: routes on the app, `start`/`serve` wire the streaming predicate |

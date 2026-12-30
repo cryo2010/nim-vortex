@@ -16,6 +16,7 @@ when defined(gcOrc):
   privateAccess(RefHeader)
   privateAccess(CellSeq)
   privateAccess(TNimTypeV2)
+  privateAccess(GcEnv)
 
 type Canary = object
   alive: ptr Atomic[int]
@@ -308,6 +309,13 @@ when defined(gcOrc):
     proc slot[T: proc](c: var T): ptr pointer =
       addr cast[ptr tuple[prc, env: pointer]](addr c).env
 
+    proc entered(p: pointer): int =
+      ## How many references a collector finds in the object, which carries its type.
+      let env = beginTrace()
+      cast[TraceProc](cast[ptr PNimTypeV2](p)[].traceImpl)(p, env)
+      result = cast[ptr GcEnv](env).traceStack.len
+      dropTrace(env)
+
     setup:
       alive.store 0
 
@@ -323,7 +331,9 @@ when defined(gcOrc):
       var other = make
       other = nil                            # a decrement that is not the last lists
       check roots.len == listed
-      check cast[ptr PNimTypeV2](rawEnv(make))[].traceImpl == nil
+      check entered(rawEnv(make)) == 0
+      let own = make()                       # of another type, with a reference to it
+      check entered(rawEnv(own)) == 1
       make = nil
       GC_fullCollect()
       check alive.load == 1
