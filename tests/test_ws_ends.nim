@@ -38,6 +38,7 @@ var
   errors: Atomic[int]
   backlog: Atomic[int]           ## what "backlog" found waiting, or "/onDrain" once it
                                  ## had sent; -1 before
+  drains: Atomic[int]            ## onDrain ran, after "drain"
 
 proc act(ws: WebSocket, what: string) {.gcsafe.} =
   ## What the application does to its own socket from a callback.
@@ -98,6 +99,9 @@ proc serve(req: Request) =
         while not release.load: sleep 2
         ws.send("held")
     elif data == "backlog": backlog.store(ws.bufferedAmount)
+    elif data == "drain":
+      ws.onDrain = proc (ws: WebSocket) {.gcsafe.} = drains.atomicInc
+      ws.send(repeat('d', 200_000))
     elif where == "onMessage": act(ws, what)
     elif where == "onDrain":
       ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
@@ -310,7 +314,7 @@ proc text(s: string): string = buildFrame(opText, s)
 proc start() =
   check until(proc (): bool = live.load == 0)     # what the last test left open
   release.store(false)
-  for a in [addr closes, addr handled, addr code, addr errors]: a[].store(0)
+  for a in [addr closes, addr handled, addr code, addr errors, addr drains]: a[].store(0)
   backlog.store(-1)
 
 proc closedOnce(): bool =
@@ -399,10 +403,29 @@ for kind in Kind:
           p.take(5)
         p.send text("backlog")
         check p.sees(backlog.load >= 0, 40)
-        check backlog.load in 200_000 .. 210_000    # the second "big", and few pongs
+        check backlog.load in 300_000 .. 310_000    # all but its window, few pongs
         check closes.load == 0
         p.send("", fin = true)                 # it is not answered: the window is shut
         check p.sees(closes.load == 1)
+        when not defined(plainHttp): p.q.close()
+
+      test "what it has not taken is all counted (#517)":
+        # HTTP/3 only, where a message is handed to nghttp3 in one piece.
+        start()
+        var p = open(kind, window = 100_000)
+        p.send text("drain")
+        check p.sees(handled.load == 1)
+        p.take(500)                            # it has acknowledged its 100 KB
+        check drains.load == 0
+        p.send text("backlog")
+        check p.sees(backlog.load >= 0)
+        check backlog.load in 100_000 .. 100_100
+        # Each message on its own is far below maxWsSendBacklog.
+        for _ in 0 .. limit div download:
+          p.send text("download")
+          p.take(100)
+        check closedOnce()
+        check code.load == 1006
         when not defined(plainHttp): p.q.close()
 
   suite "messages, " & $kind:

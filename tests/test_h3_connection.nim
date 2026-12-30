@@ -7,7 +7,7 @@ import ./helper
 
 when not defined(plainHttp):
   import ./h3client
-  from vortex/http3/ngtcp2/backend import h3ConnOf, h3StreamUnsent, h3StreamPtr
+  from vortex/http3/ngtcp2/backend import h3ConnOf, h3StreamBacklog, h3StreamPtr
 
   let certs = makeCertPair("vortex_h3_conn_")
   let bigFile = getTempDir() / "vortex_h3_big_" & $getCurrentProcessId()
@@ -31,7 +31,20 @@ when not defined(plainHttp):
   app.get("/unsent/:sid", proc (req: Request, res: Response) {.gcsafe.} =
     ## Bytes the server holds for another stream of this connection.
     let conn = h3ConnOf(res.core, res.fd, res.gen)
-    res.send(Http200, $h3StreamUnsent(conn, uint64(parseInt(req.param("sid"))))))
+    res.send(Http200, $h3StreamBacklog(conn, uint64(parseInt(req.param("sid"))))))
+
+  var pushing {.threadvar.}: Response                        # the loop's
+  var drained {.threadvar.}: int
+  app.get("/push", proc (req: Request, res: Response) {.gcsafe.} =
+    res.sendHead(Http200, "text/plain")
+    discard res.write(repeat('p', 300_000))
+    drained = 0
+    pushing = res
+    res.onDrain(proc (res: Response) {.gcsafe.} =
+      drained.inc
+      res.finish()))
+  app.get("/push/state", proc (req: Request, res: Response) {.gcsafe.} =
+    res.send(Http200, $drained & " " & $pushing.bufferedAmount))
 
   app.get("/generation", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, $req.gen))
@@ -83,6 +96,22 @@ when not defined(plainHttp):
       check held > 0
       check held <= 128 * 1024
       c.close()
+      srv.close()
+
+    test "res.bufferedAmount and onDrain count all that has not left (#517)":
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+      let c = h3Connect(int(srv.port), window = 100_000)
+      discard c.start(headers(request("GET", "/push")))
+      c.settle 500                           # it has acknowledged its 100 KB
+      let state = c.get("/push/state").body.split(' ')
+      check state[0] == "0"
+      check parseInt(state[1]) in 200_000 .. 200_100
+      let d = h3Connect(int(srv.port))       # one that takes it all
+      check d.get("/push").body.len == 300_000
+      check d.get("/push/state").body == "1 0"
+      c.close()
+      d.close()
       srv.close()
 
   suite "HTTP/3 client that moves":

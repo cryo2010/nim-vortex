@@ -136,7 +136,6 @@ proc vqStreamWrite(conn: ptr VqConn, sid: int64, data: ptr uint8, len: csize_t):
 proc vqSubmitTrailers(conn: ptr VqConn, sid: int64, hdrs: ptr VqHeader, n: csize_t) {.importc: "vq_submit_trailers".}
 proc vqStreamFinish(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_finish".}
 proc vqStreamBacklog(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_backlog".}
-proc vqStreamUnsent(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unsent".}
 proc vqStreamUnacked(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unacked".}
 proc vqStreamTunnel(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_tunnel".}
 proc vqConnAcked(conn: ptr VqConn, tunnels: cint): uint64 {.importc: "vq_conn_acked".}
@@ -436,7 +435,7 @@ proc endCut(h3c: H3Conn, sid: uint64, st: var H3Stream,
   ## End a request whose response did not leave in full: the body bytes in no
   ## packet yet were not sent (#430).
   if st.rs.life == nil: return
-  if h3c.vq != nil: st.rs.noteSent(-int(vqStreamUnsent(h3c.vq, int64(sid))))
+  if h3c.vq != nil: st.rs.noteSent(-int(vqStreamBacklog(h3c.vq, int64(sid))))
   endLife(h3c.core, st.rs, outcome)
 
 proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: var RespDrain) =
@@ -1499,11 +1498,6 @@ proc h3StreamFinish*(conn: H3Conn, sid: uint64,
 proc h3StreamBacklog*(conn: H3Conn, sid: uint64): int =
   if not conn.live(sid): return 0
   int(vqStreamBacklog(conn.vq, int64(sid)))
-
-proc h3StreamUnsent*(conn: H3Conn, sid: uint64): int =
-  ## The backlog and what of the chunks nghttp3 has is in no packet yet.
-  if not conn.live(sid): return 0
-  int(vqStreamUnsent(conn.vq, int64(sid)))
 
 proc h3RespComp*(conn: H3Conn, sid: uint64): RootRef =
   if sid in conn.streams: conn.streams[sid].rs.respComp else: nil

@@ -287,10 +287,8 @@ size_t vq_stream_write(VqConn *conn, int64_t stream_id,
 void   vq_submit_trailers(VqConn *conn, int64_t stream_id,
                           const VqHeader *hdrs, size_t n);
 void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
+/* Body bytes not yet put in a packet, what nghttp3 was handed included. */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
-/* Body bytes not yet put in a packet. The backlog above excludes what nghttp3
- * was already handed, which is a whole chunk at a time. */
-size_t vq_stream_unsent(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
 /* vq_stream_reset for a response that still has body to send: frees that too. */

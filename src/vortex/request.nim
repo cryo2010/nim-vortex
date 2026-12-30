@@ -3133,8 +3133,8 @@ proc runDrainKicks*(core: ptr LoopCore): int {.discardable, raises: [].} =
           if h3c == nil: continue
           let st = h3StreamPtr(h3c, uint64(stream))
           if st == nil or st.rs.onRespDrain == nil: continue
-          # Bytes not yet handed to nghttp3 will be sent and acked, and that ack
-          # fires the callback (backend.cbStreamWritable); none means drained.
+          # Bytes in no packet yet will be sent and acked, and that ack fires the
+          # callback (backend.cbStreamWritable); none means drained.
           if h3StreamBacklog(h3c, uint64(stream)) > 0: continue
           if not core.callDrain(st.rs.onRespDrain, fd, gen, stream): cut()
         continue
@@ -4345,16 +4345,6 @@ proc parkNextRead(res: Response, file: FileSource) =
   res.onDrain(proc(res2: Response) {.gcsafe.} =
     dispatchNextRead(res2, held))
 
-proc unsentAmount(res: Response): int =
-  ## bufferedAmount, and over HTTP/3 also what nghttp3 was handed and has not
-  ## sent: it takes a whole chunk at a time, which a client that shuts its window
-  ## leaves there.
-  when not defined(plainHttp):
-    if res.fd < 0:
-      let h3c = h3ConnOf(res.core, res.fd, res.gen)
-      return if h3c == nil: 0 else: h3StreamUnsent(h3c, uint64(res.stream))
-  res.bufferedAmount()
-
 proc pullNext(res: Response, file: FileSource): bool =
   ## Prefetch the next chunk to overlap its disk read with the current chunk's
   ## socket write, and report whether it did. Called BEFORE the freshly-arrived
@@ -4369,7 +4359,7 @@ proc pullNext(res: Response, file: FileSource): bool =
   ## reader must throttle us (issue #273) -- but the decision of HOW to wait belongs
   ## after the write, in pullAfterWrite, because only the write's own verdict says
   ## whether a drain is still owed (#399).
-  result = res.unsentAmount() == 0
+  result = res.bufferedAmount == 0
   if result: dispatchNextRead(res, file)
 
 proc pullAfterWrite(res: Response, file: FileSource, writable: bool) =

@@ -137,7 +137,9 @@ struct Body {
       if (sentIdx) --sentIdx;
     }
   }
-  size_t backlog() const { return static_cast<size_t>(end - handed); }
+  // What is in no packet yet, nghttp3's part included: it is handed whole chunks,
+  // of any size, and a client may never open its window for them (#517).
+  size_t backlog() const { return static_cast<size_t>(end - sent); }
 };
 
 // A QUIC variable-length integer (RFC 9000 16) that may arrive in pieces.
@@ -2906,12 +2908,6 @@ size_t vq_stream_backlog(VqConn *conn, int64_t stream_id) {
   auto *c = reinterpret_cast<Conn *>(conn);
   Stream *s = c->stream(stream_id);
   return s ? s->body.backlog() : 0;
-}
-
-size_t vq_stream_unsent(VqConn *conn, int64_t stream_id) {
-  auto *c = reinterpret_cast<Conn *>(conn);
-  Stream *s = c->stream(stream_id);
-  return s ? static_cast<size_t>(s->body.end - s->body.sent) : 0;
 }
 
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {

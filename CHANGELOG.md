@@ -373,6 +373,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   held an event loop for a quarter of a second, and one twice as long four times that.
   Keys that nobody made for this are never refused, however many they are and whatever
   they look like. (#522)
+- `ws.bufferedAmount` and `res.bufferedAmount` count all that waits for an HTTP/3
+  client. A message or chunk that its window had no room for was left out, nearly all
+  of it: a client that read nothing escaped `maxWsSendBacklog`, `onDrain` was called
+  and `res.write` said to go on although it had not taken what was sent. (#517)
 - A WebSocket producer that sends until `ws.bufferedAmount` passes a mark and goes on
   from `ws.onDrain` no longer holds its loop thread when the client reads fast. No
   backlog ever built up then, so it sent all it had, and one with an endless source
