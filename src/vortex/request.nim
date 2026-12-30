@@ -2026,6 +2026,15 @@ proc serveContent*(req: Request, res: Response, body: openArray[char],
   hdrs.add ("Content-Type", "multipart/byteranges; boundary=" & boundary)
   send(res, HttpCode(206), mp, hdrs)
 
+proc checkCookie(what, val: string, deny = {';'}) =
+  ## Raise ValueError if `val` would not stay the part of a Set-Cookie it is meant
+  ## to be (#496).
+  for ch in val:
+    if ch in deny or (ch < ' ' and ch != '\t') or ch == '\x7f':
+      raise newException(ValueError, "setCookie: " & what & " has a character (" &
+        escape($ch) & ") that a cookie cannot carry; encode it first, for " &
+        "example with encodeUrl")
+
 proc setCookie*(name, value: string, maxAge = -1, path = "/", domain = "",
                 secure = true, httpOnly = true, sameSite = "Lax",
                 expires = none(Time), partitioned = false,
@@ -2039,6 +2048,18 @@ proc setCookie*(name, value: string, maxAge = -1, path = "/", domain = "",
   ## site; requires Secure). `prefix` prepends `__Secure-`/`__Host-` and forces
   ## the attributes those prefixes require. Set secure=false only for local
   ## plaintext development. Emit several by passing several pairs.
+  ##
+  ## Raises ValueError for a `;` or a control character in any of the parts, for a
+  ## `name` that is empty or has a `=` or whitespace: what follows would be read as
+  ## attributes of the cookie, so a value that a client chose could set its Domain.
+  ## Encode a value that may have them (`encodeUrl` in std/uri), and decode it when
+  ## you read it back.
+  if name.len == 0: raise newException(ValueError, "setCookie: the name is empty")
+  checkCookie("the name", name, {';', '=', ' ', '\t'})
+  checkCookie("the value", value)
+  checkCookie("the path", path)
+  checkCookie("the domain", domain)
+  checkCookie("sameSite", sameSite)
   var (nm, p, dom, sec) = (name, path, domain, secure)
   case prefix
   of cpSecure: nm = "__Secure-" & name; sec = true
@@ -2066,7 +2087,8 @@ proc setSignedCookie*(name, value, secret: string, algo = macSha256,
   ## `req.cookies.signed(name, secret)` using the same `algo`. This is
   ## tamper-proofing, not encryption: the value stays readable, only unforgeable.
   ## Keep `secret` private and stable (rotating it invalidates live cookies), and
-  ## pass a cookie-safe `value` (no ';', as with `setCookie`). A name `prefix` is
+  ## pass a cookie-safe `value`: like `setCookie` it raises ValueError for one with a
+  ## `;` or a control character. A name `prefix` is
   ## intentionally not offered here: it changes the cookie name the client sends
   ## back, which must match the name signed -- use `setCookie` for prefixed
   ## signed cookies if you sign the prefixed name yourself.
@@ -2124,7 +2146,7 @@ proc signed*(c: Cookies, name, secret: string,
   ## cookie is not masked by an injected forgery.
   for raw in c.all(name):
     let dot = raw.rfind('.')                    # signature is base64url (no '.')
-    if dot <= 0: continue
+    if dot < 0: continue                        # at 0 the value is empty
     let value = raw[0 ..< dot]
     if verify(secret, name & "=" & value, raw[dot + 1 .. ^1], algo):
       return some(value)

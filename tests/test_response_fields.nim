@@ -64,7 +64,7 @@ app.get("/content", proc (req: Request, res: Response) {.gcsafe.} =
   serveContent(req, res, "hello", badType, etag = "\"a\"\r\nx-injected: 1",
                cacheControl = "no-store\r\nx-injected: 1"))
 app.get("/cookie", proc (req: Request, res: Response) {.gcsafe.} =
-  res.send(Http200, "hello", [setCookie("a", "b\r\nx-injected: 1")]))
+  res.send(Http200, "hello", [("Set-Cookie", "a=b\r\nx-injected: 1")]))
 
 app.get("/ws", proc (req: Request, res: Response) {.gcsafe.} =
   discard req.acceptWebSocket())
@@ -123,7 +123,7 @@ template sameOnAll(ask: untyped) =
   block:
     let got = ask("/cookie")
     check got.head.values("set-cookie").len == 1
-    check got.head.values("set-cookie")[0].startsWith("a=b  x-injected: 1; ")
+    check got.head.values("set-cookie")[0].startsWith("a=b  x-injected: 1")
 
 suite "header fields from the application":
   test "the rule":

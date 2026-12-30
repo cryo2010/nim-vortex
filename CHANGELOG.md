@@ -471,6 +471,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
+- `setCookie` and `setSignedCookie` raise `ValueError` for a `;` or a control
+  character in the name, value, path, domain or `sameSite`, and for an empty name or
+  one with a `=` or whitespace. A value such as `a; Domain=evil.example` added
+  attributes to the cookie. A signed cookie with an empty value now verifies. (#496)
 - A handler that answers with a 1xx status, or none at all (`res.send(0)`), gets a
   `500` sent and a line in the log. The client took it for an interim response and
   waited on, or for a broken one. (#495)

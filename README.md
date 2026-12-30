@@ -913,6 +913,11 @@ res.send(Http200, body,
            setCookie("theme", "dark", httpOnly = false, maxAge = 31536000)])
 ```
 
+`setCookie` and `setSignedCookie` raise `ValueError` for a `;` or a control character in the name, the value,
+`path`, `domain` or `sameSite`, and for a name that is empty or has a `=` or whitespace: a client that chooses the
+value could otherwise add attributes of its own, such as `Domain`. Encode a value that may have them (`encodeUrl`
+from `std/uri`) and decode it when you read it back.
+
 Reading cookies from the request uses `req.cookies`.
 
 ```nim
@@ -1023,7 +1028,7 @@ aborts the process instead of answering 500, the same as the SSE stream's
 loop-thread check.
 
 Header fields can be built from user input or relayed from an upstream: wherever
-you pass one (`send`, `sendHead`, `res.headers`, trailers, early hints, a cookie, a
+you pass one (`send`, `sendHead`, `res.headers`, trailers, early hints, a
 content type), it cannot end its line or stand for another, on any protocol. A
 control character in a value, line breaks included, becomes a space, and spaces at
 the ends are dropped. A field is left out if its name is not a valid one (empty, or
