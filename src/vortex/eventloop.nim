@@ -1787,6 +1787,9 @@ proc processInput(loop: Loop, c: ptr Connection) =
       # and close its fd number again, by now perhaps another connection's or the
       # async dispatcher's own.
       if c.state == csFree or c.closeRequested: return
+      # It closed its WebSocket, and all of that is written: the linger close has
+      # begun and must not begin again (#519).
+      if c.state == csDraining: return
       if not c.rs.responded:
         # Deferred response (worker pool / adapter); pause until respond.
         c.awaitingResponse = true
@@ -4262,9 +4265,13 @@ proc run*(loop: Loop) =
         # and closes gracefully on the EOF -- rather than resetting, which
         # would discard a response the peer half-closed to wait for. One that waits
         # in `turns` is read when its turn comes.
-        if (Event.Read in key.events or Event.Error in key.events) and
-            not c.turnQueued:
-          loop.handleRead(c)
+        if Event.Read in key.events or Event.Error in key.events:
+          if not c.turnQueued: loop.handleRead(c)
+          elif (c.peerHalfClosed or c.readParked) and peerReset(c):
+            # Where nothing is read any more kqueue reports each event once, so
+            # this one would be missed: the connection of a client that has gone
+            # stayed until its last request was answered (#519).
+            loop.closeConn(c)
       except Exception as e:
         # A per-connection bug must never take down the loop thread.
         loop.reportCaught(c, e)

@@ -258,6 +258,55 @@ suite "HTTP/1 half-close: every response is whole":
 
   srv2.close()
 
+suite "a reset between two turns (#519)":
+  # The FIN has been read, so kqueue reports what follows once and not again. The
+  # reset must not be lost because the connection still had requests to handle.
+  test "a client that resets while its last request is in line is noticed":
+    var asked, sent, reset, waiting: Atomic[int]
+    const quick = 4
+    let app = newRouter()
+    app.get("/a", proc (req: Request, res: Response) {.gcsafe.} =
+      sleep(12)                      # more than a turn, and than a round of them
+      res.send(Http200, "a")
+      asked.atomicInc)
+    app.get("/first", proc (req: Request, res: Response) {.gcsafe.} =
+      req.blocking:                  # the FIN is read while this is owed
+        while sent.load == 0: sleep(1)
+        res.send(Http200, "f"))
+    app.get("/last", proc (req: Request, res: Response) {.gcsafe.} =
+      waiting.atomicInc)             # and never answered
+    app.get("/conns", hConns)
+    app.get("/b", proc (req: Request, res: Response) {.gcsafe.} =
+      if asked.load == quick and reset.load < 2:
+        reset.store(1)
+        while reset.load == 1: sleep(1)
+      else: sleep(12)
+      res.send(Http200, "b"))
+    let srv = newVortex(app.toHandler, initVortexConfig(numThreads = 1)).start(0)
+    let s = connectTimeout(srv.port, 20_000)
+    s.send("GET /first HTTP/1.1\r\nHost: x\r\n\r\n" & "GET /a HTTP/1.1\r\nHost: x\r\n\r\n".repeat(quick) &
+           "GET /last HTTP/1.1\r\nHost: x\r\n\r\n")
+    sleep(100)
+    s.fin()
+    sleep(100)
+    let other = connectTimeout(srv.port, 20_000)
+    other.send("GET /b HTTP/1.1\r\nHost: x\r\n\r\n".repeat(60))
+    sleep(30)
+    sent.store(1)
+    let between = until(proc(): bool = reset.load == 1, 5000)
+    checkpoint "answered before the last: " & $asked.load
+    check between
+    var hard = TLinger(l_onoff: 1, l_linger: 0)
+    discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr hard,
+                       SockLen(sizeof(hard)))
+    s.close()
+    sleep(100)
+    reset.store(2)
+    other.close()
+    checkpoint "last requests that ran: " & $waiting.load
+    check until(proc(): bool = heldConns(srv.port) == 0, 5000)
+    srv.close()
+
 suite "HTTP/2 half-close (#481)":
   var srvH2 = start(60)
   let portH2 = srvH2.port

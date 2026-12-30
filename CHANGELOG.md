@@ -368,6 +368,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   async task or a `ws.blocking` body, waited for good. Nor is `onDrain` called inside a
   `ws.send` any more, where a producer that goes on from it ran within itself and could
   send messages twice or out of order. (#506)
+- macOS and the BSDs: a client that closed its sending side after a pipeline of
+  requests, and then reset the connection just while its last request was in line,
+  went unnoticed. The connection stayed open until that request was answered. (#519)
 - A client that left while an `onDrain` callback was sending could leave its event
   loop unable to hear of new connections (macOS and the BSDs), until the socket's
   number was used again: the flush that had called the callback went on with the
