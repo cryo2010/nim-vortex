@@ -30,6 +30,10 @@ app.serve(8080, config = initVortexConfig(
 any thread at any time. They turn true with the stop request and stay true after
 the server has closed. `drainDelay` also comes on top of `shutdownHardTimeout`.
 
+A second server on a port that this process already serves is refused at `start`,
+until the first one has been asked to stop. Another process may share the port, so
+a new release can start before the old one stops.
+
 ## Worker threads
 
 `onWorkerStart` and `onWorkerStop` run once on each

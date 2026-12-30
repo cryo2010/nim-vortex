@@ -388,10 +388,20 @@ proc bindListener(settings: VortexConfig, sockType: SockType,
     result = openBoundSocket("0.0.0.0", settings.port, sockType, proto,
                              settings.reusePort)
 
-proc newListenSocket*(settings: VortexConfig): SocketHandle =
+type ClaimPort* = proc (fd: SocketHandle)
+  ## Raises OSError (EADDRINUSE) if the address `fd` is bound to is taken.
+
+proc newListenSocket*(settings: VortexConfig,
+                      claim: ClaimPort = nil): SocketHandle =
   ## Raw nonblocking listener fd. Plain data so it can cross threads;
-  ## with reusePort every loop thread creates its own.
+  ## with reusePort every loop thread creates its own. `claim` is asked before the
+  ## socket listens, as from then on it is given connections.
   result = bindListener(settings, SockType.SOCK_STREAM, Protocol.IPPROTO_TCP)
+  if claim != nil:
+    try: claim(result)
+    except OSError:
+      result.close()
+      raise
   if posix.listen(result, cint(settings.listenBacklog)) < 0:
     result.close()
     raiseOSError(osLastError())
@@ -409,6 +419,27 @@ proc boundPort*(fd: SocketHandle): Port =
   if getsockname(fd, cast[ptr SockAddr](addr sa), addr saLen) < 0:
     raiseOSError(osLastError())
   Port(nativesockets.ntohs(cast[ptr Sockaddr_in](addr sa).sin_port))
+
+type BoundAddr* = object
+  ## What a socket is bound to, comparable: IPv4 as IPv4-mapped IPv6, and either
+  ## wildcard as "::".
+  ip: array[16, uint8]
+  port: Port
+
+proc boundAddr*(fd: SocketHandle): BoundAddr =
+  var sa: Sockaddr_storage
+  var saLen = SockLen(sizeof(sa))
+  if getsockname(fd, cast[ptr SockAddr](addr sa), addr saLen) < 0:
+    raiseOSError(osLastError())
+  result.port = boundPort(fd)
+  if cint(sa.ss_family) == posix.AF_INET6:
+    copyMem(addr result.ip, addr cast[ptr Sockaddr_in6](addr sa).sin6_addr, 16)
+  else:
+    let v4 = cast[ptr array[4, uint8]](addr cast[ptr Sockaddr_in](addr sa).sin_addr)[]
+    if v4 != default(array[4, uint8]):
+      result.ip[10] = 0xff
+      result.ip[11] = 0xff
+      for i in 0 ..< 4: result.ip[12 + i] = v4[i]
 
 proc boundFamily(fd: SocketHandle): cint =
   var sa: Sockaddr_storage
@@ -439,7 +470,8 @@ proc closeAll(fds: var openArray[SocketHandle]) =
     fd = osInvalidSocket
 
 proc openListeners*(settings: VortexConfig, quic: bool,
-                    tcp, udp: var openArray[SocketHandle]): Port =
+                    tcp, udp: var openArray[SocketHandle],
+                    claim: ClaimPort = nil): Port =
   ## Fill `tcp`, and with `quic` also `udp`, with one listener per loop, all on
   ## one port, and return it. For port 0 the system picks a port that is free for
   ## TCP, but HTTP/3 needs the same one for UDP: when that is taken, pick again.
@@ -448,7 +480,7 @@ proc openListeners*(settings: VortexConfig, quic: bool,
   var picks = 0
   while true:
     inc picks
-    tcp[0] = newListenSocket(settings)   # EADDRINUSE here: no port is left
+    tcp[0] = newListenSocket(settings, claim)   # EADDRINUSE here: no port is left
     try:
       var cfg = settings
       cfg.port = boundPort(tcp[0])
