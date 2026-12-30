@@ -2756,6 +2756,17 @@ proc noteWrite(res: Response, n: int) {.raises: [].} =
     if rs != nil: res.core.noteWrite(rs.writes, n)
   except Exception: discard
 
+proc h1AppendBody(c: ptr Connection, framing: RespFraming,
+                  data: openArray[char]) =
+  ## Queue body bytes of a streamed HTTP/1 response as its framing has them.
+  if data.len == 0: return
+  c.rs.noteSent(data.len)
+  if framing == rfChunked: appendChunk(c.wbuf, data)
+  else:
+    let oldLen = c.wbuf.len
+    c.wbuf.setLen(oldLen + data.len)
+    copyMem(addr c.wbuf[oldLen], unsafeAddr data[0], data.len)
+
 proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
   ## `write` without a share of the loop's time, for sendFile, which writes one
   ## chunk for each that a worker has read.
@@ -2789,11 +2800,10 @@ proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
       # Same rule on h2 (#408): a stream that is gone (aborted, reset by the
       # peer, a HEAD closed at its head) or past rpStreaming used to report
       # writable whenever the connection buffer had room.
-      let open = h2Stream(c, res.stream)
-      if open == nil or open.respPhase != rpStreaming: return false
+      let st = h2Stream(c, res.stream)
+      if st == nil or st.respPhase != rpStreaming: return false
       when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
-        let st = h2Stream(c, res.stream)
-        if st != nil and st.rs.respComp != nil:
+        if st.rs.respComp != nil:
           let z = compChunk(st.rs.respComp, data, false)
           if z.len == 0: return true
           discard h2StreamWrite(c, res.stream, z)
@@ -2807,28 +2817,9 @@ proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
     c.respBodyWritten += data.len   # reconciled vs respContentLength at finish() (#248)
     when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
       if c.rs.respComp != nil:
-        let z = compChunk(c.rs.respComp, data, false)
-        if z.len > 0:
-          c.rs.noteSent(z.len)
-          if c.respFraming == rfChunked: appendChunk(c.wbuf, z)
-          else:
-            let oldLen = c.wbuf.len
-            c.wbuf.setLen(oldLen + z.len)
-            copyMem(addr c.wbuf[oldLen], unsafeAddr z[0], z.len)
-        flushConn(res)
-        c = liveConn(res)
-        if c == nil: return false
-        if pendingOut(c) >= respHighWater:
-          c.respBackedUp = true
-          return false
-        return true
-    c.rs.noteSent(data.len)
-    if c.respFraming == rfChunked:
-      appendChunk(c.wbuf, data)
-    elif data.len > 0:
-      let oldLen = c.wbuf.len
-      c.wbuf.setLen(oldLen + data.len)
-      copyMem(addr c.wbuf[oldLen], unsafeAddr data[0], data.len)
+        h1AppendBody(c, c.respFraming, compChunk(c.rs.respComp, data, false))
+      else: h1AppendBody(c, c.respFraming, data)
+    else: h1AppendBody(c, c.respFraming, data)
     flushConn(res)
     c = liveConn(res)   # flush may have closed on error
     if c == nil: return false
@@ -2946,13 +2937,7 @@ proc finish*(res: Response) {.raises: [].} =
     when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
       if c.rs.respComp != nil:
         let z = compChunk(c.rs.respComp, "", true)   # trailer/finish
-        if z.len > 0 and c.parser.httpMethod != HttpHead:
-          c.rs.noteSent(z.len)
-          if framing == rfChunked: appendChunk(c.wbuf, z)
-          else:
-            let oldLen = c.wbuf.len
-            c.wbuf.setLen(oldLen + z.len)
-            copyMem(addr c.wbuf[oldLen], unsafeAddr z[0], z.len)
+        if c.parser.httpMethod != HttpHead: h1AppendBody(c, framing, z)
         c.rs.respComp = nil
         c.rs.respEnc = ""
     if framing == rfChunked and c.parser.httpMethod != HttpHead:
