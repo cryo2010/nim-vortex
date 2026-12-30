@@ -1,0 +1,343 @@
+// A small QUIC client for the HTTP/3 tests: it sends the bytes it is given on
+// the streams it is given, so a test can send what curl refuses to. ngtcp2 does
+// the transport; HTTP/3 is the test's business, except that a response's field
+// section is decoded here, with nghttp3's QPACK decoder. One connection per
+// handle, driven by the caller (h3c_poll). Used through tests/h3client.nim.
+
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <nghttp3/nghttp3.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+
+#include <arpa/inet.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+
+namespace h3client {
+
+struct Stream {
+  std::string out;           // everything written; ngtcp2 borrows it, so it is
+                             // reserved once and never moves
+  size_t sent = 0;
+  bool finQueued = false, finSent = false, blocked = false;
+  std::string in;
+  bool inFin = false, reset = false, stopped = false;
+  uint64_t resetCode = 0;
+};
+
+struct Client {
+  ngtcp2_crypto_conn_ref ref{};
+  int fd = -1;
+  sockaddr_in local{}, remote{};
+  SSL_CTX *ctx = nullptr;
+  SSL *ssl = nullptr;
+  ngtcp2_crypto_ossl_ctx *ossl = nullptr;
+  ngtcp2_conn *conn = nullptr;
+  std::map<int64_t, Stream> streams;
+  bool handshaked = false, closed = false;
+  uint64_t closeCode = 0;
+
+  ~Client() {
+    if (conn) ngtcp2_conn_del(conn);
+    if (ossl) ngtcp2_crypto_ossl_ctx_del(ossl);
+    if (ssl) { SSL_set_app_data(ssl, nullptr); SSL_free(ssl); }
+    if (ctx) SSL_CTX_free(ctx);
+    if (fd >= 0) close(fd);
+  }
+};
+
+uint64_t now() {
+  return static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch() /
+      std::chrono::nanoseconds(1));
+}
+
+Client *self(void *u) { return static_cast<Client *>(u); }
+
+int onData(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_t,
+           const uint8_t *data, size_t n, void *u, void *) {
+  Stream &s = self(u)->streams[id];
+  if (n) s.in.append(reinterpret_cast<const char *>(data), n);
+  if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) s.inFin = true;
+  ngtcp2_conn_extend_max_stream_offset(conn, id, n);
+  ngtcp2_conn_extend_max_offset(conn, n);
+  return 0;
+}
+
+int onReset(ngtcp2_conn *, int64_t id, uint64_t, uint64_t code, void *u, void *) {
+  Stream &s = self(u)->streams[id];
+  s.reset = true;
+  s.resetCode = code;
+  return 0;
+}
+
+int onWindow(ngtcp2_conn *, int64_t id, uint64_t, void *u, void *) {
+  self(u)->streams[id].blocked = false;
+  return 0;
+}
+
+int onHandshake(ngtcp2_conn *, void *u) {
+  self(u)->handshaked = true;
+  return 0;
+}
+
+int newCid(ngtcp2_conn *, ngtcp2_cid *cid, uint8_t *token, size_t n, void *) {
+  RAND_bytes(cid->data, static_cast<int>(n));
+  cid->datalen = n;
+  RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN);
+  return 0;
+}
+
+void randCb(uint8_t *p, size_t n, const ngtcp2_rand_ctx *) {
+  RAND_bytes(p, static_cast<int>(n));
+}
+
+void flush(Client *c) {
+  uint8_t buf[1452];
+  ngtcp2_path_storage ps;
+  ngtcp2_path_storage_zero(&ps);
+  ngtcp2_pkt_info pi;
+  while (!c->closed) {
+    int64_t id = -1;
+    Stream *s = nullptr;
+    if (c->handshaked)
+      for (auto &[sid, st] : c->streams)
+        if (!st.blocked && !st.stopped &&
+            (st.sent < st.out.size() || (st.finQueued && !st.finSent))) {
+          id = sid;
+          s = &st;
+          break;
+        }
+    ngtcp2_vec v{};
+    uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
+    if (s) {
+      v.base = reinterpret_cast<uint8_t *>(s->out.data()) + s->sent;
+      v.len = s->out.size() - s->sent;
+      if (s->finQueued) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+    }
+    ngtcp2_ssize took = -1;
+    ngtcp2_ssize n = ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, buf,
+        sizeof buf, &took, flags, id, s ? &v : nullptr, s ? 1 : 0, now());
+    if (s && took >= 0) {
+      s->sent += static_cast<size_t>(took);
+      if (s->finQueued && s->sent == s->out.size()) s->finSent = true;
+    }
+    if (n == NGTCP2_ERR_WRITE_MORE) continue;
+    if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) { s->blocked = true; continue; }
+    if (n == NGTCP2_ERR_STREAM_SHUT_WR || n == NGTCP2_ERR_STREAM_NOT_FOUND) {
+      s->stopped = true;
+      continue;
+    }
+    if (n < 0) { c->closed = true; return; }
+    if (n == 0) return;
+    send(c->fd, buf, static_cast<size_t>(n), 0);
+  }
+}
+
+}  // namespace h3client
+
+using h3client::Client;
+using h3client::Stream;
+
+extern "C" {
+
+// Drive the connection for up to `ms` milliseconds, or until something arrived.
+// Nonzero while it is open.
+int h3c_poll(void *p, int ms) {
+  auto *c = static_cast<Client *>(p);
+  using namespace h3client;
+  flush(c);
+  if (c->closed) return 0;
+  uint64_t expiry = ngtcp2_conn_get_expiry(c->conn), t = now();
+  if (expiry != UINT64_MAX) {
+    int left = expiry <= t ? 0 : static_cast<int>((expiry - t) / 1000000) + 1;
+    if (left < ms) ms = left;
+  }
+  pollfd pf{c->fd, POLLIN, 0};
+  poll(&pf, 1, ms);
+  uint8_t buf[65536];
+  ngtcp2_path path{{reinterpret_cast<sockaddr *>(&c->local), sizeof c->local},
+                   {reinterpret_cast<sockaddr *>(&c->remote), sizeof c->remote},
+                   nullptr};
+  for (;;) {
+    ssize_t n = recv(c->fd, buf, sizeof buf, MSG_DONTWAIT);
+    if (n <= 0) break;
+    ngtcp2_pkt_info pi{};
+    int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf,
+                                  static_cast<size_t>(n), now());
+    if (rv != 0) {
+      c->closed = true;
+      if (rv == NGTCP2_ERR_DRAINING)
+        c->closeCode = ngtcp2_conn_get_ccerr(c->conn)->error_code;
+      return 0;
+    }
+  }
+  if (ngtcp2_conn_get_expiry(c->conn) <= now() &&
+      ngtcp2_conn_handle_expiry(c->conn, now()) != 0) {
+    c->closed = true;
+    return 0;
+  }
+  flush(c);
+  return c->closed ? 0 : 1;
+}
+
+void h3c_free(void *p) { delete static_cast<Client *>(p); }
+
+// Connect to 127.0.0.1:port and complete the handshake; null on failure.
+void *h3c_connect(int port) {
+  using namespace h3client;
+  static std::once_flag once;
+  std::call_once(once, [] { ngtcp2_crypto_ossl_init(); });
+  auto *c = new Client;
+  c->fd = socket(AF_INET, SOCK_DGRAM, 0);
+  c->remote.sin_family = AF_INET;
+  c->remote.sin_port = htons(static_cast<uint16_t>(port));
+  inet_pton(AF_INET, "127.0.0.1", &c->remote.sin_addr);
+  if (connect(c->fd, reinterpret_cast<sockaddr *>(&c->remote),
+              sizeof c->remote) != 0) { delete c; return nullptr; }
+  socklen_t ln = sizeof c->local;
+  getsockname(c->fd, reinterpret_cast<sockaddr *>(&c->local), &ln);
+
+  c->ctx = SSL_CTX_new(TLS_client_method());
+  c->ssl = SSL_new(c->ctx);
+  c->ref.user_data = c;
+  c->ref.get_conn = [](ngtcp2_crypto_conn_ref *r) {
+    return static_cast<Client *>(r->user_data)->conn;
+  };
+  SSL_set_app_data(c->ssl, &c->ref);
+  SSL_set_connect_state(c->ssl);
+  static const unsigned char alpn[] = {2, 'h', '3'};
+  SSL_set_alpn_protos(c->ssl, alpn, sizeof alpn);
+  SSL_set_tlsext_host_name(c->ssl, "localhost");
+  ngtcp2_crypto_ossl_configure_client_session(c->ssl);
+  ngtcp2_crypto_ossl_ctx_new(&c->ossl, c->ssl);
+
+  ngtcp2_callbacks cb{};
+  cb.client_initial = ngtcp2_crypto_client_initial_cb;
+  cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+  cb.encrypt = ngtcp2_crypto_encrypt_cb;
+  cb.decrypt = ngtcp2_crypto_decrypt_cb;
+  cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
+  cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
+  cb.update_key = ngtcp2_crypto_update_key_cb;
+  cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+  cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+  cb.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
+  cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+  cb.handshake_completed = onHandshake;
+  cb.recv_stream_data = onData;
+  cb.stream_reset = onReset;
+  cb.extend_max_stream_data = onWindow;
+  cb.rand = randCb;
+  cb.get_new_connection_id = newCid;
+
+  ngtcp2_settings st;
+  ngtcp2_settings_default(&st);
+  st.initial_ts = now();
+  ngtcp2_transport_params tp;
+  ngtcp2_transport_params_default(&tp);
+  tp.initial_max_data = 16 << 20;
+  tp.initial_max_stream_data_bidi_local = 4 << 20;
+  tp.initial_max_stream_data_uni = 1 << 20;
+  tp.initial_max_streams_uni = 100;
+  tp.max_idle_timeout = 60 * NGTCP2_SECONDS;
+  ngtcp2_cid dcid, scid;
+  dcid.datalen = scid.datalen = 16;
+  RAND_bytes(dcid.data, 16);
+  RAND_bytes(scid.data, 16);
+  ngtcp2_path path{{reinterpret_cast<sockaddr *>(&c->local), sizeof c->local},
+                   {reinterpret_cast<sockaddr *>(&c->remote), sizeof c->remote},
+                   nullptr};
+  if (ngtcp2_conn_client_new(&c->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1,
+                             &cb, &st, &tp, nullptr, c) != 0) {
+    delete c;
+    return nullptr;
+  }
+  ngtcp2_conn_set_tls_native_handle(c->conn, c->ossl);
+  for (int i = 0; i < 1000 && !c->handshaked && !c->closed; i++) h3c_poll(c, 10);
+  if (!c->handshaked) { delete c; return nullptr; }
+  return c;
+}
+
+// A new stream id, or -1 when the server grants no more.
+long long h3c_open(void *p, int uni) {
+  auto *c = static_cast<Client *>(p);
+  int64_t id = -1;
+  const int rv = uni ? ngtcp2_conn_open_uni_stream(c->conn, &id, nullptr)
+                     : ngtcp2_conn_open_bidi_stream(c->conn, &id, nullptr);
+  if (rv != 0) return -1;
+  c->streams[id].out.reserve(1 << 20);
+  return id;
+}
+
+// Queue bytes; at most 1 MiB over a stream's life. Sent by the next h3c_poll.
+void h3c_send(void *p, long long id, const char *data, size_t n, int fin) {
+  Stream &s = static_cast<Client *>(p)->streams[id];
+  s.out.append(data, n);
+  if (fin) s.finQueued = true;
+}
+
+size_t h3c_in_len(void *p, long long id) {
+  return static_cast<Client *>(p)->streams[id].in.size();
+}
+const char *h3c_in(void *p, long long id) {
+  return static_cast<Client *>(p)->streams[id].in.data();
+}
+int h3c_fin(void *p, long long id) {
+  return static_cast<Client *>(p)->streams[id].inFin;
+}
+// The code of the server's RESET_STREAM, -1 without one.
+long long h3c_reset(void *p, long long id) {
+  Stream &s = static_cast<Client *>(p)->streams[id];
+  return s.reset ? static_cast<long long>(s.resetCode) : -1;
+}
+// The code the server closed the connection with, -1 while it is open.
+long long h3c_closed(void *p) {
+  auto *c = static_cast<Client *>(p);
+  return c->closed ? static_cast<long long>(c->closeCode) : -1;
+}
+
+// Decode a field section that uses no dynamic table, calling `field` for each
+// line. Nonzero if it is not one.
+int h3c_decode(const uint8_t *src, size_t n,
+               void (*field)(void *, const uint8_t *, size_t, const uint8_t *,
+                             size_t),
+               void *u) {
+  nghttp3_qpack_decoder *d = nullptr;
+  nghttp3_qpack_stream_context *sc = nullptr;
+  nghttp3_qpack_decoder_new(&d, 0, 0, nghttp3_mem_default());
+  nghttp3_qpack_stream_context_new(&sc, 0, nghttp3_mem_default());
+  int rv = -1;
+  for (;;) {
+    nghttp3_qpack_nv nv;
+    uint8_t flags = 0;
+    nghttp3_ssize took =
+        nghttp3_qpack_decoder_read_request(d, sc, &nv, &flags, src, n, 1);
+    if (took < 0) break;
+    src += took;
+    n -= static_cast<size_t>(took);
+    if (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
+      nghttp3_vec k = nghttp3_rcbuf_get_buf(nv.name);
+      nghttp3_vec v = nghttp3_rcbuf_get_buf(nv.value);
+      field(u, k.base, k.len, v.base, v.len);
+      nghttp3_rcbuf_decref(nv.name);
+      nghttp3_rcbuf_decref(nv.value);
+    }
+    if (flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) { rv = 0; break; }
+    if (took == 0) break;
+  }
+  nghttp3_qpack_stream_context_del(sc);
+  nghttp3_qpack_decoder_del(d);
+  return rv;
+}
+
+}  // extern "C"

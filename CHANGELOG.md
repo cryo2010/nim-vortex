@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `PRIORITY_UPDATE` for an HTTP/3 request that is open or finished, as browsers
+  send when a page changes what it needs first, no longer closes the connection.
+  (#464)
 - When the server is done with a callback of a request or a WebSocket and frees it, a
   Defect raised by the destructor of something it captured is reported to `onError`. It
   could end the event loop: when the client of an `onDisconnect` left, or after an

@@ -180,6 +180,8 @@ struct Conn {
   bool draining = false;
   bool held = false;                  // vq_conn_hold: credit is owed, not given
   uint64_t owedData = 0, owedStreams = 0;
+  uint64_t maxStreams = 0;            // request streams allowed so far, finished
+                                      // ones included (grantStreams)
   bool wantClose = false;             // emit CONNECTION_CLOSE(ccerr) then close
   bool wantGracefulClose = false;     // flush pending h3 frames (final GOAWAY)
                                       // first, THEN emit CONNECTION_CLOSE(ccerr)
@@ -288,6 +290,15 @@ void failConn(Conn *c, int nghttp3_rv) {
   ngtcp2_ccerr_set_application_error(
       &c->ccerr, nghttp3_err_infer_quic_app_error_code(nghttp3_rv), nullptr, 0);
   c->wantClose = true;
+}
+
+// Allow the client `n` more request streams. nghttp3 has to be told as well: it
+// answers a PRIORITY_UPDATE for a stream past the limit it knows with
+// H3_ID_ERROR, and that limit is 0 until it is set (#464).
+void grantStreams(Conn *c, uint64_t n) {
+  c->maxStreams += n;
+  ngtcp2_conn_extend_max_streams_bidi(c->conn, n);
+  if (c->h3) nghttp3_conn_set_max_client_streams_bidi(c->h3, c->maxStreams);
 }
 
 // --- ngtcp2 non-crypto callbacks -------------------------------------------
@@ -490,8 +501,6 @@ int setupHttpConn(Conn *c) {
       nullptr,             // rand
   };
 
-  const ngtcp2_transport_params *params =
-      ngtcp2_conn_get_local_transport_params(c->conn);
   // The server's control + QPACK encoder/decoder unidirectional streams need 3
   // uni streams; ngtcp2 grants them via the peer's initial_max_streams_uni.
   if (nghttp3_conn_server_new(&c->h3, &cbs, &settings, nullptr, c) != 0)
@@ -503,7 +512,7 @@ int setupHttpConn(Conn *c) {
   if (ngtcp2_conn_open_uni_stream(c->conn, &dec, nullptr) != 0) return -1;
   if (nghttp3_conn_bind_control_stream(c->h3, ctrl) != 0) return -1;
   if (nghttp3_conn_bind_qpack_streams(c->h3, enc, dec) != 0) return -1;
-  (void)params;
+  nghttp3_conn_set_max_client_streams_bidi(c->h3, c->maxStreams);
   return 0;
 }
 
@@ -579,7 +588,7 @@ int cbRecvStreamData(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   return 0;
 }
 
-int cbStreamClose(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
+int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
                   uint64_t app_error_code, void *user_data, void *) {
   auto *c = static_cast<Conn *>(user_data);
   // Read before nghttp3_conn_close_stream: its stream_close callback erases it.
@@ -590,8 +599,7 @@ int cbStreamClose(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   // via a MAX_STREAMS frame. Without this the peer is capped forever at the
   // initial budget (each request is a fresh bidi stream) and stalls after it.
   if ((stream_id & 0x03) == 0)
-    c->held ? void(++c->owedStreams)
-            : ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+    c->held ? void(++c->owedStreams) : grantStreams(c, 1);
   // Rapid-reset budget (CVE-2023-44487, #251). Because the concurrency credit is
   // replenished above on every close, a client can open a request stream (making
   // us QPACK-decode HEADERS + dispatch), then RESET_STREAM it, churning work at
@@ -924,6 +932,7 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   tp.initial_max_stream_data_uni = 1024 * 1024;
   tp.initial_max_streams_bidi = e->cfg.max_concurrent_streams
                                     ? e->cfg.max_concurrent_streams : 100;
+  c->maxStreams = tp.initial_max_streams_bidi;
   tp.initial_max_streams_uni = 3;
   // What we advertise as the biggest datagram we can take. ngtcp2's default is
   // the same number, but set it explicitly from the constant the receive buffer
@@ -2422,7 +2431,7 @@ void vq_conn_hold(VqConn *conn, int on) {
   c->held = on != 0;
   if (c->held || !c->conn) return;
   if (c->owedData) ngtcp2_conn_extend_max_offset(c->conn, c->owedData);
-  if (c->owedStreams) ngtcp2_conn_extend_max_streams_bidi(c->conn, c->owedStreams);
+  if (c->owedStreams) grantStreams(c, c->owedStreams);
   c->owedData = c->owedStreams = 0;
 }
 
