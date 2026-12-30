@@ -456,8 +456,9 @@ proc releaseSink(h3c: H3Conn, usid: uint64) =
   ## stays in the table until the client is done with it, which may be never.
   h3c.core.endSink(h3c.streams[usid].rs.onBodyCb)
 
-proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64) =
-  ## Reset a request the server will not go on with. It is over now, for its
+proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64, counts = true) =
+  ## Reset a request the server will not go on with. `counts`: towards the
+  ## rapid-reset budget. It is over now, for its
   ## handler too, though the stream stays in the table, so that cbStreamClose can
   ## return its flow-control credit and the dispatcher skips it (`rejected`).
   template st: H3Stream = h3c.streams[usid]
@@ -467,7 +468,9 @@ proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64) =
   st.rs.respStreaming = false
   st.body.setLen(0)
   endCut(h3c, usid, st, RequestOutcome.Aborted)
-  if h3c.vq != nil: vqStreamReset(h3c.vq, int64(usid), appErr)
+  if h3c.vq != nil:
+    if counts: vqStreamReset(h3c.vq, int64(usid), appErr)
+    else: vqStreamCut(h3c.vq, int64(usid), appErr)
   var drainCb = move st.rs.onRespDrain
   releaseSink(h3c, usid)
   h3c.fireEndedDrain(usid, drainCb)
@@ -489,7 +492,8 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   ## The request body is over its limit: h3 twin of the h2 codec's refuseBody.
   template st: H3Stream = h3c.streams[usid]
   if st.rs.respStreaming:
-    rejectStream(h3c, usid, 0x010c)              # H3_REQUEST_CANCELLED
+    # A file is a whole answer, and does not count, as any other complete one.
+    rejectStream(h3c, usid, 0x010c, counts = not st.rs.fileAnswer)  # H3_REQUEST_CANCELLED
     return
   # Counts as over h2 (streamError). The shim counts resets at the stream's close,
   # but takes one that was answered in full for a completed request.
@@ -754,7 +758,7 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     if h3c.bufferedBytes > max(int(gConnWindow), max(gMaxBody, h3c.routeCap)):
       h3c.bufferedBytes -= st.bufferedCounted
       endLife(h3c.core, st.rs, RequestOutcome.Aborted)
-      vqStreamReset(h3c.vq, sid, 0x010b)   # H3_REQUEST_REJECTED
+      vqStreamCut(h3c.vq, sid, 0x010b)     # H3_REQUEST_REJECTED
       h3c.streams.del(usid)
 
 proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =

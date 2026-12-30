@@ -29,7 +29,7 @@
 ## had to repair).
 
 import std/[atomics, os, unittest, net, httpcore, strutils, monotimes, times]
-import vortex/[settings, request, server, routing]
+import vortex/[settings, request, server, routing, staticfiles]
 import vortex/http2/frames
 import ./h2client
 import ./wsclient
@@ -109,6 +109,10 @@ served.post("/streamed", hold, streaming = true, maxBodySize = uploadCap)
 served.post("/buffered", hold, maxBodySize = uploadCap)
 served.post("/answered", proc(req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "early"), streaming = true, maxBodySize = uploadCap)
+let bigFile = getTempDir() / "vortex_h2_budget_file"
+writeFile(bigFile, 'f'.repeat(4 shl 20))
+served.post("/file", proc(req: Request, res: Response) {.gcsafe.} =
+  {.gcsafe.}: res.sendFile(bigFile), streaming = true, maxBodySize = uploadCap)
 served.post("/open", proc(req: Request, res: Response) {.gcsafe.} =
   res.sendHead(Http200, "text/plain")
   discard res.write("x"), streaming = true, maxBodySize = uploadCap)
@@ -722,6 +726,23 @@ suite "HTTP/2 requests the peer makes the server end":
       frames.add c.readUntilGoaway()
       check frames.goawayError() == int(errEnhanceYourCalm)
       c.close()
+
+  test "a body over its limit while a file, the whole answer, goes out does not":
+    var c = newH2TestConn(srvServed.port)
+    var frames: seq[Frame]
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      var f = ""
+      f.addPost(sid, "/file")
+      c.sendAll(f)
+      frames.add c.readUntilResponse(sid)
+      check frames.hasResponse(sid)
+      f = ""
+      f.addData(sid, 'x'.repeat(uploadCap + 1))
+      c.sendAll(f)
+      sid += 2
+    c.survives(frames, sid)
+    c.close()
 
   test "a 413 that waits for the client's window counts once":
     # The stream is still there then, and the client's reset of it ends nothing.

@@ -33,6 +33,12 @@ when not defined(plainHttp):
     res.send(Http200, "early")
     started.atomicInc
   app.post("/early", early, streaming = true, maxBodySize = 10)
+  let bigFile = getTempDir() / "vortex_h3_budget_file"
+  writeFile(bigFile, repeat('f', 4 shl 20))
+  app.post("/file", proc (req: Request, res: Response) {.gcsafe.} =
+    {.gcsafe.}: res.sendFile(bigFile), streaming = true, maxBodySize = 10)
+  app.post("/buffered", proc (req: Request, res: Response) {.gcsafe.} =
+    res.send(Http200, "ok"))
   proc aborts(req: Request, res: Response) {.gcsafe.} =
     res.sendHead(Http200, "text/plain")
     discard res.write("part")
@@ -48,6 +54,9 @@ when not defined(plainHttp):
   var srv = app.start(0, config = config)
   let port = int(srv.port)
   config.responseTimeout = 1
+  config.maxBodySize = 100_000
+  config.h3ConnWindow = 100_000
+  config.h3StreamWindow = 100_000
   var hasty = app.start(0, config = config)
   let hastyPort = int(hasty.port)
 
@@ -138,6 +147,52 @@ when not defined(plainHttp):
         let id = c.startHandler("POST", "/early")
         c.send(id, data("eleven byte"))
         check c.finish(id).body == "early"
+
+    test "nor while a file, the whole answer, goes out":
+      let c = h3Connect(port, window = 20_000)
+      for _ in 1 .. budget * 3:
+        let id = c.start(headers(request("POST", "/file")), fin = false)
+        check c.waitFor(5, c.answer(id).status == 200)
+        c.send(id, data("eleven byte"))
+        check c.waitFor(5, c.answer(id).reset == 0x010c)
+      c.settle(50)
+      check c.closed == -1
+      c.close()
+
+    test "nor an upload for which the connection has no memory left":
+      let c = h3Connect(hastyPort)
+      var ids: seq[int64]
+      for _ in 1 .. budget * 3:
+        ids.add c.start(headers(request("POST", "/buffered")) & varint(0) &
+          varint(60_000) & repeat('x', 30_000), fin = false)
+        c.settle(20)
+      c.settle(100)
+      var refused = 0
+      for id in ids:
+        if c.answer(id).reset == 0x010b: inc refused
+      check refused > budget
+      check c.closed == -1
+      c.close()
+
+    test "nor a request that came after the final GOAWAY":
+      var stopping = app.start(0, config = initVortexConfig(numThreads = 1,
+        certFile = certs.cert, keyFile = certs.key, maxResetStreams = budget,
+        shutdownGrace = 8))
+      let c = h3Connect(int(stopping.port))
+      let live = c.startHandler("POST", "/park")       # keeps the connection
+      c.deaf = true                                    # it has not seen the GOAWAY
+      stopping.requestShutdown()
+      c.settle(700)
+      var ids: seq[int64]
+      for _ in 1 .. budget + 2: ids.add c.start(headers(request("GET", "/")))
+      c.poll(0)
+      c.deaf = false
+      for id in ids: check c.waitFor(5, c.answer(id).reset == 0x010b)
+      c.settle(100)
+      check c.closed == -1
+      check not c.answer(live).ended
+      c.close()
+      stopping.close()
 
     test "nor a response that the application aborts":
       free: check c.get("/abort").reset == 0x0102

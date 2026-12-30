@@ -610,8 +610,8 @@ int h3AckedStreamData(nghttp3_conn *, int64_t stream_id, uint64_t datalen,
 // client, which may then send it elsewhere (RFC 9114 5.2).
 int h3RejectStream(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code,
                    void *cud, void *) {
-  vq_stream_reset(reinterpret_cast<VqConn *>(static_cast<Conn *>(cud)),
-                  stream_id, app_error_code);
+  vq_stream_cut(reinterpret_cast<VqConn *>(static_cast<Conn *>(cud)),
+                stream_id, app_error_code);
   return 0;
 }
 

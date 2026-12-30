@@ -2032,7 +2032,9 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## streamed is reset, as HTTP/1.1 cuts it.
   template st: H2Stream = h2.streams[sid]
   if st.respPhase == rpStreaming:
-    h2.streamError(c, sid, errCancel)
+    # A file is a whole answer, and does not count, as any other complete one.
+    if st.rs.fileAnswer: h2.resetStream(c, sid, errCancel)
+    else: h2.streamError(c, sid, errCancel)
     return
   # Counts as in streamError. The stream stays until the client's window lets the
   # 413 out, and may be reset yet: resetCounted.
