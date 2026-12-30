@@ -208,6 +208,24 @@ when not defined(plainHttp):
       c.close()
       srv.close()
 
+  suite "HTTP/3 graceful shutdown":
+    test "a request past the last GOAWAY is rejected, the connection goes on":
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 1, shutdownGrace = 4, certFile = certs.cert, keyFile = certs.key))
+      let c = h3Connect(int(srv.port))
+      let under = c.start(headers(request("GET", "/quiet")))
+      check c.waitFor(5, c.answer(under).status == 200)
+      let controls = c.serverControl
+      srv.requestShutdown()
+      check c.waitFor(5, c.serverControl > controls)
+      c.settle 300                                       # and the second GOAWAY
+      # H3_REQUEST_REJECTED: the client may send it again elsewhere (RFC 9114 5.2).
+      check c.finish(c.start(headers(request("GET", "/"))), 2).reset == 0x010b
+      check c.answer(under).reset == -1
+      check c.closed == -1
+      c.close()
+      srv.close()
+
   suite "HTTP/3 handshake":
     test "a client that offers no ALPN protocol is refused (#475)":
       var srv = app.start(0, config = initVortexConfig(
