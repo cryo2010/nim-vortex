@@ -2798,7 +2798,7 @@ when not defined(plainHttp):
         try:
           let req = Request(core: addr loop.core, fd: h3SlotFd(slot),
                             gen: gen, stream: uint32(sid),
-                            bodyWhole: h3BodyWhole(ready, sid))
+                            bodyWhole: h3Start(ready, sid))
           try:
             {.gcsafe.}:
               loop.callHandler(req, response(req))

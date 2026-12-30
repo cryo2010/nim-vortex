@@ -183,6 +183,7 @@ type
     rs*: RequestState        ## per-request state shared with h1/h2 (responded,
                              ## lazy caches, pathParams, streaming flags/callbacks)
     dispatched: bool
+    started: bool            ## its handler was called (h3Start), not just queued
     finSeen: bool
     bodyManualAck: bool
     rejected: bool           ## the stream was reset for a malformed body length
@@ -349,11 +350,14 @@ proc h3Drained*(conn: H3Conn): bool =
         vqStreamWriteShut(conn.vq, int64(sid)) == 0: return false
   true
 
-proc h3BodyWhole*(conn: H3Conn, sid: uint64): bool =
-  ## Whether `sid` is dispatched with nothing more of its body to come: a
-  ## buffered request, or a WebSocket handshake (Request.bodyWhole, #434).
+proc h3Start*(conn: H3Conn, sid: uint64): bool =
+  ## The handler of `sid` is about to be called. Whether nothing more of its body is
+  ## to come: it is a buffered request, or a WebSocket handshake (Request.bodyWhole,
+  ## #434).
   let st = h3StreamPtr(conn, sid)
-  st != nil and st.rs.bodyEnded and not st.rs.reqStreaming
+  if st == nil: return false
+  st.started = true
+  st.rs.bodyEnded and not st.rs.reqStreaming
 
 # --- header validation (RFC 9114 pseudo-header rules; pure) -----------------
 proc classifyH3Headers*(headers: openArray[(string, string)]): RequestHeadClass =
@@ -489,14 +493,14 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
     return
   # The 413 frees the slot while the handler may run on, as a reset does. The shim
   # counts resets at the stream's close, but takes this for a request that is
-  # complete. It counts even if the handler is only about to start.
-  let served = st.dispatched and not st.rs.responded
+  # complete.
+  let counts = st.started and not st.rs.responded
   st.refused = true
   h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)
   st.bufferedCounted = 0
   st.body.setLen(0)
   h3c.answerOver(usid, Http413)
-  if served and h3c.vq != nil: vqConnNoteReset(h3c.vq)
+  if counts and h3c.vq != nil: vqConnNoteReset(h3c.vq)
 
 proc h3SweepUnanswered*(h3c: H3Conn, held: HeldWork, now, limit: int64): bool =
   ## h3 twin of h2SweepUnanswered.

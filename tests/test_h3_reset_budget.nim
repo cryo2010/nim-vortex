@@ -128,6 +128,10 @@ when not defined(plainHttp):
         let got = c.finish(c.start(headers(request("POST", "/limited",
           {"content-length": "11"})) & data("eleven byte")))
         check got.status == 413
+      free:                                  # nor if it was queued already
+        let got = c.finish(c.start(headers(request("POST", "/limited")) &
+          data("eleven byte"), fin = false))
+        check got.status == 413
 
     test "nor does one that was answered before it went over":
       free:
