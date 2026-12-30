@@ -9,7 +9,7 @@
 ## HTTP/1 pauses request parsing until a response is produced; HTTP/2
 ## streams are independent.
 
-import std/[httpcore, strutils, uri, tables, json, options, typetraits, macros, times]
+import std/[httpcore, strutils, sequtils, uri, tables, json, options, typetraits, macros, times]
 import ./connection
 from ./fieldrules import wireValue
 import ./lifecycle
@@ -1344,7 +1344,7 @@ proc headersHaveCt(h: openArray[(string, string)]): bool =
   for (n, _) in h:
     if cmpIgnoreCase(n, "content-type") == 0: return true
 
-proc takeEndedDrain(c: ptr Connection): RespDrainCb {.inline.} =
+proc takeEndedDrain(c: ptr Connection): RespDrain {.inline.} =
   ## Detach the HTTP/1.1 drain callback `finish` / `abort` / a buffered `send`
   ## is about to end the response under, for fireEndedDrain /
   ## fireAnsweredDrain (#408). While closeConn is delivering the connection's
@@ -2316,7 +2316,7 @@ proc ended*(res: Response): bool {.raises: [].} =
   except Exception:
     true   # the lookups only raise on a table they just checked
 
-proc fireEndedDrain(res: Response, cb: var RespDrainCb) {.raises: [].} =
+proc fireEndedDrain(res: Response, cb: var RespDrain) {.raises: [].} =
   ## HTTP/1.1 half of #408 (the h2/h3 codecs carry their own): deliver the drain
   ## callback `finish` / `abort` detached, once, after the response is torn
   ## down, so a coroutine parked in `await res.drained()` while another task
@@ -2794,6 +2794,26 @@ proc finish*(res: Response) {.raises: [].} =
   except Exception:
     discard
 
+proc armDrain(res: Response, rs: ptr RequestState) =
+  ## Have what was registered on `rs` called (#403). The drain paths deliver a
+  ## callback only to a response they know is waiting: h2ResumeProducers visits
+  ## marked streams and h1's flushOut fires only with c.respBackedUp set, and
+  ## until now only a false verdict from `write` set either. A registration
+  ## without one -- `await res.drained()` after a write that returned true with a
+  ## small backlog left, or an unconditional `res.onDrain` -- was never fired.
+  ## Mark the response the way a false verdict would, so whichever drain event is
+  ## still owed delivers it, and queue one loop pass (runDrainKicks) that fires it
+  ## if the response is already fully drained, for when no event is owed at all.
+  ## h3 needs no mark (its writable callback checks the backlog, not a flag), only
+  ## the loop pass. An h1 registration made before the head is marked by sendHead
+  ## (h1ArmHeadDrain).
+  if res.fd >= 0:
+    let c = liveConn(res)
+    if c != nil:
+      if res.stream != 0: h2ArmDrain(c, res.stream)
+      elif c.rs.respStreaming: c.respBackedUp = true
+  queueDrainKick(res.core, rs, reqKey(res.fd, res.gen, res.stream, res.serial))
+
 proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## Register a one-shot callback fired (loop thread) once the streaming
   ## response's write backlog has drained, so the producer can resume writing.
@@ -2809,7 +2829,7 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## LATER `res.write` on the same response, whose flush runs the drain path. A
   ## producer that re-registers from its callback without writing is fired
   ## again on every loop pass while drained (effectively a setImmediate). A
-  ## later registration replaces an unfired one.
+  ## later registration replaces an unfired one, but no `await res.drained()`.
   ##
   ## Ending the response fires one still pending, on every protocol (#408):
   ## `finish`, `abort`, the abort `finish` becomes on a body that missed its
@@ -2848,32 +2868,28 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   # An ended response has no drain left to report, and its state may already
   # be the next request's (h1 keep-alive): never store a callback on it (#408).
   if ended(res): return
-  let replaced = move rs.onRespDrain     # freed last (as in dropGone)
-  rs.onRespDrain = proc(core: ptr LoopCore, fd: int32, gen: uint32,
-                        stream: uint32) {.gcsafe.} =
+  if rs.onRespDrain == nil: rs.onRespDrain = RespDrain()
+  let replaced = move rs.onRespDrain.app     # freed last (as in dropGone)
+  rs.onRespDrain.app = proc(core: ptr LoopCore, fd: int32, gen: uint32,
+                            stream: uint32) {.gcsafe.} =
     forgetReported()
     try: captured(held)
     except Exception as e:
       Request(core: held.core, fd: held.fd, gen: held.gen, stream: held.stream,
-              serial: held.serial).reportError(e)     # as in onBody
+              serial: held.serial).reportError(e)
       raise
-  # Arm it (#403). The drain paths deliver a callback only to a response they
-  # know is waiting: h2ResumeProducers visits marked streams and h1's flushOut
-  # fires only with c.respBackedUp set, and until now only a false verdict from
-  # `write` set either. A registration without one -- `await res.drained()`
-  # after a write that returned true with a small backlog left, or an
-  # unconditional `res.onDrain` -- was never fired. Mark the response the way a
-  # false verdict would, so whichever drain event is still owed delivers it, and
-  # queue one loop pass (runDrainKicks) that fires it if the response is already
-  # fully drained, for when no event is owed at all. h3 needs no mark (its
-  # writable callback checks the backlog, not a flag), only the loop pass. An
-  # h1 registration made before the head is marked by sendHead (h1ArmHeadDrain).
-  if res.fd >= 0:
-    let c = liveConn(res)
-    if c != nil:
-      if res.stream != 0: h2ArmDrain(c, res.stream)
-      elif c.rs.respStreaming: c.respBackedUp = true
-  queueDrainKick(res.core, rs, reqKey(res.fd, res.gen, res.stream, res.serial))
+  armDrain(res, rs)
+
+proc addDrainWaiter*(res: Response, waiter: DrainWaiter) =
+  ## Internal, for the adapters: resume `waiter` when an onDrain registered now would
+  ## be called. It replaces neither that nor another waiter (#460).
+  let rs = reqState(res)
+  if rs == nil or ended(res): return
+  if rs.onRespDrain == nil: rs.onRespDrain = RespDrain()
+  # One that gave up, by a timeout, may come back for as long as nothing drains.
+  rs.onRespDrain.waiters.keepItIf(it(resume = false))
+  rs.onRespDrain.waiters.add waiter
+  armDrain(res, rs)
 
 proc abort*(res: Response) {.raises: [], gcsafe.}
 

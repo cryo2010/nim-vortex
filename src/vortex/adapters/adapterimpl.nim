@@ -188,6 +188,9 @@ proc drained*(res: Response): Future[void] =
   ## WINDOW_UPDATE or socket drain on each turn, and parks (without spinning)
   ## while the peer reads nothing.
   ##
+  ## Any number of tasks may wait at once, and all go on, whether the drain or the
+  ## end of the response lets them.
+  ##
   ## It also completes when the response ends (#408): a wait parked here while
   ## another task calls `res.finish()` or `res.abort()`, a buffered `res.send`
   ## answers the request (HTTP/1.1 can park a wait before any head, behind an
@@ -222,8 +225,11 @@ proc drained*(res: Response): Future[void] =
     complete(result)
     return
   let fut = result
-  res.onDrain proc (r: Response) {.gcsafe.} =
-    if not fut.finished: complete(fut)
+  res.addDrainWaiter proc (resume: bool): bool {.gcsafe, raises: [].} =
+    result = not fut.finished
+    if result and resume:
+      try: complete(fut)
+      except Exception: discard          # neither runtime runs a callback in it
 
 proc write*(res: Response, data: string) {.async.} =
   ## Async streamed write with built-in backpressure: append `data`, and if that

@@ -2283,6 +2283,95 @@ block:
       check takeErrors(1).len == 1
       discard take(1)
 
+# --- several coroutines wait for one response to drain (#460) ---------------
+
+const
+  writerChunk = 64 * 1024
+  writerChunks = 200                      # 37 MB in all: past any socket buffer
+var writersDone, writersHeard: Atomic[int]
+
+proc writer(res: Response, left: ref int) {.async.} =
+  ## Goes on after the client has left, too: each await comes back then.
+  for i in 1 .. writerChunks: await res.write(repeat('w', writerChunk))
+  dec left[]
+  if left[] == 0: res.finish()
+  writersDone.atomicInc
+
+proc hWriters(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "application/octet-stream")
+  let left = new(int)
+  left[] = 3
+  # The application's own callback, beside them.
+  res.onDrain(proc (res: Response) {.gcsafe.} = writersHeard.atomicInc)
+  for i in 1 .. 3: detach writer(res, left)
+
+block:
+  let writersRouter = newRouter()
+  writersRouter.get("/writers", hWriters)
+
+  suite suiteName & " (several coroutines wait for one drain, #460)":
+    setup:
+      writersDone.store(0)
+      writersHeard.store(0)
+      var srv = newVortex(writersRouter.toHandler,
+                          initVortexConfig(numThreads = 1)).start(0)
+    teardown:
+      srv.close()
+
+    proc done(n: int): bool = until(proc(): bool = writersDone.load >= n, 8000)
+
+    test "all of them go on once it drains":
+      let u = "http://127.0.0.1:" & $srv.port & "/writers"
+      let want = $(3 * writerChunks * writerChunk)
+      let (o1, _) = execCmdEx("curl -s -m 20 -o /dev/null -w '%{size_download}' " & u)
+      check o1.strip == want
+      check done(3)
+      check writersHeard.load == 1
+      let (o2, _) = h2curl("-m 20 -o /dev/null -w '%{size_download}' " & u)
+      check o2 == want
+      check done(6)
+      check writersHeard.load == 2
+
+    test "and when the client leaves":
+      let s = connectTimeout(srv.port)
+      s.send("GET /writers HTTP/1.1\r\nHost: x\r\n\r\n")
+      sleep(300)
+      check writersDone.load == 0
+      s.close()
+      check done(3)
+      var c = newH2TestConn(srv.port)
+      for sid in [1'u32, 3]:
+        var f = ""
+        f.addRequest(sid, [(":method", "GET"), (":scheme", "http"),
+                           (":path", "/writers"), (":authority", "x")])
+        c.sendAll(f)
+        sleep(200)
+        if sid == 1:
+          c.sendRst(1)
+          check done(6)
+      check writersDone.load == 6
+      c.close()
+      check done(9)
+
+when defined(ssl) and not defined(plainHttp):
+  suite suiteName & " (several coroutines wait for one drain over h3, #460)":
+    test "h3: all of them go on once it drains":
+      let bin = findH3Curl()
+      if bin.len == 0: skip()
+      else:
+        let (cert, key) = makeCertPair("vortex_writers_h3_")
+        defer: removeDir(cert.parentDir)
+        let r = newRouter()
+        r.get("/writers", hWriters)
+        var srv = newVortex(r.toHandler, initVortexConfig(numThreads = 1,
+          certFile = cert, keyFile = key)).start(0)
+        defer: srv.close()
+        writersDone.store(0)
+        let (o, _) = h3curl(bin, "-o /dev/null -w '%{size_download}' " &
+                            "https://127.0.0.1:" & $srv.port & "/writers")
+        check o == $(3 * writerChunks * writerChunk)
+        check until(proc(): bool = writersDone.load == 3, 8000)
+
 # --- a Defect past an await (#423) -------------------------------------------
 #
 # chronos's async transform does not catch a Defect (not even under

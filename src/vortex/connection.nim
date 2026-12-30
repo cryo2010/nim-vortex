@@ -202,6 +202,16 @@ type
     ## write backlog empties. Reconstructs a Response from the handle words
     ## and invokes the user callback (request.nim). Loop-thread only.
 
+  DrainWaiter* = proc (resume: bool): bool {.gcsafe, raises: [].}
+    ## A coroutine in `await res.drained()`. False if it waits no more (it was
+    ## cancelled, say). `resume` lets it go on.
+
+  RespDrain* = ref object
+    ## Who waits for a streaming response to drain: the application's onDrain, of
+    ## which there is one, and any number of coroutines (#460).
+    app*: RespDrainCb
+    waiters*: seq[DrainWaiter]
+
   BodyCb* = proc (chunk: openArray[char], last: bool) {.gcsafe.}
     ## An inbound streaming body sink (req.onBody): called on the loop thread
     ## as request body bytes arrive, `last` true on the final chunk. Set by a
@@ -254,7 +264,7 @@ type
                               ## nil = identity. Its =destroy frees the codec
                               ## state when the carrier is reset/deleted.
     respEnc*: string          ## "gzip"/"br" for respComp (empty = none)
-    onRespDrain*: RespDrainCb ## streamed-response drain callback
+    onRespDrain*: RespDrain   ## who waits for the response to drain; nil = nobody
     drainKickQueued*: bool    ## this carrier's key is already on
                               ## LoopCore.drainKicks, so a burst of onDrain
                               ## registrations queues one kick, not one each
@@ -1470,25 +1480,28 @@ proc callSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
     except Exception: discard            # attachSink's do not raise
     core.letGo cb
 
-proc callDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
+proc callDrain*(core: ptr LoopCore, drain: var RespDrain, fd: int32,
                 gen, stream: uint32): bool {.raises: [], discardable.} =
-  ## Take an onDrain and call it. False if it raised: a producer of a response still
-  ## open will not go on with that, so it is to be cut.
+  ## Take an onDrain and call it, and resume every coroutine that waits. False if the
+  ## onDrain raised: a producer of a response still open will not go on with that, so
+  ## it is to be cut.
   if drain == nil: return true
-  var cb: RespDrainCb
+  var cb: RespDrain
   swap(cb, drain)
   result = true
   core.nested:
     noteDrainFire(core)                  # #421
-    try: cb(core, fd, gen, stream)
-    except Exception: result = false     # reported by onDrain
+    if cb.app != nil:
+      try: cb.app(core, fd, gen, stream)
+      except Exception: result = false   # reported by onDrain
+    for wake in cb.waiters: discard wake(resume = true)
     core.letGo cb
 
 proc callSinkLater(core: ptr LoopCore, sink: BodyCb) =
   var sink = sink
   core.later(proc () {.gcsafe, raises: [].} = core.callSink(sink))
 
-proc callDrainLater(core: ptr LoopCore, drain: RespDrainCb, fd: int32,
+proc callDrainLater(core: ptr LoopCore, drain: RespDrain, fd: int32,
                     gen, stream: uint32) =
   var drain = drain
   core.later(proc () {.gcsafe, raises: [].} = core.callDrain(drain, fd, gen, stream))
@@ -1498,7 +1511,7 @@ proc endSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
   if sink != nil and core.deep: core.callSinkLater(move sink)
   else: core.callSink(sink)
 
-proc endDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
+proc endDrain*(core: ptr LoopCore, drain: var RespDrain, fd: int32,
                gen, stream: uint32) {.raises: [].} =
   ## The response of this onDrain is over: callDrain, now or in its turn.
   if drain != nil and core.deep: core.callDrainLater(move drain, fd, gen, stream)

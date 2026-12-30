@@ -408,7 +408,7 @@ proc endCut(h3c: H3Conn, sid: uint64, st: var H3Stream,
   if h3c.vq != nil: st.rs.noteSent(-int(vqStreamUnsent(h3c.vq, int64(sid))))
   endLife(h3c.core, st.rs, outcome)
 
-proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: var RespDrainCb) =
+proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: var RespDrain) =
   ## Deliver a drain callback h3StreamAbort / h3StreamFinish detached before
   ## ending the response (#408), once, after the reset or FIN was submitted: a
   ## coroutine parked in `await res.drained()` while another task ended the
@@ -1444,7 +1444,7 @@ proc h3Free*(conn: H3Conn) =
   # zombie coroutine when the whole connection dies (#250; matches h2NotifyClosed).
   var wss: seq[WsConn]
   var bodyCbs: seq[BodyCb]
-  var drainCbs: seq[(uint32, RespDrainCb)]
+  var drainCbs: seq[(uint32, RespDrain)]
   h3EndAll(conn, RequestOutcome.Aborted)      # the client's close ended them already
   for sid, st in conn.streams.mpairs:
     noteIfClientLeft(conn, sid, st)

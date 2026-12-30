@@ -580,7 +580,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
   # strict-effect async build even behind the membership guard.
   var w: WsConn = nil
   var bodyCb: BodyCb = nil
-  var drainCb: RespDrainCb = nil
+  var drainCb: RespDrain = nil
   h2.streams.withValue(sid, st):
     if not st.endStreamSeen:
       # Closed with the client still sending: its in-flight frames may race this
@@ -1260,7 +1260,7 @@ proc h2ArmDrain*(c: ptr Connection, sid: uint32) =
     if st.ws == nil and st.respPhase in {rpNone, rpStreaming}:
       setBackedUp(h2, st[])
 
-proc h2DrainKick*(c: ptr Connection, sid: uint32): RespDrainCb =
+proc h2DrainKick*(c: ptr Connection, sid: uint32): RespDrain =
   ## The loop pass a registration on `sid` is owed (request.runDrainKicks,
   ## #403). Runs one scheduler pass, so whatever the ready-queue can emit goes
   ## into the write buffer, but with the resume scan suppressed; then, only if
@@ -1370,7 +1370,7 @@ proc h2StreamWrite*(c: ptr Connection, sid: uint32,
   h2.streams[sid].pendingBody.len - h2.streams[sid].pendingPos
 
 proc takeEndedDrain(h2: H2Conn, c: ptr Connection,
-                    st: var H2Stream): RespDrainCb {.raises: [].} =
+                    st: var H2Stream): RespDrain {.raises: [].} =
   ## Detach the drain callback of a response that h2StreamAbort / h2StreamFinish
   ## is about to end (#408). It is called once, AFTER that, so it observes a dead
   ## response: `res.write` returns false and is a no-op, `res.drained()` completes
@@ -1513,7 +1513,7 @@ proc h2NotifyClosed*(c: ptr Connection) =
   # responds (res.write/res.send mutating the streams table) cannot invalidate
   # the iterator we are walking.
   var bodyCbs: seq[BodyCb]
-  var drainCbs: seq[(uint32, RespDrainCb)]
+  var drainCbs: seq[(uint32, RespDrain)]
   template takeDrain(sid: uint32, st: var H2Stream) =
     # Once per stream: one that always registers another would never let go.
     if st.rs.onRespDrain != nil and not st.drainTold:

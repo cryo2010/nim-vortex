@@ -133,9 +133,9 @@ when not defined(plainHttp):
     let (a, b) = (BombRef(armed: true), BombRef(armed: true))
     proc sink(b: BombRef): BodyCb =
       result = proc (d: openArray[char], last: bool) {.gcsafe.} = discard b.armed
-    proc drain(b: BombRef): RespDrainCb =
-      result = proc (core: ptr LoopCore, fd: int32, gen, stream: uint32) {.gcsafe.} =
-        discard b.armed
+    proc drain(b: BombRef): RespDrain =
+      RespDrain(app: proc (core: ptr LoopCore, fd: int32,
+                           gen, stream: uint32) {.gcsafe.} = discard b.armed)
     st.rs.onBodyCb = sink(a)
     st.rs.onRespDrain = drain(b)
 
@@ -165,8 +165,8 @@ when not defined(plainHttp):
         var drains, closes = 0
         let st = request()
         st.isWsConnect = true
-        st.rs.onRespDrain = proc (core: ptr LoopCore, fd: int32,
-                                  gen, stream: uint32) {.gcsafe.} = inc drains
+        st.rs.onRespDrain = RespDrain(app: proc (core: ptr LoopCore, fd: int32,
+          gen, stream: uint32) {.gcsafe.} = inc drains)
         if how == "bad trailers, accepted":
           st.ws = WsConn(onClose: proc (ws: WebSocket, code: uint16,
                                         reason: string) {.gcsafe.} = inc closes)

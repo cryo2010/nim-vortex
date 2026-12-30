@@ -385,6 +385,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `PRIORITY_UPDATE` for an HTTP/3 request that is open or finished, as browsers
   send when a page changes what it needs first, no longer closes the connection.
   (#464)
+- Any number of coroutines may wait for one response to drain, with
+  `await res.write`, `await res.drained()` or `await s.drained()`, beside a
+  `res.onDrain`. Only the last to wait went on; the others stayed suspended for good,
+  with what they held, also after the client had left. (#460)
 - HTTP/2 and HTTP/3: a handler that raises after `res.sendHead` has its stream reset
   (`INTERNAL_ERROR`), as HTTP/1.1 cuts the response. The stream stayed open for good,
   sync and async handlers alike: enough of them used up the connection, and one held
