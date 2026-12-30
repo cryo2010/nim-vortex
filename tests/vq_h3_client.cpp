@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <string>
@@ -25,9 +26,10 @@
 namespace h3client {
 
 struct Stream {
-  std::string out;           // everything written; ngtcp2 borrows it, so it is
-                             // reserved once and never moves
-  size_t sent = 0;
+  std::deque<std::string> out;   // everything written, a string for each write.
+                             // ngtcp2 borrows it until it is acknowledged, so
+                             // none of them ever moves
+  size_t at = 0, sent = 0;   // which goes out next, and how much of it did
   bool finQueued = false, finSent = false, blocked = false;
   std::string in;
   bool inFin = false, reset = false, stopped = false;
@@ -124,7 +126,7 @@ void flush(Client *c) {
     if (c->handshaked)
       for (auto &[sid, st] : c->streams)
         if (!st.blocked && !st.stopped &&
-            (st.sent < st.out.size() || (st.finQueued && !st.finSent))) {
+            (st.at < st.out.size() || (st.finQueued && !st.finSent))) {
           id = sid;
           s = &st;
           break;
@@ -132,16 +134,23 @@ void flush(Client *c) {
     ngtcp2_vec v{};
     uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
     if (s) {
-      v.base = reinterpret_cast<uint8_t *>(s->out.data()) + s->sent;
-      v.len = s->out.size() - s->sent;
-      if (s->finQueued) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+      if (s->at < s->out.size()) {
+        std::string &piece = s->out[s->at];
+        v.base = reinterpret_cast<uint8_t *>(piece.data()) + s->sent;
+        v.len = piece.size() - s->sent;
+      }
+      if (s->finQueued && s->at + 1 >= s->out.size()) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
     }
     ngtcp2_ssize took = -1;
     ngtcp2_ssize n = ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, buf,
         sizeof buf, &took, flags, id, s ? &v : nullptr, s ? 1 : 0, now());
     if (s && took >= 0) {
       s->sent += static_cast<size_t>(took);
-      if (s->finQueued && s->sent == s->out.size()) s->finSent = true;
+      if (s->at < s->out.size() && s->sent == s->out[s->at].size()) {
+        ++s->at;
+        s->sent = 0;
+      }
+      if (s->finQueued && s->at == s->out.size()) s->finSent = true;
     }
     if (n == NGTCP2_ERR_WRITE_MORE) continue;
     if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) { s->blocked = true; continue; }
@@ -318,14 +327,14 @@ long long h3c_open(void *p, int uni) {
   const int rv = uni ? ngtcp2_conn_open_uni_stream(c->conn, &id, nullptr)
                      : ngtcp2_conn_open_bidi_stream(c->conn, &id, nullptr);
   if (rv != 0) return -1;
-  c->streams[id].out.reserve(1 << 20);
+  c->streams[id];
   return id;
 }
 
-// Queue bytes; at most 1 MiB over a stream's life. Sent by the next h3c_poll.
+// Queue bytes. Sent by the next h3c_poll.
 void h3c_send(void *p, long long id, const char *data, size_t n, int fin) {
   Stream &s = static_cast<Client *>(p)->streams[id];
-  s.out.append(data, n);
+  if (n) s.out.emplace_back(data, n);
   if (fin) s.finQueued = true;
 }
 
