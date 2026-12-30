@@ -120,6 +120,21 @@ proc tick(ticks: ptr Atomic[int]): RequestHandler =
     ticks[].atomicInc
     res.send(Http200, "hello")
 
+var asked: tuple[routers: ptr UncheckedArray[Router], count: int,
+                 done, turn: ptr Atomic[int]]
+
+proc askAll(thread: int) {.thread.} =
+  {.gcsafe.}:
+    when defined(gcOrc): guardThread()
+    for i in 0 ..< asked.count:
+      let router {.cursor.} = asked.routers[i]
+      asked.turn[].atomicInc
+      while asked.turn[].load < loops * (i + 1): sleep(0)     # all at once
+      let handler = router.toHandler()
+      if rawEnv(handler) != nil: sum += 1
+    when defined(gcOrc): unguardThread()
+  asked.done[].atomicInc
+
 suite "closures shared by the loop threads":
   setup:
     for n in [addr alive, addr inHook, addr wrong]: n[].store(0)
@@ -294,6 +309,34 @@ suite "closures shared by the loop threads":
     check wrong.load == 0
     check ticks.load == 2 * loops * requests
     check alive.load == 1
+
+  test "handlers that are the first to ask a router for its handler (#489)":
+    proc run() =                 # so that the handler captures the routers
+      var subs: seq[Router]
+      var wraps, done, turn: Atomic[int]
+      let wrapped = addr wraps
+      for i in 1 .. 300:
+        let sub = newVortex()
+        sub.use(proc (next: RequestHandler): RequestHandler =
+          wrapped[].atomicInc
+          result = proc (req: Request, res: Response) {.gcsafe.} = next(req, res))
+        sub.get("/", hello)
+        subs.add sub
+      let srv = newVortex(proc (req: Request, res: Response) {.gcsafe.} =
+        subs[0].toHandler()(req, res)).start(0, "127.0.0.1")
+      asked = (cast[ptr UncheckedArray[Router]](addr subs[0]), subs.len,
+               addr done, addr turn)
+      var threads: array[loops, Thread[int]]
+      for i, t in threads.mpairs: createThread(t, askAll, i)
+      joinThreads threads
+      check done.load == loops
+      check wraps.load == subs.len
+      let s = connectTimeout(srv.port, 10_000)
+      s.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      check s.readHttpResponse(10_000).body == "hello"
+      s.close()
+      srv.close()
+    run()
 
 when defined(gcOrc):
   suite "what sharedrefs.nim relies on in the runtime":

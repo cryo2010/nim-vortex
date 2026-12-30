@@ -3,7 +3,7 @@
 ## in the path) and a trailing unnamed `*`. Handlers run on the loop threads,
 ## so the router is built once before `start` and never mutated after.
 
-import std/[strutils, httpcore, uri]
+import std/[strutils, httpcore, rlocks, uri]
 import ./request
 import ./connection
 import ./sharedrefs
@@ -398,22 +398,27 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
     req.setParams(move params)
   h(req, res)
 
+var making: RLock      ## for `made` and `predicate`: a handler may be the first to call
+initRLock making       ## these for a router that it captured, on all loops at once (#489)
+
 proc toHandler*(router: Router): RequestHandler =
   ## Adapt a router into the server's RequestHandler, which keeps the router
   ## alive. It is shared read-only across loop threads while a server runs. Any
   ## middleware registered with `use` is folded around the route dispatch here
   ## (first registered = outermost), once: a later call returns the same handler,
   ## unless middleware was added.
-  if router.made != nil and router.madeOf == router.middleware.len: return router.made
-  let r = router
-  var h: RequestHandler = proc (req: Request, res: Response) {.gcsafe.} =
-    {.gcsafe.}:
-      r.route(req, res)
-  for i in countdown(r.middleware.high, 0):
-    h = r.middleware[i](h)
-  r.made = h                   # kept, since what a server used is never freed
-  r.madeOf = r.middleware.len
-  h
+  withRLock making:
+    if router.made != nil and router.madeOf == router.middleware.len: return router.made
+    let r = router
+    var h: RequestHandler = proc (req: Request, res: Response) {.gcsafe.} =
+      {.gcsafe.}:
+        r.route(req, res)
+    for i in countdown(r.middleware.high, 0):
+      h = r.middleware[i](h)
+    r.made = h                 # kept, since what a server used is never freed
+    r.madeOf = r.middleware.len
+    shareAdded(r)
+    result = h
 
 proc hasStreamRoutes*(router: Router): bool =
   ## True if any route was registered with `streaming = true`.
@@ -430,17 +435,19 @@ proc streamPredicate*(router: Router): StreamRouteCb =
     for e in router.entries:
       if e.streaming or e.maxBodySize >= 0: break needed
     return nil
-  if router.predicate != nil: return router.predicate
-  let r = router
-  r.predicate = proc (core: ptr LoopCore, fd: int32, gen: uint32,
-        stream: uint32): bool {.gcsafe.} =
-    {.gcsafe.}:
-      let req = requestFor(core, fd, gen, stream)   # live serial (#407)
-      var m: Matcher
-      let node = r.matchPath(req, m)        # ptr into the shared trie
-      if node == nil: return false
-      let route {.cursor.} = node.routes[node.slotFor(req.method)]
-      if route.handler == nil: return false # a 405 or an automatic OPTIONS
-      if route.maxBodySize >= 0: setBodyLimit(req, route.maxBodySize)
-      route.streaming
-  r.predicate
+  withRLock making:
+    if router.predicate != nil: return router.predicate
+    let r = router
+    r.predicate = proc (core: ptr LoopCore, fd: int32, gen: uint32,
+          stream: uint32): bool {.gcsafe.} =
+      {.gcsafe.}:
+        let req = requestFor(core, fd, gen, stream)   # live serial (#407)
+        var m: Matcher
+        let node = r.matchPath(req, m)        # ptr into the shared trie
+        if node == nil: return false
+        let route {.cursor.} = node.routes[node.slotFor(req.method)]
+        if route.handler == nil: return false # a 405 or an automatic OPTIONS
+        if route.maxBodySize >= 0: setBodyLimit(req, route.maxBodySize)
+        route.streaming
+    shareAdded(r)
+    result = r.predicate

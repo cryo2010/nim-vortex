@@ -607,6 +607,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `router.toHandler` and `router.streamPredicate` return the same closure each time
   instead of a new one, unless middleware was added in between. A middleware is called
   once to wrap the handler, not once per call of `toHandler` or `start`. (#489)
+- A handler may still call `toHandler` or `streamPredicate` of a router that it captured,
+  for the first time and on several event loops at once. (#489)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a
