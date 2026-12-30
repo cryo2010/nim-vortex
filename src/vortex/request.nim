@@ -4614,13 +4614,15 @@ proc isWebSocketIntent*(req: Request): bool =
       req.header(":protocol") == "websocket"
   req.asksUpgrade
 
-proc flushHandshake(req: Request) {.raises: [].} =
+proc flushHandshake(ws: WebSocket) {.raises: [].} =
   ## An accept that comes after an `await` runs outside the dispatch, whose return
   ## would write the handshake out. The client waits for it before it sends
-  ## anything, so without this it left with the first keepalive ping (#432).
-  if req.core.hooks.flushHook == nil: return
-  try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
-  except Exception: discard
+  ## anything, so without this it left with the first keepalive ping (#432). Not in
+  ## here, though: if the client has gone, the write ends the WebSocket before the
+  ## caller could set its `onClose` (#526).
+  let (c, w) = wsConnOf(ws)
+  if w == nil or (c != nil and c.flushHold > 0): return
+  wsFlushLater(ws.core, w)
 
 proc acceptWebSocket*(req: Request,
                       protocols: openArray[string] = []): WebSocket =
@@ -4661,7 +4663,7 @@ proc acceptWebSocket*(req: Request,
                      req.core.config.maxWsMessage,
                      req.listField("sec-websocket-extensions"),
                      req.listField("sec-websocket-protocol"), protocols):
-        flushHandshake(req)
+        flushHandshake(ws)
     return
   let c = liveConn(req)
   if c == nil: return
@@ -4671,7 +4673,7 @@ proc acceptWebSocket*(req: Request,
                   req.listField("sec-websocket-extensions"),
                   req.listField("sec-websocket-protocol"), protocols,
                   req.core.dateStr, req.core.serverHeader):
-      flushHandshake(req)
+      flushHandshake(ws)
     return
   if c.ws != nil: return ws            # accepted before, by this request
   if c.rs.responded: return
@@ -4689,7 +4691,7 @@ proc acceptWebSocket*(req: Request,
   if c.awaitingResponse:
     # The dispatch returned without an answer, and here it is.
     c.awaitingResponse = false
-    flushHandshake(req)
+    flushHandshake(ws)
 
 type
   WsBlockingProc* = proc (ws: WebSocket, msg: string) {.nimcall, gcsafe.}

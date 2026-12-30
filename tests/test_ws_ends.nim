@@ -67,7 +67,11 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     late.add req
     waiting.atomicInc
     return
-  if req.path in ["/accept", "/accept/busy"]:
+  if req.path in ["/accept", "/accept/busy", "/accept/gone"]:
+    if req.path == "/accept/gone":
+      release.store(false)
+      while not release.load: sleep 1
+      sleep 100                                  # the reset arrives, unnoticed
     for r in late: serve(r)
     late.setLen 0
     waiting.store(0)
@@ -534,6 +538,26 @@ for kind in Kind:
           check p.closeCode == 1000
           check closedOnce()
         p.close()
+
+    if kind != h3:
+      test "one that has gone, unnoticed so far, gets an onClose (#526)":
+        start()
+        let before = opens.load
+        var p = open(kind, "/late")
+        release.store(true)
+        let other = connectTimeout(plain.port, 10_000)
+        other.send("GET /accept/gone HTTP/1.1\r\nHost: x\r\n\r\n")
+        check until(proc (): bool = not release.load)
+        var hard = TLinger(l_onoff: 1, l_linger: 0)
+        let s = if kind == h1: p.s else: p.c.sock
+        discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr hard,
+                           SockLen(sizeof(hard)))
+        p.close()
+        release.store(true)
+        check "200" in other.readHttpResponse(10_000).head
+        check opens.load == before + 1
+        check closedOnce()
+        other.close()
 
     test "its end may come before the loop has got to that (#508)":
       start()

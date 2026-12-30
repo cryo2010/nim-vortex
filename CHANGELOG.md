@@ -377,6 +377,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client. A message or chunk that its window had no room for was left out, nearly all
   of it: a client that read nothing escaped `maxWsSendBacklog`, `onDrain` was called
   and `res.write` said to go on although it had not taken what was sent. (#517)
+- `ws.onClose` is called also if the client had left just before
+  `req.acceptWebSocket`, unnoticed so far. The accept wrote the handshake at once when
+  it came after an `await`, or behind much output on HTTP/2. It then ended the
+  WebSocket before the handler could set its callbacks, so what an application keeps
+  for each WebSocket stayed for good. (#526)
 - The request of an HTTP/1.1 WebSocket stays readable, in the handler after
   `req.acceptWebSocket` and in the callbacks of the WebSocket, as it always was over
   HTTP/2 and HTTP/3. The client's frames lay in its place, so `req.path` or

@@ -96,6 +96,7 @@ type
     resumeDue*: bool         ## the loop pumps what is buffered: the pause was
                              ## lifted, or `cut`
     cut*: bool               ## frames are left as the turn was over (turnOver)
+    flushDue*: bool          ## the loop writes the handshake out
     failDue*: bool           ## onDrain raised: the loop closes it (wsFail)
     peerFin: bool            ## the peer ended its side while frames were held
     uncredited*: int         ## h2/h3: bytes received while frames were held or
@@ -391,6 +392,11 @@ proc wsQueueDue(core: ptr LoopCore, w: WsConn) =
   if w.due: return
   w.due = true
   core.wsDue.add w
+
+proc wsFlushLater*(core: ptr LoopCore, w: WsConn) =
+  ## A WebSocket was accepted outside the dispatch: have the loop write its handshake.
+  w.flushDue = true
+  wsQueueDue(core, w)
 
 proc wsPumpLater*(core: ptr LoopCore, c: ptr Connection) =
   ## An HTTP/1 WebSocket was accepted outside the dispatch: what the client sent

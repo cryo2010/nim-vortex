@@ -3174,7 +3174,7 @@ proc driveWsDue(loop: Loop) =
   ## Settle what a `send`, a flush or a `resumeReading` left to the loop (see
   ## wsQueueDue): drop the WebSockets that are too far behind, close those whose
   ## onDrain raised, call the onDrain of the others whose backlog is gone, and go on
-  ## with those whose reading was resumed.
+  ## with those whose reading was resumed. And write the handshakes of late accepts.
   if loop.core.wsDue.len == 0: return
   loop.beginPhase()
   let due = takeDue(addr loop.core)
@@ -3189,6 +3189,11 @@ proc driveWsDue(loop: Loop) =
                   (c == nil or c.closeRequested or c.state != csActive))
     if gone: continue
     try:
+      if w.flushDue:
+        w.flushDue = false
+        if c != nil: loop.flushOut(c)
+        else: loop.h3FlushPending = true
+        if gone: continue
       if wsTurnDue(w):
         loop.beginTurn()
         # Held, or a producer of small messages would pay a send() for each.
