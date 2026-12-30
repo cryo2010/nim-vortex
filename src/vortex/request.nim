@@ -2598,15 +2598,10 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
     # Merge any pending res.headers (set via res.headers[...] before this call)
     # with the send-arg headers, exactly as the buffered path does in
     # applyResponse/h3Apply -- the streaming/file head used to drop them (R14).
-    # The send argument wins per name. Consume the entry so the HEAD fallback's
-    # applyResponse (which also merges) does not double-apply it.
-    let hkey = reqKey(res.fd, res.gen, res.stream, res.serial)
-    var userHeaders: seq[(string, string)]
-    if res.core.respHeaders.len > 0 and res.core.respHeaders.hasKey(hkey):
-      userHeaders = res.core.respHeaders[hkey].mergedWith(headers)
-      res.core.respHeaders.del hkey
-    else:
-      userHeaders = @headers
+    # The send argument wins per name. The entry is used up.
+    var userHeaders = res.withPending(headers)
+    if res.core.respHeaders.len > 0:
+      res.core.respHeaders.del reqKey(res.fd, res.gen, res.stream, res.serial)
     # A Content-Type among the merged headers (a pending res.headers entry or
     # the send argument) wins over the sendHead argument, exactly as in
     # applyResponse's buffered path: every emitter below gets `ct`, so the head
@@ -2616,8 +2611,7 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
              else: contentType
     # Negotiate streaming compression up front: it drops Content-Length (the
     # compressed size is unknown -> chunked) and adds Content-Encoding + Vary.
-    let wireCt = if headersHaveCt(userHeaders): contentTypeOf(userHeaders)
-                 else: contentType
+    let wireCt = if ct.len > 0: ct else: contentTypeOf(userHeaders)
     let enc = res.codingFor(int(code), wireCt, contentLength, userHeaders)
     if enc.len > 0: userHeaders = codedHeaders(userHeaders, enc)
     # Inject the security-headers baseline here too (a streaming response's head;
