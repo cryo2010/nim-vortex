@@ -396,6 +396,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now keeps up to 16 MiB of answered requests and 4 MiB of requests whose client left;
   one past that reads as empty. A body was also kept for a client that left in the
   middle of a response, and is not any more. (#492)
+- Over HTTP/1.1 a handler that raises, or accepts, after its request was answered no
+  longer reaches the WebSocket that a later request opened on the same connection. The
+  raise closed it with code 1011, and `req.acceptWebSocket`, which refuses then,
+  returned a handle that wrote to it. (#518)
 - A client that left while an `onDrain` callback was sending could leave its event
   loop unable to hear of new connections (macOS and the BSDs), until the socket's
   number was used again: the flush that had called the callback went on with the

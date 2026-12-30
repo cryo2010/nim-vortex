@@ -130,15 +130,19 @@ template doAsync*(req: Request, body: untyped) =
   ## call `res.send`. Captures are allowed.
   watch(req, runAsyncBody(body))
 
-proc watchWs(ws: WebSocket, fut: Future[void]) =
+proc watchWs(ws: WebSocket, fut: Future[void], accepts = Request()) =
   ## Fire-and-forget for a WebSocket: drive the future to completion on the
   ## loop; an uncaught exception closes the socket with 1011 (there is no
-  ## HTTP response to answer with a 500).
+  ## HTTP response to answer with a 500). With the request that `ws` is made
+  ## from in `accepts`, only while the connection is still that one's: its handler
+  ## may have refused, and a later one accepted (#518).
+  proc fail(ws: WebSocket) =
+    if (accepts.core == nil or accepts.ownsConnection) and ws.isAlive: ws.close(1011)
   ensurePump(ws.core)                # before the fast path, as in watch
   if fut.finished:
     if fut.failed:
       ws.reportFailure(fut)
-      if ws.isAlive: ws.close(1011)
+      fail(ws)
     return
   let watched = fut
   let target = ws
@@ -146,7 +150,7 @@ proc watchWs(ws: WebSocket, fut: Future[void]) =
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)
-      if target.isAlive: target.close(1011)
+      fail(target)
 
 template doAsync*(ws: WebSocket, body: untyped) =
   ## Run `body` asynchronously on the loop thread in response to a
@@ -516,7 +520,7 @@ proc wsToHandler*(inner: AsyncRequestHandler): RequestHandler =
       let ws = WebSocket(core: req.core, fd: req.fd,
                          gen: req.gen, stream: req.stream)
       let fut = h(req, res)
-      watchWs(ws, fut)
+      watchWs(ws, fut, req)
       onCompleted(fut):                # failed before it accepted: still a request
         if fut.failed and not response(req).responded: complete(req, failed = true)
 

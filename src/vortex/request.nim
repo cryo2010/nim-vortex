@@ -1283,10 +1283,18 @@ proc reportError*(req: Request, e: ref Exception) {.raises: [].} =
   except Exception: discard            # the error matters more than its request
   req.core.reportError(info, e)
 
+proc ownsConnection*(req: Request): bool {.raises: [].} =
+  ## Internal: may what `req` names, a WebSocket say, be acted on for it? Not over
+  ## HTTP/1.1 once the connection has gone on to another request: a WebSocket handle
+  ## has no serial, so there it would be that one's (#518). Loop thread only.
+  try: req.fd < 0 or req.stream != 0 or req.isAlive
+  except Exception: false
+
 proc closeAccepted(req: Request) {.raises: [].} =
   ## The handler raised after `acceptWebSocket`: there is no response to answer 500
   ## with, and nobody will close the WebSocket, so it ends as after a raise in one of
   ## its callbacks (#455).
+  if not req.ownsConnection: return
   let ws = WebSocket(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream)
   if ws.isAlive: ws.close(1011)
 
@@ -4601,8 +4609,13 @@ proc acceptWebSocket*(req: Request,
   ## order; the first that the client also offered is negotiated and echoed
   ## in the handshake. Read it back with `ws.subprotocol` ("" if none), on
   ## the loop thread (it reports "" off-loop, like the other accessors).
-  result = WebSocket(core: req.core, fd: req.fd, gen: req.gen,
+  let ws = WebSocket(core: req.core, fd: req.fd, gen: req.gen,
                      stream: req.stream)
+  result = ws
+  if req.fd >= 0 and req.stream == 0:
+    # Dead unless accepted, and for good: the connection may yet become the
+    # WebSocket of a later request, whose handle would be the same (#518).
+    result.fd = high(int32)
   # The documented contract, enforced for every transport rather than trusted
   # to the handler. h1 would otherwise answer `101 Switching Protocols` with a
   # `Sec-WebSocket-Accept` computed over an empty key off a plain GET, and the
@@ -4633,11 +4646,13 @@ proc acceptWebSocket*(req: Request,
                   req.core.dateStr, req.core.serverHeader):
       flushHandshake(req)
     return
-  if c.rs.responded or c.ws != nil: return
+  if c.ws != nil: return ws            # accepted before, by this request
+  if c.rs.responded: return
   discard wsAccept(req.core, c, req.header("sec-websocket-key"),
                    req.core.config.maxWsMessage,
                    req.listField("sec-websocket-extensions"),
                    req.listField("sec-websocket-protocol"), protocols)
+  result = ws
   # Outside the dispatch what came behind the request, or its FIN, is still to be
   # looked at: no event is to come for either.
   if c.awaitingResponse or c.peerHalfClosed: wsPumpLater(req.core, c)
