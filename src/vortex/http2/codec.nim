@@ -222,6 +222,7 @@ type
     scheduling*: bool         ## reentrancy guard for h2Schedule
     resuming*: bool           ## reentrancy guard for h2ResumeProducers
     resumeQueued: bool        ## one waits its turn (resumeLater)
+    resumeCut*: bool          ## one waits for the next pass (LoopCore.h2Resumes)
     # Deadline counters (#339): h2Input recomputes the connection's timeout
     # policy on EVERY input event, and h2AwaitingClient / h2BlockedOnPeerWindow
     # used to walk the whole stream table to answer it -- O(open streams) per
@@ -1093,7 +1094,9 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## WINDOW_UPDATE left room. A parked producer may have no backlog at all, so
   ## it is NOT in the ready-queue -- only resumeQ has it, which is why every
   ## registration marks (h2ArmDrain, #403). Those queued meanwhile wait for the
-  ## next call, and so do the rest once a resumed producer refills the buffer.
+  ## next call, and so do the rest once a resumed producer refills the buffer. Those
+  ## left when the connection's turn is over get the next pass of the loop: nothing
+  ## else may come for them, as their bytes are gone (#478).
   if h2.resuming: return
   if h2.resumeQ.len == 0: return         # nothing to resume
   if pendingOut(c) >= respHighWater: return
@@ -1121,6 +1124,12 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
       # the end of it. As in runDrainKicks.
       try: h2StreamAbort(c, sid)
       except Exception: discard
+      if h2.gone(c): break
+    if h2.resumeQ.len > 0 and h2.core.turnOver:
+      if not h2.resumeCut:
+        h2.resumeCut = true
+        h2.core.h2Resumes.add (c.fd, c.gen)
+      break
   h2.resuming = false
 
 proc resumeLater(h2: H2Conn, fd: int32, gen: uint32) =

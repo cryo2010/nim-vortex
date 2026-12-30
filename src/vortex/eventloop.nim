@@ -3233,6 +3233,27 @@ proc driveWsDue(loop: Loop) =
           loop.h3FlushPending = true
   loop.releaseBatchFlushes()
 
+proc driveH2Resumes(loop: Loop) =
+  ## Go on with the HTTP/2 connections whose turn was over with onDrain callbacks
+  ## left to call: h2ResumeProducers, by way of flushOut, as after a socket drain.
+  ## One turn each, and those the phase has no time for keep their place (#478).
+  if loop.core.h2Resumes.len == 0: return
+  loop.beginPhase()
+  let due = move loop.core.h2Resumes         # one cut short again: the next pass
+  for i, (fd, gen) in due:
+    if i > 0 and loop.phaseOver:
+      loop.core.h2Resumes = due[i .. ^1] & loop.core.h2Resumes
+      break
+    let c = conn(addr loop.core, fd, gen)
+    if c == nil or c.h2 == nil: continue      # closed: that has called the rest
+    h2Conn(c).resumeCut = false
+    loop.beginTurn()
+    try: loop.flushOut(c)
+    except Exception as e:                    # as in driveTurns
+      loop.reportCaught(c, e)
+      if c.gen == gen and c.state != csFree:
+        loop.closeConn(c, RequestOutcome.Aborted)
+
 proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
   ## Applying `m` raised. That is user code: a handler, body sink or message
   ## callback run when the release of the message's pin resumed the connection's
@@ -4213,6 +4234,7 @@ proc run*(loop: Loop) =
       # the loop (#366).
       timeoutMs = 0
     if loop.core.wsDue.len > 0: timeoutMs = 0     # see driveWsDue
+    if loop.core.h2Resumes.len > 0: timeoutMs = 0
     if loop.pumpOwed:
       # The last pump's held flushes ran after it computed pumpCap, and one of
       # them may have completed a Future (a WebSocket onDrain turned into one, an
@@ -4330,6 +4352,7 @@ proc run*(loop: Loop) =
     # Fire the res.onDrain registrations that are already drained (#403). Ahead
     # of h3Drive, so what a resumed h3 producer writes goes out this pass, and of
     # the pump, so a res.drained() it completes resumes its handler this pass.
+    loop.driveH2Resumes()
     let resumed = runDrainKicks(addr loop.core)
     when not defined(plainHttp):
       # Drive QUIC on datagrams, timer expiry, and every wakeup: the stack owns

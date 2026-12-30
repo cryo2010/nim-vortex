@@ -46,6 +46,22 @@ proc slowUpload(req: Request, res: Response) {.gcsafe.} =
     calls.atomicInc
     if last: res.send(Http200, "done")
 app.post("/slowup", slowUpload, streaming = true)
+app.get("/big", proc (req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http200, "text/plain")
+  discard res.write("b".repeat(16_000_000))
+  res.finish())
+const parked = 100             # streams that wait behind it
+type Drain = tuple[stream, pass: uint32]
+var drains: array[4 * parked, Drain]     # onDrain calls, in order; see `calls`
+app.get("/parked", proc (req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http200, "text/plain")
+  discard res.write("x")
+  res.onDrain proc (res: Response) {.gcsafe.} =
+    sleep(5)
+    {.gcsafe.}: drains[calls.load] = (res.stream, res.core.pass)
+    calls.atomicInc
+    discard res.write("y".repeat(3000))
+    res.finish())
 proc produce(res: Response) {.gcsafe.} =
   while res.write("x".repeat(65536)): discard
   res.onDrain produce
@@ -305,6 +321,65 @@ suite "one client's work is spread over turns, and none of it is lost (#478)":
       f.count(ftHeaders) == 100)
     check frames.count(ftHeaders) == 100
     c.close()
+    srv.close()
+
+  proc parkAll(srv: Vortex): H2TestConn =
+    ## `parked` responses with an onDrain each, all of them due once the client has
+    ## read what is ahead of them.
+    result = newH2TestConn(srv.port)
+    var batch = ""
+    batch.addSettingFrame(4, 1 shl 30)
+    batch.addWindowUpdate(0, 1 shl 30)
+    batch.addRequest(1, h2Request("GET", "/big"))
+    for i in 1 .. parked:
+      batch.addRequest(uint32(2 * i + 1), h2Request("GET", "/parked"))
+    result.sendAll(batch)
+    check ask(srv.port) == 0
+    sleep(300)
+    check calls.load == 0
+
+  test "onDrain of many HTTP/2 streams, once each and in order (#478)":
+    var srv = serve()
+    var c = parkAll(srv)
+    var ended, got = 0
+    var other = -1
+    while ended <= parked:
+      let frames = c.readFrames(10_000, until = proc (f: seq[Frame]): bool = f.len > 0)
+      if frames.len == 0: break
+      for f in frames:
+        if f.typ != uint8(ftData): continue
+        if f.streamId > 1: got += f.payload.len
+        if (f.flags and flagEndStream) != 0: inc ended
+      if other < 0 and calls.load > 0: other = ask(srv.port)
+    check ended == parked + 1
+    check other in 1 .. parked div 2
+    check calls.load == parked
+    var inPass, most = 0
+    for i in 0 ..< parked:
+      check drains[i].stream == uint32(2 * i + 3)
+      inPass = if i > 0 and drains[i].pass == drains[i - 1].pass: inPass + 1 else: 1
+      most = max(most, inPass)
+    check most <= 9            # a turn looks at the clock every eighth time at least
+    check got == parked * 3001
+    c.close()
+    srv.close()
+
+  test "onDrain of many HTTP/2 streams, the client gone after a few (#478)":
+    var srv = serve()
+    var c = parkAll(srv)
+    while calls.load < 3: discard c.readFrames(5, until = proc (f: seq[Frame]): bool =
+      f.len > 0)
+    var hard = TLinger(l_onoff: 1, l_linger: 0)
+    discard setsockopt(c.sock.getFd, SOL_SOCKET, SO_LINGER, addr hard,
+                       SockLen(sizeof(hard)))
+    c.close()
+    for _ in 0 ..< 2000:
+      if calls.load >= parked: break
+      sleep(5)
+    check ask(srv.port) == parked          # and not one twice
+    var seen: set[uint16]
+    for i in 0 ..< parked: seen.incl uint16(drains[i].stream)
+    check seen.len == parked
     srv.close()
 
   test "a body sink that takes its time over each DATA frame":

@@ -738,6 +738,10 @@ type
       ## Pending `res.trailers` per in-flight streamed response, emitted by
       ## `res.finish` after the body (loop-thread only). Empty for the common
       ## case, so a response that sets no trailers pays only one failed lookup.
+    h2Resumes*: seq[(int32, uint32)]
+      ## The (fd, gen) of HTTP/2 connections whose turn was over before each stream
+      ## that may go on had its onDrain called (h2ResumeProducers): the loop goes on
+      ## with them on its next pass (driveH2Resumes), which does not wait (#478).
     drainKicks*: seq[ReqKey]
       ## Streamed responses that just registered `res.onDrain` (directly or via
       ## `res.drained()`), each owed one loop pass that fires the callback if the
