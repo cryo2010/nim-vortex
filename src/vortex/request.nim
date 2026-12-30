@@ -1294,23 +1294,14 @@ proc ownsConnection*(req: Request): bool {.raises: [].} =
   try: req.fd < 0 or req.stream != 0 or req.isAlive
   except Exception: false
 
-proc closeAccepted(req: Request) {.raises: [].} =
-  ## The handler raised after `acceptWebSocket`: there is no response to answer 500
-  ## with, and nobody will close the WebSocket, so it ends as after a raise in one of
-  ## its callbacks (#455).
-  if not req.ownsConnection: return
-  let ws = WebSocket(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream)
-  if ws.isAlive: ws.close(1011)
-
 proc handlerRaised*(req: Request, e: ref Exception) {.raises: [].} =
   ## Internal: a handler let `e` escape, and so ended its request itself: no
-  ## onDisconnect after it (#431).
+  ## onDisconnect after it (#431). `failRequest` is to follow.
   req.reportError(e)
   try:
     let rs = reqState(req)
     if rs != nil: dropGone(req.core, rs[])
   except CatchableError: discard
-  req.closeAccepted()
 
 # --- responding -------------------------------------------------------------
 
@@ -3306,8 +3297,12 @@ template stream*(res: Response, body: untyped) =
 proc failRequest*(req: Request) =
   ## Internal: application code raised while it served `req`. Answer 500, or cut
   ## the streamed response already in progress, which nobody will finish (#456); a
-  ## response already complete stands. Loop thread only.
-  req.closeAccepted()
+  ## response already complete stands. One raised after `acceptWebSocket` leaves a
+  ## WebSocket that nobody will close, so it ends as after a raise in one of its
+  ## callbacks (#455). Loop thread only.
+  if req.ownsConnection:
+    let ws = WebSocket(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream)
+    if ws.isAlive: ws.close(1011)
   let res = response(req)
   if res.responded: res.abort()
   else: res.send(Http500, "500 Internal Server Error")
