@@ -224,6 +224,28 @@ suite "HTTP/1 half-close: every response is whole":
     check s.recvUntilClose(20_000).count("HTTP/1.1 200") == 3
     s.close()
 
+  test "also behind one that is answered later (#462)":
+    proc head(path: string): string = "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n"
+    for path in ["/file", "/defer"]:
+      for finLater in [false, true]:
+        gate.store(not finLater)
+        let before = held.load
+        let s = connectTimeout(port2, 20_000)
+        s.send(head("/") & head(path) & head("/") & head("/defer-raise") & head("/") &
+               "GET /cut")                 # the last one is never whole
+        if finLater and path == "/defer":
+          check until(proc(): bool = held.load > before)
+          sleep(50)
+        s.fin()
+        sleep(50)
+        gate.store(true)
+        let got = s.recvUntilClose(20_000)
+        s.close()
+        check got.count("HTTP/1.1 200") == 4
+        check got.count("HTTP/1.1 500") == 1
+        check got.endsWith("\r\n\r\nok")
+        check got.len > medLen
+
   test "a WebSocket accepted for a half-closed client is closed, not kept":
     let s = request(port2, "/ws", extra = "Upgrade: websocket\r\n" &
       "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &

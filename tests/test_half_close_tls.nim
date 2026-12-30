@@ -212,6 +212,19 @@ for (name, version) in [("TLSv1.3", 0), ("TLSv1.2", tls12)]:
         check c.serverClosed
         c.close()
 
+    test "requests behind one that is answered later are answered too (#462)":
+      for path in ["/file", "/worker"]:
+        gate.store(true)
+        let c = connectTls(port, version)
+        inOnePiece:
+          c.send(get(path) & get("/") & get("/h2"))
+          c.closeNotify()
+        let raw = c.recvUntilClose()
+        check raw.count("HTTP/1.1 200") == 3
+        check raw.endsWith(repeat('h', h2Whole))
+        check c.serverClosed
+        c.close()
+
     test "it arrives while the answer is owed":
       let c = connectTls(port, version)
       c.send(get("/worker"))

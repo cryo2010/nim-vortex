@@ -2782,8 +2782,8 @@ proc finish*(res: Response) {.raises: [].} =
                        else: RequestOutcome.Completed)
     # Close-delimited (HTTP/1.0, neither chunked nor Content-Length) must close;
     # chunked and Content-Length bodies keep the connection alive.
-    if not c.parser.keepAlive or c.peerHalfClosed or
-        framing == rfCloseDelimited:
+    # (After a half-close keepAlive is false only for the last request.)
+    if not c.parser.keepAlive or framing == rfCloseDelimited:
       c.closeAfterFlush = true
     fireEndedDrain(res, drainCb)
     dropEndedFields(res)

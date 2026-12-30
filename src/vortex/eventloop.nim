@@ -1663,6 +1663,8 @@ proc processInput(loop: Loop, c: ptr Connection) =
       if loop.settings.maxRequestsPerSocket > 0 and
           c.requestCount >= loop.settings.maxRequestsPerSocket:
         c.parser.keepAlive = false
+      if c.peerHalfClosed and c.rlen <= c.parser.pos:
+        c.parser.keepAlive = false     # the last one, see endHalfClosed
       # A whole streaming request that arrived in one read never hit the
       # prNeedMore path, so try to dispatch it here (startStreamingDispatch
       # evaluates the predicate and sets reqStreaming only for a stream route).
@@ -1744,6 +1746,46 @@ proc pumpHold(loop: Loop, c: ptr Connection): bool =
     holdFlush(c)
   c.pendingOut < respHighWater
 
+proc endHalfClosed(loop: Loop, c: ptr Connection, wrote: bool) =
+  ## The peer of an HTTP/1 connection sends nothing more, and what it had sent has
+  ## been taken as far as it can be now: close once the last response is written.
+  ## The peer may still be reading, and may take as long as it likes. `wrote`: some
+  ## of a response went out just now.
+  if c.awaitingResponse:
+    # The response is still owed (a deferred or worker one) or mid-stream (a
+    # sendFile between two chunks, an SSE stream). keepAlive = false makes its own
+    # end close the connection. Not closeAfterFlush, which means "the response is
+    # complete" and would close at the first empty write buffer. With pipelined
+    # requests behind this one it is not the last: nextRequests comes back here.
+    if c.rlen <= c.parser.pos: c.parser.keepAlive = false
+  elif c.pendingOut > 0:
+    # Complete, or never to be: when the FIN cut the request body short, a
+    # handler answering while it reads (an echo) would wait forever for the
+    # rest (#434). flushOut linger-closes once this is written.
+    c.closeAfterFlush = true
+  elif c.ssl != nil and not wrote:
+    # Nothing owed and nothing just written: an idle connection, or a request
+    # cut short. The linger-close below would wait for a FIN, which need not
+    # follow a close_notify as it has followed the plaintext half-close.
+    loop.closeConn(c)
+  else:
+    # Response already handed to the kernel (pendingOut == 0) but not
+    # necessarily transmitted; linger-close so the send buffer flushes with a
+    # FIN instead of a possible RST that would truncate it.
+    loop.beginLingerClose(c)
+
+proc nextRequests(loop: Loop, c: ptr Connection) =
+  ## Go on with an HTTP/1 connection after a response that no read led to: requests
+  ## may be waiting in the buffer.
+  loop.processInput(c)
+  if c.state == csFree: return
+  if c.pendingOut > 0 or c.closeAfterFlush:
+    loop.flushOut(c)
+  if c.state == csActive and c.ws == nil and not c.awaitingResponse:
+    if c.rlen == 0: c.setDeadline(loop, dkIdle)
+    if c.peerHalfClosed: loop.endHalfClosed(c, wrote = true)
+  if c.state != csFree: loop.sslResumeCheck(c)   # a read pause may be over
+
 proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
   ## Flush a response that was produced outside the dispatch call
   ## (worker outbox or same-thread async completion) and, for HTTP/1,
@@ -1791,14 +1833,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     dropRequestEntries(addr loop.core, c)     # before the serial bump (#407)
     c[].resetForNextRequest()
     loop.flushOut(c)
-    if c.state == csFree: return
-    loop.processInput(c)         # pipelined requests may be buffered
-    if c.state == csFree: return
-    if c.pendingOut > 0 or c.closeAfterFlush:
-      loop.flushOut(c)
-    if c.state == csActive and c.rlen == 0 and not c.awaitingResponse:
-      c.setDeadline(loop, dkIdle)
-    loop.sslResumeCheck(c)       # the reset above may have lifted a read pause
+    if c.state != csFree: loop.nextRequests(c)
 
 proc goingAway(loop: Loop, c: ptr Connection, ws: WebSocket) =
   ## Graceful shutdown: send this WebSocket its 1001 close, unless it is closing
@@ -2229,32 +2264,8 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     loop.parkReads(c)
     return
   if c.peerHalfClosed and c.state == csActive:
-    # The peer will send no more requests: close once the last response is
-    # written. It may still be reading, and may take as long as it likes.
-    if c.awaitingResponse:
-      # The response is still owed (a deferred or worker one) or mid-stream (a
-      # sendFile between two chunks, an SSE stream). keepAlive = false makes its
-      # own end close the connection. Not closeAfterFlush, which means "the
-      # response is complete" and would close at the first empty write buffer.
-      c.parser.keepAlive = false
-    elif c.pendingOut > 0:
-      # Complete, or never to be: when the FIN cut the request body short, a
-      # handler answering while it reads (an echo) would wait forever for the
-      # rest (#434). flushOut linger-closes once this is written.
-      c.closeAfterFlush = true
-    elif c.ssl != nil and c.stall.taken == taken:
-      # Nothing owed and nothing just written: an idle connection, or a request
-      # cut short. The linger-close below would wait for a FIN, which need not
-      # follow a close_notify as it has followed the plaintext half-close.
-      loop.closeConn(c)
-      return
-    else:
-      # Response already handed to the kernel (pendingOut == 0) but not
-      # necessarily transmitted; linger-close so the send buffer flushes with a
-      # FIN instead of a possible RST that would truncate it.
-      loop.beginLingerClose(c)
-      return
-    loop.refreshInterest(c)
+    loop.endHalfClosed(c, wrote = c.stall.taken != taken)
+    if c.state == csActive: loop.refreshInterest(c)
 
 when not defined(plainHttp):
   proc driveHandshake(loop: Loop, c: ptr Connection) =
