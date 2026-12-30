@@ -11,6 +11,7 @@ import ../../connection
 import ../../lifecycle
 import ../../fieldrules   # pseudo-header machine shared with the h2 codec
 import ../../websocket/codec as wscodec
+import ../handover
 
 import ../../transport/ossl_link
 
@@ -47,6 +48,8 @@ type
   OnConnClose = proc(user, connUd: pointer) {.cdecl.}
   OnSend = proc(user: pointer, conn: ptr VqConn, data: ptr uint8, len: csize_t,
                 peer: pointer, peerLen: csize_t): cint {.cdecl.}
+  OnForeign = proc(user: pointer, loop: cint, data: ptr uint8, len: csize_t,
+                   peer: pointer, peerLen: csize_t) {.cdecl.}
 
   VqCallbacks {.importc, header: "vq_ngtcp2.h", bycopy.} = object
     on_accept: OnAccept
@@ -59,6 +62,7 @@ type
     on_stream_sent: OnStream
     on_conn_close: OnConnClose
     on_send: OnSend
+    on_foreign: OnForeign
 
   VqSniCert {.importc, header: "vq_ngtcp2.h", bycopy.} = object
     host: cstring
@@ -97,6 +101,9 @@ type
     sni: ptr VqSniCert
     sni_len: csize_t
     max_idle_timeout_sec: uint64
+    loop_index: cint
+    loop_count: cint
+    cid_key: ptr uint8
 
   H3SniCert* = object
     ## Per-host certificate material for the QUIC SNI callback (#374). The same
@@ -116,6 +123,8 @@ proc vqEngineReloadCert(e: ptr VqEngine, certFile, keyFile: cstring,
 proc vqEngineLastError(e: ptr VqEngine): cstring {.importc: "vq_engine_last_error".}
 proc vqEngineRecv(e: ptr VqEngine, pkt: ptr uint8, len: csize_t, peer: pointer,
   peerLen: csize_t, local: pointer, localLen: csize_t, nowNs: uint64) {.importc: "vq_engine_recv".}
+proc vqEngineRecvHanded(e: ptr VqEngine, pkt: ptr uint8, len: csize_t, peer: pointer,
+  peerLen: csize_t, nowNs: uint64) {.importc: "vq_engine_recv_handed".}
 proc vqEnginePump(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_pump".}
 proc vqEngineNextExpiry(e: ptr VqEngine, nowNs: uint64): uint64 {.importc: "vq_engine_next_expiry_ns".}
 proc vqEngineHandleExpiry(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_handle_expiry".}
@@ -230,6 +239,7 @@ var
   gEngine {.threadvar.}: ptr VqEngine
   gCore {.threadvar.}: ptr LoopCore
   gUdpFd {.threadvar.}: cint
+  gHandover {.threadvar.}: ptr Handover      # nil when the server has one loop
   gMaxBody {.threadvar.}: int                # the server's maxBodySize
   gMaxStreams {.threadvar.}: int             # maxConcurrentStreams
   gStreamWindow {.threadvar.}: int           # h3 stream recv window
@@ -1005,6 +1015,10 @@ proc cbSend(user: pointer, conn: ptr VqConn, data: ptr uint8, len: csize_t,
   if sendtoUdp(gUdpFd, data, len, cint(0), peer, cuint(peerLen)) < 0: cint(-1)
   else: cint(0)
 
+proc cbForeign(user: pointer, loop: cint, data: ptr uint8, len: csize_t,
+               peer: pointer, peerLen: csize_t) {.cdecl.} =
+  gHandover.push(int(loop), data, int(len), peer, int(peerLen))
+
 proc toVqSni(sni: openArray[H3SniCert]): seq[VqSniCert] =
   ## Views into the caller's H3SniCert strings, valid as long as `sni` is: both
   ## call sites hand the result straight to a synchronous shim call, and the
@@ -1032,7 +1046,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
               tlsCipherSuites = "", maxTlsVersion = 0,
               verifyClient = 0, clientCaFile = "", clientCaPem = "",
               sni: openArray[H3SniCert] = [],
-              maxIdleTimeout = 0): bool =
+              maxIdleTimeout = 0, handover: ptr Handover = nil): bool =
   ## Build this loop's QUIC engine. tlsCipherSuites / maxTlsVersion carry the
   ## operator's TLS policy onto the QUIC side (#359); maxTlsVersion is an
   ## OpenSSL version constant (0 = no cap) and anything below TLS 1.3 makes the
@@ -1042,7 +1056,8 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   ## certificates, each getting its own QUIC context in the shim (#374).
   ## maxIdleTimeout is the max_idle_timeout we advertise, in seconds (0 = the
   ## shim default), which also caps the peer's idle timer and arms ngtcp2's
-  ## keep-alive at a third of it.
+  ## keep-alive at a third of it. `handover` connects the server's loops, if it has
+  ## more than one; this loop takes part in it from here to ngEngineFree.
   gCore = core
   gUdpFd = udpFd
   gMaxBody = maxBody
@@ -1056,7 +1071,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
     on_malformed: cbMalformed, on_body: cbBody,
     on_stream_end: cbStreamEnd, on_stream_close: cbStreamClose,
     on_stream_writable: cbStreamWritable, on_stream_sent: cbStreamSent,
-    on_conn_close: cbConnClose, on_send: cbSend)
+    on_conn_close: cbConnClose, on_send: cbSend, on_foreign: cbForeign)
   # The shim reads these only during vqEngineNew below (synchronous), so the
   # views into these parameters stay valid for the call. A PKCS#12 bundle takes
   # precedence, then in-memory PEM, then the file paths; key_password decrypts an
@@ -1085,8 +1100,14 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   cfg.sni = (if sniC.len > 0: addr sniC[0] else: nil)
   cfg.sni_len = csize_t(sniC.len)
   cfg.max_idle_timeout_sec = uint64(max(0, maxIdleTimeout))
+  gHandover = handover
+  if handover != nil:
+    cfg.loop_index = cint(core.id)
+    cfg.loop_count = cint(handover.loops)
+    cfg.cid_key = addr handover.key[0]
   gEngine = vqEngineNew(addr cfg)
   if gEngine == nil: return false
+  if handover != nil: handover.open(core.id, core.outbox.wakeWrite)
   gLocalLen = cuint(sizeof(gLocalSa))
   discard getsocknameC(udpFd, addr gLocalSa[0], addr gLocalLen)
   # Size the receive buffer from the max_udp_payload_size the shim advertises,
@@ -1187,6 +1208,13 @@ proc ngReceive*(): bool =
   if gRecvBuf.len == 0: gRecvBuf = newSeq[uint8](ngMaxRecvUdpPayload())
   var peer: array[128, byte]
   var budget = ngRecvBudget
+  if gHandover != nil:
+    # What other loops received for a connection of ours. Their part of the budget
+    # is at most maxQueued, so neither way in can shut out the other.
+    for d in gHandover.takeAll(gCore.id):
+      dec budget
+      vqEngineRecvHanded(gEngine, d.pkt, csize_t(d.len), d.peer,
+                         csize_t(d.peerLen), ngNowNs())
   while budget > 0:
     var plen = cuint(sizeof(peer))
     let n = recvfromUdp(gUdpFd, addr gRecvBuf[0], csize_t(gRecvBuf.len),
@@ -1234,13 +1262,20 @@ proc ngLastError*(): string =
 proc ngTakeReady*(): seq[tuple[slot: int, gen: uint32, sid: uint64]] =
   result = gReady
   gReady.setLen(0)
+proc leaveHandover*() =
+  ## Other loops keep what they get for this one from now on.
+  if gHandover != nil: gHandover.close(gCore.id)
+
 proc ngEngineFree*() =
   ## Release everything this loop thread's h3 state owns. The two threadvar
   ## seqs go with the engine: they are per-thread, so a process that starts and
   ## stops servers leaked gRecvBuf's 64 KiB (plus whatever gReady had grown to)
   ## per loop thread per cycle, which 25 cycles over 4 loops turned into 6 MiB
   ## with nothing to free it.
-  if gEngine != nil: vqEngineFree(gEngine); gEngine = nil
+  if gEngine != nil:
+    leaveHandover()
+    vqEngineFree(gEngine)
+    gEngine = nil
   gRecvBuf = @[]
   gReady = @[]
 

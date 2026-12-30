@@ -49,6 +49,7 @@ from ./http2/frames import connectionPreface, errNoError, errEnhanceYourCalm
 when not defined(plainHttp):
   import ./transport/tls
   import ./http3/ngtcp2/backend as h3codec   # HTTP/3 over ngtcp2 + nghttp3
+  from ./http3/handover import Handover
 
   proc tlsVerifyMode*(v: ClientVerify): cint =
     ## Map the public verify enum to OpenSSL's SSL_VERIFY_* mode.
@@ -477,7 +478,7 @@ proc refreshDate(loop: Loop) =
 proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
              shared: ptr ServerShared, listenFd: SocketHandle,
              pool: pointer, tls: pointer, udpFd: SocketHandle,
-             streamRoute: RawClosure, quicReload: pointer): Loop =
+             streamRoute: RawClosure, quicReload, handover: pointer): Loop =
   let outbox = core.outbox
   result = Loop(
     corePtr: core,
@@ -565,7 +566,8 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
                  # the same number the h1/h2 wheel enforces so one protocol does
                  # not reap a blameless peer the other would have kept -- and so
                  # it stays wider than the h3 drain grace.
-                 maxIdleTimeout = settings.keepAliveTimeout):
+                 maxIdleTimeout = settings.keepAliveTimeout,
+                 handover = cast[ptr Handover](handover)):
         result.udpFd = int(udpFd)
         result.selector.registerHandle(int(udpFd), {Event.Read}, fkQuic)
         # Counted last: a loop that fails to start never reaches leaveQuic, and the
@@ -3978,6 +3980,7 @@ proc releaseOnAbort(loop: Loop) =
     loop.listenFd = -1
   if loop.udpFd >= 0:
     discard loop.leaveQuic()
+    when not defined(plainHttp): leaveHandover()
     discard posix.close(cint(loop.udpFd))
     loop.udpFd = -1
 
@@ -4287,6 +4290,7 @@ type LoopThreadArg* = tuple
   udpFd: SocketHandle
   streamRoute: RawClosure
   quicReload: pointer
+  handover: pointer          ## ptr Handover, nil without HTTP/3 or other loops
   onComplete, onError: RawClosure   ## config's hooks; `settings` has them nil
   alive: ptr Atomic[int]     ## shared live-loop counter; decremented when this
                              ## loop thread exits so a timed shutdown can detect a
@@ -4308,7 +4312,7 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   try:
     let loop = newLoop(core, arg.settings, arg.handler, arg.shared,
                        arg.listenFd, arg.pool, arg.tls, arg.udpFd,
-                       arg.streamRoute, arg.quicReload)
+                       arg.streamRoute, arg.quicReload, arg.handover)
     loopOwnsFds = true
     loop.gate = arg.gate
     loop.run()

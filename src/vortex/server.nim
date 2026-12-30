@@ -15,6 +15,7 @@ else:
 import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate
 when not defined(plainHttp):
   import ./transport/tls
+  import ./http3/handover
   # CertReload lives in transport/tls; the per-loop ngtcp2 engine is built in
   # eventloop.newLoop.
 
@@ -166,6 +167,7 @@ type
     hardShutdownSec: int        ## waitFor's cap before detaching stuck threads
     tls: pointer               ## ptr TlsConfig or nil
     quicReload: pointer        ## ptr CertReload: signals loops to reload h3 certs
+    handover: pointer          ## ptr Handover: passes QUIC packets between loops
     port*: Port                ## actual bound port (settings may say 0)
 
 export AcceptDrops, AcceptDropCause, WorkerStats
@@ -341,6 +343,9 @@ proc teardownResources(server: var Server) =
       deinitCertReload(cast[ptr CertReload](server.quicReload))
       deallocShared server.quicReload
       server.quicReload = nil
+    if server.handover != nil:
+      free(cast[ptr Handover](server.handover))
+      server.handover = nil
   server.stopped = true
 
 proc startServer(handler: RequestHandler, settings: VortexConfig,
@@ -435,6 +440,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
         # "h3 enabled" signal.
         result.quicReload = createShared(CertReload)
         initCertReload(cast[ptr CertReload](result.quicReload))
+        if numLoops > 1: result.handover = newHandover(numLoops)
 
     result.threads = newSeq[Thread[LoopThreadArg]](numLoops)
     result.outboxes = newSeq[ptr Outbox](numLoops)
@@ -456,6 +462,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
                     core: result.cores[i], tls: result.tls,
                     udpFd: udpFds[i],
                     streamRoute: result.streamRoute, quicReload: result.quicReload,
+                    handover: result.handover,
                     onComplete: result.onComplete, onError: result.onError,
                     alive: result.loopsAlive, gate: result.gate))
       inc result.startedLoops
@@ -542,7 +549,7 @@ proc waitFor*(server: var Server) =
   if liveLoops() > 0 or liveWorkers() > 0:
     # Stuck thread(s) inside a never-returning body: detach and leak. Do NOT join
     # (it would hang) and do NOT free anything they still reference (pool,
-    # outboxes, tls, quicReload, loopsAlive, gate). Drop our handles so a
+    # outboxes, tls, quicReload, handover, loopsAlive, gate). Drop our handles so a
     # second close/waitFor is a no-op.
     #
     # Past the deadline the idle workers were only just told to stop, so count
@@ -574,6 +581,7 @@ proc waitFor*(server: var Server) =
     server.gate = nil
     server.tls = nil
     server.quicReload = nil
+    server.handover = nil
     return
   # Clean path: every thread exited, so the joins below return immediately.
   for t in server.threads.mitems:

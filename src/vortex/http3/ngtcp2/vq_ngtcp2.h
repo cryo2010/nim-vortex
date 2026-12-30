@@ -98,6 +98,12 @@ typedef struct {
    * signal a send error. */
   int (*on_send)(void *user, VqConn *conn, uint8_t *data, size_t len,
                  void *peer, size_t peer_len);
+
+  /* A datagram for a connection of the server's loop number `loop`, never this
+   * one's: that loop is to pass it to vq_engine_recv_handed. Borrowed for the
+   * call. Only with a cid_key. */
+  void (*on_foreign)(void *user, int loop, uint8_t *data, size_t len,
+                     void *peer, size_t peer_len);
 } VqCallbacks;
 
 /* ---- engine config -------------------------------------------------------- */
@@ -173,6 +179,13 @@ typedef struct {
    * reaped where h1/h2 ones survive. The shim arms ngtcp2's keep-alive at a
    * third of it so a live-but-quiet connection keeps both timers fed. */
   uint64_t max_idle_timeout_sec;
+
+  /* With several loops, one engine each on a socket of its own: this one's number,
+   * how many there are, and 16 random bytes that all have in common, from which
+   * and the number the connection ids are made (makeCid). NULL with one loop. */
+  int loop_index;
+  int loop_count;
+  const uint8_t *cid_key;
 } VqConfig;
 
 /* Create/destroy the per-loop engine. Returns NULL on failure (bad cert etc.).*/
@@ -235,6 +248,11 @@ const char *vq_engine_last_error(VqEngine *e);
 void vq_engine_recv(VqEngine *e, const uint8_t *pkt, size_t len,
                     const void *peer, size_t peer_len,
                     const void *local, size_t local_len, uint64_t now_ns);
+
+/* The same for one that another loop received (on_foreign). It only ever goes to a
+ * connection this engine has: anything else is dropped. */
+void vq_engine_recv_handed(VqEngine *e, const uint8_t *pkt, size_t len,
+                           const void *peer, size_t peer_len, uint64_t now_ns);
 
 /* Produce and emit all pending outbound datagrams (via on_send) for every
  * connection with work to do, and reap connections that have closed. */

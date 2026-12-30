@@ -78,10 +78,12 @@ constexpr size_t kQpackTable = 4096;      // dynamic table we let a client use
 struct SslCtxDeleter  { void operator()(SSL_CTX *p) const noexcept { SSL_CTX_free(p); } };
 struct BioDeleter     { void operator()(BIO *p) const noexcept { BIO_free(p); } };
 struct X509Deleter    { void operator()(X509 *p) const noexcept { X509_free(p); } };
+struct CipherDeleter  { void operator()(EVP_CIPHER_CTX *p) const noexcept { EVP_CIPHER_CTX_free(p); } };
 struct EvpPkeyDeleter { void operator()(EVP_PKEY *p) const noexcept { EVP_PKEY_free(p); } };
 using SslCtxPtr  = std::unique_ptr<SSL_CTX, SslCtxDeleter>;
 using BioPtr     = std::unique_ptr<BIO, BioDeleter>;
 using X509Ptr    = std::unique_ptr<X509, X509Deleter>;
+using CipherPtr  = std::unique_ptr<EVP_CIPHER_CTX, CipherDeleter>;
 using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
 
 // A response body: a FIFO of chunks with absolute offsets. nghttp3 borrows the
@@ -299,6 +301,8 @@ struct Engine {
   // Every CID that routes to a conn (our SCIDs + the client's original DCID).
   std::unordered_map<std::string, Conn *> byCid;
   std::vector<std::unique_ptr<Conn>> conns;
+  CipherPtr cidSeal, cidOpen;          // AES-128 under cfg.cid_key, see makeCid.
+                                       // Null when the server has one loop
   // Scratch set on entry to vq_engine_recv so on_send/accept can address replies.
   const void *cur_peer = nullptr; size_t cur_peer_len = 0;
   const void *cur_local = nullptr; size_t cur_local_len = 0;
@@ -306,6 +310,48 @@ struct Engine {
 
 std::string cidKey(const uint8_t *d, size_t n) {
   return std::string(reinterpret_cast<const char *>(d), n);
+}
+
+// A connection id of ours. With several loops it says which has the connection, for
+// a packet that reaches another one (#472). A plain number would do for that, but
+// ids of one connection could then be told to belong together, which changing them
+// on a new network is to prevent (RFC 9000 5.1), and anybody could make up ids to
+// have packets passed to a loop of their choice. So 16 of the 18 bytes are one AES
+// block of the number, 4 zero bytes to know it by and 8 random ones.
+bool makeCid(Engine *e, uint8_t *cid) {
+  if (RAND_bytes(cid, kScidLen) != 1) return false;
+  if (!e->cidSeal) return true;
+  uint8_t block[16] = {};
+  const uint32_t loop = static_cast<uint32_t>(e->cfg.loop_index);
+  memcpy(block, &loop, sizeof loop);
+  memcpy(block + 8, cid, 8);
+  int n = 0;
+  return EVP_EncryptUpdate(e->cidSeal.get(), cid, &n, block, sizeof block) == 1;
+}
+
+// The loop that made this id, -1 if none did.
+int cidLoop(Engine *e, const uint8_t *cid, size_t len) {
+  if (!e->cidOpen || len != kScidLen) return -1;
+  uint8_t block[16];
+  int n = 0;
+  if (EVP_DecryptUpdate(e->cidOpen.get(), block, &n, cid, sizeof block) != 1)
+    return -1;
+  uint32_t loop, zero;
+  memcpy(&loop, block, sizeof loop);
+  memcpy(&zero, block + 4, sizeof zero);
+  if (zero != 0 || loop >= static_cast<uint32_t>(e->cfg.loop_count)) return -1;
+  return static_cast<int>(loop);
+}
+
+bool initCidKey(Engine *e, const uint8_t *key) {
+  e->cidSeal.reset(EVP_CIPHER_CTX_new());
+  e->cidOpen.reset(EVP_CIPHER_CTX_new());
+  const EVP_CIPHER *aes = EVP_aes_128_ecb();
+  return e->cidSeal && e->cidOpen &&
+         EVP_EncryptInit_ex(e->cidSeal.get(), aes, nullptr, key, nullptr) == 1 &&
+         EVP_DecryptInit_ex(e->cidOpen.get(), aes, nullptr, key, nullptr) == 1 &&
+         EVP_CIPHER_CTX_set_padding(e->cidSeal.get(), 0) == 1 &&
+         EVP_CIPHER_CTX_set_padding(e->cidOpen.get(), 0) == 1;
 }
 
 void addCid(Conn *c, const uint8_t *d, size_t n) {
@@ -365,7 +411,8 @@ void cbRand(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *) {
 int cbGetNewCid(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
                 size_t cidlen, void *user_data) {
   auto *c = static_cast<Conn *>(user_data);
-  if (RAND_bytes(cid->data, static_cast<int>(cidlen)) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (cidlen != kScidLen || !makeCid(c->engine, cid->data))
+    return NGTCP2_ERR_CALLBACK_FAILURE;
   cid->datalen = cidlen;
   if (RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
   addCid(c, cid->data, cid->datalen);
@@ -1217,7 +1264,7 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
 
   ngtcp2_cid scid;
   scid.datalen = kScidLen;
-  if (RAND_bytes(scid.data, kScidLen) != 1) return nullptr;
+  if (!makeCid(e, scid.data)) return nullptr;
 
   ngtcp2_path_storage ps;
   ngtcp2_path_storage_init(&ps,
@@ -2305,6 +2352,11 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
     e->sni.push_back(materialOf(&cfg->sni[i]));
   e->cfg.sni = nullptr;
   e->cfg.sni_len = 0;
+  e->cfg.cid_key = nullptr;
+  if (cfg->cid_key && !initCidKey(e.get(), cfg->cid_key)) {
+    gEngineError = "cannot set up the connection id cipher";
+    return nullptr;
+  }
   e->ssl_ctx = makeCtx(cfg, &gEngineError);
   if (!e->ssl_ctx) return nullptr;   // unique_ptr frees the Engine on this path
   // Per-host certificates: a context each, selected by the servername callback
@@ -2456,41 +2508,9 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   return 0;
 }
 
-void vq_engine_recv(VqEngine *eng, const uint8_t *pkt, size_t len,
-                    const void *peer, size_t peer_len, const void *local,
-                    size_t local_len, uint64_t now_ns) {
-  auto *e = reinterpret_cast<Engine *>(eng);
-  e->cur_peer = peer; e->cur_peer_len = peer_len;
-  e->cur_local = local; e->cur_local_len = local_len;
-
-  ngtcp2_version_cid vc;
-  int rv = ngtcp2_pkt_decode_version_cid(&vc, pkt, len, kScidLen);
-  if (rv == NGTCP2_ERR_VERSION_NEGOTIATION) {
-    // The client offered a QUIC version we don't support: reply with a Version
-    // Negotiation packet listing our supported versions (RFC 9000 6.1) so it can
-    // retry immediately, instead of dropping the datagram and forcing a timeout.
-    // The VN packet echoes the CIDs swapped (its DCID = the client's SCID).
-    uint8_t vnbuf[kMaxUdpPayload];
-    uint8_t rnd = 0;
-    RAND_bytes(&rnd, 1);
-    const uint32_t sv[] = {NGTCP2_PROTO_VER_V1};
-    ngtcp2_ssize nw = ngtcp2_pkt_write_version_negotiation(
-        vnbuf, sizeof vnbuf, rnd, vc.scid, vc.scidlen, vc.dcid, vc.dcidlen,
-        sv, sizeof(sv) / sizeof(sv[0]));
-    if (nw > 0 && e->cfg.cb.on_send)
-      e->cfg.cb.on_send(e->cfg.user, nullptr, vnbuf, static_cast<size_t>(nw),
-                        const_cast<void *>(peer), peer_len);
-    return;
-  }
-  if (rv < 0) return;
-
-  Conn *c = nullptr;
-  auto it = e->byCid.find(cidKey(vc.dcid, vc.dcidlen));
-  if (it != e->byCid.end()) c = it->second;
-  if (!c) {
-    c = acceptConn(e, pkt, len, &vc, now_ns);
-    if (!c) return;
-  }
+// A packet for connection `c`, from `peer`.
+static void feedConn(Conn *c, const uint8_t *pkt, size_t len, const void *peer,
+                     size_t peer_len, uint64_t now_ns) {
   if (c->wantClose || c->closed) return;   // closing: don't feed more packets
 
   ngtcp2_path_storage ps;
@@ -2529,6 +2549,65 @@ void vq_engine_recv(VqEngine *eng, const uint8_t *pkt, size_t len,
       break;
     }
   }
+}
+
+void vq_engine_recv(VqEngine *eng, const uint8_t *pkt, size_t len,
+                    const void *peer, size_t peer_len, const void *local,
+                    size_t local_len, uint64_t now_ns) {
+  auto *e = reinterpret_cast<Engine *>(eng);
+  e->cur_peer = peer; e->cur_peer_len = peer_len;
+  e->cur_local = local; e->cur_local_len = local_len;
+
+  ngtcp2_version_cid vc;
+  int rv = ngtcp2_pkt_decode_version_cid(&vc, pkt, len, kScidLen);
+  if (rv == NGTCP2_ERR_VERSION_NEGOTIATION) {
+    // The client offered a QUIC version we don't support: reply with a Version
+    // Negotiation packet listing our supported versions (RFC 9000 6.1) so it can
+    // retry immediately, instead of dropping the datagram and forcing a timeout.
+    // The VN packet echoes the CIDs swapped (its DCID = the client's SCID).
+    uint8_t vnbuf[kMaxUdpPayload];
+    uint8_t rnd = 0;
+    RAND_bytes(&rnd, 1);
+    const uint32_t sv[] = {NGTCP2_PROTO_VER_V1};
+    ngtcp2_ssize nw = ngtcp2_pkt_write_version_negotiation(
+        vnbuf, sizeof vnbuf, rnd, vc.scid, vc.scidlen, vc.dcid, vc.dcidlen,
+        sv, sizeof(sv) / sizeof(sv[0]));
+    if (nw > 0 && e->cfg.cb.on_send)
+      e->cfg.cb.on_send(e->cfg.user, nullptr, vnbuf, static_cast<size_t>(nw),
+                        const_cast<void *>(peer), peer_len);
+    return;
+  }
+  if (rv < 0) return;
+
+  Conn *c = nullptr;
+  auto it = e->byCid.find(cidKey(vc.dcid, vc.dcidlen));
+  if (it != e->byCid.end()) c = it->second;
+  if (!c) {
+    // A client whose address changed: the kernel now gives us the packets of a
+    // connection another loop has (#472). Before the handshake is over a client
+    // uses an id of its own making, which says nothing. If it moves that early we
+    // accept it anew, and what the other loop has of it times out.
+    const int loop = cidLoop(e, vc.dcid, vc.dcidlen);
+    if (loop >= 0 && loop != e->cfg.loop_index) {
+      if (e->cfg.cb.on_foreign)
+        e->cfg.cb.on_foreign(e->cfg.user, loop, const_cast<uint8_t *>(pkt), len,
+                             const_cast<void *>(peer), peer_len);
+      return;
+    }
+    c = acceptConn(e, pkt, len, &vc, now_ns);
+    if (!c) return;
+  }
+  feedConn(c, pkt, len, peer, peer_len, now_ns);
+}
+
+void vq_engine_recv_handed(VqEngine *eng, const uint8_t *pkt, size_t len,
+                           const void *peer, size_t peer_len, uint64_t now_ns) {
+  auto *e = reinterpret_cast<Engine *>(eng);
+  ngtcp2_version_cid vc;
+  if (ngtcp2_pkt_decode_version_cid(&vc, pkt, len, kScidLen) != 0) return;
+  auto it = e->byCid.find(cidKey(vc.dcid, vc.dcidlen));
+  if (it != e->byCid.end())
+    feedConn(it->second, pkt, len, peer, peer_len, now_ns);
 }
 
 void vq_engine_pump(VqEngine *eng, uint64_t now_ns) {
