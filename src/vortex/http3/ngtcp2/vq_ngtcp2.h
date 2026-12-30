@@ -291,9 +291,9 @@ void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
-/* vq_stream_reset for what is not the client's fault, or takes it long enough: its
- * close is not charged to the rapid-reset budget, unless the client had given the
- * stream up before. */
+/* vq_stream_reset for a reason of our own (an abort, a deadline): the close does not
+ * count towards the rapid-reset budget, unless the client had reset the stream or
+ * stopped reading it before. */
 void   vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error);
 /* Charge the rapid-reset budget for a request that the client made the server give
  * up without a reset. Over the budget, the connection is set to close. */

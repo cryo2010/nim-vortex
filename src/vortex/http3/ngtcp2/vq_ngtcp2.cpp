@@ -1123,13 +1123,12 @@ int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
   // line rate. Count reset-class closes -- an app error code was set, i.e. the
   // stream did not complete cleanly -- on client bidi streams, and tear the
   // connection down with H3_EXCESSIVE_LOAD (0x0107) once they exceed the budget.
-  // That includes our resets of what the client got wrong (CVE-2025-8671).
-  // A stream we stopped ourselves after answering it in full (#404) carries an
-  // app error code too, but it is a completed request, not a reset. (Where that
-  // answer was a 413 to a running handler, vq_conn_note_reset counted it.) Nor is
-  // one we cut: a stalled response takes bodyTimeout each, so it is not rapid,
-  // and a page that pauses downloads would lose its connection in the end; and a
-  // response the application aborts is not the client's doing.
+  // That includes our resets of what the client got wrong (CVE-2025-8671), but not:
+  // - a stream we stopped after answering it in full (#404), a completed request. If
+  //   the answer was a 413 to a running handler, vq_conn_note_reset counted it;
+  // - one we cut. An abort of the application is not the client's doing, and a
+  //   stalled response takes bodyTimeout each, so it is not rapid: a page that
+  //   pauses downloads would lose its connection in the end.
   if ((stream_id & 0x03) == 0 &&
       (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) && !ours)
     noteReset(c);

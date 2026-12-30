@@ -491,9 +491,8 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   if st.rs.respStreaming:
     rejectStream(h3c, usid, 0x010c)              # H3_REQUEST_CANCELLED
     return
-  # The 413 frees the slot while the handler may run on, as a reset does. The shim
-  # counts resets at the stream's close, but takes this for a request that is
-  # complete.
+  # Counts as over h2 (streamError). The shim counts resets at the stream's close,
+  # but takes one that was answered in full for a completed request.
   let counts = st.started and not st.rs.responded
   st.refused = true
   h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)

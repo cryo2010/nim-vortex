@@ -36,7 +36,7 @@ type
                                      ## stream's receive window (we enforce it)
     endStreamSeen*: bool             ## client half-closed
     dispatched*: bool
-    started: bool                    ## its handler was called (h2Dispatchable),
+    started: bool                    ## its handler was called (h2Start),
                                      ## not just queued
     resetCounted: bool               ## its end is in rstStreamCount already
     isHead*: bool
@@ -669,8 +669,8 @@ proc streamError(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
   ## called, this ends the request early exactly as a RST_STREAM of the peer would
   ## (CVE-2025-8671), so it counts as one: the slot is free again while the
   ## handler may still run. May close the connection.
-  var counts = false
-  h2.streams.withValue(sid, st): counts = st.started and not st.resetCounted
+  let st = h2.findStream(sid)
+  let counts = st != nil and st.started and not st.resetCounted
   h2.resetStream(c, sid, err)
   if counts: h2.noteReset(c)
 
@@ -2034,10 +2034,10 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   if st.respPhase == rpStreaming:
     h2.streamError(c, sid, errCancel)
     return
-  # As in streamError: the 413 frees the slot while the handler may still run. The
-  # stream stays until the client's window lets the 413 out, and may be reset yet.
+  # Counts as in streamError. The stream stays until the client's window lets the
+  # 413 out, and may be reset yet: resetCounted.
   let counts = st.started and not st.rs.responded
-  if counts: st.resetCounted = true
+  st.resetCounted = counts
   st.bodyRefused = true
   if st.bufferedCounted > 0:
     h2.bufferedBytes -= st.bufferedCounted
@@ -2062,11 +2062,11 @@ proc h2SweepUnanswered*(c: ptr Connection, now, limit: int64): bool =
       h2.answerOver(c, sid, Http503)                            # the one before
   late.len > 0
 
-proc h2Dispatchable*(c: ptr Connection, sid: uint32, whole: var bool): bool =
-  ## Is the handler of `sid` to be called, whose turn has come? Not if the client has
-  ## reset the stream meanwhile, or the codec has answered it 413. `whole`: nothing
-  ## more of its body is to come, as it is a buffered request or a WebSocket
-  ## handshake (Request.bodyWhole, #434). If so, the handler counts as called.
+proc h2Start*(c: ptr Connection, sid: uint32, whole: var bool): bool =
+  ## The turn of `sid` has come: is its handler to be called? It counts as started
+  ## then. Not if the client has reset the stream meanwhile, or the codec has
+  ## answered it 413. `whole`: nothing more of its body is to come, as it is a
+  ## buffered request or a WebSocket handshake (Request.bodyWhole, #434).
   let h2 = h2Conn(c)
   if h2 == nil: return false
   let st = h2.findStream(sid)

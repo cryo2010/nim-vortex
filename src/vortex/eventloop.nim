@@ -1415,7 +1415,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     # queued as ready. Skip it so the handler (and any blocking: worker
     # task) never runs for an already-cancelled request.
     var whole = false
-    if not h2Dispatchable(c, sid, whole): continue
+    if not h2Start(c, sid, whole): continue
     let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
                       stream: sid, bodyWhole: whole)
     try:

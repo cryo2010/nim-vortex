@@ -1,6 +1,6 @@
 ## What counts towards `maxResetStreams` over HTTP/3: each request that the client
 ## gives up, or has the server give up, once (CVE-2023-44487, CVE-2025-8671). What
-## the server ends for reasons of its own does not (tests/h3client.nim).
+## the server ends for reasons of its own does not. The client is tests/h3client.nim.
 
 import std/[unittest, httpcore, os, strutils, atomics]
 import vortex
