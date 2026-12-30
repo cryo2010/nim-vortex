@@ -3450,6 +3450,9 @@ proc sweepTimeouts(loop: Loop) =
         h2SweepUnanswered(c, loop.core.nowSec, loop.settings.responseTimeout):
       loop.flushOut(c)
       if c.state != csActive: continue
+    if c.h2 != nil and c.state == csActive and h2SendHeld(c):
+      loop.flushOut(c)
+      if c.state != csActive: continue
     if c.h2 != nil and c.state == csActive and loop.settings.bodyTimeout > 0:
       if c.inputPausePins > 0:
         c.stall.since = 0          # a WINDOW_UPDATE may sit unread: start over

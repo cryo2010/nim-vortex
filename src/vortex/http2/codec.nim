@@ -31,6 +31,7 @@ type
     respTrailers*: seq[(string, string)] ## response trailers to emit at END_STREAM
     body*: string
     sendWindow*: int32
+    sendWindowTop: int32        ## the most it has been: how large the client's window is
     recvRemaining*: int              ## bytes the peer may still send into this
                                      ## stream's receive window (we enforce it)
     endStreamSeen*: bool             ## client half-closed
@@ -100,6 +101,10 @@ type
     decoder*: HpackDecoder
     parsePos*: int                   ## consumed offset in conn.rbuf
     connSendWindow*: int32
+    connWindowTop: int32             ## as H2Stream.sendWindowTop
+    heldSince: int64                 ## loop second since which DATA is held back for
+                                     ## a larger window (tinyWindow); 0 if none is
+    sendHeld: bool                   ## h2SendHeld is running: hold nothing back
     peerInitialWindow*: int32
     prefaceDone*: bool
     sawFirstFrame*: bool      ## the first frame after the preface was seen
@@ -315,6 +320,7 @@ proc newH2Conn*(core: ptr LoopCore, maxBody, maxHeaderList,
     core: core,
     decoder: initHpackDecoder(4096, maxDecoded = maxHeaderList),
     connSendWindow: defaultInitialWindow,
+    connWindowTop: defaultInitialWindow,
     peerInitialWindow: defaultInitialWindow,
     maxBody: maxBody,
     maxHeaderList: maxHeaderList,
@@ -668,6 +674,8 @@ const
     ## cannot decide what a correct client owes us, but no correct client asks
     ## for more data in sub-256-byte pieces while holding the window it is
     ## crediting under 256 bytes.
+  minWindow = 1024'i32
+    ## A window smaller than this may be worth waiting on (tinyWindow).
   windowCreditCap = 4
     ## windowCredit is capped at this many times maxControlFrames, so a long
     ## quiet download cannot bank an unbounded flood allowance.
@@ -779,6 +787,21 @@ func isWindowDribble(inc, window: int, waiting: bool): bool {.inline.} =
   ## otherwise bank (two credits each, see noteDataProgress) exactly the credit
   ## that pays for it.
   waiting and inc < windowCreditBytes and window < windowCreditBytes
+
+func tinyWindow(window, top: int32): bool {.inline.} =
+  ## Should DATA that does not fit `window` wait for more of it, as most of the
+  ## window the client gave (`top`) is still to come back? A client that returns
+  ## credit for each frame returns a tiny piece for a tiny frame, and a tiny frame
+  ## sent into that brings the next: the pieces never merge again. A download next
+  ## to a WebSocket with small messages came down to frames of 4 bytes, and as
+  ## window updates of that size are what a flood looks like (isWindowDribble), to
+  ## a GOAWAY (#471). RFC 1122 4.2.3.4 has the same rule for TCP.
+  ##
+  ## Half of a small window is enough, so a client that only ever has a few bytes
+  ## to offer gets them at once. For one that sends nothing before it has all of
+  ## its window back, or means to take a few bytes at a time, h2SendHeld ends the
+  ## wait after a second.
+  window < min(minWindow, top div 2)
 
 # --- response serialization ------------------------------------------------
 
@@ -901,6 +924,15 @@ proc noteDataSent(h2: H2Conn, c: ptr Connection, isWs: bool) {.inline.} =
     c.stall.moved = true
     c.stall.respEnd = c.stall.taken + pendingOut(c)
 
+proc holdBack(h2: H2Conn, st: H2Stream, want: int): bool =
+  ## Is a frame of `want` bytes, the most this stream could send now, to wait for a
+  ## larger window? See tinyWindow. A piece that ends the backlog never waits.
+  if want == 0 or h2.sendHeld or min(st.sendWindow, h2.connSendWindow) >= want:
+    return false
+  result = tinyWindow(h2.connSendWindow, h2.connWindowTop) or
+           tinyWindow(st.sendWindow, st.sendWindowTop)
+  if result and h2.heldSince == 0: h2.heldSince = h2.core.nowSec
+
 proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   ## Emit exactly one DATA frame for a stream, bounded by sentMaxFrame
   ## and both flow-control windows. Returns true if a body frame went out.
@@ -917,9 +949,8 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
         c.wbuf.addFrameHeader(0, ftData, flagEndStream, sid)
         h2.completeStream(c, sid)
     return false
-  var chunk = min(remaining, sentMaxFrame)
-  chunk = min(chunk, int(st.sendWindow))
-  chunk = min(chunk, int(h2.connSendWindow))
+  let chunk = min(min(remaining, sentMaxFrame),
+                  int(min(st.sendWindow, h2.connSendWindow)))
   if chunk <= 0: return false                # blocked on a window; re-enter on UPDATE
   # With trailers pending the last DATA must NOT carry END_STREAM; the trailing
   # HEADERS frame closes the stream instead. WebSocket DATA never ends the stream.
@@ -1080,6 +1111,10 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
   ## ends with room, resume any producer parked on the buffer cap.
   if h2.scheduling: return
   h2.scheduling = true
+  # Streams passed over for a stream whose bytes fit what is left of the
+  # connection's window. A few, so that a pass costs the same with many waiting.
+  var passed: array[8, uint32]
+  var nPassed = 0
   while h2.connSendWindow > 0 and pendingOut(c) < respHighWater:
     let u = h2.h2NextUrgency()
     if u < 0: break
@@ -1090,6 +1125,15 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
     if st == nil: continue
     st.inSendQ = false
     let isWs = st.ws != nil
+    if h2.holdBack(st[], min(st.pendingBody.len - st.pendingPos, sentMaxFrame)):
+      if isWs: WsConn(st.ws).backedUp = true
+      if tinyWindow(h2.connSendWindow, h2.connWindowTop):
+        st.inSendQ = true
+        passed[nPassed] = sid
+        inc nPassed
+        if nPassed == passed.len: break
+      # Else it is its own window: the WINDOW_UPDATE for that queues it again.
+      continue
     discard emitOneFrame(h2, c, sid)
     st = h2.findStream(sid)
     if st == nil: continue                   # emitted a terminal frame and dropped
@@ -1100,6 +1144,11 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
       st.inSendQ = true
       if st.incremental: h2.sendQ[st.urgency].addLast(sid)   # round-robin
       else: h2.sendQ[st.urgency].addFirst(sid)               # keep this stream's turn
+  for i in countdown(nPassed - 1, 0):          # back where they were
+    let st = h2.findStream(passed[i])
+    if st == nil: continue
+    if st.ws != nil: h2.wsQ[st.urgency].addFirst(passed[i])
+    else: h2.sendQ[st.urgency].addFirst(passed[i])
   h2.scheduling = false
   h2.h2ResumeProducers(c)
 
@@ -1140,9 +1189,9 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
   var frames = 0
   while off < data.len and h2.connSendWindow > 0 and st.sendWindow > 0 and
         pendingOut(c) < respHighWater:
-    var chunk = min(data.len - off, sentMaxFrame)
-    chunk = min(chunk, int(st.sendWindow))
-    chunk = min(chunk, int(h2.connSendWindow))
+    let want = min(data.len - off, sentMaxFrame)
+    if h2.holdBack(st[], want): break
+    let chunk = min(want, int(min(st.sendWindow, h2.connSendWindow)))
     let ends = last and off + chunk == data.len
     c.wbuf.addFrameHeader(chunk, ftData, (if ends: flagEndStream else: 0'u8), sid)
     let oldLen = c.wbuf.len
@@ -1161,6 +1210,19 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     h2.noteDataProgress(off, frames)
     h2.syncSendState(st[])     # the send window moved (#339)
   off
+
+proc h2SendHeld*(c: ptr Connection): bool =
+  ## Asked by the timeout sweep: send what holdBack has kept for a second or more,
+  ## in whatever window there is. True if it kept something.
+  let h2 = h2Conn(c)
+  if h2.heldSince == 0 or h2.core.nowSec - h2.heldSince < 2: return false
+  h2.heldSince = 0
+  h2.sendHeld = true
+  for sid, st in h2.streams:
+    if st.hadBacklog: h2.h2Enqueue(sid)
+  h2.h2Schedule(c)
+  h2.sendHeld = false
+  true
 
 proc h2Reprioritize(h2: H2Conn, sid: uint32, fieldVal: string) =
   ## Apply an RFC 9218 Priority field value to an open stream (Priority request
@@ -2363,7 +2425,8 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.recordEarlyClosed(sid)
     if refuseErr == 0:
       h2.streams[sid] = H2Stream(
-        sendWindow: h2.peerInitialWindow, contentLength: -1,
+        sendWindow: h2.peerInitialWindow,
+        sendWindowTop: h2.peerInitialWindow, contentLength: -1,
         recvRemaining: h2.streamRecvWindow, urgency: defaultUrgency,
         awaitsClient: true)
       beginLife(h2.core, h2.streams[sid].rs, HttpProtocol.Http2, c.remoteAddr)
@@ -2455,6 +2518,8 @@ proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         if nw > 0x7fffffff'i64 or nw < -0x80000000'i64:
           h2.connError(c, errFlowControl); return
         st.sendWindow = int32(nw)
+        st.sendWindowTop = int32(clamp(int64(st.sendWindowTop) + int64(delta),
+                                       0'i64, 0x7fffffff'i64))
         h2.syncSendState(st)             # the send window moved (#339)
       initialWindowChanged = true
     of setMaxFrameSize:
@@ -2519,19 +2584,25 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.connError(c, errFlowControl); return
     let wasBlocked = h2.connSendWindow <= 0
     h2.connSendWindow += int32(inc32)
+    h2.connWindowTop = max(h2.connWindowTop, h2.connSendWindow)
     # A sliver of connection window handed to a stream that is waiting on it is
     # a data dribble: charge it to the budget before the scheduler pass it
     # forces, so the 1-byte DATA frames cannot pay for themselves (#234).
-    let dribble = isWindowDribble(int(inc32), int(h2.connSendWindow),
-                                  h2.backlogStreams > 0)
-    if dribble:
-      h2.noteControlFrame(c)
-      if c.state == csClosing: return
+    # Unless it is so little that the stream goes on waiting (tinyWindow): then
+    # it is one more update that unblocked nothing, and a client that returns
+    # credit for each small frame owes us that one.
+    let tiny = h2.backlogStreams > 0 and
+               tinyWindow(h2.connSendWindow, h2.connWindowTop)
+    let dribble = not tiny and isWindowDribble(int(inc32), int(h2.connSendWindow),
+                                               h2.backlogStreams > 0)
+    if tiny: h2.noteIdleWindowUpdate(c)
+    elif dribble: h2.noteControlFrame(c)
+    if c.state == csClosing: return
     if h2.h2NextUrgency() >= 0 or (wasBlocked and h2.connSendWindow > 0):
       # The connection window moved: run a scheduler pass. The ready-queue
       # already holds the stream-sendable streams, so no scan is needed.
       h2.h2Schedule(c)
-    elif not dribble:
+    elif not dribble and not tiny:
       # Unblocked nothing: the normal shape of a legitimate client's flow
       # control on a long download (the connection window is wide open, so the
       # credit it returns never unblocks anything), but also the shape of a
@@ -2552,21 +2623,25 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     if int64(st.sendWindow) + int64(inc32) > 0x7fffffff'i64:
       h2.streamError(c, fh.streamId, errFlowControl); return
     st.sendWindow += int32(inc32)
+    st.sendWindowTop = max(st.sendWindowTop, st.sendWindow)
     h2.syncSendState(st)                 # the send window moved (#339)
     # A sliver of stream window against a stream that has a backlog is a data
     # dribble: the #234 headline vector (one forced 1-byte DATA frame and one
     # scheduler pass per 13-byte update). Charged to the budget before the pass
     # it forces, never to the credit pool (isWindowDribble).
-    let dribble = isWindowDribble(int(inc32), int(st.sendWindow),
-                                  st.pendingBody.len > st.pendingPos)
+    # Again unless the stream goes on waiting for more.
+    let backlog = st.pendingBody.len > st.pendingPos
+    let tiny = backlog and tinyWindow(st.sendWindow, st.sendWindowTop)
+    let dribble = not tiny and
+                  isWindowDribble(int(inc32), int(st.sendWindow), backlog)
     h2.h2Enqueue(fh.streamId)            # a no-op unless the new credit made the
                                          # stream sendable; h2Sendable ignores
                                          # the connection window, so a stream
                                          # queued here is what a later
                                          # connection WINDOW_UPDATE finds ready
-    if dribble:
-      h2.noteControlFrame(c)
-      if c.state == csClosing: return
+    if tiny: h2.noteIdleWindowUpdate(c)
+    elif dribble: h2.noteControlFrame(c)
+    if c.state == csClosing: return
     if h2.h2Sendable(st):
       h2.h2Schedule(c)
     else:
