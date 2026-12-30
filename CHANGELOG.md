@@ -354,6 +354,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A client that left while an `onDrain` callback was sending could leave its event
+  loop unable to hear of new connections (macOS and the BSDs), until the socket's
+  number was used again: the flush that had called the callback went on with the
+  closed socket (#504)
 - With `compress`, a byte range of a file or of `serveContent` goes out as it is. It
   was compressed on its own, under a `Content-Range` that counts uncompressed bytes,
   so a client that resumed a download put together a corrupt file. (#476)

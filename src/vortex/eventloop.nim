@@ -904,6 +904,11 @@ proc setInterest(loop: Loop, c: ptr Connection, events: set[Event]) =
   ##
   ## Leaving Event.Read out has to silence the EOF too, for a caller that stops
   ## reading (discardInput): on epoll that takes the same narrowing.
+  ##
+  ## Never for a freed slot: its fd is closed, and std/selectors keeps a change that
+  ## kqueue refuses, with every later one behind it, so the loop would hear of no
+  ## new connection.
+  if c.state == csFree: return
   let mute = (c.peerHalfClosed or c.readParked) and c.state != csDraining
   let events = if mute: events + {Event.Read} else: events
   if not c.registered:
@@ -1259,6 +1264,8 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       # HTTP/2: the socket drained c.wbuf; run the write scheduler to refill it
       # and resume producers parked on the cap (no-op for non-h2 connections).
       drainResume()
+      if c.state == csFree or c.closeRequested: return   # a resumed producer's own
+                                                         # write found the client gone
       if c.pendingOut == 0:                 # nothing more to send: done
         if c.peerHalfClosed and c.h2 != nil and h2AllDone(c):
           loop.beginLingerClose(c)

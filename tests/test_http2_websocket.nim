@@ -311,6 +311,24 @@ withServer(RequestHandler(handler),
       check "drained" in last
       c.close()
 
+    test "a client that leaves while onDrain sends costs no other client anything":
+      # The send finds it gone and closes the connection inside the flush that
+      # called onDrain, which then went on with the closed socket.
+      for _ in 0 ..< 40:
+        var c = newH2TestConn(port)
+        var hello = ""
+        hello.addSettingFrame(setInitialWindowSize, 16 * 1024 * 1024)
+        hello.addWindowUpdate(0, 16 * 1024 * 1024)
+        c.sendRaw(hello)
+        check c.openWs(1) == "200"
+        c.sendData(1, wsClient(opText, "big"))
+        discard c.readFrames(5000, until = proc(fr: seq[Frame]): bool =
+          fr.len > 0 and "drained" in fr[^1].payload)
+        c.close()
+      var c = newH2TestConn(port)
+      check c.openWs(1) == "200"
+      c.close()
+
     test "two streams multiplex independent WebSockets":
       var c = newH2TestConn(port)
       check c.openWs(1) == "200"
