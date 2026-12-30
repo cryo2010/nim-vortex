@@ -90,6 +90,8 @@ proc app(): Router =
       inc calls
       if chunk == "b": raise newException(IndexDefect, "secret, call " & $calls),
     streaming = true)
+  r.post("/stream-defect", proc (req: Request, res: Response) {.gcsafe.} =
+    raise newException(IndexDefect, "secret"), streaming = true)
   for meth in [HttpGet, HttpConnect]:
     r.addRoute(meth, "/ws-defect", proc (req: Request, res: Response) {.gcsafe.} =
       let ws = req.acceptWebSocket()
@@ -312,10 +314,12 @@ suite "a raise costs one request, not its connection (#455)":
       if n == ":status": return v
 
   test "HTTP/1.1: a Defect in a sync handler is a 500":
-    let r = rawExchange(srv.port, get("/defect"))
-    check r.startsWith("HTTP/1.1 500") and r.endsWith(plain500)
-    check one().msg == "secret"
-    check take1().status == 500
+    for head in [get("/defect"),
+                 get("/stream-defect", "POST", "Content-Length: 9\r\n")]:
+      let r = rawExchange(srv.port, head)
+      check r.startsWith("HTTP/1.1 500") and r.endsWith(plain500)
+      check one().msg == "secret"
+      check take1().status == 500
 
   test "HTTP/1.1: a sink or a req.stream block, on a later chunk":
     for path in ["/sink-later", "/sugar-later"]:
