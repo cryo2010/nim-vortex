@@ -8,6 +8,72 @@ A handler is a plain `proc (req: Request, res: Response)` or `proc (req: Request
 **inline on the event loop**, so it must never block (no sync DB calls, no
 `sleep`). Read the request through `req`, reply through `res`.
 
+## What handlers share
+
+Every event loop calls the same handlers, middleware and hooks, many at a time. What
+such a closure captures, they share:
+
+```nim
+proc greet(name: string): RequestHandler =       # one `name` for all loops
+  result = proc (req: Request, res: Response) =
+    req.onDisconnect(proc (req: Request) = echo name, " was not greeted")
+    res.send(Http200, "Hello, " & name)
+```
+
+- Reading a captured value is safe, and so are closures that a handler makes over
+  it, as above.
+- Changing one is not, unless it is an `Atomic` or a lock guards it.
+- Reading *through* a captured `ref` is safe. **Copying** it (`let s = store`, or
+  passing it to an `{.async.}` proc, which keeps its arguments) changes its reference
+  count, which Nim does not do atomically. vortex takes care of the refs that Nim's
+  cycle collector can find: closures, and **inheritable** types, which a type of your
+  own becomes with `ref object of RootObj`. It finds those wherever they are, in
+  tables and in other objects too.
+- Any other `ref` that handlers copy needs `--mm:atomicArc`, which makes every count
+  atomic: a plain `ref object`, a `JsonNode`, a node of a tree or a linked list. (vortex
+  does find a type that refers to itself when a closure captures it directly, but not
+  in a `Table` or behind a plain `ref object`.) If you need the cycle collector,
+  `-d:gcAtomicArc` with `--mm:orc` makes the counts atomic of types that cannot be part
+  of a cycle, a `JsonNode` or an object of strings, say, but **not** those of a type that
+  refers to itself, nor of an inheritable one marked `{.acyclic.}`: leave the mark out.
+  The define must come **after** `--mm:orc` on the command line. Nim 2.4 silently drops
+  one that comes before, or that is in a `.nims` file while `--mm:orc` is on the command
+  line.
+- A **global** is not captured, so vortex does not see it. To share a `ref`, hand it to
+  a proc that makes the handler, as above.
+- **vortex can only take care of what is there when the first server that uses it
+  starts.** A closure or `ref` that is put into shared state later (a list of
+  subscribers, a cache of objects) has an ordinary count. Two loops that copy it can
+  crash the program, with a lock around each copy too, since the copies are dropped
+  outside of it. Plain values, strings included, are fine under a lock.
+
+For such state there are two ways:
+
+- Give each loop its own, in a `{.threadvar.}`, and reach the others with
+  [`loop.post`](/guide/lifecycle#work-on-an-event-loop), which takes a value to each of them:
+
+  ```nim
+  var subscribers {.threadvar.}: Table[int, proc (s: string) {.gcsafe.}]
+
+  proc deliver(news: string) {.gcsafe.} =          # runs on each loop
+    for tell in subscribers.values: tell(news)
+
+  for loop in server.loops: loop.post("news", deliver)
+  ```
+- Build with `--mm:atomicArc`, where every count is atomic. It has no cycle collector,
+  so a cycle that your code makes and does not break is never freed.
+
+What handlers, middleware and hooks capture stays for the life of the process, since
+a reference to it may have gone anywhere. A destructor does not close a captured
+file or database: close it yourself after `close`. (With Nim 2.2, also drop what
+handlers gave to a thread of your own before `close`, or build with `-d:useMalloc`:
+its allocator can crash when it frees what a thread that has ended made.) To start
+the same application again costs nothing; a program that builds a new one for each
+start keeps the closures of all. Two servers may share an application. What they do
+not share is best made in a proc for each: the closures in one proc have all its
+captured variables in common, and those that are set after the first of the servers
+started are "later" as above.
+
 ## Blocking work
 
 For synchronous work (a sync DB driver, file IO, CPU-bound work), `req.blocking:`
@@ -43,6 +109,7 @@ endpoint cannot back up the whole server. Keep `blocking:` bodies bounded and
 give them their own timeouts: Nim cannot cancel a running thread, so a body
 that never returns holds its worker until shutdown, where `shutdownHardTimeout`
 (default `shutdownGrace + 5` seconds) detaches it rather than hanging `close`.
+`responseTimeout` does not run while a body of the request is queued or running.
 The pool keeps taking work while the server drains, so a request in flight at a
 stop request can finish, blocking calls included, within `shutdownGrace`.
 
@@ -112,8 +179,9 @@ ways to get there, and the error's `answered` field tells them apart:
   work before answering, or run it on a thread of your own.
 
 A response that is still open (`sendHead`, then `req.blocking`, then `write`)
-may use it freely. Do not retry on `RequestGoneError`: a request that is over
-stays over, so every further call raises it again.
+may use it freely. An awaited `res.write` or `res.drained()` raises `RequestGoneError`
+as well, only when the client left. Do not retry on it: a request that is over stays
+over, so every further call raises it again.
 
 ```nim
 proc upload(req: Request, res: Response) {.async.} =

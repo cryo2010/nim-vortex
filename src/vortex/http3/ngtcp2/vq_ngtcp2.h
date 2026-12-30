@@ -62,6 +62,13 @@ typedef struct {
   void (*on_headers)(void *user, void *conn_ud, int64_t stream_id,
                      VqHeader *hdrs, size_t n);
 
+  /* The request is refused for what on_headers cannot see (its body does not match
+   * its content-length, it ends before its header section, or a section is over
+   * max_field_section_size): the stream is reset with app_error when this
+   * returns. on_headers may not have been called for it. */
+  void (*on_malformed)(void *user, void *conn_ud, int64_t stream_id,
+                       uint64_t app_error);
+
   /* A DATA chunk (request body). data borrowed for the call. */
   void (*on_body)(void *user, void *conn_ud, int64_t stream_id,
                   uint8_t *data, size_t len);
@@ -91,6 +98,12 @@ typedef struct {
    * signal a send error. */
   int (*on_send)(void *user, VqConn *conn, uint8_t *data, size_t len,
                  void *peer, size_t peer_len);
+
+  /* A datagram for a connection of the server's loop number `loop`, never this
+   * one's: that loop is to pass it to vq_engine_recv_handed. Borrowed for the
+   * call. Only with a cid_key. */
+  void (*on_foreign)(void *user, int loop, uint8_t *data, size_t len,
+                     void *peer, size_t peer_len);
 } VqCallbacks;
 
 /* ---- engine config -------------------------------------------------------- */
@@ -166,6 +179,13 @@ typedef struct {
    * reaped where h1/h2 ones survive. The shim arms ngtcp2's keep-alive at a
    * third of it so a live-but-quiet connection keeps both timers fed. */
   uint64_t max_idle_timeout_sec;
+
+  /* With several loops, one engine each on a socket of its own: this one's number,
+   * how many there are, and 16 random bytes that all have in common, from which
+   * and the number the connection ids are made (makeCid). NULL with one loop. */
+  int loop_index;
+  int loop_count;
+  const uint8_t *cid_key;
 } VqConfig;
 
 /* Create/destroy the per-loop engine. Returns NULL on failure (bad cert etc.).*/
@@ -229,6 +249,11 @@ void vq_engine_recv(VqEngine *e, const uint8_t *pkt, size_t len,
                     const void *peer, size_t peer_len,
                     const void *local, size_t local_len, uint64_t now_ns);
 
+/* The same for one that another loop received (on_foreign). It only ever goes to a
+ * connection this engine has: anything else is dropped. */
+void vq_engine_recv_handed(VqEngine *e, const uint8_t *pkt, size_t len,
+                           const void *peer, size_t peer_len, uint64_t now_ns);
+
 /* Produce and emit all pending outbound datagrams (via on_send) for every
  * connection with work to do, and reap connections that have closed. */
 void vq_engine_pump(VqEngine *e, uint64_t now_ns);
@@ -239,6 +264,10 @@ uint64_t vq_engine_next_expiry_ns(VqEngine *e, uint64_t now_ns);
 
 /* Fire expired ngtcp2 timers (loss detection, idle, etc.). */
 void vq_engine_handle_expiry(VqEngine *e, uint64_t now_ns);
+
+/* Nonzero while a client may still have to be told again that we closed its
+ * connection: for 3 PTO after the close (RFC 9000 10.2). */
+int vq_engine_closing(VqEngine *e, uint64_t now_ns);
 
 /* ---- response submission (from the loop thread) --------------------------- */
 /* One-shot response: status + headers (+ optional body), FIN if fin!=0. */
@@ -258,13 +287,11 @@ size_t vq_stream_write(VqConn *conn, int64_t stream_id,
 void   vq_submit_trailers(VqConn *conn, int64_t stream_id,
                           const VqHeader *hdrs, size_t n);
 void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
+/* Body bytes not yet put in a packet, what nghttp3 was handed included. */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
-/* Body bytes not yet put in a packet. The backlog above excludes what nghttp3
- * was already handed, which is a whole chunk at a time. */
-size_t vq_stream_unsent(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
-/* vq_stream_reset for a response that still has body to send: frees that too. */
+/* vq_stream_reset for a response that the client did not take in time. */
 void   vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error);
 /* What the peer's stream flow control still lets us send on this stream. */
 uint64_t vq_stream_window(VqConn *conn, int64_t stream_id);
@@ -337,6 +364,9 @@ void vq_conn_hold(VqConn *conn, int on);
 #define VQ_HEADS_CUT 1
 #define VQ_HEADS_PENDING 2
 int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held);
+/* Nonzero with a request stream whose header section is not complete. */
+int vq_conn_head_pending(VqConn *conn);
+
 /* Credit those streams `gap` seconds in which the server did not run. */
 void vq_conn_credit_heads(VqConn *conn, int64_t gap);
 

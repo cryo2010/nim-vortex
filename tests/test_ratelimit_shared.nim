@@ -5,7 +5,7 @@
 import std/[unittest, net, httpcore, strutils, atomics, monotimes, times, os,
             hashes]
 import vortex/[settings, request, server, ratelimit]
-import ./helper
+import ./[helper, collide]
 
 # A global read from a {.gcsafe.} handler: that has to compile.
 let limiter = newRateLimiter(ratePerSec = 0.0001, burst = 40)
@@ -116,6 +116,15 @@ suite "process-wide rate limiter (#432)":
     check not l.allow(long & "1")
     var unset: RateLimiter
     expect AssertionDefect: discard unset.allow("k")
+
+  test "nobody can fill the shard of a key of their choice (#522)":
+    # A full one lets new keys pass. These all have one hash in std/hashes, and shared
+    # a shard whatever its seed, so that 1562 of them turned the limit off for one more.
+    let l = newRateLimiter(0.0001, 1)
+    let keys = collidingKeys(3000)
+    for key in keys: check l.allow(key)
+    check l.trackedKeys == 3000
+    check not l.allow(keys[^1])
 
   test "a limiter captured by a handler closure outlives its scope":
     proc serve(): Vortex =

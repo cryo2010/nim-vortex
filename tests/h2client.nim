@@ -191,7 +191,7 @@ proc decodeHeaders*(payload: string): seq[(string, string)] =
   ## Decode a response HEADERS block (the server uses static-table/literal
   ## encoding, so a fresh decoder per block is fine).
   var dec = initHpackDecoder(4096, maxDecoded = 1 shl 20)
-  dec.decodeHeaderBlock(payload, 0, payload.len, result)
+  discard dec.decodeHeaderBlock(payload, 0, payload.len, result)
 
 proc sendHeaders*(c: var H2TestConn, sid: uint32, endStream = true) =
   var f = ""

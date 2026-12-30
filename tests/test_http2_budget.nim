@@ -28,10 +28,11 @@
 ## bytes it consumed, must never be torn down (regressing that is what #335
 ## had to repair).
 
-import std/[unittest, net, httpcore, strutils]
+import std/[unittest, net, httpcore, strutils, monotimes, times]
 import vortex/[settings, request, server]
 import vortex/http2/frames
 import ./h2client
+import ./wsclient
 
 const
   budget = 20
@@ -47,6 +48,7 @@ const
     ## /big response size: past the 65535-byte initial connection window, so the
     ## connection-level dribble and the end-of-window refresh both have bytes
     ## genuinely waiting behind the window.
+  largeResp = 4 * 1024 * 1024
   sseChunk = 16        ## bytes per /sse event: far below windowCreditBytes (256)
   sseEvents = 1500     ## /sse events: past the default maxControlFrames (1000)
 
@@ -56,6 +58,11 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, 'z'.repeat(parkedResp))
   of "/big":
     res.send(Http200, 'z'.repeat(bigResp))
+  of "/large":
+    res.send(Http200, 'z'.repeat(largeResp))
+  of "/ws":
+    req.acceptWebSocket().onMessage =
+      proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} = ws.send(data)
   of "/open":
     res.sendHead(Http200, "text/plain")        # and never finished
     discard res.write("x")
@@ -337,7 +344,9 @@ suite "HTTP/2 WINDOW_UPDATE data dribbles (#234)":
   test "connection-level increment=1 behind a drained window trips too":
     # The same dribble one level up: a wide stream window, the 65535-byte initial
     # connection window consumed by a 200 KiB response, then WINDOW_UPDATE(0, 1)
-    # per forced byte with streams waiting on the connection window.
+    # per forced byte with streams waiting on the connection window. The stream
+    # waits for more than that (#471), so the updates are idle ones: more of them
+    # are allowed, for the DATA that went out, and they force nothing at all.
     var c = newH2TestConn(srv.port)
     var f = ""
     f.addSettingFrame(uint16(setInitialWindowSize), 1'u32 shl 20)
@@ -349,11 +358,11 @@ suite "HTTP/2 WINDOW_UPDATE data dribbles (#234)":
       fs.dataBytes(1) >= 65535)
     check frames.dataBytes(1) == 65535
     var u = ""
-    for _ in 0 ..< flood: u.addWindowUpdate(0, 1)
+    for _ in 0 ..< 2 * flood: u.addWindowUpdate(0, 1)
     c.sendAll(u)
     frames.add c.readUntilGoaway()
     check frames.goawayError() == int(errEnhanceYourCalm)
-    check frames.dataBytes(1) <= 65535 + budget + 2
+    check frames.dataBytes(1) == 65535
     c.close()
 
   test "a small-frame producer acked per frame on both levels survives":
@@ -425,6 +434,83 @@ suite "HTTP/2 WINDOW_UPDATE data dribbles (#234)":
     check frames.endStreamSeen(1)
     check updates == bigResp div 4096
     c.close()
+
+suite "HTTP/2 DATA waits for a window worth filling (#471)":
+
+  test "a download beside a WebSocket with small messages keeps its frame size":
+    # The client returns credit for each frame, on both levels. The few bytes for
+    # an echo went to the download as a frame of its own, whose credit made the
+    # next, until all of its frames were tiny and the updates looked like a flood.
+    const echoes = 300
+    var c = newH2TestConn(srv.port)
+    check c.extendedConnect(1, "/ws") == "200"
+    var f = ""
+    f.addRequest(3, get("/large"), endStream = true)
+    f.addData(1, buildFrame(1, "hi"))
+    c.sendAll(f)
+    var frames: seq[Frame]
+    var echoed, small = 0
+    while frames.goawayError() == -1 and
+        not (frames.endStreamSeen(3) and echoed == echoes):
+      let fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool = fs.len > 0)
+      if fs.len == 0: break
+      frames.add fs
+      var u = ""
+      for x in fs:
+        if x.typ != uint8(ftData) or x.payload.len == 0: continue
+        u.addWindowUpdate(x.streamId, x.payload.len)
+        u.addWindowUpdate(0, x.payload.len)
+        if x.streamId == 1:
+          inc echoed
+          if echoed < echoes: u.addData(1, buildFrame(1, "hi"))
+        elif x.payload.len < 1024: inc small
+      if u.len > 0: c.sendAll(u)
+    check frames.goawayError() == -1
+    check frames.dataBytes(3) == largeResp
+    check echoed == echoes
+    check small <= 3
+    c.close()
+
+  test "a client with a small window is not kept waiting":
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addSettingFrame(uint16(setInitialWindowSize), 300)
+    f.addRequest(1, get("/parked"), endStream = true)
+    c.sendAll(f)
+    let t0 = getMonoTime()
+    var frames: seq[Frame]
+    while not frames.endStreamSeen(1):
+      let fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        fs.dataFrames(1) > 0)
+      if fs.len == 0: break
+      frames.add fs
+      if fs.dataBytes(1) > 0:
+        var u = ""
+        u.addWindowUpdate(1, fs.dataBytes(1))
+        c.sendAll(u)
+    check frames.dataBytes(1) == parkedResp
+    check (getMonoTime() - t0).inMilliseconds < 1000
+    c.close()
+
+  test "a client that waits for the last few bytes of its window gets them":
+    # It returns no credit before it has everything that it granted.
+    for level in [0'u32, 1]:
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      if level == 0: f.addSettingFrame(uint16(setInitialWindowSize), 1'u32 shl 20)
+      else: f.addWindowUpdate(0, 1 shl 20)
+      f.addRequest(1, get("/big"), endStream = true)
+      c.sendAll(f)
+      var frames = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        fs.dataBytes(1) >= 65535)
+      check frames.dataBytes(1) == 65535
+      var u = ""
+      u.addWindowUpdate(level, 10)
+      c.sendAll(u)
+      frames = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        fs.dataBytes(1) > 0)
+      check frames.dataBytes(1) == 10
+      c.close()
 
 suite "HTTP/2 repeated RST_STREAM on a closed stream":
 

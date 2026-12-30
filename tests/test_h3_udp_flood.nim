@@ -9,7 +9,7 @@
 ## `acceptConn` commits per-connection state before validating the peer address
 ## (no Retry token yet). The fix is a per-pass datagram budget (`ngRecvBudget`)
 ## plus "do not wait on the selector while ingress has more", the same rule the
-## loop already applies to its `sslReady` queue (#381).
+## loop already applies to its `turns` queue (#381).
 ##
 ## What this suite asserts: with a UDP flood running against the QUIC port, a
 ## request over TCP on the *same* server and the *same* single loop thread still

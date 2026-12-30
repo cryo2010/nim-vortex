@@ -2,7 +2,7 @@
 ## -d:wsDeflate; the client side compresses/decompresses with the same
 ## deflate module the server uses.
 
-import std/[unittest, net, httpcore, strutils]
+import std/[unittest, net, httpcore, strutils, importutils]
 import vortex/[settings, request, server]
 import vortex/connection            # LoopCore/LoopConfig for the unit-level teardown
 import vortex/websocket/deflate
@@ -31,6 +31,28 @@ suite "permessage-deflate teardown":
     check setup.w.closeNotified
     wsStreamClosed(addr core, nil, setup.w)          # must not re-enter zlib
     check setup.w.closeNotified
+
+privateAccess(AllocStats)
+
+suite "permessage-deflate negotiation":
+  proc allocations(offer: string): int =
+    ## A measure of the work. Counted (websocket_deflate.nims), as time is not steady.
+    var core = LoopCore(config: LoopConfig(wsCompression: true), nowSec: 1)
+    let before = getAllocStats().allocCount
+    let setup = wsSetup(addr core, 3, 0, 4096, 7, offer, "", [])
+    result = getAllocStats().allocCount - before
+    check setup.extensions.len == 0
+
+  test "a bad offer is left at its first bad parameter (#521)":
+    var many = "permessage-deflate"
+    for i in 0 ..< 4000: many.add "; p" & $i
+    check allocations("permessage-deflate; p0") > 0         # it does count
+    check allocations(many) <= allocations("permessage-deflate; p0") + 8
+
+  test "only so many offers are looked at (#521)":
+    let bad = repeat("permessage-deflate; p, ", 16)
+    check allocations(repeat(bad, 100) & "permessage-deflate") <=
+          allocations(bad & "permessage-deflate") + 8
 
 type Client = object
   s: Socket
@@ -87,6 +109,47 @@ withServer(RequestHandler(handler),
       check c.recvText() == "hello hello hello hello"
       c.sendText("hello hello hello world")
       check c.recvText() == "hello hello hello world"
+
+    test "a message at the limit that does not compress (#486)":
+      var c = open()
+      defer: c.s.close()
+      const size = 8 * 1024                  # maxWsMessageSize
+      let msg = repeat('m', size)
+      # A stored block (RFC 1951 3.2.4), as an encoder has for what gets no smaller,
+      # and the header of the empty one that ends a message (RFC 7692 7.2.1).
+      let wire = "\0" & char(size and 255) & char(size shr 8) &
+                 char(not size and 255) & char((not size shr 8) and 255) & msg & "\0"
+      c.s.sendFrame(0x1, wire, rsv1 = true)
+      check c.recvText() == msg
+      c.s.sendFrame(0x1, wire[0 ..< 5000], rsv1 = true, fin = false)
+      c.s.sendFrame(0x0, wire[5000 .. ^1])
+      check c.recvText() == msg
+      # The allowance is for compressed ones only.
+      c.s.sendFrame(0x1, msg & "x")
+      check c.s.recvFrame().payload == "\x03\xf1"          # 1009
+
+    test "an offer with a parameter that is not valid is declined (#488)":
+      for (offer, taken) in {
+          "permessage-deflate; client_max_window_bits": true,
+          "permessage-deflate; server_max_window_bits=\"10\"": true,
+          "permessage-deflate; server_no_context_takeover; server_no_context_takeover": false,
+          "permessage-deflate; server_max_window_bits=9; server_max_window_bits=9": false,
+          "permessage-deflate; server_max_window_bits=09": false,
+          "permessage-deflate; server_max_window_bits": false,
+          "permessage-deflate; client_max_window_bits=": false,
+          "permessage-deflate; client_no_context_takeover=1": false,
+          "permessage-deflate; foo, permessage-deflate": true,
+          "x-other, ;, , permessage-deflate;": true,
+          "x-permessage-deflate; permessage-deflate": false,
+          repeat("permessage-deflate; foo, ", 15) & "permessage-deflate": true,
+          repeat("permessage-deflate; foo, ", 16) & "permessage-deflate": false}:
+        checkpoint offer
+        let (s, head) = openWs(port, timeoutMs = 3000,
+          extraHeaders = "Sec-WebSocket-Extensions: " & offer & "\r\n")
+        check ("permessage-deflate" in head) == taken
+        s.sendText("either way")
+        check s.recvFrame().op == 0x1
+        s.close()
 
     test "an uncompressed frame is still accepted":
       var c = open()

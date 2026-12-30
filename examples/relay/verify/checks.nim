@@ -501,19 +501,22 @@ proc slow*() =
   let socks = bothSlow(ch, "slow")
   let api = newClient(h2)
   proc read(name: string): float = waitFor api.metric(replicas[0], name)
-  let evictedAt = read("relay_evicted_total")
+  proc subscribers(): float =
+    read("relay_subscribers{transport=\"sse\"}") + read("relay_subscribers{transport=\"ws\"}")
+  for s in socks: check(s.recv(1, timeout = 20_000).len == 1, "no answer")
   let rssAt = read("process_resident_memory_bytes")
   let from0 = now()
-  var evicted, rss, peak = 0.0
+  var rss, peak = 0.0
   var got = 0
-  while evicted < 2:
+  # Not `relay_evicted_total`: a replica that was held up for a moment sends them the log
+  # instead, a page at a time, and there vortex's writeTimeout (30 s) ends them.
+  while subscribers() > 0:
     got += socks.sip()
-    evicted = read("relay_evicted_total") - evictedAt
     rss = max(rss, read("process_resident_memory_bytes") - rssAt)
     peak = max(peak, read("relay_backlog_peak_bytes"))
-    check(now() - from0 < 180, "slow readers were not evicted")
+    check(now() - from0 < 180, "slow readers were not cut off")
   check(peak <= float(cap), "backlog reached " & $int(peak))
   check(rss < 32e6, "RSS grew by " & $int(rss / 1e6) & " MB")
-  say "ok: two readers of 1 byte/s evicted after " & $int(now() - from0) &
+  say "ok: two readers of 1 byte/s cut off after " & $int(now() - from0) &
     " s and " & $got & " bytes; largest backlog of any subscriber " & $int(peak) &
     " bytes (limit " & $cap & "), RSS grew by " & $int(rss / 1e6) & " MB"

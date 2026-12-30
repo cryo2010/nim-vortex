@@ -100,8 +100,8 @@ proc mirror(req: Request, res: Response) {.async.} =
   while true:
     let chunk = await req.read()
     if chunk.len == 0: break
-    await res.write(chunk)
-    if res.ended: break
+    try: await res.write(chunk)
+    except RequestGoneError: break
   if not req.bodyComplete:
     log("incomplete", asked)
     res.abort()
@@ -137,8 +137,8 @@ proc download(req: Request, res: Response) {.async.} =
   while at < cut:
     let chunk = pattern(at, min(chunkSize, cut - at))
     digest.update chunk
-    await res.write(chunk)
-    if res.ended:
+    try: await res.write(chunk)
+    except RequestGoneError:
       log("download-ended", asked, %*{"at": at})
       return
     at += chunk.len

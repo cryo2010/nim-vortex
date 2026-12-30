@@ -14,6 +14,7 @@
 ## leak.
 
 import std/[unittest, net, httpcore, strutils, atomics, os]
+from std/posix import TLinger, setsockopt, SockLen, SOL_SOCKET, SO_LINGER
 import vortex/[settings, request, server, connection, streaming]
 import vortex/http2/frames
 import ./h2client
@@ -442,4 +443,83 @@ suite "HTTP/2 stream teardown":
         c.close()
 
 srv.close()
+
+# A client that leaves, and callbacks that write to its other streams: the first
+# such write finds the connection dead and closes it, inside the walk over the
+# streams that the callback was called from.
+var members {.threadvar.}: seq[WebSocket]
+var feeds {.threadvar.}: seq[Response]
+var told, joined: Atomic[int]
+
+proc roomHandler(req: Request, res: Response) {.gcsafe.} =
+  if req.isWebSocketUpgrade:
+    let ws = req.acceptWebSocket()
+    members.add ws
+    ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      told.atomicInc
+      for i in countdown(members.high, 0):
+        if members[i].stream == ws.stream: members.delete i
+      let others = members
+      for o in others: o.send("somebody left")
+  elif req.path == "/feed":
+    res.sendHead(Http200, "text/plain")
+    feeds.add res
+  elif req.path == "/up":
+    req.onBody proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      if last:
+        told.atomicInc
+        for f in feeds: discard f.write("an upload ended\n")
+  else:
+    feeds.setLen 0
+    res.send(Http200, "ok")
+    return
+  joined.atomicInc
+
+suite "HTTP/2: callbacks that write to the streams of a client that left (#481)":
+  let uploads = newStreamRoutes()
+  uploads.streamPath("/up")
+  var room = newVortex(RequestHandler(roomHandler), initVortexConfig(numThreads = 1),
+                       uploads.predicate()).start(0)
+  for what in ["WebSockets", "uploads"]:
+    for reset in [false, true]:
+      test what & (if reset: ", the client resets the connection"
+                   else: ", the client closes it"):
+        const streams = 9
+        for round in 1 .. 5:
+          joined.store(0)
+          told.store(0)
+          var c = newH2TestConn(room.port)
+          var f = ""
+          for i in 0 ..< streams:
+            let sid = uint32(2 * i + 1)
+            if what == "WebSockets":
+              f.addExtendedConnect(sid, {":method": "CONNECT", ":protocol": "websocket",
+                ":scheme": "http", ":path": "/ws", ":authority": "x",
+                "sec-websocket-version": "13"})
+            elif i < 3:
+              f.addRequest(sid, {":method": "GET", ":scheme": "http",
+                                 ":authority": "x", ":path": "/feed"})
+            else:
+              f.addRequest(sid, {":method": "POST", ":scheme": "http",
+                ":authority": "x", ":path": "/up"}, endStream = false)
+          c.sendRaw(f)
+          check waitFor(proc (): bool = joined.load == streams, 10_000)
+          # All there is, or the close would be a reset.
+          if not reset: discard c.readFrames(timeoutMs = 100)
+          else:
+            var lin = TLinger(l_onoff: 1, l_linger: 0)
+            check setsockopt(c.sock.getFd, SOL_SOCKET, SO_LINGER, addr lin,
+                             SockLen(sizeof(lin))) == 0
+          c.close()
+          # Each is told once, and the server goes on.
+          let want = if what == "WebSockets": streams else: streams - 3
+          check waitFor(proc (): bool = told.load >= want, 10_000)
+          var again = newH2TestConn(room.port)
+          again.sendHeaders(1)
+          check again.readFrames(timeoutMs = 5000, until = proc (fr: seq[Frame]): bool =
+            fr.hasResponse(1)).hasResponse(1)
+          again.close()
+          check told.load == want
+  room.close()
+
 echo "http2 stream teardown ok"

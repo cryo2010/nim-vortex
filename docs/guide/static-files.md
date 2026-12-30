@@ -29,7 +29,7 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
   applies the same rules.)
 - **Byte ranges**: `Range` yields `206 Partial Content` with `Content-Range`
   (single range; `If-Range` honored), `416` when unsatisfiable, and
-  `Accept-Ranges: bytes` is always advertised. (Multiple ranges on a streamed
+  `Accept-Ranges: bytes` is advertised, except on a [compressed](/guide/compression) copy. (Multiple ranges on a streamed
   file serve the full `200`; `req.serveContent` emits `multipart/byteranges`.)
 - **Traversal safety**: the request path is percent-decoded and normalized, any
   `..` escape or NUL is refused, and the resolved path (symlinks included) must
@@ -85,10 +85,11 @@ app.get("/blobs/:digest", proc(req: Request, res: Response) =
 
 ## Large files
 
-Large `GET` responses, whole files and ranges over 512 KiB alike, are
+Large `GET` responses, whole files and ranges over 512 KiB alike (128 KiB over
+HTTP/2 and HTTP/3), are
 **streamed** from the worker pool in bounded chunks (memory stays flat no matter how big the file is) with `Content-Length`
 preserved (length-delimited, keep-alive intact). Smaller ones
-are read in one shot, and `HEAD` never reads the file. `sendfile(2)` is intentionally not used: it composes with
+are read in one shot. `HEAD` gets the headers of the `GET`, and does not read a large file for them. `sendfile(2)` is intentionally not used: it composes with
 neither TLS nor the readiness event loop.
 
 Each response reads one open file, so a file replaced by renaming a new one over it

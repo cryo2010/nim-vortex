@@ -67,7 +67,8 @@ relay compares what the client has not taken yet with `RELAY_MAX_BACKLOG` (1 MiB
 client that would go over is cut off, and can resume from its last id. For WebSockets
 vortex does this itself (`maxWsSendBacklog`). A client that is still behind when its
 subscription ends has 5 s to read the rest. A batch too large for one write is read
-from the log by each subscriber at its own pace.
+from the log by each subscriber at its own pace, a page at a time. One that takes nothing
+for 30 s then is cut off by vortex's `writeTimeout`.
 
 **What is persisted.** Events, in Redis Streams, with `appendfsync always`: an answered
 publish survives a crash of Redis. Each channel keeps about `RELAY_HISTORY` events

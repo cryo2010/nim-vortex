@@ -1,9 +1,9 @@
 ## res.headers: pending response headers set from middleware or a handler,
 ## merged into the eventual send (the send call's headers win per name).
 
-import std/[unittest, net, strutils, osproc, tables]
+import std/[unittest, net, strutils, os, osproc, tables]
 import std/httpclient except Response
-import vortex/[settings, request, server, routing]
+import vortex/[settings, lifecycle, request, server, routing]
 import ./helper
 
 proc poweredBy(next: RequestHandler): RequestHandler =
@@ -56,7 +56,27 @@ proc streamed304(req: Request, res: Response) {.gcsafe.} =
   res.sendHead(Http304, "text/plain", @[("ETag", "\"v\"")], contentLength = 100)
   res.finish()
 
+proc notFinal(req: Request, res: Response) {.gcsafe.} =
+  let code = parseInt(req.query["code"])
+  case req.query["how"]
+  of "send": res.send(code, "x")
+  of "empty": res.send(code)
+  of "head":
+    res.sendHead(HttpCode(code), "text/plain")
+    res.write("x")
+    res.finish()
+  else:
+    req.blocking(code): res.send(code, "x")
+
+proc raising(req: Request, res: Response) {.gcsafe.} =
+  res.headers["X-Request-Id"] = "r1"
+  res.headers["Vary"] = "Origin"
+  raise newException(ValueError, "boom")
+
 var rt = newRouter()
+rt.get("/raising", raising)
+rt.post("/raising", raising, streaming = true)
+rt.get("/not-final", notFinal)
 rt.use(poweredBy)
 rt.get("/plain", plain)
 rt.get("/html", html)
@@ -72,7 +92,10 @@ rt.get("/r302", r302)
 rt.get("/r307", r307)
 rt.get("/r308", r308)
 
-var srv = newVortex(rt.toHandler, initVortexConfig(numThreads = 1)).start(0)
+let config = initVortexConfig(numThreads = 1, securityHeaders = true,
+                              onError = proc (info: RequestInfo, e: ref Exception)
+                                {.gcsafe, raises: [].} = discard)
+var srv = newVortex(rt.toHandler, config, rt.streamPredicate).start(0)
 let base = "http://127.0.0.1:" & $srv.port
 
 suite "res.headers":
@@ -118,21 +141,21 @@ suite "res.headers":
     check rc == 0
     check "x-powered-by: vortex" in output.toLowerAscii
 
-suite "what a proxy passes on (#432)":
-  # The heads of two responses on one HTTP/1.1 connection: the second proves that
-  # the first ended where the client thinks it did.
-  proc h1Head(path: string): string =
-    let raw = rawExchange(srv.port,
-      "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n" &
-      "GET /plain HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
-    check raw.endsWith("\r\n\r\nhi")
-    let second = raw.rfind("HTTP/1.1 200")
-    raw[0 ..< second].toLowerAscii
-  proc h2Head(path: string): string =
-    let (o, rc) = h2curl("-m 10 -D - -o /dev/null " & base & path)
-    check rc == 0
-    o.toLowerAscii
+# The heads of two responses on one HTTP/1.1 connection: the second proves that
+# the first ended where the client thinks it did.
+proc h1Head(path: string): string =
+  let raw = rawExchange(srv.port,
+    "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n" &
+    "GET /plain HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+  check raw.endsWith("\r\n\r\nhi")
+  let second = raw.rfind("HTTP/1.1 200")
+  raw[0 ..< second].toLowerAscii
+proc h2Head(path: string): string =
+  let (o, rc) = h2curl("-m 10 -D - -o /dev/null " & base & path)
+  check rc == 0
+  o.toLowerAscii
 
+suite "what a proxy passes on (#432)":
   test "the application's Date and Server replace the automatic ones":
     for path in ["/own-date", "/own-date-stream"]:
       for head in [h1Head(path), h2Head(path)]:
@@ -154,8 +177,52 @@ suite "what a proxy passes on (#432)":
     for head in [r204, r304, h2Head("/s204"), h2Head("/s304")]:
       check "transfer-encoding" notin head
       check "content-length" notin head
-      check "content-type" notin head
+      check "\ncontent-type" notin head
     check " 204" in h2Head("/s204")
+
+suite "the 500 for a handler that raises (#497)":
+  proc checkHead(head: string) =
+    checkpoint head
+    check " 500" in head.splitLines[0]
+    check "\nx-request-id: r1" in head
+    check "\nx-powered-by: vortex" in head     # from a middleware
+    check "\nvary: origin" in head
+    check "\nx-content-type-options: nosniff" in head
+  test "has what is in res.headers, and HTTP/1.1 goes on with the connection":
+    checkHead h1Head("/raising")              # and the next request is answered
+    checkHead h2Head("/raising")
+    checkHead h2Head("/raising -d body")
+  test "is sent before the body of a streaming route is in":
+    let s = connectTimeout(srv.port)
+    defer: s.close()
+    s.send("POST /raising HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc")
+    let r = s.readHttpResponse()
+    checkHead r.head.toLowerAscii
+    check "connection: close" in r.head.toLowerAscii
+    check s.waitForClose()
+  test "over HTTP/3":
+    let curl = findH3Curl()
+    if curl.len == 0: skip()
+    else:
+      let (cert, key) = makeCertPair("vortex_raise_h3_")
+      var c3 = config
+      c3.certFile = cert
+      c3.keyFile = key
+      withServer(rt.toHandler, c3, srv3):
+        let (o, rc) = h3curl(curl, "-D - -o /dev/null https://localhost:" &
+                             $srv3.port & "/raising")
+        check rc == 0
+        checkHead o.toLowerAscii
+      removeDir(cert.parentDir)
+
+suite "a status that ends no request (#495)":
+  test "is answered 500, on HTTP/1.1 and HTTP/2":
+    for code in ["100", "103", "101", "0", "99"]:
+      for how in ["send", "empty", "head", "blocking"]:
+        let path = "/not-final?how=" & how & "&code=" & code
+        checkpoint path
+        check h1Head(path).startsWith("http/1.1 500")
+        check " 500" in h2Head(path).splitLines[0]
 
 suite "redirect status codes":
   test "302 default (temporary, may downgrade to GET)":

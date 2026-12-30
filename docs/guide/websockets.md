@@ -37,6 +37,9 @@ browser ends the connection with 1007 on text that is not, and gets the same mes
 again if it reconnects and resumes. JSON does not help, as `std/json` passes invalid
 bytes on. Check data from elsewhere where it comes in, or send it as `WsKind.Binary`.
 
+Read JSON that a client sent with `parseClientJson(msg)`. It is `parseJson`, but refuses an
+object whose keys were picked to collide in a hash table, which take seconds to read.
+
 ## Blocking and async work
 
 For blocking work in response to a message (a sync DB query, file IO), use
@@ -136,18 +139,41 @@ Any thread may read `ws.bufferedAmount`, and it counts what other threads have
 sent from the moment `ws.send` returns, so a publisher on its own thread can skip
 or disconnect the slow ones itself.
 
+```nim
+proc pump(ws: WebSocket) {.gcsafe.} =
+  while ws.isAlive and hasMore():
+    ws.send(next())
+    if ws.bufferedAmount > 1024 * 1024:   # behind: go on once it is sent
+      ws.onDrain = pump
+      return
+  ws.onDrain = nil
+```
+
+This also lets the other connections of the event loop have their turn when the client
+reads so fast that nothing is ever left to send. A WebSocket that has kept the loop
+busy for its share of the time, about 2 ms, sees `ws.bufferedAmount` count what it
+sends from then on, and `ws.onDrain` fires on the next pass. The messages go out all
+the same, and they do not count towards `maxWsSendBacklog`. The turn lasts until the
+mark is reached, so choose a low one if each message takes long to make. `ws.onDrain`
+is never called inside a `ws.send`, but by the loop afterwards. An application that
+drops slow clients should measure them once per pass of the loop, say in a timer, and
+not in the middle of a long burst to one of them.
+
 A client that falls more than `maxWsSendBacklog` bytes behind (64 MiB by default,
 0 for no limit) is dropped: `onClose` gets code 1006 with a reason that names the
 setting, and what was queued is freed. There is no close frame, as it would have to
 wait behind bytes the client does not take; on HTTP/2 and HTTP/3 only that stream
 is reset. Set the limit to what one slow client may cost you, but above the largest
-message or burst you send at once.
+message or burst you send at once. On HTTP/3 it also bounds what the client has not
+acknowledged, which has to be kept: at twice the setting, or 16 MiB over it if that is
+more, the client is dropped too. The pings of a client that is behind get one
+answer, to the latest of them.
 
 `ws.close` waits for the client to read what is queued, however slowly it does. To end
 a WebSocket without waiting, call `ws.abort()`, on its own or some time after
 `ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may. If the
 client's close frame came first, `onClose` has run with the client's code and does
-not run again. An `onDrain` that raises ends its WebSocket the same way.
+not run again.
 
 In the other direction, `ws.messages` and `ws.receive` hold at most
 `maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is
@@ -166,8 +192,9 @@ reading is paused:
 Works over `ws://` and, with a cert, `wss://`. Fragmented messages are
 reassembled (bounded by `maxWsMessageSize`), ping/pong and the close handshake
 are handled for you, and received text is validated as UTF-8. After `wsPingInterval`
-seconds without a frame the server pings, and closes the connection if no reply
-arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). Over
+seconds without a byte from the client the server pings, and closes the connection if no reply
+arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). A client that
+is slow to read what was sent before the ping has that time from when it got there. Over
 HTTP/2 and HTTP/3 a close frame the peer will not take is also given up on after
 `wsPongTimeout`, and `onClose` reports 1006. A large response on the same
 connection does not hold up a WebSocket of the same urgency. No other idle
@@ -175,7 +202,9 @@ timeout applies to an accepted WebSocket, on any protocol. A graceful
 shutdown closes every WebSocket with 1001 (going away), after a running
 `ws.blocking:` body has replied (messages buffered behind it are not started);
 like any close the server starts, it does not
-wait for the peer's close frame, so `onClose` reports 1006. A close without a
+wait for the peer's close frame, so `onClose` reports 1006. When a client ends its
+side, what it sent before is handled first, behind a running `ws.blocking:` body
+too, and answered. A close without a
 code is reported as 1005, and `ws.close(1005)` sends one. Building
 with `-d:wsDeflate` (links zlib) adds permessage-deflate (RFC 7692) message
 compression, negotiated automatically.

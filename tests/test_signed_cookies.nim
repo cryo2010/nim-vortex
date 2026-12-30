@@ -20,7 +20,8 @@ proc pick(a: string): CookieMac =
 
 proc hSet(req: Request, res: Response) {.gcsafe.} =
   let algo = pick(req.query.getOrDefault("algo"))
-  let (k, v) = setSignedCookie("sid", "user-42", secret, algo, secure = false)
+  let (k, v) = setSignedCookie("sid", req.query.getOrDefault("value", "user-42"),
+                               secret, algo, secure = false)
   res.send(Http200, "ok", @[(k, v)])
 
 proc hRead(req: Request, res: Response) {.gcsafe.} =
@@ -35,10 +36,10 @@ rt.get("/read", hRead)
 var srv = newVortex(rt.toHandler, initVortexConfig(numThreads = 1)).start(0)
 let base = "http://127.0.0.1:" & $srv.port
 
-proc setCookiePair(algo = ""): string =
+proc setCookiePair(algo = "", query = ""): string =
   ## Fetch a Set-Cookie from /set and return the `sid=value.sig` pair.
   var c = newHttpClient(); defer: c.close()
-  let q = if algo.len > 0: "?algo=" & algo else: ""
+  let q = if algo.len > 0: "?algo=" & algo else: query
   ($c.get(base & "/set" & q).headers["set-cookie"]).split(';')[0]
 
 proc readWith(cookie: string, algo = ""): string =
@@ -56,6 +57,13 @@ suite "signed cookies (HMAC)":
 
   test "HMAC-SHA1 still round-trips (interop)":
     check readWith(setCookiePair("1"), "1") == "val=user-42"
+
+  test "an empty value verifies, and only with its signature (#496)":
+    let pair = setCookiePair(query = "?value=")
+    check pair.startsWith("sid=.")
+    check readWith(pair) == "val="
+    check readWith("sid=.") == "invalid"
+    check readWith("sid=" & pair[5 .. ^1]) == "invalid"
 
   test "a tampered value fails verification":
     check readWith("sid=user-99.AAAAAAAAAAAAAAAAAAAAAAAAAAA") == "invalid"

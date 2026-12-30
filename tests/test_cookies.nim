@@ -30,6 +30,22 @@ suite "Set-Cookie attribute building (pure)":
   test "Partitioned (CHIPS) attribute is emitted":
     let (_, v) = setCookie("a", "b", partitioned = true)
     check "; Partitioned" in v
+  test "a part that would add attributes is refused (#496)":
+    for bad in ["a; Domain=evil.example", "a;b", ";", "a\r\nSet-Cookie: x=y",
+                "a\x00", "a\x7fb"]:
+      checkpoint bad.escape
+      expect ValueError: discard setCookie("sid", bad)
+      expect ValueError: discard setCookie(bad, "v")
+      expect ValueError: discard setCookie("sid", "v", path = bad)
+      expect ValueError: discard setCookie("sid", "v", domain = bad)
+      expect ValueError: discard setCookie("sid", "v", sameSite = bad)
+      expect ValueError: discard setSignedCookie("sid", bad, "secret")
+      expect ValueError: discard setSignedCookie(bad, "v", "secret")
+    for bad in ["", "a=b", "a b", " a", "a\t"]:
+      expect ValueError: discard setCookie(bad, "v")
+  test "what clients do keep goes out as it is (#496)":
+    for v in ["", "a b", "a,b", "\"quoted\"", "{\"k\":1}", "a=b==", "h\u00e9", "%3B"]:
+      check setCookie("user[id]", v)[1].startsWith("user[id]=" & v & "; Path=/")
   test "signed cookie carries Expires + Partitioned":
     let (_, v) = setSignedCookie("s", "v", "secret", partitioned = true,
                                  expires = some(fromUnix(1700000000)))

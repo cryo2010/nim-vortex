@@ -8,7 +8,7 @@ proc fromHex(s: string): string =
 
 proc decode(d: var HpackDecoder, hexData: string): seq[(string, string)] =
   let data = fromHex(hexData)
-  d.decodeHeaderBlock(data, 0, data.len, result)
+  discard d.decodeHeaderBlock(data, 0, data.len, result)
 
 suite "hpack decoding (RFC 7541 Appendix C)":
   test "C.2.1 literal with indexing":

@@ -224,6 +224,44 @@ suite "HTTP/1 half-close: every response is whole":
     check s.recvUntilClose(20_000).count("HTTP/1.1 200") == 3
     s.close()
 
+  test "also behind one that is answered later (#462)":
+    proc head(path: string): string = "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n"
+    for path in ["/file", "/defer"]:
+      for finLater in [false, true]:
+        gate.store(not finLater)
+        let before = held.load
+        let s = connectTimeout(port2, 20_000)
+        s.send(head("/") & head(path) & head("/") & head("/defer-raise") & head("/") &
+               "GET /cut")                 # the last one is never whole
+        if finLater and path == "/defer":
+          check until(proc(): bool = held.load > before)
+          sleep(50)
+        s.fin()
+        sleep(50)
+        gate.store(true)
+        let got = s.recvUntilClose(20_000)
+        s.close()
+        check got.count("HTTP/1.1 200") == 4
+        check got.count("HTTP/1.1 500") == 1
+        check got.endsWith("\r\n\r\nok")
+        check got.len > medLen
+
+  test "the last of them says that the connection ends":
+    gate.store(false)
+    let before = held.load
+    let s = connectTimeout(port2, 20_000)
+    s.send("GET /defer HTTP/1.1\r\nHost: x\r\n\r\n" &
+           "GET / HTTP/1.1\r\nHost: x\r\n\r\n".repeat(2))
+    check until(proc(): bool = held.load > before)
+    s.fin()
+    sleep(100)
+    gate.store(true)
+    let got = s.recvUntilClose(20_000).toLowerAscii
+    s.close()
+    check got.count("http/1.1 200") == 3
+    check got.count("connection: close") == 1
+    check got.find("connection: close") > got.rfind("http/1.1 200")
+
   test "a WebSocket accepted for a half-closed client is closed, not kept":
     let s = request(port2, "/ws", extra = "Upgrade: websocket\r\n" &
       "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
@@ -232,9 +270,132 @@ suite "HTTP/1 half-close: every response is whole":
     let got = s.recvUntilClose(20_000)
     s.close()
     check "101 Switching" in got
-    check got.endsWith("hello")
+    check got.endsWith("hello\x88\x02\x03\xe8")    # and a close frame, 1000
 
   srv2.close()
+
+suite "a reset between two turns (#519)":
+  # The FIN has been read, so kqueue reports what follows once and not again. The
+  # reset must not be lost because the connection still had requests to handle.
+  test "a client that resets while its last request is in line is noticed":
+    var asked, sent, reset, waiting: Atomic[int]
+    const quick = 4
+    let app = newRouter()
+    app.get("/a", proc (req: Request, res: Response) {.gcsafe.} =
+      sleep(12)                      # more than a turn, and than a round of them
+      res.send(Http200, "a")
+      asked.atomicInc)
+    app.get("/first", proc (req: Request, res: Response) {.gcsafe.} =
+      req.blocking:                  # the FIN is read while this is owed
+        while sent.load == 0: sleep(1)
+        res.send(Http200, "f"))
+    app.get("/last", proc (req: Request, res: Response) {.gcsafe.} =
+      waiting.atomicInc)             # and never answered
+    app.get("/conns", hConns)
+    app.get("/b", proc (req: Request, res: Response) {.gcsafe.} =
+      if asked.load == quick and reset.load < 2:
+        reset.store(1)
+        while reset.load == 1: sleep(1)
+      else: sleep(12)
+      res.send(Http200, "b"))
+    let srv = newVortex(app.toHandler, initVortexConfig(numThreads = 1)).start(0)
+    let s = connectTimeout(srv.port, 20_000)
+    s.send("GET /first HTTP/1.1\r\nHost: x\r\n\r\n" & "GET /a HTTP/1.1\r\nHost: x\r\n\r\n".repeat(quick) &
+           "GET /last HTTP/1.1\r\nHost: x\r\n\r\n")
+    sleep(100)
+    s.fin()
+    sleep(100)
+    let other = connectTimeout(srv.port, 20_000)
+    other.send("GET /b HTTP/1.1\r\nHost: x\r\n\r\n".repeat(60))
+    sleep(30)
+    sent.store(1)
+    let between = until(proc(): bool = reset.load == 1, 5000)
+    checkpoint "answered before the last: " & $asked.load
+    check between
+    var hard = TLinger(l_onoff: 1, l_linger: 0)
+    discard setsockopt(s.getFd, SOL_SOCKET, SO_LINGER, addr hard,
+                       SockLen(sizeof(hard)))
+    s.close()
+    sleep(100)
+    reset.store(2)
+    other.close()
+    checkpoint "last requests that ran: " & $waiting.load
+    check until(proc(): bool = heldConns(srv.port) == 0, 5000)
+    srv.close()
+
+suite "HTTP/2 half-close (#481)":
+  var srvH2 = start(60)
+  let portH2 = srvH2.port
+
+  proc open(paths: openArray[string]): H2TestConn =
+    ## One request for each path, on streams 1, 3, ..., and windows for them all.
+    result = newH2TestConn(portH2)
+    var f = ""
+    f.addSettingFrame(setInitialWindowSize, 0x7fffffff'u32)
+    f.addWindowUpdate(0, 0x7fffffff - 65535)
+    for i, path in paths:
+      f.addRequest(uint32(2 * i + 1), {":method": "GET", ":scheme": "http",
+                                       ":authority": "x", ":path": path})
+    result.sendRaw(f)
+
+  proc rest(c: var H2TestConn): seq[Frame] =
+    ## What comes until the server closes.
+    while true:
+      let fs = c.readFrames(20_000)
+      if fs.len == 0: break
+      result.add fs
+
+  proc bodyLen(frames: seq[Frame], sid: uint32): int =
+    for f in frames:
+      if f.typ == uint8(ftData) and f.streamId == sid: result += f.payload.len
+
+  test "requests still running are answered, then the connection is closed":
+    gate.store(false)
+    held.store(0)
+    var c = open(["/defer", "/file", "/slow", "/"])
+    c.sock.fin()
+    check until(proc(): bool = held.load == 1)
+    checkIdle()                        # nothing is read in the meantime either
+    gate.store(true)
+    let got = c.rest()
+    for sid in [1'u32, 3, 5]: check got.bodyLen(sid) == medLen
+    check got.bodyLen(7) == 2
+    check got.goawayError() == int(errNoError)
+    c.close()
+    check until(proc(): bool = heldConns(portH2) == 0, 3000)
+
+  test "a request cut short is reset before the connection closes (#481)":
+    var c = open(["/"])
+    check c.readFrames(20_000, until = proc (f: seq[Frame]): bool =
+      f.bodyLen(1) == 2).bodyLen(1) == 2
+    var f = ""
+    f.addRequest(3, {":method": "POST", ":scheme": "http", ":authority": "x",
+                     ":path": "/", "content-length": "10"}, endStream = false)
+    f.addData(3, "half")
+    c.sendRaw(f)
+    c.sock.fin()
+    check c.rest().rstError(3) == int(errCancel)
+    c.close()
+
+  test "a connection without requests is closed at once":
+    for paths in [@[], @["/"]]:
+      var c = open(paths)
+      discard c.readFrames(500)
+      let t0 = getMonoTime()
+      c.sock.fin()
+      discard c.rest()
+      check (getMonoTime() - t0).inMilliseconds < 2000
+      check heldConns(portH2) == 0
+      c.close()
+
+  test "a client that has gone altogether is noticed":
+    let n = begun.load
+    var c = open(["/sse"])
+    check until(proc(): bool = begun.load > n)
+    c.close()
+    check until(proc(): bool = heldConns(portH2) == 0, 3000)
+
+  srvH2.close()
 
 suite "HTTP/1 half-close: no spinning, and a client that left is noticed":
   var srv3 = start(60)

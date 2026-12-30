@@ -114,7 +114,10 @@ method compress*(s: ZstdStream, data: openArray[char], last: bool): string
 # over-cap body; the caller rejects it. Mirrors gzip.gunzip / brotli.brotliDecode.
 
 proc zstdDecode*(data: openArray[char], maxOut: int): DecodeResult =
-  ## `tooLarge` distinguishes an over-cap body (-> 413) from a corrupt one.
+  ## `tooLarge` distinguishes an over-cap body (-> 413) from a corrupt one. A zstd
+  ## body may have several frames (RFC 8878 3), whose contents follow each other;
+  ## `maxOut` bounds them together, `maxParts` their number. Anything else after a
+  ## frame is corrupt (#459).
   if maxOut <= 0: return (false, false, "")
   let dctx = zstdCreateDCtx()
   if dctx == nil: return (false, false, "")
@@ -122,14 +125,22 @@ proc zstdDecode*(data: openArray[char], maxOut: int): DecodeResult =
   var input = ZstdInBuffer(
     src: (if data.len > 0: unsafeAddr data[0] else: nil),
     size: csize_t(data.len), pos: 0)
+  var framesLeft = maxParts(maxOut) - 1
   boundedInflate(data.len, maxOut,
     proc(dst: ptr uint8, cap: int): tuple[produced: int, state: InflateState] =
       var output = ZstdOutBuffer(dst: dst, size: csize_t(cap), pos: 0)
-      let rc = zstdDecompressStream(dctx, addr output, addr input)
-      let produced = int(output.pos)
-      if zstdIsError(rc) != 0: (produced, infError)       # corrupt
-      elif rc == 0: (produced, infDone)                   # frame complete
-      # rc != 0 with output space left means it wants more input; if the input is
-      # already drained the stream is truncated.
-      elif produced < cap and input.pos == input.size: (produced, infError)
-      else: (produced, infMore))
+      while true:
+        let before = input.pos
+        let rc = zstdDecompressStream(dctx, addr output, addr input)
+        if zstdIsError(rc) != 0: return (int(output.pos), infError)     # corrupt
+        if input.pos == input.size:
+          let state = if rc == 0: infDone                 # the last frame is complete
+                      elif output.pos < output.size: infError      # truncated
+                      else: infMore
+          return (int(output.pos), state)
+        if rc == 0:
+          if framesLeft == 0: return (0, infError)
+          dec framesLeft
+        # On to the next frame, or the rest of this one, while that reads anything:
+        # an empty frame needs no room, so it must not count as going over the cap.
+        if rc != 0 and input.pos == before: return (int(output.pos), infMore))

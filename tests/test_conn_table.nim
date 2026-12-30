@@ -12,7 +12,7 @@
 ## so a handful of connections force several growth events and the scenario is
 ## reachable without touching the fd rlimit.
 
-import std/[unittest, net, os, strutils, times, httpcore, atomics]
+import std/[unittest, net, os, strutils, sequtils, times, httpcore, atomics]
 import vortex/[settings, request, server, routing, connection]
 import ./helper
 
@@ -80,6 +80,21 @@ suite "ConnTable (structural)":
       check c == t.at(n)
       inc n
     check n == t.len
+
+suite "generations":
+  test "start where a client cannot know (#522)":
+    # The generation is part of the key in the tables of requests. A client that knows
+    # it all picks stream ids that collide there.
+    proc generation(req: Request, res: Response) {.gcsafe.} =
+      res.send(Http200, $req.gen)
+    var seen: seq[string]
+    for i in 0 ..< 3:
+      withServer(RequestHandler(generation), initVortexConfig(numThreads = 1), srv):
+        let answer = rawExchange(srv.port,
+          "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        check "200 OK" in answer
+        seen.add answer.splitLines[^1]
+    check seen.deduplicate.len == 3
 
 suite "a pinned slot no longer blocks connection-table growth (#343)":
   test "high fds are served while a blocking: worker holds a pin":

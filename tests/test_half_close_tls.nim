@@ -212,6 +212,19 @@ for (name, version) in [("TLSv1.3", 0), ("TLSv1.2", tls12)]:
         check c.serverClosed
         c.close()
 
+    test "requests behind one that is answered later are answered too (#462)":
+      for path in ["/file", "/worker"]:
+        gate.store(true)
+        let c = connectTls(port, version)
+        inOnePiece:
+          c.send(get(path) & get("/") & get("/h2"))
+          c.closeNotify()
+        let raw = c.recvUntilClose()
+        check raw.count("HTTP/1.1 200") == 3
+        check raw.endsWith(repeat('h', h2Whole))
+        check c.serverClosed
+        c.close()
+
     test "it arrives while the answer is owed":
       let c = connectTls(port, version)
       c.send(get("/worker"))
@@ -327,19 +340,51 @@ suite "a close_notify behind an HTTP/2 request (#432)":
     check body == h2Whole
     c.close()
 
-  test "the end of the connection ends its other streams, as a FIN does":
-    # HTTP/2 has no half-closed connection: a client that wants its answers sends
-    # GOAWAY and waits for them.
+  test "a request still running is answered, and then the connection closed (#481)":
+    let c = connectTls(port, h2 = true)
+    var hello = connectionPreface
+    hello.addSettingFrame(setInitialWindowSize, 0x7fffffff'u32)
+    hello.addWindowUpdate(0, 0x7fffffff - 65535)
+    c.send(hello & h2Get("/worker", 1))
+    check until(proc(): bool = held.load == 1)
+    c.closeNotify()
+    checkIdle()
+    check gone.load == 0
+    gate.store(true)
+    var body = 0
+    let got = framesOf(c.recvUntilClose())
+    check got.hasResponse(1)
+    for f in got:
+      if f.typ == uint8(ftData) and f.streamId == 1: body += f.payload.len
+    check body == bigLen
+    check c.serverClosed
+    c.close()
+    checkReleased()
+
+  test "but not one that the client has not finished":
     let c = connectTls(port, h2 = true)
     var hello = connectionPreface
     hello.addSettingsFrame()
-    inOnePiece:
-      c.send(hello & h2Get("/pending", 1))
-      c.closeNotify()
-    check until(proc(): bool = gone.load == 1, 3000)
-    check begun.load == 1
+    hello.addRequest(1, @{":method": "POST", ":scheme": "https", ":path": "/up",
+                          ":authority": "x"}, endStream = false)
+    c.send(hello)
+    check until(proc(): bool = begun.load == 1)
+    c.closeNotify()
+    check until(proc(): bool = gone.load == 1 and cutEnds.load == 1, 3000)
     checkReleased()
+    check outcomes[RequestOutcome.ClientGone].load == 1
     c.close()
+
+  test "and a client that has gone altogether is noticed":
+    let c = connectTls(port, h2 = true)
+    var hello = connectionPreface
+    hello.addSettingsFrame()
+    c.send(hello & h2Get("/pending", 1))
+    check until(proc(): bool = begun.load == 1)
+    c.closeNotify()
+    c.close()
+    check until(proc(): bool = gone.load == 1, 3000)
+    checkReleased()
 
 admin.close()
 srv.close()

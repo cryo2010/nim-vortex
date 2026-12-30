@@ -24,6 +24,7 @@ from std/posix import nil          # qualified: its open/close would shadow File
 from std/oserrors import osLastError
 import ./filesource
 import ./request
+from ./connection import fileChunkLen
 from ./conditional import evalPreconditions, ifRangeApplies,
                           pcProceed, pcNotModified, pcFailed, httpDate,
                           parseRanges
@@ -149,12 +150,6 @@ proc notFound(res: Response) = res.send(Http404, "404 Not Found")
 
 proc serverError(res: Response) = res.send(Http500, "500 Internal Server Error")
 
-const
-  fileStreamChunk = 256 * 1024      ## the first chunk of a streamed file; the
-                                    ## loop reads the rest in pool buffers of
-                                    ## connection.fileChunkCap
-  fileStreamThreshold = 512 * 1024  ## stream full-file GETs larger than this
-
 proc readWindow(file: FileSource, length: int, buf: var string): bool =
   buf = newString(length)
   length == 0 or file.readNext(addr buf[0], length)
@@ -229,10 +224,15 @@ proc serveResolved(req: Request, res: Response, data: string)
   # If-None-Match / If-Modified-Since -> 304. Shared with request.serveContent.
   let condEtag = if useEtag: etag else: ""
   let condLastMod = if useLastMod: some(mtime) else: none(Time)
+  let mime = if contentType.len > 0: contentType else: mimeType(real)
+  # Whether the whole file would go out compressed, see serveContent (#490).
+  let coded = res.codingFor(200, mime, size, res.withPending(hdrs)).len > 0
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       condEtag, condLastMod, req.method in {HttpGet, HttpHead})
-  of pcNotModified: res.send(Http304, "", hdrs & caching); return
+  of pcNotModified:
+    res.send(Http304, "", (if coded: codedHeaders(hdrs, "") else: hdrs) & caching)
+    return
   of pcFailed:      res.send(HttpCode(412), "", hdrs); return
   of pcProceed:     discard
 
@@ -245,7 +245,8 @@ proc serveResolved(req: Request, res: Response, data: string)
   let rangeHdr = if req.method in {HttpGet, HttpHead}: req.header("range")
                  else: ""             # RFC 9110 14.2: no other method has ranges
   if rangeHdr.len > 0 and size > 0:
-    if ifRangeApplies(req.header("if-range"), condEtag, condLastMod):
+    if ifRangeApplies(req.header("if-range"), condEtag,
+                      if coded: none(Time) else: condLastMod):
       let (satisfiable, ranges) = parseRanges(rangeHdr, size)
       if not satisfiable:
         hdrs.add ("Content-Range", "bytes */" & $size)
@@ -257,7 +258,6 @@ proc serveResolved(req: Request, res: Response, data: string)
         s = ranges[0].start; e = ranges[0].finish; partial = true
   hdrs.add caching
 
-  let mime = if contentType.len > 0: contentType else: mimeType(real)
   # The byte window to serve: the requested range, or the whole file.
   let startOff = if partial: s else: 0'i64
   let respLen  = if partial: e - s + 1 else: size
@@ -265,20 +265,22 @@ proc serveResolved(req: Request, res: Response, data: string)
   if partial:
     hdrs.add ("Content-Range", "bytes " & $s & "-" & $e & "/" & $size)
 
-  # HEAD: report the headers (with the Content-Length a GET would return) and no
-  # body -- never read the file. The response codec drops the body for HEAD, so
-  # this streams zero bytes and just carries the right Content-Length/-Range.
-  if req.method == HttpHead:
-    emitFileStart(res, status, mime, hdrs, respLen, "", FileSource())
-    return
-
   # Stream any large window -- full file OR a large range -- so the whole thing
   # never sits in memory at once (a partial range is NOT inherently small: e.g.
   # `Range: bytes=1-` on a multi-GB file). Only small responses are buffered.
-  let streamed = respLen > fileStreamThreshold
+  # Small is what a streamed one leaves behind at most when its client stops reading
+  # (#477).
+  let chunk = fileChunkLen(res.fd, res.stream)
+  let streamed = respLen > 2 * chunk
+  if streamed and req.method == HttpHead:
+    # The headers of the GET, and no need to read the file. A smaller one is read
+    # like for the GET: whether that is compressed, and to what length, depends on
+    # the content (#476). The body is dropped further on.
+    emitFileStart(res, status, mime, hdrs, respLen, "", FileSource())
+    return
   file.window(startOff, respLen)
   var body: string
-  if not file.readWindow(if streamed: fileStreamChunk else: int(respLen), body):
+  if not file.readWindow(if streamed: chunk else: int(respLen), body):
     # The file cannot supply the bytes its size promised, so the Content-Length
     # about to be declared would be a lie. Nothing has been sent yet: answer with
     # a status code rather than opening a body that can only end short.

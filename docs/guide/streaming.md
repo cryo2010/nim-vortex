@@ -148,6 +148,23 @@ proc download(req: Request, res: Response) {.async.} =
     for chunk in source: await res.write(chunk)   # backpressure handled per chunk
 ```
 
+Once the client has left, or vortex has ended the response over the handler's head (a
+timeout, a shutdown), `await res.write` and `await res.drained()` fail with
+`RequestGoneError`. Leave it alone: it unwinds the producer, so each `finally` runs and
+nothing goes on reading the source for nobody, and vortex takes it for the ordinary event
+it is. Nothing is answered or logged, [`onError`](/guide/observability#exceptions-onerror) does not hear of it,
+and `onComplete` reports that the client left. So
+
+- in a `try` around the writes, let it through or stop on it (`except RequestGoneError:
+  raise`, before `except CatchableError`), and do not blame the source for it;
+- in a producer that you start with chronos's `asyncSpawn`, catch it if you build with
+  `--panics:on`, which makes any error that escapes such a task end the process.
+
+The synchronous `res.write` and `s.send` of an event stream raise nothing: they return
+`false`, so ask `req.isAlive` or `s.alive`, or await `s.drained()` after a `false`. A
+response that you ended yourself (`res.finish`, `res.abort`) is no error either: a later
+write does nothing, and `res.ended` is true.
+
 The same block works synchronously (`discard res.write(...)` inside it).
 `res.stream` also takes lighter forms: `res.stream(contentType): ...` and
 `res.stream(): ...`, which defaults to `application/octet-stream` (pass a
@@ -156,27 +173,30 @@ The same block works synchronously (`discard res.write(...)` inside it).
 ### Backpressure
 
 `res.write` returns `false` once the unsent backlog reaches
-`respHighWater` (64 KiB). `await res.write` awaits the drain for you; a sync
+`respHighWater` (64 KiB), or once the response has kept the event loop busy for its
+share of the time, about 2 ms: a client that reads fast never lets a backlog build up,
+and other connections of the thread have to get their turn. `await res.write` awaits the drain for you; a sync
 producer that outruns a slow client should instead pause and resume from
 `res.onDrain` (`res.bufferedAmount` reports the current backlog).
 
 A single chunk larger than the high-water mark is accepted whole: `write` never
 takes part of a chunk and never refuses one, so the backlog can overshoot the
-mark by up to one chunk. The verdict is then taken on what is left when the
-call returns, not on what the chunk added: `write` returns `false` only if the
-stream's backlog or the connection's write buffer is *still* at or above the
-mark at that point. A fast peer can absorb a whole 1 MiB chunk inside the call
+mark by up to one chunk. The backlog is then judged by what is left when the
+call returns, not by what the chunk added: by whether the stream's backlog or the
+connection's write buffer is *still* at or above the mark at that point. A fast peer can absorb a whole 1 MiB chunk inside the call
 and get `true` back, which is the common case on HTTP/2 with a wide peer
 window. When it does return `false`, `onDrain` fires once both the stream
-backlog and the connection write buffer are under the mark again. A drain wait
+backlog and the connection write buffer are under the mark again, which may be on
+the next pass of the loop. A drain wait
 registered without a preceding `false` (`await res.drained()` after every
 write, or a `res.onDrain` from a timer) is fine too. On HTTP/2 it fires when
 a socket drain or `WINDOW_UPDATE` leaves both caps under the mark, as after a
-`false`, or on the next loop pass if nothing is queued at all; on HTTP/1.1 once
-the write buffer is empty, and on HTTP/3 once the stream's unsent backlog is
-empty. `drained()` completes at once when nothing is queued. So a
+`false`, or on the next loop pass if nothing is queued at all; on HTTP/3 the same
+for the stream's unsent backlog, as the client acknowledges data; on HTTP/1.1 once
+the write buffer is empty. `drained()` completes at once when nothing is queued, except that after such a
+share of the loop's time it completes on the next pass. So a
 flush-before-finish loop (`while res.bufferedAmount > 0: await res.drained()`)
-can take several turns on HTTP/2, one per drain event, and simply parks while
+can take several turns on HTTP/2 and HTTP/3, one per drain event, and simply parks while
 the peer reads nothing. Chunk size is
 purely a memory / callback trade-off (a 1 MiB chunk retains more per stream
 and earns fewer drain callbacks than a 64 KiB one), and no chunk size can

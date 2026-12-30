@@ -3,7 +3,8 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[atomics, locks, options, uri, tables, json, hashes]
+import std/[atomics, locks, options, uri, tables, json, hashes, monotimes,
+            sets, deques]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
 import ./http1/parser
@@ -14,6 +15,12 @@ import ./filesource
 type
   PathParams* = seq[(string, string)]
     ## Route parameters captured by the router; exposed as req.params.
+
+  KeptEntry* {.acyclic.} = ref object of RootObj
+    ## What was kept of a request, see `keep`; request.nim adds what that is.
+    left*: bool               ## its client went away before the response was complete
+    counted: int              ## what it counts for in keptAnswered or keptLeft, in
+                              ## bytes; 0: not yet
 
   ReqKey* = (int32, uint32, uint32, uint32)
     ## Identifies an in-flight request/stream: (fd, generation, stream id,
@@ -89,6 +96,11 @@ type
   TaskRun* = proc (box: pointer, run: bool) {.nimcall, gcsafe.}
     ## Run a posted task, or with `run = false` only free it.
 
+  AnswerKind* = enum
+    akPlain                   ## what the application sent, as it is
+    akCompressed              ## compressed by vortex, see dropRanges
+    akFailed                  ## the 500 of a body that raised, see failTask
+
   OutMsg* = object
     ## A message produced off-loop (worker thread), routed back to the
     ## owning event loop. HTTP responses arrive in protocol-neutral packed
@@ -115,6 +127,7 @@ type
                               ## omSendFile: a BlockingDataProc
     buf*: pointer             ## omFileChunk: the pooled read buffer (code = bytes read)
     n64*: int64               ## total Content-Length (omFileStart)
+    answer*: AnswerKind       ## omHttp
     release*: PinRelease      ## the pin this message releases when applied
                               ## (prNone = none). Exactly one message per pin
                               ## acquisition carries a non-prNone release: a
@@ -132,6 +145,8 @@ type
   WsTally = object
     bytes: int     ## in frames this queue holds for the WebSocket
     over: bool     ## it passed the limit: the loop has been told to drop it
+    told: bool     ## another thread read `bufferedAmount` with these the last to
+                   ## leave: onDrain is owed once they have
 
   Outbox* = object
     ## MPSC channel into an event loop: workers push, the loop drains on
@@ -143,7 +158,7 @@ type
     closed: bool      ## under `lock`: the loop is gone and push drops messages
     wsQueued: Table[WsKey, WsTally]  ## under `lock`: WebSocket frames in `msgs`
     wsTaken: Table[WsKey, WsTally]   ## under `lock`: those the loop is applying
-    wsBacklog: Table[WsKey, int]     ## under `lock`: what the loop itself has
+    wsBacklog: Table[WsKey, WsTally] ## under `lock`: what the loop itself has
                                      ## unsent, entries for the slow ones only
     wsApplied: Table[WsKey, int]     ## loop thread only: bytes of `wsTaken` that
                                      ## have reached the loop's own count and not
@@ -158,6 +173,12 @@ type
     csActive,    ## reading/handling requests
     csClosing,   ## flush pending output, then close
     csDraining   ## half-closed; read and discard peer bytes, then close
+
+  WriteShare* = object
+    ## What a response or a WebSocket has written in one pass of the loop: noteWrite,
+    ## shareSpent.
+    pass: uint32              ## LoopCore.pass
+    cost: int
 
   StallClock* = object
     ## How long a multiplexed (h2, h3) peer has kept us from sending what we owe
@@ -201,6 +222,16 @@ type
     ## A streaming response's onDrain: called on the loop thread when the
     ## write backlog empties. Reconstructs a Response from the handle words
     ## and invokes the user callback (request.nim). Loop-thread only.
+
+  DrainWaiter* = proc (resume: bool): bool {.gcsafe, raises: [].}
+    ## A coroutine in `await res.drained()`. False if it waits no more (it was
+    ## cancelled, say). `resume` lets it go on.
+
+  RespDrain* = ref object
+    ## Who waits for a streaming response to drain: the application's onDrain, of
+    ## which there is one, and any number of coroutines (#460).
+    app*: RespDrainCb
+    waiters*: seq[DrainWaiter]
 
   BodyCb* = proc (chunk: openArray[char], last: bool) {.gcsafe.}
     ## An inbound streaming body sink (req.onBody): called on the loop thread
@@ -249,12 +280,16 @@ type
     cachedQuery*: Table[string, string]
     cachedJson*: JsonNode
     pathParams*: PathParams   ## written by the router at match time
+    route*: string            ## the matched pattern, noted if a request hook is set
     respStreaming*: bool      ## a streamed response is open (res.sendHead)
     respComp*: RootRef        ## streaming compressor (Gzip/BrotliStream upcast);
                               ## nil = identity. Its =destroy frees the codec
                               ## state when the carrier is reset/deleted.
     respEnc*: string          ## "gzip"/"br" for respComp (empty = none)
-    onRespDrain*: RespDrainCb ## streamed-response drain callback
+    waitSince*: int64         ## HTTP/2 and 3: nowSec of the sweep from which
+                              ## responseTimeout counts (unanswered); 0 = the next
+    writes*: WriteShare       ## by res.write, see turnSpent
+    onRespDrain*: RespDrain   ## who waits for the response to drain; nil = nobody
     drainKickQueued*: bool    ## this carrier's key is already on
                               ## LoopCore.drainKicks, so a burst of onDrain
                               ## registrations queues one kick, not one each
@@ -324,9 +359,13 @@ type
     ssl*: pointer             ## SSL* for TLS connections, nil for plaintext
     handshaking*: bool        ## TLS handshake still in progress
     awaitingProxy*: bool      ## reading a PROXY-protocol header before TLS/HTTP
+    proxySeen*: int32         ## bytes of an incomplete PROXY header at the last look
+    proxySkip*: int32         ## bytes of an accepted PROXY header still to be read
     alpn*: string             ## negotiated protocol ("" until known)
     h2*: RootRef              ## http2.codec.H2Conn; nil = HTTP/1 (loop-only)
     ws*: RootRef              ## websocket.codec.WsConn; nil = not upgraded
+    upgraded*: KeptEntry      ## HTTP/1: the request that became `ws`, readable for
+                              ## as long as that is there, as a stream's is
     deadline*: int64          ## coarse monotonic seconds; 0 = no timeout
     dlKind*: DeadlineKind
     stall*: StallClock        ## h2: output held back by the peer's window
@@ -406,6 +445,11 @@ type
                               ## reads are quiet until eventloop.unparkReads
     peerHalfClosed*: bool     ## peer sent FIN (half-close): no more requests,
                               ## but a buffered one still gets its response
+    pipeHeld*: bool           ## HTTP/1: the next pipelined request waits, see
+                              ## eventloop.holdPipeline (#453)
+    inputLeft*: bool          ## its turn ended with input still to be handled in
+                              ## rbuf, or HTTP/2 requests to be dispatched (#478)
+    turnQueued*: bool         ## it is in Loop.turns
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
     respFraming*: RespFraming ## how the open streaming body is delimited
     respBackedUp*: bool       ## write() reported backpressure; onDrain pending
@@ -422,7 +466,7 @@ type
                               ## drained, so a level-triggered fd never reports
                               ## readable for those bytes again: the loop owes
                               ## this connection another read once the block
-                              ## clears (see eventloop sslReady, #366).
+                              ## clears (see eventloop Loop.turns, #366).
     bodyReadPaused*: bool     ## reads paused: bodyUnacked hit the high-water, so
                               ## the socket recv loop stops pulling (kernel holds
                               ## the rest as TCP backpressure) until ackBody drains
@@ -662,13 +706,24 @@ type
     # The fields above outlive the loop; `conns` must stay the first of the rest.
     conns*: ConnTable
     h3slots*: seq[H3SlotEntry]
+    firstGen*: uint32         ## the generation a slot starts with. Random, as it
+                              ## is part of every ReqKey: a client that could tell
+                              ## the whole key would pick stream ids that all meet
+                              ## in one slot of the tables of requests (#522)
     altSvc*: string           ## advertised on h1/h2 responses when h3 is on
     dateStr*: string          ## cached RFC 7231 date, refreshed once/second
     serverHeader*: string
     secHeaders*: seq[(string, string)]  ## OWASP baseline injected on responses
                                         ## when settings.securityHeaders is set
                                         ## (loop-thread only, precomputed once)
-    nowSec*: int64            ## coarse monotonic seconds, updated per tick
+    nowSec*: int64            ## coarse monotonic seconds, as of the event being
+                              ## handled. A timeout that starts now: deadlineIn
+    turnEnds*: int64          ## getMonoTime ticks until which the connection the
+                              ## loop is busy with may go on, see turnOver
+    phaseEnds*: int64         ## see beginTurn
+    turnAsked: int64          ## when turnOver last read the clock,
+    turnStep, turnSkip: int32 ## for how many units, and how many it has yet to skip
+    pass*: uint32             ## counts the passes of the event loop
     wsDue*: seq[RootRef]      ## WebSockets the loop has to look at once no user
                               ## code is on the stack: see wsQueueDue
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
@@ -683,6 +738,11 @@ type
       ## Pending `res.trailers` per in-flight streamed response, emitted by
       ## `res.finish` after the body (loop-thread only). Empty for the common
       ## case, so a response that sets no trailers pays only one failed lookup.
+    resumes*: seq[(int32, uint32)]
+      ## The (fd, gen) of HTTP/2 and HTTP/3 connections whose turn was over before
+      ## each stream that may go on had its onDrain called (h2ResumeProducers,
+      ## h3ResumeProducers): the loop goes on with them on its next pass
+      ## (driveResumes), which does not wait (#478).
     drainKicks*: seq[ReqKey]
       ## Streamed responses that just registered `res.onDrain` (directly or via
       ## `res.drained()`), each owed one loop pass that fires the callback if the
@@ -709,15 +769,27 @@ type
     callDepth*: int           ## of `nested`
     laters*: seq[LaterCall]
     inLaters*: bool
-    clientLefts*: seq[ReqKey]
+    clientLefts*: HashSet[ReqKey]
       ## Requests whose client went away before the response was complete, the
-      ## last `clientLeftCap` of them (a ring; `clientLeftNext` is the next slot
-      ## to overwrite). Once a request's state is freed this is all that tells
-      ## that case from an answered request, whose dropped `req.blocking` work
-      ## must be reported (#433). Written only on such a teardown, so an
-      ## ordinary request never touches it. An entry pushed out reads as
-      ## answered: reported too often rather than not at all.
-    clientLeftNext*: int
+      ## last `clientLeftCap` of them (`clientLeftOrder`, oldest first). Once a
+      ## request's state is freed this is all that tells that case from an
+      ## answered request, whose dropped `req.blocking` work must be reported
+      ## (#433), and that tells a producer to stop (#479): so it has room for all
+      ## the clients that may leave a loop together. Written only on such a
+      ## teardown, so an ordinary request never touches it. An entry pushed out
+      ## reads as answered: reported too often rather than not at all.
+    clientLeftOrder*: Deque[ReqKey]
+    running: seq[tuple[key: ReqKey, kept: KeptEntry]]
+      ## The requests whose handler, or body sink, is on the stack, with what is left
+      ## of those that ended meanwhile. Most HTTP/2 and HTTP/3 requests do: they are
+      ## answered from inside their handler. So these stay out of `kept` (#478).
+    runningKept: int          ## how many of `running` have such an entry
+    awaited: Table[ReqKey, int]
+      ## Those whose async handler is suspended, with the number of such futures.
+    kept*: Table[ReqKey, KeptEntry]
+      ## What is left of requests that ended before their async handler: see `keep`.
+    keptAnswered*, keptLeft*: int
+      ## Bytes of `kept` that count towards keptAnsweredMax and keptLeftMax.
     events*: seq[RequestLife]
       ## Requests that are over (or whose client is, for `onDisconnect`), for the
       ## loop to report at the end of its pass
@@ -826,15 +898,6 @@ func h3SlotOf*(fd: int32): int {.inline.} =
   ## Decode a negative h3 Request-handle fd back to its slot index (inverse of
   ## h3SlotFd). Callers must bounds/gen-check the slot; only valid for fd < 0.
   int(-fd) - 2
-
-proc callStreamRoute*(core: ptr LoopCore, fd: int32, gen: uint32,
-                      stream: uint32): bool {.inline.} =
-  ## Invoke the streaming predicate from its raw (proc, env) pair -- exactly how
-  ## the compiler calls a closure -- without touching any refcount. See
-  ## RawClosure. Only call when hasStreamRoute(core).
-  cast[proc (core: ptr LoopCore, fd: int32, gen: uint32, stream: uint32,
-             env: pointer): bool {.nimcall, gcsafe.}](
-    core.streamRouteRaw.prc)(core, fd, gen, stream, core.streamRouteRaw.env)
 
 proc isDraining*(shared: ptr ServerShared): bool {.inline.} =
   ## Any thread. False for a server that was never started.
@@ -1000,7 +1063,8 @@ proc pushWsFrame*(ob: ptr Outbox, msg: sink OutMsg, limit: int) =
   let key: WsKey = (msg.fd, msg.gen, msg.stream)
   let size = msg.data.len
   acquire ob.lock
-  let ahead = ob.wsTaken.getOrDefault(key).bytes + ob.wsBacklog.getOrDefault(key)
+  let ahead = ob.wsTaken.getOrDefault(key).bytes +
+              ob.wsBacklog.getOrDefault(key).bytes
   if ob.closed:
     release ob.lock
     return
@@ -1078,27 +1142,42 @@ proc wsUnsettled*(ob: ptr Outbox, key: WsKey): bool {.inline.} =
   ## backlog? Loop thread only.
   ob != nil and ob.wsApplied.len > 0 and key in ob.wsApplied   # nil: a unit test's
 
-proc noteWsBacklog*(ob: ptr Outbox, key: WsKey, bytes: int) =
+proc noteWsBacklog*(ob: ptr Outbox, key: WsKey, bytes: int): bool =
   ## Publish what a WebSocket has unsent on its loop. The frames taken over so far
   ## are part of that, or gone out: they stop counting as taken in the same step,
-  ## so that no other thread sees them twice or not at all. Loop thread only.
+  ## so that no other thread sees them twice or not at all. True if nothing is left
+  ## of what another thread was told of (wsQueuedBytes). Loop thread only.
   var applied: int
   discard ob.wsApplied.pop(key, applied)
   acquire ob.lock
   if not ob.closed:
-    if bytes > 0: ob.wsBacklog[key] = bytes
-    else: ob.wsBacklog.del key
+    var told = ob.wsBacklog.getOrDefault(key).told
     if applied > 0:
-      ob.wsTaken.withValue(key, t): t.bytes -= applied
+      ob.wsTaken.withValue(key, t):
+        t.bytes -= applied
+        if t.told and t.bytes <= 0:
+          told = true
+          t.told = false
+    if bytes > 0: ob.wsBacklog[key] = WsTally(bytes: bytes, told: told)
+    else:
+      ob.wsBacklog.del key
+      result = told
   release ob.lock
 
 proc wsQueuedBytes*(ob: ptr Outbox, key: WsKey, onLoop: bool): int =
   ## Bytes queued for a WebSocket and not sent; without what the loop itself holds
   ## when `onLoop`, whose own count is exact. Any thread, any time.
+  var told = onLoop
+  template count(table: Table[WsKey, WsTally]) =
+    table.withValue(key, t):
+      result += t.bytes
+      if not told and t.bytes > 0:
+        t.told = true
+        told = true
   acquire ob.lock
-  result = ob.wsQueued.getOrDefault(key).bytes +
-           ob.wsTaken.getOrDefault(key).bytes
-  if not onLoop: result += ob.wsBacklog.getOrDefault(key)
+  count ob.wsQueued               # the last to leave first
+  count ob.wsTaken
+  if not onLoop: count ob.wsBacklog
   release ob.lock
   if onLoop: result -= ob.wsApplied.getOrDefault(key)
 
@@ -1188,15 +1267,15 @@ proc onOwnLoopThread(core: ptr LoopCore): bool {.inline.} =
   if pinThreadId == 0: pinThreadId = getThreadId()
   pinThreadId == core.threadId
 
-const clientLeftCap* = 1024               ## LoopCore.clientLefts: 16 KiB a loop
+const clientLeftCap* = 16 * 1024          ## LoopCore.clientLefts: 1 MiB a loop
 
 proc noteClientLeft*(core: ptr LoopCore, key: ReqKey) =
   ## The request `key` ends with its response incomplete (loop thread; called by
   ## each codec's teardown before it frees the request's state).
-  if core.clientLefts.len < clientLeftCap: core.clientLefts.add key
-  else:
-    core.clientLefts[core.clientLeftNext] = key
-    core.clientLeftNext = (core.clientLeftNext + 1) mod clientLeftCap
+  if core.clientLefts.containsOrIncl(key): return
+  core.clientLeftOrder.addLast key
+  if core.clientLeftOrder.len > clientLeftCap:
+    core.clientLefts.excl core.clientLeftOrder.popFirst()
 
 func reqKey*(fd: int32, gen: uint32, stream: uint32,
              serial: uint32): ReqKey {.inline.} =
@@ -1215,6 +1294,106 @@ proc conn*(core: ptr LoopCore, fd: int32, gen: uint32): ptr Connection =
   if fd < 0 or int(fd) >= core.conns.len: return nil
   result = core.conns.at(int(fd))
   if result.gen != gen or result.state == csFree: return nil
+
+# --- the clock --------------------------------------------------------------
+
+when defined(linux):
+  const clockMonotonicCoarse = posix.ClockId(6)
+    ## CLOCK_MONOTONIC_COARSE (Linux 2.6.32+, stable kernel ABI value 6): a
+    ## cheaper, vDSO-served monotonic clock. Only whole seconds are needed, so
+    ## its coarser (~jiffy) resolution is irrelevant; this avoids the finer
+    ## CLOCK_MONOTONIC read getMonoTime() does. Hardcoding the value (vs importing
+    ## the C macro) keeps it independent of feature-test macros. Falls back to
+    ## getMonoTime if the call ever fails.
+  proc monoSec*(): int64 {.inline.} =
+    var ts: posix.Timespec
+    if posix.clock_gettime(clockMonotonicCoarse, ts) == 0:
+      return int64(clong(ts.tv_sec))
+    getMonoTime().ticks div 1_000_000_000
+else:
+  proc monoSec*(): int64 {.inline.} =
+    getMonoTime().ticks div 1_000_000_000
+
+const
+  turnNs = 2_000_000
+    ## How long one connection may keep the loop thread busy before the others get
+    ## their turn: enough for a few megabytes of a plain upload, so that taking
+    ## turns costs a busy connection next to nothing.
+  phaseNs = 10_000_000
+    ## How long the connections of one phase of a pass (those the selector
+    ## reported, those that wait in `turns`, ...) may take such turns.
+  lateTurnNs = 250_000
+    ## The turn of the rest of them, so that very many busy ones add up to little.
+
+proc startTurn(core: ptr LoopCore, now: int64) {.inline.} =
+  core.turnEnds = now + (if now < core.phaseEnds: turnNs else: lateTurnNs)
+  core.turnAsked = now
+  core.turnStep = 1
+  core.turnSkip = 0
+
+proc beginPhase*(core: ptr LoopCore) =
+  ## The first turn begins with it.
+  let now = getMonoTime().ticks
+  core.phaseEnds = now + phaseNs
+  core.startTurn(now)
+
+proc beginTurn*(core: ptr LoopCore) =
+  ## The loop turns to the next connection: from now on `turnOver` tells when that
+  ## has had its share.
+  core.startTurn(getMonoTime().ticks)
+
+proc phaseOver*(core: ptr LoopCore): bool =
+  getMonoTime().ticks >= core.phaseEnds
+
+const
+  quickNs = 100_000
+    ## Units that take less than this together are quick, see turnOver.
+  quickUnits = 8
+    ## Most of them that go by between two looks at the clock.
+
+proc askClock(core: ptr LoopCore): bool =
+  let now = getMonoTime().ticks
+  core.turnStep = if now - core.turnAsked < quickNs: min(2 * core.turnStep, quickUnits)
+                  else: 1
+  core.turnSkip = core.turnStep - 1
+  core.turnAsked = now
+  result = now >= core.turnEnds
+  if result: core.turnSkip = 0         # and still over when asked again
+
+proc turnOver*(core: ptr LoopCore): bool {.inline.} =
+  ## Has the connection the loop is busy with had its share of this pass? Asked
+  ## after each unit of a client's work (a read, a frame, a message, a request)
+  ## wherever one client can bring any number of them: what is left then waits for
+  ## the next turn, and the loop's other connections get theirs (#478). Measured
+  ## in time, as nothing else tells what a unit costs: a message of 1 KB may
+  ## inflate to a megabyte.
+  ##
+  ## Asked after a unit, never before, so that each turn gets something done. The
+  ## event loop sets the end (eventloop.beginTurn). Code that runs outside a turn
+  ## finds an old one, does a few units at most and leaves the rest to the loop.
+  ##
+  ## A look at the clock costs up to half of what a small WebSocket message does. So
+  ## while units are quick only every second, fourth and then eighth one takes it
+  ## (#478): a turn can run over by seven slow units that follow on quick ones, and
+  ## by one where all of them are slow.
+  if core.turnSkip > 0:
+    dec core.turnSkip
+    return false
+  core.askClock
+
+func satAdd*(a, b: int): int {.inline.} =
+  ## a + b for non-negative operands, high(int) instead of an OverflowDefect: a
+  ## configured limit of high(int) is a valid "no limit".
+  if a > high(int) - b: high(int) else: a + b
+
+proc deadlineIn*(secs: int): int64 {.inline.} =
+  ## The LoopCore.nowSec at which a timeout of `secs` seconds that starts now is
+  ## over. Every deadline comes from here. The clock counts whole seconds, and the
+  ## current one has partly gone by, so one is added: a timeout is never early, and
+  ## up to about two seconds late. Read afresh, as `nowSec` may be older than the
+  ## handler that ran since. (One that is kept as its start, `at`, is over once
+  ## `nowSec - at > secs`, for the same reason.)
+  satAdd(satAdd(int(monoSec()), secs), 1)
 
 # --- typed pin accounting ---------------------------------------------------
 
@@ -1264,8 +1443,11 @@ func inputPausePins*(c: Connection): int32 =
 func inputPausePins*(c: ptr Connection): int32 {.inline.} = inputPausePins(c[])
 
 func readsHeld*(c: ptr Connection): bool {.inline.} =
-  ## A full receive buffer cannot be drained now, because of a worker.
-  if c.h2 != nil: c.inputPausePins > 0 else: c.totalPins > 0
+  ## A full receive buffer cannot be drained now: because of a worker, or, on
+  ## HTTP/1, as the request in it is not answered yet or the next ones have to
+  ## wait. What the client goes on sending stays in the kernel.
+  if c.h2 != nil: c.inputPausePins > 0
+  else: c.totalPins > 0 or (c.ws == nil and (c.awaitingResponse or c.pipeHeld))
 
 proc hold*(h: var HeldWork, stream: uint32, bytes: int) =
   ## An empty body too: `drop` takes one entry per task, and must not take that of
@@ -1316,10 +1498,20 @@ proc releasePin*(s: ptr H3SlotEntry, k: PinKind) {.inline.} =
   doAssert s.pins[k] > 0, "pin release without a matching acquire"
   s.pins.dec k
 
-const fileChunkCap* = 256 * 1024
-  ## Size of a pooled sendFile read buffer (one worker read hop). MUST stay >=
-  ## staticfiles.fileStreamChunk (the bytes a hop reads into it); the two are
-  ## kept equal. Larger chunks cut the per-hop reopen overhead (issue #274).
+const
+  fileChunkCap* = 256 * 1024
+    ## Size of a pooled sendFile read buffer. Larger chunks spread the cost of the
+    ## hop to a worker and back (#274).
+  fileChunkStream* = 64 * 1024
+    ## What an HTTP/2 or HTTP/3 stream has read into one, see fileChunkLen.
+
+func fileChunkLen*(fd: int32, stream: uint32): int =
+  ## The bytes a sendFile response reads at a time. A client that stops reading
+  ## leaves up to two of these behind per response. Over HTTP/1.1 that takes a
+  ## connection each. Over HTTP/2 and HTTP/3 one connection has hundreds, so there
+  ## it is no more than a producer that paces itself leaves (respHighWater, #477),
+  ## for some more time of the server's per byte.
+  if fd >= 0 and stream == 0: fileChunkCap else: fileChunkStream
 
 proc chunkTake*(p: var ChunkPool): pointer =
   ## Borrow a buffer for a file-read worker to fill (loop thread only).
@@ -1328,7 +1520,7 @@ proc chunkTake*(p: var ChunkPool): pointer =
   p.all.add result
 
 const chunkPoolMaxFree* = 16
-  ## Cap on idle pooled buffers kept per loop (16 x 256KiB = 4MiB). Without a cap
+  ## Cap on idle pooled buffers kept per loop (16 x 256 KiB = 4 MiB). Without a cap
   ## the free-list floats to peak-ever concurrency and pins that memory for the
   ## loop's life after a burst subsides; buffers returned past the cap are freed.
 
@@ -1358,6 +1550,19 @@ const respHighWater* = 64 * 1024
   ## smaller app-level high-water keeps the wire full while cutting the retained
   ## per-connection wbuf and per-stream pendingBody backlog ~4x (streamdownload
   ## RSS). Well above one segment batch, so streaming throughput is unaffected.
+
+proc noteWrite*(core: ptr LoopCore, s: var WriteShare, n: int) =
+  const perWrite = 4096          # so that sixteen small ones are enough, too
+  if s.pass != core.pass: s = WriteShare(pass: core.pass)
+  s.cost += n + perWrite
+
+proc shareSpent*(core: ptr LoopCore, s: WriteShare): bool =
+  ## Has this producer written its share of this pass of the loop (#502)? A client
+  ## that reads fast never lets a backlog build up, so a producer that stops only for
+  ## that would write all it has in one go. Time ends the share, as in turnOver, but
+  ## not before the producer has written a fair amount itself: a broadcast that takes
+  ## long because of its many clients must not make each of them look slow.
+  s.pass == core.pass and s.cost >= respHighWater and core.turnOver
 
 proc stallExpired*(s: var StallClock, now, limit: int64,
                    owesResponse, owesWs: bool): bool =
@@ -1419,6 +1624,137 @@ proc reportError*(core: ptr LoopCore, info: RequestInfo, e: ref Exception,
   except Exception as raised:
     opLog(printable("onError raised " & $raised.name & ": " & raised.msg))
 
+# --- the request of a handler that still runs (#492) -------------------------
+#
+# An HTTP/2 stream is dropped as its response completes, an HTTP/3 stream once that
+# was acknowledged, and an HTTP/1 connection moves on to its next request. Handlers
+# may go on after that: middleware logs the request, an async handler awaits
+# something more, either may raise. So what they can ask of the request is set
+# aside where it ends, if its handler still runs, until that is done.
+#
+# Such a request counts towards no other limit: its stream and its connection are
+# gone, and its client can open the next. What waits for async handlers is therefore
+# bounded per loop (#492). Requests that the client gave up on have a bound of their
+# own, so they cannot take the room of the answered ones.
+
+const
+  keptAnsweredMax* = 16 * 1024 * 1024     ## body included
+  keptLeftMax* = 4 * 1024 * 1024          ## these are kept without their body
+
+var keepRequest*: proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
+                                                           raises: [].}
+  ## Internal: hands the request to `putKept`. Set by request.nim, which knows
+  ## what there is to keep, as the program starts.
+
+var keptCost*: proc (entry: KeptEntry): int {.nimcall, gcsafe, raises: [].}
+  ## Internal, from request.nim too: the memory that `entry` takes, in bytes. More
+  ## than 0.
+
+proc handlersRun*(core: ptr LoopCore): bool {.inline.} =
+  ## Internal, for `keep`: is there a handler that is not done yet?
+  core.running.len > 0 or core.awaited.len > 0
+
+proc count(core: ptr LoopCore, entry: KeptEntry): bool =
+  ## Whether there is room for `entry`. One alone always has it, or a body as large
+  ## as `maxBodySize` allows could be too large to keep.
+  let (held, most) = if entry.left: (addr core.keptLeft, keptLeftMax)
+                     else: (addr core.keptAnswered, keptAnsweredMax)
+  let cost = block: {.cast(gcsafe).}: keptCost(entry)
+  result = held[] == 0 or held[] + cost <= most
+  if result:
+    held[] += cost
+    entry.counted = cost
+
+proc isRunning(core: ptr LoopCore, key: ReqKey): bool =
+  for r in core.running:
+    if r.key == key: return true
+
+proc putAwaited(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
+  if core.count(entry): core.kept[key] = entry
+  else: core.awaited.del key           # nothing to let go of when it is done
+
+proc putKept*(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
+  ## Internal, for `keepRequest`. Without room for it the request reads as empty from
+  ## now on. While its handler is on the stack there is no need to ask: a loop has
+  ## only so many of those, and middleware that logs has to find its request.
+  for r in core.running.mitems:
+    if r.key == key:
+      if r.kept == nil: inc core.runningKept
+      r.kept = entry
+      return
+  core.putAwaited(key, entry)
+
+proc anyKept*(core: ptr LoopCore): bool {.inline.} =
+  ## Internal: is there anything for `keptOf` to find?
+  core.runningKept > 0 or core.kept.len > 0
+
+proc keptOf*(core: ptr LoopCore, key: ReqKey): KeptEntry =
+  ## Internal: what was kept of the request, nil if nothing.
+  if core.runningKept > 0:
+    for r in core.running:
+      if r.kept != nil and r.key == key: return r.kept
+  if core.kept.len > 0: core.kept.getOrDefault(key) else: nil
+
+proc keepIfHandled*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
+  ## Internal, for `keep`.
+  if core.kept.len > 0 and key in core.kept: return
+  for r in core.running:
+    if r.key == key:
+      # By far the most common: answered from inside its handler (#478).
+      if r.kept == nil: {.cast(gcsafe).}: keepRequest(core, key)
+      return
+  if core.awaited.len > 0 and key in core.awaited:
+    {.cast(gcsafe).}: keepRequest(core, key)
+
+template keep*(core: ptr LoopCore, key: ReqKey) =
+  ## The request `key` is about to go. Make this call while it can still be read.
+  if core.handlersRun: core.keepIfHandled(key)
+
+proc release(core: ptr LoopCore, key: ReqKey) =
+  if core.kept.len == 0 or key in core.awaited or core.isRunning(key): return
+  let entry = core.kept.getOrDefault(key)
+  if entry == nil: return
+  if entry.left: core.keptLeft -= entry.counted
+  else: core.keptAnswered -= entry.counted
+  core.kept.del key
+
+proc startRunning*(core: ptr LoopCore, key: ReqKey) {.inline.} =
+  ## Internal, for `handling`.
+  core.running.add (key, nil)
+
+proc doneRunning*(core: ptr LoopCore, key: ReqKey) =
+  ## Internal, for `handling`.
+  if core.running.len == 0: return
+  let entry = move core.running[^1].kept
+  core.running.setLen(core.running.len - 1)
+  if entry == nil:
+    core.release key
+    return
+  dec core.runningKept
+  if core.running.len > 0 and core.isRunning(key):
+    core.putKept(key, entry)                               # further out as well
+  elif core.awaited.len > 0 and key in core.awaited: core.putAwaited(key, entry)
+
+template handling*(core: ptr LoopCore, key: ReqKey, call: untyped) =
+  ## Make `call`, into the application, for the request `key`.
+  let handled = key
+  core.startRunning handled
+  try: call
+  finally: core.doneRunning handled
+
+proc handlerWaits*(core: ptr LoopCore, key: ReqKey) =
+  ## A future of the request's handler is not finished yet: `handlerDone` follows.
+  inc core.awaited.mgetOrPut(key, 0)
+
+proc handlerDone*(core: ptr LoopCore, key: ReqKey) =
+  var last = false
+  core.awaited.withValue(key, n):
+    dec n[]
+    last = n[] == 0
+  if last:
+    core.awaited.del key
+    core.release key
+
 const maxCallDepth* = 16
   ## How deep the callbacks that streams, responses and connections get at their end,
   ## or once they have drained, are made inside each other. An application may end
@@ -1476,28 +1812,31 @@ proc callSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
   core.nested:
     noteDrainFire(core)                  # a teardown callback runs (#421)
     try: cb(toOpenArray("", 0, -1), true)
-    except Exception: discard            # reported by attachSink
+    except Exception: discard            # attachSink's do not raise
     core.letGo cb
 
-proc callDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
+proc callDrain*(core: ptr LoopCore, drain: var RespDrain, fd: int32,
                 gen, stream: uint32): bool {.raises: [], discardable.} =
-  ## Take an onDrain and call it. False if it raised: a producer of a response still
-  ## open will not go on with that, so it is to be cut.
+  ## Take an onDrain and call it, and resume every coroutine that waits. False if the
+  ## onDrain raised: a producer of a response still open will not go on with that, so
+  ## it is to be cut.
   if drain == nil: return true
-  var cb: RespDrainCb
+  var cb: RespDrain
   swap(cb, drain)
   result = true
   core.nested:
     noteDrainFire(core)                  # #421
-    try: cb(core, fd, gen, stream)
-    except Exception: result = false     # reported by onDrain
+    if cb.app != nil:
+      try: cb.app(core, fd, gen, stream)
+      except Exception: result = false   # reported by onDrain
+    for wake in cb.waiters: discard wake(resume = true)
     core.letGo cb
 
 proc callSinkLater(core: ptr LoopCore, sink: BodyCb) =
   var sink = sink
   core.later(proc () {.gcsafe, raises: [].} = core.callSink(sink))
 
-proc callDrainLater(core: ptr LoopCore, drain: RespDrainCb, fd: int32,
+proc callDrainLater(core: ptr LoopCore, drain: RespDrain, fd: int32,
                     gen, stream: uint32) =
   var drain = drain
   core.later(proc () {.gcsafe, raises: [].} = core.callDrain(drain, fd, gen, stream))
@@ -1507,7 +1846,7 @@ proc endSink*(core: ptr LoopCore, sink: var BodyCb) {.raises: [].} =
   if sink != nil and core.deep: core.callSinkLater(move sink)
   else: core.callSink(sink)
 
-proc endDrain*(core: ptr LoopCore, drain: var RespDrainCb, fd: int32,
+proc endDrain*(core: ptr LoopCore, drain: var RespDrain, fd: int32,
                gen, stream: uint32) {.raises: [].} =
   ## The response of this onDrain is over: callDrain, now or in its turn.
   if drain != nil and core.deep: core.callDrainLater(move drain, fd, gen, stream)
@@ -1521,6 +1860,21 @@ proc reportWsError*(core: ptr LoopCore, fd: int32, stream: uint32,
                   elif stream != 0: HttpProtocol.Http2
                   else: HttpProtocol.Http11
   reportError(core, info, e, "a WebSocket callback")
+
+proc callStreamRoute*(core: ptr LoopCore, fd: int32, gen: uint32,
+                      stream: uint32): bool {.gcsafe, raises: [].} =
+  ## Invoke the streaming predicate from its raw (proc, env) pair -- exactly how
+  ## the compiler calls a closure -- without touching any refcount. See
+  ## RawClosure. Only call when hasStreamRoute(core).
+  ##
+  ## One that raises has not picked the request, which is served as a buffered one:
+  ## the parser that asks has no request to give up yet, only a connection (#455).
+  forgetReported()
+  try:
+    result = cast[proc (core: ptr LoopCore, fd: int32, gen: uint32,
+                        stream: uint32, env: pointer): bool {.nimcall, gcsafe.}](
+      core.streamRouteRaw.prc)(core, fd, gen, stream, core.streamRouteRaw.env)
+  except Exception as e: core.reportError(RequestInfo(), e, "the streamRoute predicate")
 
 proc noteDelivered*(s: var StallClock, queued: int) =
   ## `queued` bytes of what the socket accepted are still in its send queue. A
@@ -1591,6 +1945,7 @@ proc endLife*(core: ptr LoopCore, rs: var RequestState,
   ## The request is over, now. (HTTP/1 goes through endH1.)
   if rs.life == nil: return
   if outcome == RequestOutcome.Completed: dropGone(core, rs)
+  rs.life.info.route = rs.route
   let life = move rs.life
   if core.config.onComplete.prc != nil: life.conclude(outcome)
   if life.over or life.onGone.len > 0: core.events.add life
@@ -1603,6 +1958,7 @@ proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
     endLife(core, rs, RequestOutcome.Completed)
   else:
     dropGone(core, rs)
+    rs.life.info.route = rs.route
     rs.life.endPos = c.stall.taken + c.pendingOut
     c.ending.add move rs.life
 
@@ -1667,11 +2023,6 @@ proc releaseFlushHold*(c: ptr Connection): bool {.inline.} =
   if c.flushHold > 0: dec c.flushHold
   c.flushHold == 0
 
-func satAdd*(a, b: int): int {.inline.} =
-  ## a + b for non-negative operands, high(int) instead of an OverflowDefect: a
-  ## configured limit of high(int) is a valid "no limit".
-  if a > high(int) - b: high(int) else: a + b
-
 proc endedEarly*(c: ptr Connection): bool {.inline.} =
   ## HTTP/1: the response is over while request body bytes are still to come. The
   ## parser is somewhere inside that body, so the connection must never parse
@@ -1705,6 +2056,15 @@ proc bodyCap*(rs: RequestState, serverMax: int): int {.inline.} =
   ## The largest body this request may have.
   if rs.bodyLimit.isSome: rs.bodyLimit.get else: serverMax
 
+proc unanswered*(rs: var RequestState, now, limit: int64): bool =
+  ## responseTimeout for a stream (#457), asked once a second: has this request,
+  ## which has arrived in full, been without a response for `limit` seconds? Counted
+  ## from a sweep, and with `>`, as the seconds are whole: never early, and up to two
+  ## seconds late.
+  if rs.responded or not rs.bodyEnded: return false
+  if rs.waitSince == 0: rs.waitSince = now
+  now - rs.waitSince > limit
+
 proc clearRespHeaders*(core: ptr LoopCore, fd: int32, gen: uint32) =
   ## Drop any pending `res.headers` for a connection/slot being torn down (a
   ## request that set headers but never sent). No-op when unused; the table is
@@ -1726,6 +2086,7 @@ proc dropRequestEntries*(core: ptr LoopCore, c: ptr Connection) =
   ## the serial, such an entry can no longer leak into the next request, but it
   ## would otherwise sit in the table until the connection closes, one per
   ## request on a long keep-alive connection. Two O(1) len checks when unused.
+  core.keep reqKey(c.fd, c.gen, 0, c.reqSerial)
   endH1(core, c)              # every response path did; a no-op then (#430)
   if core.respHeaders.len > 0:
     core.respHeaders.del reqKey(c.fd, c.gen, 0, c.reqSerial)
@@ -1740,15 +2101,18 @@ proc resetRequest*(rs: var RequestState) =
   ## released between keep-alive requests.
   rs.responded = false
   rs.fileAnswer = false
+  rs.waitSince = 0
   rs.urlCached = false
   rs.queryCached = false
   rs.jsonCached = false
   rs.cachedJson = nil
   rs.pathParams.setLen(0)
+  rs.route = ""
   rs.respStreaming = false
   rs.respComp = nil           # frees the streaming codec state (=destroy)
   rs.respEnc = ""
   rs.onRespDrain = nil
+  rs.writes = default(WriteShare)
   rs.drainKickQueued = false  # a kick still queued for the old request finds
                               # no callback; a new registration queues afresh
   rs.reqStreaming = false
@@ -1811,10 +2175,13 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.ssl = nil                # owner (closeConn) frees before recycling
   c.handshaking = false
   c.awaitingProxy = false
+  c.proxySeen = 0
+  c.proxySkip = 0
   c.alpn = ""
   c.h2 = nil
   c.h2Held = default(HeldWork)
   c.ws = nil
+  c.upgraded = nil
   c.deadline = 0
   c.dlKind = dkNone
   c.writeArmed = false
@@ -1830,6 +2197,9 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.flushHold = 0            # a hold never outlives its loop turn; scrub anyway
   c.closeRequested = false
   c.drainQueued = false
+  c.pipeHeld = false
+  c.inputLeft = false
+  c.turnQueued = false
   c.closeAfterFlush = false
   c.cutShort = false
   c.lingerClose = false

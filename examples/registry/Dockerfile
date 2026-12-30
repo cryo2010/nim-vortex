@@ -39,7 +39,7 @@ RUN nim c --mm:orc --threads:on -d:release -p:src --hints:off \
 FROM build AS build-verify
 COPY examples/registry/tests ./registry/tests
 COPY examples/registry/verify ./registry/verify
-RUN nim c --mm:orc --threads:on -d:release -p:registry/src --hints:off \
+RUN nim c --mm:orc --threads:on -d:release -p:src -p:registry/src --hints:off \
       -o:/out/test_store registry/tests/test_store.nim && \
     nim c --mm:orc --threads:on -d:release -d:ssl -d:naviHttp3 \
       --hints:off -o:/out/verify registry/verify/verify.nim

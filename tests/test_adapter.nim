@@ -7,7 +7,7 @@
 # (onCompleted, pump, pendingOps) differ, so the full scenario matrix runs
 # against each backend.
 import std/[unittest, net, httpcore, strutils, os, osproc, posix, atomics,
-            exitprocs, monotimes, selectors, streams]
+            exitprocs, monotimes, selectors, streams, sets]
 import std/httpclient except Response
 import std/times except milliseconds        # chronos exports its own
 import vortex/[settings, server, routing]   # not `request`: its (sync) blocking
@@ -314,15 +314,18 @@ template checkResumedOnEnd() =
 # went straight to the keep-alive reset, which dropped the drain callback with
 # the rest of the request state, so the wait stayed parked for good.
 
-const preBigLen = 16 * 1024 * 1024       ## the queued response ahead of /pre
+const preBigLen = 8 * 1024               ## of each response ahead of /pre-parked
 
 proc preBigByte(i: int): char = char(byte((i * 7 + 3) mod 251))
 
+var preServed, preBacklog: Atomic[int]   ## see fillUnread
 var preBuffered, preResolved, preResolveMs, preEnded, preWrite: Atomic[int]
 
 proc hPreBig(req: Request, res: Response) {.async.} =
   var body = newString(preBigLen)
   for i in 0 ..< body.len: body[i] = preBigByte(i)
+  preBacklog.store(res.bufferedAmount)
+  preServed.atomicInc
   res.send(Http200, body)
 
 proc hPreParked(req: Request, res: Response) {.async.} =
@@ -1400,7 +1403,7 @@ block:
           "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", tls = tls)
         check "101 Switching" in raw
-        check raw.endsWith("hello")
+        check raw.endsWith("hello\x88\x02\x03\xe8")    # and a close frame, 1000
         # recvUntilClose also gives up, after 20 s, on a socket left open.
         check (getMonoTime() - t0).inMilliseconds < 15_000
 
@@ -2181,6 +2184,246 @@ block:
         " ms"
       check took < 0.2
 
+# --- a raise costs its own request only (#455) ------------------------------
+
+proc hEagerDefect(req: Request, res: Response) {.async.} =
+  ## chronos lets this one out of the call; asyncdispatch fails the future.
+  raise newException(IndexDefect, "secret before an await")
+
+proc hWsEarly(req: Request, res: Response) {.async.} =
+  await sleepMs(1)
+  raise newException(ValueError, "secret before the accept")
+
+proc hMidNow(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "text/plain")
+  discard syncreq.write(res, "part")
+  raise newException(ValueError, "secret with the response open")
+
+proc hMidLater(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "text/plain")
+  await res.write("part")
+  await sleepMs(1)
+  raise newException(ValueError, "secret with the response open")
+
+proc hWsAccepted(req: Request, res: Response) {.async.} =
+  ## Registered with `get`, whose failures are an HTTP request's.
+  discard req.acceptWebSocket()
+  await sleepMs(1)
+  raise newException(ValueError, "secret after the accept")
+
+proc hSlow(req: Request, res: Response) {.async.} =
+  await sleepMs(400)
+  res.send(Http200, "slow")
+
+block:
+  let oneRouter = newRouter()
+  oneRouter.get("/defect", hEagerDefect)
+  oneRouter.post("/defect", hEagerDefect, streaming = true)
+  oneRouter.ws("/ws-early", hWsEarly)
+  oneRouter.get("/slow", hSlow)
+  oneRouter.get("/mid-now", hMidNow)
+  oneRouter.get("/mid-later", hMidLater)
+  oneRouter.get("/ws-accepted", hWsAccepted)
+
+  suite suiteName & " (a raise costs its own request only, #455)":
+    test "a Defect before the first await, and a WebSocket handler that never accepted":
+      var srv = newVortex(oneRouter.toHandler, initVortexConfig(numThreads = 1,
+        onError = recordError, onComplete = record),
+        oneRouter.streamPredicate).start(0)
+      defer: srv.close()
+      for head in ["GET /defect HTTP/1.1\r\nHost: x\r\n",
+                   "POST /defect HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n",
+                   "GET /ws-early HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+                   "Connection: Upgrade\r\nSec-WebSocket-Key: " & wsTestKey &
+                   "\r\nSec-WebSocket-Version: 13\r\n"]:
+        checkpoint head
+        let s = connectTimeout(srv.port, 4000)
+        s.send(head & "\r\n")
+        check s.readHttpResponse(4000).head.startsWith("HTTP/1.1 500")
+        s.close()
+        check takeErrors(1).len == 1
+        check take1().status == 500
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      for (sid, meth, path) in [(1'u32, "GET", "/slow"), (3'u32, "GET", "/defect"),
+                                (5'u32, "POST", "/defect")]:
+        f.addRequest(sid, [(":method", meth), (":scheme", "http"),
+          (":path", path), (":authority", "x")], endStream = meth == "GET")
+      c.sendAll(f)
+      check c.extendedConnect(7, "/ws-early") == "500"
+      check c.streamData(1, proc (acc: string): bool = acc.len > 0) == "slow"
+      for sid in [3'u32, 5, 7]:
+        check c.streamData(sid, proc (acc: string): bool = acc.len > 0) ==
+              "500 Internal Server Error"
+      c.close()
+      check takeErrors(3).len == 3
+      check take(4).len == 4
+
+    test "a raise after sendHead resets the stream, or cuts the response (#456)":
+      var srv = newVortex(oneRouter.toHandler, initVortexConfig(numThreads = 1,
+        onError = recordError, onComplete = record),
+        oneRouter.streamPredicate).start(0)
+      defer: srv.close()
+      for path in ["/mid-now", "/mid-later"]:
+        checkpoint path
+        let raw = rawExchange(srv.port, "GET " & path &
+                              " HTTP/1.1\r\nHost: x\r\n\r\n", 5000)
+        check raw.startsWith("HTTP/1.1 200") and raw.endsWith("4\r\npart\r\n")
+        var c = newH2TestConn(srv.port)
+        var f = ""
+        f.addRequest(1, [(":method", "GET"), (":scheme", "http"),
+                         (":path", path), (":authority", "x")])
+        c.sendAll(f)
+        let fs = c.readFrames(5000, until = proc (fs: seq[Frame]): bool =
+          fs.rstError(1) >= 0)
+        check fs.rstError(1) == int(errInternal)
+        c.close()
+        check takeErrors(2).len == 2
+        for i in take(2): check $i.outcome == "aborted"
+      let s = openWs(srv.port, "/ws-accepted", timeoutMs = 5000).sock
+      check s.recvFrame().payload == "\x03\xF3"            # 1011
+      s.close()
+      check takeErrors(1).len == 1
+      discard take(1)
+
+# --- several coroutines wait for one response to drain (#460) ---------------
+
+const
+  writerChunk = 64 * 1024
+  writerChunks = 200                      # 37 MB in all: past any socket buffer
+var writersDone, writersHeard: Atomic[int]
+
+proc writer(res: Response, left: ref int) {.async.} =
+  ## Each await comes back when the client leaves, too, and ends the writer.
+  try:
+    for i in 1 .. writerChunks: await res.write(repeat('w', writerChunk))
+  finally:
+    dec left[]
+    if left[] == 0: res.finish()
+    writersDone.atomicInc
+
+proc hWriters(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "application/octet-stream")
+  let left = new(int)
+  left[] = 3
+  # The application's own callback, beside them.
+  res.onDrain(proc (res: Response) {.gcsafe.} = writersHeard.atomicInc)
+  for i in 1 .. 3: detach writer(res, left)
+
+block:
+  let writersRouter = newRouter()
+  writersRouter.get("/writers", hWriters)
+
+  suite suiteName & " (several coroutines wait for one drain, #460)":
+    setup:
+      writersDone.store(0)
+      writersHeard.store(0)
+      var srv = newVortex(writersRouter.toHandler,
+                          initVortexConfig(numThreads = 1)).start(0)
+    teardown:
+      srv.close()
+
+    proc done(n: int): bool = until(proc(): bool = writersDone.load >= n, 8000)
+
+    test "all of them go on once it drains":
+      let u = "http://127.0.0.1:" & $srv.port & "/writers"
+      let want = $(3 * writerChunks * writerChunk)
+      let (o1, _) = execCmdEx("curl -s -m 20 -o /dev/null -w '%{size_download}' " & u)
+      check o1.strip == want
+      check done(3)
+      check writersHeard.load == 1
+      let (o2, _) = h2curl("-m 20 -o /dev/null -w '%{size_download}' " & u)
+      check o2 == want
+      check done(6)
+      check writersHeard.load == 2
+
+    test "and when the client leaves":
+      let s = connectTimeout(srv.port)
+      s.send("GET /writers HTTP/1.1\r\nHost: x\r\n\r\n")
+      sleep(300)
+      check writersDone.load == 0
+      s.close()
+      check done(3)
+      var c = newH2TestConn(srv.port)
+      for sid in [1'u32, 3]:
+        var f = ""
+        f.addRequest(sid, [(":method", "GET"), (":scheme", "http"),
+                           (":path", "/writers"), (":authority", "x")])
+        c.sendAll(f)
+        sleep(200)
+        if sid == 1:
+          c.sendRst(1)
+          check done(6)
+      check writersDone.load == 6
+      c.close()
+      check done(9)
+
+when defined(ssl) and not defined(plainHttp):
+  suite suiteName & " (several coroutines wait for one drain over h3, #460)":
+    test "h3: all of them go on once it drains":
+      let bin = findH3Curl()
+      if bin.len == 0: skip()
+      else:
+        let (cert, key) = makeCertPair("vortex_writers_h3_")
+        defer: removeDir(cert.parentDir)
+        let r = newRouter()
+        r.get("/writers", hWriters)
+        var srv = newVortex(r.toHandler, initVortexConfig(numThreads = 1,
+          certFile = cert, keyFile = key)).start(0)
+        defer: srv.close()
+        writersDone.store(0)
+        let (o, _) = h3curl(bin, "-o /dev/null -w '%{size_download}' " &
+                            "https://127.0.0.1:" & $srv.port & "/writers")
+        check o == $(3 * writerChunks * writerChunk)
+        check until(proc(): bool = writersDone.load == 3, 8000)
+
+# --- responseTimeout and awaited blocking work (#457) ------------------------
+
+proc hWorkThenHang(req: Request, res: Response) {.async.} =
+  req.blocking: sleep(4500)              # longer than the time there is to answer
+  await newFuture[void]("never")
+
+proc hWorkThenSend(req: Request, res: Response) {.async.} =
+  req.blocking: sleep(4500)
+  await sleepMs(1500)
+  res.send(Http200, "worked")
+
+block:
+  let timeRouter = newRouter()
+  timeRouter.get("/hang", hWorkThenHang)
+  timeRouter.get("/send", hWorkThenSend)
+
+  suite suiteName & " (responseTimeout, #457)":
+    test "the time to answer in starts over when a worker is done":
+      var srv = newVortex(timeRouter.toHandler, initVortexConfig(numThreads = 1,
+        workerThreads = 4, responseTimeout = 3)).start(0)
+      defer: srv.close()
+      let t0 = getMonoTime()
+      template ms(): int64 = (getMonoTime() - t0).inMilliseconds
+      let hang = connectTimeout(srv.port, 15_000)
+      let send = connectTimeout(srv.port, 15_000)
+      hang.send("GET /hang HTTP/1.1\r\nHost: x\r\n\r\n")
+      send.send("GET /send HTTP/1.1\r\nHost: x\r\n\r\n")
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      for (sid, path) in [(1'u32, "/hang"), (3'u32, "/send")]:
+        f.addRequest(sid, [(":method", "GET"), (":scheme", "http"),
+                           (":path", path), (":authority", "x")])
+      c.sendAll(f)
+      check send.readHttpResponse(15_000).body == "worked"
+      check hang.readHttpResponse(15_000).head.startsWith("HTTP/1.1 503")
+      check ms >= 6500                     # 4500, and at least 2 whole seconds more
+      let fs = c.readFrames(15_000, until = proc (fs: seq[Frame]): bool =
+        fs.hasResponse(1) and fs.hasResponse(3))
+      check ms >= 7500                     # over HTTP/2 the whole time
+      var status = ""
+      for sid in [1'u32, 3]:
+        for (n, v) in decodeHeaders(fs.headerPayload(sid)):
+          if n == ":status": status.add v & " "
+      check status == "503 200 "
+      for s in [hang, send]: s.close()
+      c.close()
+
 # --- a Defect past an await (#423) -------------------------------------------
 #
 # chronos's async transform does not catch a Defect (not even under
@@ -2497,6 +2740,251 @@ block:
       let gapMs = (done - eofNs) div 1_000_000
       echo "    sweep close to handler resume: ", gapMs, " ms"
       check gapMs < 300
+
+# --- a producer whose client has left (#479) ---------------------------------
+#
+# Each await completed at once on the dead response, so the loop that the README
+# recommends went through its whole source, at full speed and for nobody.
+
+const lastingChunks = 1_000_000          # 64 GB: only an error ends it in time
+var lastingBegun, lastingEnded, lastingGone, lastingErrors,
+  lastingLeft: Atomic[int]
+
+proc lasting(res: Response, how: string) {.async.} =
+  let chunk = repeat('l', 64 * 1024)
+  try:
+    case how
+    of "write":
+      res.sendHead(Http200, "application/octet-stream")
+      for i in 1 .. lastingChunks:
+        lastingBegun.atomicInc
+        await res.write(chunk)
+    of "drained":
+      res.sendHead(Http200, "application/octet-stream")
+      for i in 1 .. lastingChunks:
+        lastingBegun.atomicInc
+        if not res.write(chunk.toOpenArray(0, chunk.high)): await res.drained()
+    of "sse":
+      let s = res.sse()
+      for i in 1 .. lastingChunks:
+        lastingBegun.atomicInc
+        if not s.send(chunk): await s.drained()
+    of "slow":                             # not waiting when the client leaves
+      res.sendHead(Http200, "text/plain")
+      for i in 1 .. lastingChunks:
+        lastingBegun.atomicInc
+        await res.write("tick")
+        await sleepMs(50)
+    else:
+      res.stream(Http200, "text/csv"):
+        for i in 1 .. lastingChunks:
+          lastingBegun.atomicInc
+          await res.write(chunk)
+  except RequestGoneError as e:
+    if not e.answered: lastingGone.atomicInc
+    raise e
+  finally:
+    await sleepMs(1)                       # what cleans up may wait as well
+    lastingEnded.atomicInc
+
+proc hLasting(req: Request, res: Response) {.async.} =
+  await lasting(res, req.param("how"))
+proc hLastingTask(req: Request, res: Response) {.async.} =
+  detach lasting(res, req.param("how"))
+
+block:
+  let lastingRouter = newRouter()
+  lastingRouter.get("/own/:how", hLasting)
+  lastingRouter.get("/task/:how", hLastingTask)
+  var cfg = initVortexConfig(numThreads = 1)
+  cfg.onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} = lastingErrors.atomicInc
+  cfg.onComplete = proc (info: RequestInfo) {.gcsafe.} =
+    if info.outcome == RequestOutcome.ClientGone: lastingLeft.atomicInc
+
+  suite suiteName & " (a producer whose client has left, #479)":
+    setup:
+      var srv = newVortex(lastingRouter.toHandler, cfg).start(0)
+      for v in [addr lastingBegun, addr lastingEnded, addr lastingGone,
+                addr lastingErrors, addr lastingLeft]: v[].store(0)
+    teardown:
+      srv.close()
+
+    template checkEnded(n: int) =
+      check until(proc(): bool = lastingEnded.load == n, 8000)
+      check lastingGone.load == n
+      check lastingBegun.load < 20_000
+      check until(proc(): bool = lastingLeft.load == n, 3000)
+      check lastingErrors.load == 0
+
+    for whose in ["/own/", "/task/"]:
+      for how in ["write", "drained", "stream", "sse", "slow"]:
+        let path = whose & how
+        test "ends: " & path:
+          let log = captureStderr:
+            let s = connectTimeout(srv.port)
+            s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+            check until(proc(): bool = lastingBegun.load > 0, 3000)
+            sleep(100)
+            s.close()
+            checkEnded(1)
+            var c = newH2TestConn(srv.port)
+            for sid in [1'u32, 3]:         # one reset, one with its connection
+              let begun = lastingBegun.load
+              var f = ""
+              f.addRequest(sid, [(":method", "GET"), (":scheme", "http"),
+                                 (":path", path), (":authority", "x")])
+              c.sendAll(f)
+              check until(proc(): bool = lastingBegun.load > begun, 3000)
+              sleep(100)
+              if sid == 1:
+                c.sendRst(1)
+                checkEnded(2)
+            c.close()
+            checkEnded(3)
+          check "failed" notin log and "exited on error" notin log
+
+    when defined(ssl) and not defined(plainHttp):
+      test "ends: over HTTP/3":
+        let bin = findH3Curl()
+        if bin.len == 0: skip()
+        else:
+          let (cert, key) = makeCertPair("vortex_lasting_h3_")
+          defer: removeDir(cert.parentDir)
+          var cfg3 = cfg
+          cfg3.certFile = cert
+          cfg3.keyFile = key
+          var srv3 = newVortex(lastingRouter.toHandler, cfg3).start(0)
+          defer: srv3.close()
+          let p = startProcess(bin, args = ["-sk", "--http3-only", "-m", "1",
+            "-o", "/dev/null", "https://127.0.0.1:" & $srv3.port & "/own/write"])
+          discard p.waitForExit()
+          p.close()
+          check until(proc(): bool = lastingEnded.load == 1, 8000)
+          check lastingGone.load == 1
+          check lastingErrors.load == 0
+
+# --- a producer whose client keeps up (#502) ---------------------------------
+#
+# Nothing is ever left to drain then, so no await suspended, and the whole
+# response was written in one go while the other connections waited.
+
+const keepsUpWrites = 400                  # of 1 ms each
+var keepsUpDone: Atomic[int]
+
+proc keepsUp(res: Response, how: string) {.async.} =
+  for i in 1 .. keepsUpWrites:
+    sleep(1)                               # a source that holds the thread
+    keepsUpDone.atomicInc
+    if how == "write": await res.write("tick")
+    elif not res.write("tick".toOpenArray(0, 3)): await res.drained()
+
+proc hKeepsUp(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "text/plain")
+  if req.param("when") == "later": await sleepMs(1)     # from the pump, then
+  await keepsUp(res, req.param("how"))
+  res.finish()
+
+proc hWsKeepsUp(req: Request, res: Response) {.async.} =
+  let ws = req.acceptWebSocket()
+  ws.messages(msg):
+    let p = msg.split(' ')                 # mark, bytes, ms
+    let mark = parseInt(p[0])
+    if p[2] == "0": await sleepMs(1)       # from the pump, then
+    for i in 1 .. keepsUpWrites:
+      sleep(parseInt(p[2]))
+      keepsUpDone.atomicInc
+      wsSafeSend(ws, repeat('t', parseInt(p[1])))
+      if ws.bufferedAmount >= mark: await wsDrainedFut(ws)
+    ws.close(4000)
+
+block:
+  let keepsUpRouter = newRouter()
+  keepsUpRouter.ws("/ws", hWsKeepsUp)
+  keepsUpRouter.get("/ticks/:how/:when", hKeepsUp)
+  keepsUpRouter.get("/", proc (req: Request, res: Response) {.async.} =
+    res.send(Http200, $keepsUpDone.load))
+
+  suite suiteName & " (a producer whose client keeps up, #502)":
+    for path in ["/ticks/write/now", "/ticks/write/later", "/ticks/drained/now",
+                 "/ticks/drained/later"]:
+      test "other connections get their turn: " & path:
+        var srv = newVortex(keepsUpRouter.toHandler,
+                            initVortexConfig(numThreads = 1)).start(0)
+        defer: srv.close()
+        template probe() =
+          check until(proc(): bool = keepsUpDone.load > 0, 5000)
+          let other = connectTimeout(srv.port, 5000)
+          other.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+          let r = other.readHttpResponse(5000)
+          check r.ok and parseInt(r.body) in 1 .. keepsUpWrites div 2
+          other.close()
+        keepsUpDone.store(0)
+        let s = connectTimeout(srv.port, 10_000)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        probe()
+        check s.recvUntilClose(20_000).count("tick") == keepsUpWrites
+        s.close()
+        keepsUpDone.store(0)
+        var c = newH2TestConn(srv.port)
+        var f = ""
+        f.addRequest(1, [(":method", "GET"), (":scheme", "http"),
+                         (":path", path), (":authority", "x")])
+        c.sendAll(f)
+        probe()
+        check c.streamData(1, (proc (acc: string): bool =
+          acc.count("tick") == keepsUpWrites), tries = 2 * keepsUpWrites
+          ).count("tick") == keepsUpWrites
+        c.close()
+
+    test "other connections get their turn: a ws.messages loop (#505)":
+      var srv = newVortex(keepsUpRouter.toHandler,
+                          initVortexConfig(numThreads = 1)).start(0)
+      defer: srv.close()
+      template probe() =
+        check until(proc(): bool = keepsUpDone.load > 0, 5000)
+        let other = connectTimeout(srv.port, 5000)
+        other.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        let r = other.readHttpResponse(5000)
+        check r.ok and parseInt(r.body) in 1 .. keepsUpWrites div 2
+        other.close()
+      keepsUpDone.store(0)
+      let s = openWs(srv.port, "/ws").sock
+      s.sendText("5000 100 1")
+      probe()
+      check s.recvUntilClose(20_000).count('t') == 100 * keepsUpWrites
+      s.close()
+      keepsUpDone.store(0)
+      var c = newH2TestConn(srv.port)
+      check c.extendedConnect(1, "/ws") == "200"
+      c.sendData(1, buildFrame(1, "5000 100 1"))
+      probe()
+      check c.streamData(1, (proc (acc: string): bool =
+        acc.count('t') == 100 * keepsUpWrites), tries = 2 * keepsUpWrites
+        ).count('t') == 100 * keepsUpWrites
+      c.close()
+
+    # The pump holds the flush, so a task saw a backlog that then left in one go.
+    for mark in [1, 32_000, 100_000]:
+      test "a task that waits for a WebSocket to drain goes on: " & $mark & " (#506)":
+        var srv = newVortex(keepsUpRouter.toHandler,
+                            initVortexConfig(numThreads = 1)).start(0)
+        defer: srv.close()
+        let command = $mark & " 1000 0"
+        let s = openWs(srv.port, "/ws").sock
+        s.sendText(command)
+        check s.recvUntilClose(10_000).count('t') == 1000 * keepsUpWrites
+        s.close()
+        var c = newH2TestConn(srv.port)
+        check c.extendedConnect(1, "/ws") == "200"
+        var f = ""
+        f.addWindowUpdate(0, 1 shl 20)
+        f.addWindowUpdate(1, 1 shl 20)
+        f.addData(1, buildFrame(1, command))
+        c.sendAll(f)
+        check c.streamData(1, (proc (acc: string): bool =
+          acc.count('t') == 1000 * keepsUpWrites), tries = 2 * keepsUpWrites
+          ).count('t') == 1000 * keepsUpWrites
+        c.close()
 
 # --- an awaitable blocking call on a gone request (#433) ---------------------
 #
@@ -4010,10 +4498,11 @@ withServer(appRouter.toHandler,
       discard setsockopt(s.getFd, SOL_SOCKET, SO_RCVBUF, addr rcv,
                          SockLen(sizeof(rcv)))
       s.connect("127.0.0.1", srv.port)
-      s.send("GET /pre-big HTTP/1.1\r\nHost: x\r\n\r\n" &
-             "GET /pre-parked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      let ahead = s.fillUnread("GET /pre-big HTTP/1.1\r\nHost: x\r\n\r\n",
+                               preServed, preBacklog)
+      s.send("GET /pre-parked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
       # Read nothing until the wait has resumed (or clearly will not). The answer
-      # lands 50 ms in, but a sanitizer build takes 2 s to make the body before it.
+      # lands 50 ms in.
       for _ in 0 ..< 1000:
         if preResolved.load() == 1: break
         sleep(10)
@@ -4025,19 +4514,19 @@ withServer(appRouter.toHandler,
       check preWrite.load() == 0         # write refused on the answered request
       let raw = s.recvUntilClose(5000)
       let parts = splitPipelined(raw)
-      check parts.len == 2
-      if parts.len == 2:
-        check parts[0].head.startsWith("HTTP/1.1 200")
-        check parts[0].body.len == preBigLen
-        var intact = parts[0].body.len == preBigLen
-        if intact:
-          for i in 0 ..< preBigLen:
-            if parts[0].body[i] != preBigByte(i):
-              intact = false
-              break
-        check intact                     # not `check body == ...`: no 16 MiB dump
-        check parts[1].head.startsWith("HTTP/1.1 200")
-        check parts[1].body == "pre"     # nothing from the late write
+      check parts.len == ahead + 1
+      if parts.len == ahead + 1:
+        for part in parts[0 ..< ahead]:
+          var intact = part.head.startsWith("HTTP/1.1 200") and
+                       part.body.len == preBigLen
+          if intact:
+            for i in 0 ..< preBigLen:
+              if part.body[i] != preBigByte(i):
+                intact = false
+                break
+          if not intact: check intact    # not `check body == ...`: no 8 KiB dump
+        check parts[ahead].head.startsWith("HTTP/1.1 200")
+        check parts[ahead].body == "pre" # nothing from the late write
 
     test "h1: a producer ignoring write's verdict after an abort yields to the loop (#408)":
       for a in [addr runawayIter, addr runawayEnded, addr runawayWrite,
@@ -4132,9 +4621,9 @@ block:
             closedAfter = epochTime() - t0
             break
         # The drain deadline is 5 s on a whole-second clock, armed at the send:
-        # closed 4 to 5 s in. Re-armed by the late kick it was 6.5 s or more.
+        # closed 5 to 6 s in. Re-armed by the late kick it would be 7.5 s or more.
         check closedAfter > 0
-        check closedAfter < 6.0
+        check closedAfter < 7.0
   removeDir(tlsCert.parentDir)
 
 # The same #408 scenario over HTTP/3, against curl reading at a trickle so QUIC

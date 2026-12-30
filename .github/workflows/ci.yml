@@ -199,6 +199,16 @@ jobs:
       - name: Packaging check (sync, asyncdispatch, chronos)
         run: bash tests/packaging/installed_build.sh --chronos
 
+      - name: Event loop suites (kqueue)
+        # The other jobs run on Linux and so test epoll only. These have what depends
+        # on how the kernel reports a connection's end. Cleartext, so no library is
+        # needed.
+        run: |
+          sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
+          for t in test_loop_fairness test_ws_ends test_half_close; do
+            nim c -r --hints:off -d:plainHttp tests/$t.nim
+          done
+
   distros:
     # Fresh stock images, nothing but distro packages: each builds Nim from the
     # release tarball, compiles consumers outside the checkout and requires them
@@ -316,7 +326,8 @@ jobs:
         # The raw `nim c` resolves chronos from the global nimble package path.
         run: |
           nimble install -y "chronos@>= 4.0.0"
-          for t in test_adapter test_adapter_loops test_adapter_ws; do
+          for t in test_adapter test_adapter_closures test_adapter_loops \
+                   test_adapter_ws test_request_after_send; do
             nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src \
               -o:tests/${t}_chronos tests/$t.nim
           done
@@ -464,11 +475,15 @@ jobs:
         # test_shutdown_threads sends from an app thread while loops exit, and
         # detaches one loop on purpose: hence report_thread_leaks=0.
         # test_ratelimit_shared calls one RateLimiter from several loops (#432).
+        # test_shared_closures and test_adapter_closures make closures and coroutines over
+        # captured values on every loop, test_shared_refs copies a captured ref (#489).
         env:
           TSAN_OPTIONS: halt_on_error=1:abort_on_error=1:report_thread_leaks=0
         run: |
-          for t in test_thread_race test_blocking_race test_blocking_args test_router_race test_conn_table test_drain_blocking test_shutdown_threads test_ratelimit_shared test_hooks_race test_http2_blocking_input test_offloop_send test_drain_delay test_worker_hooks test_loop_post test_ws_limits test_ref_crossing test_adapter_loops test_adapter_ws; do
-            nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc \
+          for t in test_thread_race test_blocking_race test_blocking_args test_router_race test_conn_table test_drain_blocking test_shutdown_threads test_ratelimit_shared test_hooks_race test_http2_blocking_input test_offloop_send test_drain_delay test_worker_hooks test_loop_post test_ws_limits test_ref_crossing test_shared_closures test_shared_refs test_adapter_closures test_adapter_loops test_adapter_ws; do
+            # After --mm:orc: Nim 2.4 resets it there, a define in a .nims file too.
+            define=; if [ $t = test_shared_refs ]; then define=-d:gcAtomicArc; fi
+            nim c -r --mm:orc $define --threads:on -d:plainHttp -d:useMalloc \
               --passC:-fsanitize=thread --passL:-fsanitize=thread \
               --debugger:native -p:src -o:tests/$t tests/$t.nim
           done

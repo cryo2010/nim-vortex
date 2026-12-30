@@ -3,8 +3,8 @@
 
 import std/[unittest, json, tables, strutils, osproc, os, net]
 import std/httpclient except Response
-import vortex/[settings, request, server, routing]
-import ./helper
+import vortex/[settings, request, server, routing, clientjson]
+import ./[helper, collide]
 
 proc echoJson(req: Request, res: Response) {.gcsafe.} =
   # Repeated req.json access exercises the per-request cache (one parse).
@@ -41,7 +41,18 @@ proc ctOverride(req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, Widget(id: 1, tags: @[]),
            %*{"Content-Type": "application/vnd.api+json"})
 
+proc keysIn(req: Request, res: Response) {.gcsafe.} =
+  try: res.send(Http200, $req.json.len)
+  except JsonParsingError as e: res.send(Http400, e.msg)
+
+proc keysInWorker(req: Request, res: Response) {.gcsafe.} =
+  req.blocking:
+    try: res.send(Http200, $req.json.len)
+    except JsonParsingError as e: res.send(Http400, e.msg)
+
 var rt = newRouter()
+rt.post("/keys", keysIn)
+rt.post("/keys/worker", keysInWorker)
 rt.post("/echo", echoJson)
 rt.get("/empty", emptyOut)
 rt.get("/table", tableOut)
@@ -103,6 +114,84 @@ suite "json helpers":
       "-d '{\"name\":\"grace\",\"age\":45}' " & base & "/echo")
     check rc == 0
     check output.strip() == """{"hello":"grace","age":45}|200|2"""
+
+proc members(keys: seq[string]): string =
+  result = "{"
+  for i, key in keys:
+    if i > 0: result.add ','
+    result.add '"' & key & "\":" & $i
+  result.add '}'
+
+suite "keys that a client made to collide (#522)":
+  # The refusal is what shows that the work is bounded: it comes after some hundred
+  # keys, whatever the number that follows.
+  let crafted = collidingKeys(1000)
+
+  test "req.json refuses them, on the loop and in blocking:":
+    var c = newHttpClient()
+    defer: c.close()
+    for path in ["/keys", "/keys/worker"]:
+      let ordinary = c.post(base & path, members(crafted[0 ..< 100]))
+      check ordinary.code == Http200         # too few to be slow
+      check ordinary.body == "100"
+      let refused = c.post(base & path, members(crafted))
+      check refused.code == Http400
+      check "too many keys with the same hash" in refused.body
+
+  test "wherever in the document they are":
+    var plain: seq[string]
+    for i in 0 ..< 2000: plain.add "plain" & $i
+    for text in [members(plain & crafted), "[1,{\"a\":" & members(crafted) & "}]",
+                 # one key, far from its slot, over and over
+                 members(crafted[0 ..< 200] & crafted[199].repeat(20_000))]:
+      expect JsonParsingError: discard parseClientJson(text)
+
+  test "no object with keys of another making is refused":
+    const n = 300_000
+    proc shape(kind, i: int): string =
+      case kind
+      of 0: "id" & $i
+      of 1: $i
+      of 2: $(i * 1024)
+      of 3: $(1_700_000_000_000 + i * 60_000)
+      of 4: $(1970 + i div 372) & "-" & align($(i div 31 mod 12 + 1), 2, '0') & "-" &
+            align($(i mod 31 + 1), 2, '0')
+      of 5: toHex(i * 2654435761, 8).toLowerAscii & "-0000-4000-8000-" & toHex(i, 12)
+      of 6: "00000000-0000-4000-8000-" & toHex(i, 12)
+      of 7: "user" & $i & "@example.com"
+      of 8: "/var/lib/some/quite/long/path/that/all/of/them/share/entry-" & $i & "/x"
+      of 9: "a".repeat(100) & $i
+      of 10: toHex(i, 5)
+      else: $(i div 1000) & "." & $(i mod 1000)
+    for kind in 0 .. 11:
+      checkpoint "like " & shape(kind, 12345)
+      var keys = newSeqOfCap[string](n)
+      for i in 0 ..< n: keys.add shape(kind, i)
+      check parseClientJson(members(keys)).len == n
+    # one key that comes again and again is not a collision either
+    check parseClientJson(members("same".repeat(1000).splitLines)).len == 1
+
+suite "parseClientJson":
+  test "reads and refuses what parseJson does":
+    proc outcome(parse: proc (s: string): JsonNode, text: string): string =
+      try:
+        let node = parse(text)
+        $node.kind & " " & $node
+      except JsonParsingError as e: e.msg
+    proc std(s: string): JsonNode = parseJson(s)
+    for text in ["", " ", "{}", "[]", "null", "true", "false", "\"\"", "0", "-1", "1.5e3",
+                 "9223372036854775807", "9223372036854775808", "-9223372036854775809",
+                 "123456789012345678901234567890", "1e999", "-0.0", "1.", "01", "+1",
+                 "{\"a\":1,\"a\":2}", "{\"a\":1,\"b\":{\"c\":[1,[2,{}],null]}}",
+                 "{\"b\":1,\"a\":2,}", "[1,2,]", "[1 2]", "[,]", "{,}", "{\"a\"}",
+                 "{\"a\" 1}", "{1:2}", "{a:1}", "{\"a\":}", "{\"a\":1", "[1", "[", "{",
+                 "}", "]", ":", ",", "{} {}", "[] x", "nul", "\"abc", "\"\\u00e9\\n\\/\"",
+                 "\"\\ud83d\\ude00\"", "\"\\x\"", "// note\n[1 /* two */, 2]",
+                 "{\"\":0}", "\n\n [1,\n  }", "[".repeat(1001) & "]".repeat(1001),
+                 "[".repeat(1002) & "]".repeat(1002),
+                 "{\"a\":".repeat(1002) & "1" & "}".repeat(1002)]:
+      checkpoint text[0 ..< min(text.len, 60)]
+      check outcome(parseClientJson, text) == outcome(std, text)
 
 srv.close()
 echo "json helpers ok"

@@ -17,6 +17,13 @@ type
   InflateStep* = proc(dst: ptr uint8, cap: int): tuple[produced: int,
                       state: InflateState] {.closure.}
 
+func maxParts*(maxOut: int): int =
+  ## How many gzip members or zstd frames a body may have. Each has a price of its own,
+  ## and an empty one takes 10 to 20 bytes, so that 8 MB of them held the loop for a
+  ## tenth of a second (#459). Joined files stay far below it: the smallest parts a
+  ## tool makes on its own, bgzip's, are of 64 KiB.
+  1000 + maxOut div (16 * 1024)
+
 proc boundedInflate*(dataLen, maxOut: int, step: InflateStep):
     tuple[ok: bool, tooLarge: bool, data: string] =
   ## Drive `step` into a bounded, on-demand-growing output buffer.

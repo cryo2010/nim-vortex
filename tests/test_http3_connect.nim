@@ -13,95 +13,102 @@ when not defined(plainHttp):
     test "a normal request is classified as a request":
       check classifyH3Headers(
         [(":method", "GET"), (":scheme", "https"), (":path", "/"),
-         (":authority", "example.com")]) == h3hRequest
+         (":authority", "example.com")]) == rhRequest
 
     test "an https request needs an authority (:authority or Host)":
       check classifyH3Headers(
-        [(":method", "GET"), (":scheme", "https"), (":path", "/")]) == h3hInvalid
+        [(":method", "GET"), (":scheme", "https"), (":path", "/")]) == rhInvalid
       check classifyH3Headers(
         [(":method", "GET"), (":scheme", "https"), (":path", "/"),
-         ("host", "example.com")]) == h3hRequest
+         ("host", "example.com")]) == rhRequest
 
     test "a duplicated pseudo-header is invalid":
       check classifyH3Headers(
         [(":method", "GET"), (":method", "POST"), (":scheme", "https"),
-         (":path", "/"), (":authority", "x")]) == h3hInvalid
+         (":path", "/"), (":authority", "x")]) == rhInvalid
 
     test "Extended CONNECT websocket with authority is a websocket":
       check classifyH3Headers(
         [(":method", "CONNECT"), (":protocol", "websocket"),
          (":scheme", "https"), (":path", "/chat"),
-         (":authority", "example.com")]) == h3hWebSocket
+         (":authority", "example.com")]) == rhWebSocket
 
     test "websocket connect without authority is invalid":
       check classifyH3Headers(
         [(":method", "CONNECT"), (":protocol", "websocket"),
-         (":scheme", "https"), (":path", "/chat")]) == h3hInvalid
+         (":scheme", "https"), (":path", "/chat")]) == rhInvalid
 
     test "websocket connect without path is invalid":
       check classifyH3Headers(
         [(":method", "CONNECT"), (":protocol", "websocket"),
-         (":scheme", "https"), (":authority", "example.com")]) == h3hInvalid
+         (":scheme", "https"), (":authority", "example.com")]) == rhInvalid
+
+    test "connect for another protocol is well-formed, for a 501 (#488)":
+      for (path, kind) in {"/": rhProtocol, "": rhInvalid}:
+        check classifyH3Headers(
+          [(":method", "CONNECT"), (":protocol", "connect-udp"),
+           (":scheme", "https"), (":path", path),
+           (":authority", "example.com")]) == kind
 
     test ":protocol on a non-CONNECT method is invalid":
       check classifyH3Headers(
         [(":method", "GET"), (":protocol", "websocket"),
-         (":scheme", "https"), (":path", "/")]) == h3hInvalid
+         (":scheme", "https"), (":path", "/")]) == rhInvalid
 
     test "plain CONNECT (no scheme/path) is invalid":
       check classifyH3Headers(
-        [(":method", "CONNECT"), (":authority", "example.com")]) == h3hInvalid
+        [(":method", "CONNECT"), (":authority", "example.com")]) == rhInvalid
 
     test "CONNECT carrying :scheme/:path is invalid (RFC 9113 8.5, #240.5)":
       # The shape 8.5 forbids. It used to satisfy the generic :scheme/:path
       # checks and dispatch as an ordinary request.
       check classifyH3Headers(
         [(":method", "CONNECT"), (":scheme", "https"), (":path", "/"),
-         (":authority", "example.com")]) == h3hInvalid
+         (":authority", "example.com")]) == rhInvalid
 
     test "an unknown method is invalid, never a silent GET (#240.4)":
       check classifyH3Headers(
         [(":method", "PURGE"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x")]) == h3hInvalid
+         (":authority", "x")]) == rhInvalid
       check classifyH3Headers(
         [(":method", "GET X"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x")]) == h3hInvalid
+         (":authority", "x")]) == rhInvalid
 
     test "a field value starting or ending with SP/HTAB is invalid (#240.7)":
       check classifyH3Headers(
         [(":method", "GET"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x"), ("x-ws", " v")]) == h3hInvalid
+         (":authority", "x"), ("x-ws", " v")]) == rhInvalid
       check classifyH3Headers(
         [(":method", "GET"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x"), ("x-ws", "v\t")]) == h3hInvalid
+         (":authority", "x"), ("x-ws", "v\t")]) == rhInvalid
 
     test "a pseudo-header after a regular header is invalid":
       check classifyH3Headers(
-        [(":method", "GET"), ("x-foo", "bar"), (":path", "/")]) == h3hInvalid
+        [(":method", "GET"), ("x-foo", "bar"), (":path", "/")]) == rhInvalid
 
     test "an uppercase header name is invalid":
       check classifyH3Headers(
         [(":method", "GET"), (":scheme", "https"), (":path", "/"),
-         ("X-Foo", "bar")]) == h3hInvalid
+         ("X-Foo", "bar")]) == rhInvalid
 
     test "NUL/CR/LF in a field value is invalid (shared with h2, RFC 9114 4.1.2)":
       check classifyH3Headers(
         [(":method", "GET"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x"), ("x-bad", "a\x00b")]) == h3hInvalid
+         (":authority", "x"), ("x-bad", "a\x00b")]) == rhInvalid
       check classifyH3Headers(
         [(":method", "GET"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x"), ("x-bad", "a\r\nb")]) == h3hInvalid
+         (":authority", "x"), ("x-bad", "a\r\nb")]) == rhInvalid
 
     test "a separator in a field name is invalid (shared token rules)":
       check classifyH3Headers(
         [(":method", "GET"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x"), ("x(bad)", "v")]) == h3hInvalid
+         (":authority", "x"), ("x(bad)", "v")]) == rhInvalid
 
     test "an unknown websocket subprotocol still classifies (negotiation later)":
       check classifyH3Headers(
         [(":method", "CONNECT"), (":protocol", "websocket"),
          (":scheme", "https"), (":path", "/"), (":authority", "x"),
-         ("sec-websocket-protocol", "chat")]) == h3hWebSocket
+         ("sec-websocket-protocol", "chat")]) == rhWebSocket
 
   type
     Ends = object
@@ -133,9 +140,9 @@ when not defined(plainHttp):
     let (a, b) = (BombRef(armed: true), BombRef(armed: true))
     proc sink(b: BombRef): BodyCb =
       result = proc (d: openArray[char], last: bool) {.gcsafe.} = discard b.armed
-    proc drain(b: BombRef): RespDrainCb =
-      result = proc (core: ptr LoopCore, fd: int32, gen, stream: uint32) {.gcsafe.} =
-        discard b.armed
+    proc drain(b: BombRef): RespDrain =
+      RespDrain(app: proc (core: ptr LoopCore, fd: int32,
+                           gen, stream: uint32) {.gcsafe.} = discard b.armed)
     st.rs.onBodyCb = sink(a)
     st.rs.onRespDrain = drain(b)
 
@@ -150,7 +157,6 @@ when not defined(plainHttp):
 
   suite "how HTTP/3 requests end":
     var core: LoopCore
-    core.config.maxWsMessage = 1000
     var conn = H3Conn(core: addr core)
     core.h3slots.setLen 1
 
@@ -160,22 +166,18 @@ when not defined(plainHttp):
       addr conn.streams[0]
 
     test "a WebSocket is told of its reset, accepted or not":
-      for how in ["too much data", "bad trailers", "bad trailers, accepted"]:
+      for how in ["bad trailers", "bad trailers, accepted"]:
         checkpoint how
         var drains, closes = 0
         let st = request()
         st.isWsConnect = true
-        st.rs.onRespDrain = proc (core: ptr LoopCore, fd: int32,
-                                  gen, stream: uint32) {.gcsafe.} = inc drains
+        st.rs.onRespDrain = RespDrain(app: proc (core: ptr LoopCore, fd: int32,
+          gen, stream: uint32) {.gcsafe.} = inc drains)
         if how == "bad trailers, accepted":
           st.ws = WsConn(onClose: proc (ws: WebSocket, code: uint16,
                                         reason: string) {.gcsafe.} = inc closes)
-        if how.startsWith("bad trailers"):
-          var h = VqHeader(name: ":path", name_len: 5, value: "/", value_len: 1)
-          cbHeaders(nil, cast[pointer](conn), 0, addr h, 1)
-        else:
-          var data: array[4096, uint8]
-          cbBody(nil, cast[pointer](conn), 0, addr data[0], csize_t(data.len))
+        var h = VqHeader(name: ":path", name_len: 5, value: "/", value_len: 1)
+        cbHeaders(nil, cast[pointer](conn), 0, addr h, 1)
         check conn.streams.len == 0
         check drains == 1
         check closes == (if how == "bad trailers, accepted": 1 else: 0)

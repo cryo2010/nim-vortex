@@ -79,7 +79,8 @@ task testchronos, "Test the chronos async adapter (needs chronos)":
   # also reads chronos's dispatcher state, which differs under
   # -d:chronosStrictReentrancy (implied by -d:chronosPreviewV5); TESTING.md has
   # the command for that variant of this suite.
-  for t in ["test_adapter", "test_adapter_loops", "test_adapter_ws"]:
+  for t in ["test_adapter", "test_adapter_closures", "test_adapter_loops",
+            "test_adapter_ws", "test_request_after_send"]:
     exec "nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src " &
          "-o:tests/" & t & "_chronos tests/" & t & ".nim"
 
@@ -160,11 +161,15 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #  - test_loop_post: tasks posted from many threads to loops that end (#431).
   #  - test_ws_limits: WebSocket sends and their byte counts across threads (#431).
   #  - test_ref_crossing: refs moved to a loop or a worker (#431).
+  #  - test_shared_closures, test_shared_refs, test_adapter_closures: closures and
+  #    coroutines over captured values, and copies of a captured ref, made on every
+  #    loop (#489). The count of a shared closure is a race that sharedrefs.nim
+  #    tells TSan to accept, word by word.
   #  - test_adapter_loops, test_adapter_ws: the same with an async adapter, an
   #    awaited req.blocking included (#431).
   for t in ["test_thread_race", "test_blocking_race",
             "test_http2_blocking_input", "test_blocking_args",
-            "test_router_race", "test_drain_blocking", "test_shutdown_threads",
+            "test_router_race", "test_conn_table", "test_drain_blocking", "test_shutdown_threads",
             "test_ratelimit_shared", "test_hooks_race",
             "test_offloop_send",
             "test_drain_delay",
@@ -172,9 +177,15 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
             "test_loop_post",
             "test_ws_limits",
             "test_ref_crossing",
+            "test_shared_closures",
+            "test_shared_refs",
+            "test_adapter_closures",
             "test_adapter_loops",
             "test_adapter_ws"]:
-    exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc --threads:on -d:plainHttp -d:useMalloc " &
+    # After --mm:orc: Nim 2.4 resets it there, a define in a .nims file too (#489).
+    let define = if t == "test_shared_refs": "-d:gcAtomicArc " else: ""
+    exec "TSAN_OPTIONS=report_thread_leaks=0 nim c -r --mm:orc " & define &
+         "--threads:on -d:plainHttp -d:useMalloc " &
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"
 

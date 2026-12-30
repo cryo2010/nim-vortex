@@ -142,7 +142,8 @@ proc brotliDecoderDecompressStream(s: pointer, availIn: ptr csize_t,
   {.importc: "BrotliDecoderDecompressStream", cdecl.}
 
 proc brotliDecode*(data: openArray[char], maxOut: int): DecodeResult =
-  ## `tooLarge` distinguishes an over-cap body (-> 413) from a corrupt one.
+  ## `tooLarge` distinguishes an over-cap body (-> 413) from a corrupt one. A brotli
+  ## body is one stream (RFC 7932): anything after it is corrupt (#459).
   if maxOut <= 0: return (false, false, "")
   let s = brotliDecoderCreateInstance(nil, nil, nil)
   if s == nil: return (false, false, "")
@@ -158,7 +159,7 @@ proc brotliDecode*(data: openArray[char], maxOut: int): DecodeResult =
                                              addr availOut, addr nextOut, nil)
       let produced = cap - int(availOut)
       case rc
-      of brDecoderSuccess: (produced, infDone)
+      of brDecoderSuccess: (produced, if availIn == 0: infDone else: infError)
       of brDecoderNeedOutput: (produced, infMore)       # grow at the loop top
       of brDecoderNeedInput: (produced, infError)        # truncated
       else: (produced, infError))                        # brDecoderError

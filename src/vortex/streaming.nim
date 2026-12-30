@@ -26,6 +26,8 @@ type
     ## `router.stream`, minus the handler. Streaming is a property of the
     ## request, not of whichever proc ends up handling it.
     rules: seq[StreamPredicate]
+    made: StreamRouteCb       ## `predicate`'s last result, over so many rules
+    madeOf: int
 
 proc newStreamRoutes*(): StreamRoutes = StreamRoutes()
 
@@ -53,18 +55,19 @@ proc streamWhen*(s: StreamRoutes, pred: StreamPredicate) =
 
 proc predicate*(s: StreamRoutes): StreamRouteCb =
   ## Fold the rules into a single `StreamRouteCb`. Returns nil when there are
-  ## no rules, so the server keeps the buffered fast path at zero cost. The
-  ## `StreamRoutes` is GC-pinned: it (and its rule closures) are shared
-  ## read-only across the loop threads for the process lifetime.
+  ## no rules, so the server keeps the buffered fast path at zero cost. Rules
+  ## added later have no effect on it.
   if s.rules.len == 0: return nil
-  GC_ref(s)
+  if s.madeOf == s.rules.len: return s.made    # what a server used is never freed
+  s.madeOf = s.rules.len
   let rules = s.rules
-  proc(core: ptr LoopCore, fd: int32, gen: uint32,
+  s.made = proc(core: ptr LoopCore, fd: int32, gen: uint32,
        stream: uint32): bool {.gcsafe.} =
     let req = requestFor(core, fd, gen, stream)   # live serial (#407)
     for r in rules:
       if r(req): return true
     false
+  s.made
 
 # --- one-liner combinators for the common cases -----------------------------
 

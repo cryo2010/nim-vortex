@@ -14,18 +14,7 @@
 ## there are, at the cost of a lock (split over the keys) per call.
 
 import std/[tables, hashes, monotimes, locks, atomics, math]
-when defined(macosx):
-  # std/sysrand links Security.framework, and with it Apple's own libssl gets
-  # loaded into every program that uses vortex.
-  import std/oserrors
-  proc getentropy(buf: pointer, len: csize_t): cint
-    {.importc, header: "<sys/random.h>".}
-  proc urandom(size: Natural): seq[byte] =
-    result = newSeq[byte](size)
-    if size > 0 and getentropy(addr result[0], csize_t(size)) != 0:
-      raiseOSError(osLastError())
-else:
-  import std/sysrand
+import ./entropy
 import nimcrypto/sha2
 
 type
@@ -33,7 +22,10 @@ type
     tokens: float
     last: int64               ## MonoTime ticks (ns)
 
-  BucketId = tuple[key: string, ratePerSec: float, burst: int]
+  BucketId = object
+    key: string
+    ratePerSec: float
+    burst: int
     ## The policy is part of a bucket's identity, so two limits applied to one
     ## key are two buckets, and pruning judges each by its own policy (#432).
 
@@ -50,6 +42,11 @@ const
     ## tracked keep being limited. Keys are stored in at most `maxStoredKey`
     ## bytes, so the ceiling is a few tens of MB/thread.
   maxStoredKey = 64
+
+proc hash(id: BucketId): Hash =
+  ## Not the default one: a key is often what the client sent, such as the name in a
+  ## login (#522).
+  !$(secretHash(id.key) !& hash(id.ratePerSec) !& hash(id.burst))
 
 var buckets {.threadvar.}: Table[BucketId, Bucket]
 var lastPrune {.threadvar.}: int64
@@ -101,7 +98,7 @@ proc rateLimit*(key: string, ratePerSec: float, burst: int): bool =
   ## Per loop thread; see `newRateLimiter` for a limit shared by all loops.
   if disabled(ratePerSec, burst): return true
   let now = getMonoTime().ticks
-  let id: BucketId = (storedKey(key), ratePerSec, burst)
+  let id = BucketId(key: storedKey(key), ratePerSec: ratePerSec, burst: burst)
   # Lazy prune: drop full (idle) buckets so memory stays bounded under many keys.
   if buckets.len > 0 and now - lastPrune >= pruneIntervalNs: pruneStale(now)
   # Hard size cap (R5): a distinct-key flood must not grow the table without
@@ -150,8 +147,6 @@ type
     ratePerSec: float
     burst: int
     keysPerShard: int
-    seed: Hash                ## secret, so that nobody can tell which keys share
-                              ## a shard and fill one of them on purpose
     shardMask, slotMask: int  ## both counts are powers of two
     shards: ptr UncheckedArray[Shard]
 
@@ -211,8 +206,6 @@ proc newRateLimiter*(ratePerSec: float, burst: int,
   st.ratePerSec = ratePerSec
   st.burst = burst
   st.keysPerShard = max(1, maxKeys div shards)
-  let secret = urandom(sizeof(Hash))
-  copyMem(addr st.seed, unsafeAddr secret[0], sizeof(Hash))
   st.shardMask = shards - 1
   st.slotMask = nextPowerOfTwo(st.keysPerShard div 2 + 1) - 1
   st.shards = cast[ptr UncheckedArray[Shard]](
@@ -253,7 +246,8 @@ proc allow*(limiter: RateLimiter, key: string): bool =
   doAssert st != nil, "RateLimiter used without newRateLimiter"
   if disabled(st.ratePerSec, st.burst): return true
   let stored = storedKey(key)
-  let h = hash(hash(stored) xor st.seed)
+  let h = secretHash(stored)            # nobody can tell which keys share a shard,
+                                        # and fill one of them on purpose
   let sh = addr st.shards[(h shr 32) and st.shardMask]
   let slot = h and st.slotMask
   acquire(sh.lock)

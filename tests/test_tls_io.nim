@@ -11,6 +11,7 @@
 
 import std/[unittest, net, posix, os, strutils, httpcore, openssl]
 import vortex/[settings, request, server]
+import vortex/transport/tls except SslPtr
 import ./helper
 
 when defined(plainHttp):
@@ -324,3 +325,42 @@ suite "TLS lingering close":
         if err.len > 0: resets.add err
       check resets.len == 0        # every close was a FIN, not a RST
       check delivered == 5
+
+# --- #478: SSL_read must not go on by itself past records without data --------
+
+proc SSL_key_update(ssl: SslPtr, kind: cint): cint {.importc, dynlib: DLLSSLName.}
+proc SSL_do_handshake(ssl: SslPtr): cint {.importc, dynlib: DLLSSLName.}
+proc SSL_set_connect_state(ssl: SslPtr) {.importc, dynlib: DLLSSLName.}
+
+suite "TLS records without data (#478)":
+  test "a KeyUpdate ends the read, so that a flood of them cannot hold the loop":
+    var fds: array[2, cint]
+    check socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0
+    let cfg = newTlsConfig(cert, key)
+    let server = newTlsSession(cfg, fds[0])
+    let ctx = newContext(verifyMode = CVerifyNone)
+    let client = SSL_new(ctx.context)
+    check SSL_set_fd(client, SocketHandle(fds[1])) == 1
+    SSL_set_connect_state(client)
+    for fd in fds: check fcntl(fd, F_SETFL, O_NONBLOCK) == 0
+    var shaken = false
+    for _ in 0 ..< 100:
+      let done = SSL_do_handshake(client) == 1
+      if tlsHandshake(server) == tlsOk and done:
+        shaken = true
+        break
+    check shaken
+    for _ in 0 ..< 3:
+      check SSL_key_update(client, 0) == 1
+      check SSL_do_handshake(client) == 1
+    check SSL_write(client, "hello", 5) == 5
+    var buf = newString(100)
+    for _ in 0 ..< 3:
+      check tlsRead(server, addr buf[0], buf.len) == (0, tlsWantRead)
+    check tlsRead(server, addr buf[0], buf.len) == (5, tlsOk)
+    check buf[0 ..< 5] == "hello"
+    SSL_free(client)
+    freeTlsSession(server)
+    ctx.destroyContext()
+    discard posix.close(fds[0])
+    discard posix.close(fds[1])

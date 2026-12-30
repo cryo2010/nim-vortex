@@ -73,14 +73,9 @@ installAsync = proc (core: ptr LoopCore) {.nimcall, gcsafe.} = ensurePump(core)
   # and the tasks posted to it.
 
 proc complete(req: Request, failed: bool) {.gcsafe.} =
-  ## 500 on failure, then flush/resume the connection (send is a no-op
-  ## if the body already answered).
-  if failed:
-    response(req).send(Http500, "500 Internal Server Error")
-    # An HTTP/1 response left open by the failure is cut, as the kick below cuts
-    # one whose request has fully arrived. With the body still arriving that kick
-    # does nothing, and the connection would wait for a finish that never comes.
-    if req.fd >= 0 and req.stream == 0: response(req).abort()
+  ## 500 on failure, or the end of a response left open by it, which nobody else
+  ## would finish (#456); then flush/resume the connection.
+  if failed: req.failRequest()
   if req.core.hooks.kick != nil:
     req.core.hooks.kick(req.core.loopPtr, req.fd, req.gen, req.stream,
                         req.serial)
@@ -117,15 +112,17 @@ proc watch(req: Request, fut: Future[void]) =
     # queue and the kick.
     if fut.failed:
       req.reportFailure(fut)
-      response(req).send(Http500, "500 Internal Server Error")
-      if req.fd >= 0 and req.stream == 0: response(req).abort()   # see complete
+      req.failRequest()
     return
   let watched = fut
   let target = req
+  let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+  req.core.handlerWaits key          # the request stays readable (#492)
   onCompleted(watched):
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)
+    target.core.handlerDone key
     complete(target, watched.failed)
 
 template doAsync*(req: Request, body: untyped) =
@@ -133,15 +130,19 @@ template doAsync*(req: Request, body: untyped) =
   ## call `res.send`. Captures are allowed.
   watch(req, runAsyncBody(body))
 
-proc watchWs(ws: WebSocket, fut: Future[void]) =
+proc watchWs(ws: WebSocket, fut: Future[void], accepts = Request()) =
   ## Fire-and-forget for a WebSocket: drive the future to completion on the
   ## loop; an uncaught exception closes the socket with 1011 (there is no
-  ## HTTP response to answer with a 500).
+  ## HTTP response to answer with a 500). With the request that `ws` is made
+  ## from in `accepts`, only while the connection is still that one's: its handler
+  ## may have refused, and a later one accepted (#518).
+  proc fail(ws: WebSocket) =
+    if (accepts.core == nil or accepts.ownsConnection) and ws.isAlive: ws.close(1011)
   ensurePump(ws.core)                # before the fast path, as in watch
   if fut.finished:
     if fut.failed:
       ws.reportFailure(fut)
-      if ws.isAlive: ws.close(1011)
+      fail(ws)
     return
   let watched = fut
   let target = ws
@@ -149,7 +150,7 @@ proc watchWs(ws: WebSocket, fut: Future[void]) =
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)
-      if target.isAlive: target.close(1011)
+      fail(target)
 
 template doAsync*(ws: WebSocket, body: untyped) =
   ## Run `body` asynchronously on the loop thread in response to a
@@ -171,6 +172,24 @@ type
 
 # --- awaitable outbound backpressure (await res.drained) --------------------
 
+proc failSoon[T](fut: Future[T], err: ref CatchableError) =
+  ## Fail `fut` on a later turn of the event loop, never inside this call, because
+  ## its request is over (#433). The call can come from inside the connection's
+  ## teardown (a body sink or an onClose that closeConn is firing), so the handler
+  ## unwinds from the pump instead, and a loop that catches the error and tries
+  ## again yields to the loop on each turn rather than freezing its thread (the
+  ## `drained()` rule, #408). onCompleted counts the wait as watched, so a graceful
+  ## shutdown stays for it even when the caller is a detached task.
+  let turn = newFuture[void]("vortex.gone")
+  onCompleted(turn):
+    if not fut.finished: fut.fail(err)
+  try: completeSoon(turn)
+  except CatchableError, Defect:
+    if not turn.finished: turn.complete()   # no dispatcher (fd exhaustion)
+
+proc cutOffError(): ref RequestGoneError =
+  (ref RequestGoneError)(msg: cutOffMsg)
+
 proc drained*(res: Response): Future[void] =
   ## Await until a streamed response's write backlog has drained (by the rule
   ## `res.onDrain` documents per protocol), so a producer can resume after
@@ -185,7 +204,8 @@ proc drained*(res: Response): Future[void] =
   ## Safe to await at any other time too, after a write that returned true or
   ## from a timer: it first writes what is queued (an HTTP/1.1 or HTTP/2
   ## write made from an async continuation is otherwise held to the end of the
-  ## loop's async pass), then with nothing left it completes at once, and with
+  ## loop's async pass), then with nothing left it completes at once (or on
+  ## the next pass, if this response has had its share of this one, #502), and with
   ## a backlog left it completes once that drains (#403: on HTTP/2 a wait
   ## registered without a preceding false used to park forever). On HTTP/2
   ## "drained" is the under-the-mark rule, so it can complete with
@@ -194,21 +214,27 @@ proc drained*(res: Response): Future[void] =
   ## WINDOW_UPDATE or socket drain on each turn, and parks (without spinning)
   ## while the peer reads nothing.
   ##
-  ## It also completes when the response ends (#408): a wait parked here while
-  ## another task calls `res.finish()` or `res.abort()`, a buffered `res.send`
-  ## answers the request (HTTP/1.1 can park a wait before any head, behind an
-  ## earlier pipelined response still queued), or the client resets the stream
-  ## or disconnects, resumes then, not when the connection finally dies. A wait
-  ## started on a response that has already ended (`res.ended`) completes too,
-  ## but on the next turn of the event loop rather than inside this call.
-  ## Either way the next `res.write` returns false and is a no-op, so stop on
-  ## it (or check `res.ended` / `req.isAlive`) before writing on. A producer
-  ## that ignores the verdict and loops on `await res.write` never finishes
-  ## its source; the deferred completion only makes each of its turns yield
-  ## to the loop, so the server keeps serving other connections meanwhile
-  ## (an `await` on an already-completed Future does not yield, which froze
-  ## the loop thread in exactly that loop).
+  ## Any number of tasks may wait at once, and all go on, whether the drain or the
+  ## end of the response lets them.
+  ##
+  ## Once the client has left, or vortex has ended the response for a reason of its
+  ## own (a timeout, a shutdown), this fails with `RequestGoneError`, whether the
+  ## wait began before that or after (#479). Let it unwind the producer: each
+  ## `finally` runs, and vortex takes it for the ordinary event it is. Nothing is
+  ## answered or logged, and `onComplete` reports the client gone.
+  ##
+  ## A response that the application ended itself (`res.finish()`, `res.abort()`, a
+  ## buffered `res.send`, a HEAD over HTTP/2 or HTTP/3) is no error (#408): a wait
+  ## parked here while another task does so resumes, and one started later
+  ## completes on the next turn of the event loop. The next `res.write` returns
+  ## false and is a no-op, so stop on `res.ended`. A producer that does not, and
+  ## goes on with `await res.write`, runs to the end of its source, though each
+  ## turn yields to the loop (an `await` on an already-completed Future does not,
+  ## which froze the loop thread in exactly that loop).
   result = newFuture[void]("res.drained")
+  if res.cutOff:
+    failSoon(result, cutOffError())
+    return
   if res.ended:
     completeSoon(result)
     return
@@ -221,15 +247,23 @@ proc drained*(res: Response): Future[void] =
     # drain callback; one that raises must not escape into the producer.
     try: res.core.hooks.flushNowHook(res.core.loopPtr, res.fd, res.gen)
     except Exception: discard
+    if res.cutOff:
+      failSoon(result, cutOffError())
+      return
     if res.ended:
       completeSoon(result)
       return
-  if res.bufferedAmount == 0:
+  if res.bufferedAmount == 0 and not res.turnSpent:
     complete(result)
     return
   let fut = result
-  res.onDrain proc (r: Response) {.gcsafe.} =
-    if not fut.finished: complete(fut)
+  res.addDrainWaiter proc (resume: bool): bool {.gcsafe, raises: [].} =
+    result = not fut.finished
+    if result and resume:
+      try:
+        if res.cutOff: failSoon(fut, cutOffError())
+        else: complete(fut)
+      except Exception: discard          # neither runtime runs a callback in it
 
 proc write*(res: Response, data: string) {.async.} =
   ## Async streamed write with built-in backpressure: append `data`, and if that
@@ -242,9 +276,9 @@ proc write*(res: Response, data: string) {.async.} =
   ## (Forgetting `await` compiles -- the async transform discards the Future --
   ## but then skips backpressure; the write still happens.)
   ##
-  ## On an ended response (`res.ended`) the write is a no-op and the await
-  ## yields one loop turn (drained(), #408), so a loop of `await res.write`
-  ## must check `res.ended` to stop: it cannot tell from this call.
+  ## Fails with `RequestGoneError` once the client has left, which ends the
+  ## producer: see `drained`. On a response that the application itself has ended
+  ## (`res.ended`) the write is a no-op and the await yields one loop turn (#408).
   if not write(res, data.toOpenArray(0, data.len - 1)):
     await res.drained()
 
@@ -440,7 +474,10 @@ proc streamToHandler(inner: AsyncRequestHandler): RequestHandler =
         if chunk.len > 0: r.feed(toStr(chunk))
         if last: r.markEof(""), manualAck = true, prompt = false)
       bodyReaders[k] = r       # after onBody, which takes over from a reader here
-      let fut = h(req, res)
+      let fut = try: h(req, res)
+                except Exception:      # chronos: a Defect before the first await
+                  bodyReaders.del(k)
+                  raise
       onCompleted(fut):
         # unpark before dropping: if the handler unwound while a read was still
         # parked, the tally would otherwise keep counting a reader nobody holds.
@@ -482,7 +519,10 @@ proc wsToHandler*(inner: AsyncRequestHandler): RequestHandler =
     {.gcsafe.}:
       let ws = WebSocket(core: req.core, fd: req.fd,
                          gen: req.gen, stream: req.stream)
-      watchWs(ws, h(req, res))
+      let fut = h(req, res)
+      watchWs(ws, fut, req)
+      onCompleted(fut):                # failed before it accepted: still a request
+        if fut.failed and not response(req).responded: complete(req, failed = true)
 
 proc wsGuarded(inner: AsyncRequestHandler): RequestHandler =
   ## Both legs of `Router.ws`: the handler runs only for a request that really
@@ -675,6 +715,10 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
   try:
     let key = (ws.fd, ws.gen, ws.stream)
     if wsReaders.hasKey(key): return
+    # The client may have left while the handler awaited something, before it
+    # accepted or since. Nothing would ever feed a reader then, and the handler
+    # waited in `receive` for good (#520). `receive` without a reader is `closed`.
+    if not ws.closeDue: return
     let r = AwaitableReader[WsMessage](queue: initDeque[WsMessage]())
     wsReaders[key] = r
     # Reading pauses while the queue is over the limit. That cannot lock up: only
@@ -784,25 +828,6 @@ template messages*(ws: WebSocket, msg, kind, body: untyped) =
 # facades re-export the core API `except blocking`, so async code sees only
 # this awaitable form.
 
-proc failBlocking[T](fut: Future[T], err: ref CatchableError) =
-  ## Fail an awaitable `req.blocking` future. A gone request's (#433) fails on a
-  ## later turn of the event loop, never inside the call: the call can come from
-  ## inside the connection's teardown (a body sink or an onClose that closeConn
-  ## is firing), so the handler unwinds from the pump instead, and a loop that
-  ## catches the error and tries again yields to the loop on each turn rather
-  ## than freezing its thread (the `drained()` rule, #408). onCompleted counts
-  ## the wait as watched, so a graceful shutdown stays for it even when the
-  ## caller is a detached task.
-  if not (err of RequestGoneError):
-    fut.fail(err)
-    return
-  let turn = newFuture[void]("req.blocking.gone")
-  onCompleted(turn):
-    if not fut.finished: fut.fail(err)
-  try: completeSoon(turn)
-  except CatchableError, Defect:
-    if not turn.finished: turn.complete()   # no dispatcher (fd exhaustion)
-
 proc blockingRun*[A, R](req: Request,
     body: proc (req: Request, res: Response, args: A): R {.nimcall, gcsafe.},
     args: sink A): Future[R] =
@@ -814,7 +839,9 @@ proc blockingRun*[A, R](req: Request,
   let box = BlockingResultBox[A, R](body: body, args: args)
   box.onDone = proc (self: BlockingResultBase) {.gcsafe.} =
     let b = BlockingResultBox[A, R](self)     # downcast; closure captures fut only
-    if b.err != nil: failBlocking(fut, b.err)
+    if b.err != nil:
+      if b.err of RequestGoneError: failSoon(fut, b.err)
+      else: fut.fail(b.err)
     else: fut.complete(b.value)
   ensurePump(req.core)
   dispatchBlockingResult(req, box)
@@ -829,7 +856,9 @@ proc blockingRun*[A](req: Request,
   let box = BlockingResultBox[A, void](body: body, args: args)
   box.onDone = proc (self: BlockingResultBase) {.gcsafe.} =
     let b = BlockingResultBox[A, void](self)
-    if b.err != nil: failBlocking(fut, b.err)
+    if b.err != nil:
+      if b.err of RequestGoneError: failSoon(fut, b.err)
+      else: fut.fail(b.err)
     else: fut.complete()
   ensurePump(req.core)
   dispatchBlockingResult(req, box)

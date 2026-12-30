@@ -52,7 +52,8 @@ saw. A request that ends without a response has `status` 0.
 
 Every exception application code lets escape is written to stderr as one line,
 and the client gets a plain `500 Internal Server Error` (or a cut response, if
-one had begun) that says nothing of the cause:
+one had begun) that says nothing of the cause. That holds for a `Defect` too (with
+the default `--panics:off`), and other requests of the connection go on:
 
 ```
 vortex: GET /users/42 failed: ValueError: no such user
@@ -74,6 +75,7 @@ let config = initVortexConfig(
   peer address and headers. Most of it is empty for a WebSocket callback, and
   for a request that was already over. The status, duration and outcome are for
   `onComplete` to tell.
+- A WebSocket whose `onMessage` or `onDrain` raises is closed with code 1011.
 - The hook runs where the exception was caught: on a loop thread, or on a worker
   thread for a `blocking:` body. Guard what the threads share, and do not block a
   loop thread.
@@ -83,4 +85,5 @@ let config = initVortexConfig(
 - An error the application catches itself is not reported, and neither is a
   `RequestGoneError` because the client left.
 - chronos never hands a Defect raised after an `await` to the future that awaits
-  it. That one is only logged, without its request.
+  it. That one is only logged, without its request, whose client gets an answer only
+  if `responseTimeout` is set.

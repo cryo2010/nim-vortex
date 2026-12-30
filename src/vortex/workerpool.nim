@@ -11,7 +11,7 @@
 import std/[locks, deques, httpcore, atomics]
 import ./lifecycle
 import ./filesource
-import ./connection, ./settings, ./startgate
+import ./connection, ./settings, ./startgate, ./sharedrefs
 from ./oplog import opLog
 
 type
@@ -28,6 +28,8 @@ type
     target*: string                    ## raw request-target (path + query)
     headers*: seq[(string, string)]    ## all request headers, pseudo-headers kept
     trailers*: seq[(string, string)]   ## request trailers (fields after the body)
+    respHeaders*: seq[(string, string)] ## res.headers as of the dispatch: what
+                                       ## a worker's send is merged with
     body*: string
     params*: seq[(string, string)]     ## route params captured by the router
     remoteAddr*: string
@@ -122,6 +124,7 @@ proc serveTasks(pool: ptr WorkerPool) =
 
 proc workerThread(arg: WorkerArg) {.thread.} =
   let pool = arg.pool
+  guardThread()
   var err = ""
   if pool.onStart != nil:
     try: pool.onStart(arg.worker)
@@ -139,7 +142,7 @@ proc workerThread(arg: WorkerArg) {.thread.} =
   # (20 KB per worker in the adapter suite's leak report, #422) and leaves the
   # process-exit collection a gone thread's buffer to walk. Collect it here, on
   # the owning thread, while it still exists.
-  when defined(gcOrc): GC_fullCollect()
+  unguardThread()
   # Exited cleanly: mark this worker no longer alive so a timed shutdown knows.
   # A worker still running a never-returning body never reaches here -- which is
   # exactly what lets the timed shutdown detect it and detach instead of hang.
@@ -184,14 +187,19 @@ proc enqueue*(pool: ptr WorkerPool, task: WorkerTask) =
   signal pool.cond
   release pool.lock
 
-proc tryEnqueue*(pool: ptr WorkerPool, task: sink WorkerTask): bool =
+proc tryEnqueue*(pool: ptr WorkerPool, task: sink WorkerTask,
+                 newWork = true): bool =
   ## Enqueue unless the pool is closing or its backlog of not-yet-started tasks
   ## is at the configured cap (load shedding): when every worker is busy and the
   ## queue has backed up to maxQueue, reject so the caller can fail fast (503)
   ## instead of queuing unboundedly behind slow/stuck work. Returns false when
   ## rejected. maxQueue = 0 never rejects (unbounded, the default).
+  ##
+  ## The cap is for `newWork`. A task that goes on with a response whose head is out
+  ## has no 503 to fall back on, so it is queued regardless (#461).
   acquire pool.lock
-  if pool.stopping or (pool.maxQueue > 0 and pool.tasks.len >= pool.maxQueue):
+  if pool.stopping or
+      (newWork and pool.maxQueue > 0 and pool.tasks.len >= pool.maxQueue):
     if not pool.stopping: discard pool.shared.shed.fetchAdd(1, moRelaxed)
     release pool.lock
     return false

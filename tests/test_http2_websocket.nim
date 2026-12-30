@@ -2,14 +2,13 @@
 ## server with the raw h2 test client: an Extended CONNECT opens a WebSocket
 ## on a stream, then DATA frames carry WebSocket framing both ways.
 
-import std/[unittest, net, httpcore, os, atomics, tables]
+import std/[unittest, net, httpcore, os, atomics, tables, strutils]
 import vortex/[settings, request, server]
 import vortex/http2/frames
 import ./h2client
 import ./helper
 import ./wsclient
 when defined(wsDeflate):
-  import std/strutils
   import vortex/websocket/deflate
 
 var concurrent: Atomic[int]
@@ -44,7 +43,10 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
           discard r.write("peer left")
           r.onDrain proc(r: Response) {.gcsafe.} = discard drains.fetchAdd(1)
     ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
-      if data == "proto?":
+      if data == "big":
+        ws.onDrain = proc(ws: WebSocket) {.gcsafe.} = ws.send("drained")
+        ws.send(newString(1024 * 1024))
+      elif data == "proto?":
         ws.send(ws.subprotocol)
       elif data == "blockme":
         ws.blocking(data):
@@ -283,6 +285,48 @@ withServer(RequestHandler(handler),
       check msgs[0] == (opText, true, big)      # the queued echo survived
       check sawClose                            # and so did the close frame
       check ended
+      c.close()
+
+    test "a client that takes huge frames gets ordinary ones, and onDrain fires (#480)":
+      const size = 1024 * 1024
+      var c = newH2TestConn(port)
+      var hello = ""
+      hello.addSettingFrame(setInitialWindowSize, 16 * size)
+      hello.addSettingFrame(setMaxFrameSize, 16 * size - 1)
+      hello.addWindowUpdate(0, 16 * size)
+      c.sendRaw(hello)
+      check c.openWs(1) == "200"
+      c.sendData(1, wsClient(opText, "big"))
+      var got, largest = 0
+      var last = ""
+      let frames = c.readFrames(5000, until = proc(fr: seq[Frame]): bool =
+        fr.len > 0 and "drained" in fr[^1].payload)
+      for f in frames:
+        if f.typ == uint8(ftData):
+          got += f.payload.len
+          largest = max(largest, f.payload.len)
+          last = f.payload
+      check got > size
+      check largest == defaultMaxFrameSize
+      check "drained" in last
+      c.close()
+
+    test "a client that leaves while onDrain sends costs no other client anything":
+      # The send finds it gone and closes the connection inside the flush that
+      # called onDrain, which then went on with the closed socket.
+      for _ in 0 ..< 40:
+        var c = newH2TestConn(port)
+        var hello = ""
+        hello.addSettingFrame(setInitialWindowSize, 16 * 1024 * 1024)
+        hello.addWindowUpdate(0, 16 * 1024 * 1024)
+        c.sendRaw(hello)
+        check c.openWs(1) == "200"
+        c.sendData(1, wsClient(opText, "big"))
+        discard c.readFrames(5000, until = proc(fr: seq[Frame]): bool =
+          fr.len > 0 and "drained" in fr[^1].payload)
+        c.close()
+      var c = newH2TestConn(port)
+      check c.openWs(1) == "200"
       c.close()
 
     test "two streams multiplex independent WebSockets":

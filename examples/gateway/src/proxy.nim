@@ -223,7 +223,7 @@ proc forward(x: Exchange, req: Request, res: Response) {.async.} =
       x.waiting = false
       if chunk.len == 0: break
       await res.write(chunk)
-      if res.ended: return                 # the client is gone
+      if res.ended: return                 # a HEAD over HTTP/2: no body wanted
     for (n, v) in sr.trailers.fieldsOf.trailerFields: res.trailers.add(n, v)
     res.finish()
     ending = if sr.bodySent: Whole else: Cut
@@ -234,6 +234,8 @@ proc forward(x: Exchange, req: Request, res: Response) {.async.} =
     if not x.timedOut: raise e
     ending = Failed
     origins.failed(origin, began)
+  except RequestGoneError:
+    discard                                # the client is gone
   except CatchableError as e:
     counters.aborted.atomicInc
     res.abort()

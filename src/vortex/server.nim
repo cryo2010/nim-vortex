@@ -2,7 +2,7 @@
 ## listener; the kernel load-balances connections) plus a shared worker
 ## pool for `blocking:` code.
 
-import std/[atomics, cpuinfo, monotimes, os, times]
+import std/[atomics, cpuinfo, locks, monotimes, os, times]
 when defined(nimdoc):
   # See eventloop.nim: `nim doc` (-d:nimdoc) flips net/nativesockets to winlean
   # types, colliding with std/posix. Resolve the two clashing names from posix
@@ -12,9 +12,10 @@ when defined(nimdoc):
   const osInvalidSocket = SocketHandle(-1)
 else:
   import std/[posix, nativesockets, net]
-import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate
+import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs
 when not defined(plainHttp):
   import ./transport/tls
+  import ./http3/handover
   # CertReload lives in transport/tls; the per-loop ngtcp2 engine is built in
   # eventloop.newLoop.
 
@@ -46,6 +47,7 @@ type
   ShutdownRecord = object
     shared: ptr ServerShared            ## holds the stop flag
     gen: uint                           ## registration tag (ABA guard)
+    boundTo: BoundAddr                  ## what it listens on, see claimAddress
     nWake: int                          ## loops; fixed at allocation
     wake: UncheckedArray[Atomic[cint]]  ## per loop, -1 until its outbox exists
 
@@ -112,6 +114,35 @@ proc unregisterServer(rec: ptr ShutdownRecord, slot: int) =
     while overflowUsers.load() != 0:
       cpuRelax()
 
+var claimLock: Lock                     # guards the records' boundTo
+initLock(claimLock)
+
+proc claimAddress(rec: ptr ShutdownRecord, fd: SocketHandle) =
+  ## Note what `fd` is bound to as `rec`'s, or raise if another server of this
+  ## process serves it (#501). The kernel would not object: the loops share their
+  ## port by SO_REUSEPORT, as would the two servers, and the connections would be
+  ## split between two applications at random. A server that has been asked to stop
+  ## no longer counts, so its successor can take over; nor does another process,
+  ## which is how a restart overlaps.
+  ##
+  ## Nor does a specific address beside the wildcard (#501). There nothing is random:
+  ## the kernel gives the more specific socket all that is sent to its address, in
+  ## whatever order the two were bound, TCP and UDP alike.
+  let want = boundAddr(fd)
+  withLock claimLock:
+    for i in 0 ..< maxRegisteredServers:
+      discard serverRecordUsers[i].fetchAdd(1)    # as in requestShutdown
+      let other = cast[ptr ShutdownRecord](serverRecords[i].load())
+      let taken = other != nil and other != rec and other.boundTo == want and
+                  not other.shared.isDraining
+      discard serverRecordUsers[i].fetchSub(1)
+      if taken:
+        raise newOSError(OSErrorCode(EADDRINUSE), "port " &
+          $int(boundPort(fd)) & " is served by another server of this process, " &
+          "which would get only a part of the connections from now on; ask that " &
+          "one to stop first, or serve on another port")
+    rec.boundTo = want
+
 proc requestShutdown*() =
   ## Ask every running server's event loops to stop after their current tick,
   ## waking any that are asleep in their selector wait.
@@ -166,6 +197,7 @@ type
     hardShutdownSec: int        ## waitFor's cap before detaching stuck threads
     tls: pointer               ## ptr TlsConfig or nil
     quicReload: pointer        ## ptr CertReload: signals loops to reload h3 certs
+    handover: pointer          ## ptr Handover: passes QUIC packets between loops
     port*: Port                ## actual bound port (settings may say 0)
 
 export AcceptDrops, AcceptDropCause, WorkerStats
@@ -341,13 +373,18 @@ proc teardownResources(server: var Server) =
       deinitCertReload(cast[ptr CertReload](server.quicReload))
       deallocShared server.quicReload
       server.quicReload = nil
+    if server.handover != nil:
+      free(cast[ptr Handover](server.handover))
+      server.handover = nil
   server.stopped = true
 
 proc startServer(handler: RequestHandler, settings: VortexConfig,
-                 streamRoute: StreamRouteCb = nil): Server =
+                 streamRoute: StreamRouteCb,
+                 closures: openArray[ptr pointer]): Server =
   ## Internal: bind, start loops + workers in the background, return immediately.
   ## The public entry point is the `Vortex` object (`newVortex`, `serve`,
-  ## `start`) at the bottom of this module.
+  ## `start`) at the bottom of this module. `closures` are where the
+  ## environments of the application's are kept, for `share`.
   validateConfig(settings)
   signal(SIGPIPE, SIG_IGN)   # a mid-response client reset must not kill us
                              # (OpenSSL's raw write on Linux has no MSG_NOSIGNAL)
@@ -389,6 +426,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   # registration included, so a caught-and-retried start() does not leak
   # threads, fds, memory, or one of the registry's 256 slots for good (#418).
   try:
+    share closures           # before any thread can call them
     result.pool = createShared(WorkerPool)
     result.pool.start(numWorkers, settings.maxBlockingQueue, result.shared,
                       settings.onWorkerStart, settings.onWorkerStop)
@@ -421,7 +459,9 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
     var quic = false
     when not defined(plainHttp):
       quic = result.tls != nil and settings.http3
-    result.port = openListeners(settings, quic, fds, udpFds)
+    let rec = result.shutdown
+    result.port = openListeners(settings, quic, fds, udpFds,
+      claim = proc (fd: SocketHandle) = rec.claimAddress(fd))
     var cfg = settings
     cfg.port = result.port
     cfg.onError = nil
@@ -435,6 +475,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
         # "h3 enabled" signal.
         result.quicReload = createShared(CertReload)
         initCertReload(cast[ptr CertReload](result.quicReload))
+        if numLoops > 1: result.handover = newHandover(numLoops)
 
     result.threads = newSeq[Thread[LoopThreadArg]](numLoops)
     result.outboxes = newSeq[ptr Outbox](numLoops)
@@ -456,6 +497,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
                     core: result.cores[i], tls: result.tls,
                     udpFd: udpFds[i],
                     streamRoute: result.streamRoute, quicReload: result.quicReload,
+                    handover: result.handover,
                     onComplete: result.onComplete, onError: result.onError,
                     alive: result.loopsAlive, gate: result.gate))
       inc result.startedLoops
@@ -542,7 +584,7 @@ proc waitFor*(server: var Server) =
   if liveLoops() > 0 or liveWorkers() > 0:
     # Stuck thread(s) inside a never-returning body: detach and leak. Do NOT join
     # (it would hang) and do NOT free anything they still reference (pool,
-    # outboxes, tls, quicReload, loopsAlive, gate). Drop our handles so a
+    # outboxes, tls, quicReload, handover, loopsAlive, gate). Drop our handles so a
     # second close/waitFor is a no-op.
     #
     # Past the deadline the idle workers were only just told to stop, so count
@@ -574,6 +616,7 @@ proc waitFor*(server: var Server) =
     server.gate = nil
     server.tls = nil
     server.quicReload = nil
+    server.handover = nil
     return
   # Clean path: every thread exited, so the joins below return immediately.
   for t in server.threads.mitems:
@@ -748,7 +791,11 @@ proc start*(v: Vortex, port = -1, address = ""): Vortex {.discardable.} =
   ## configured port. Returns `v` for chaining: `newVortex(h).start(0)`.
   if port >= 0: v.config.port = Port(port)
   if address.len > 0: v.config.address = address
-  var server = startServer(v.handler, v.config, v.streamRoute)
+  template environment(closure: untyped): ptr pointer =
+    addr cast[ptr RawClosure](addr closure).env
+  var server = startServer(v.handler, v.config, v.streamRoute,
+    [environment(v.handler), environment(v.streamRoute),
+     environment(v.config.onComplete), environment(v.config.onError)])
   abandon(v.server)          # started before and not closed: it goes on running
   v.server = move server     # not a copy: the loops read from its `threads`
   v.onError = v.config.onError

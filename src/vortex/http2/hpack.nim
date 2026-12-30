@@ -145,15 +145,22 @@ proc lookup(d: HpackDecoder, idx: int): (string, string) =
 
 proc decodeHeaderBlock*(d: var HpackDecoder, buf: openArray[char],
                         start, endPos: int,
-                        headers: var seq[(string, string)]) =
-  ## Decode a complete header block (caller assembles CONTINUATIONs first).
+                        headers: var seq[(string, string)]): bool {.discardable.} =
+  ## Decode a complete header block (caller assembles CONTINUATIONs first). False
+  ## if its fields are larger than maxDecoded together: those past it are left out,
+  ## but the block is read to its end, so that the dynamic table stays in step with
+  ## the client's and only this request has to be refused (#466). At four times
+  ## maxDecoded it raises instead, or a few bytes could cost a lot of work.
   var pos = start
   var seenHeader = false
   var decoded = 0                # accumulated field-list size (bomb guard)
-  template accrue(n, v: string) =
+  result = true
+  template keep(n, v: string) =
     decoded += n.len + v.len + 32
-    if d.maxDecoded > 0 and decoded > d.maxDecoded:
+    if d.maxDecoded <= 0 or decoded <= d.maxDecoded: headers.add (n, v)
+    elif decoded div 4 > d.maxDecoded:
       raise newException(HpackError, "decoded header list too large")
+    else: result = false
   while pos < endPos:
     let b = uint8(buf[pos])
     if (b and 0x80) != 0:
@@ -161,8 +168,7 @@ proc decodeHeaderBlock*(d: var HpackDecoder, buf: openArray[char],
       let idx = decodeInt(buf, pos, endPos, 7)
       if idx == 0: raise newException(HpackError, "index 0")
       let (n, v) = d.lookup(idx)
-      accrue(n, v)
-      headers.add (n, v)
+      keep(n, v)
       seenHeader = true
     elif (b and 0xc0) == 0x40:
       # Literal with incremental indexing.
@@ -173,9 +179,8 @@ proc decodeHeaderBlock*(d: var HpackDecoder, buf: openArray[char],
       else:
         name = d.lookup(nameIdx)[0]
       decodeString(buf, pos, endPos, value)
-      accrue(name, value)
-      d.addEntry(name, value)
-      headers.add (name, value)
+      d.addEntry(name, value)      # first, so that `keep` need not copy (#478)
+      keep(name, value)
       seenHeader = true
     elif (b and 0xe0) == 0x20:
       # Dynamic table size update; must precede header fields.
@@ -195,8 +200,7 @@ proc decodeHeaderBlock*(d: var HpackDecoder, buf: openArray[char],
       else:
         name = d.lookup(nameIdx)[0]
       decodeString(buf, pos, endPos, value)
-      accrue(name, value)
-      headers.add (name, value)
+      keep(name, value)
       seenHeader = true
 
 # --- encoding (static table + raw literals only) --------------------------

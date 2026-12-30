@@ -87,6 +87,58 @@ suite "request-body decompression":
         check getFileSize(tmp / ("ok." & enc)) < 1000     # only decoded over it
         check post(h2, enc, tmp / ("ok." & enc), "/echo/lowered")[0] == 413
 
+    test "nothing may follow the end of the " & enc & " body (#459)":
+      let good = readFile(tmp / ("ok." & enc))
+      for junk in ["\0", "junk", "\x1f", "\x1f\x8b", "\x28\xb5\x2f\xfd",
+                   good[0 .. ^2]]:
+        writeFile(tmp / "junk", good & junk)
+        for h2 in [false, true]:
+          check post(h2, enc, tmp / "junk")[0] == 400
+
+    if enc != "br":                      # it has no such thing
+      proc pack(data: string): string =
+        when defined(httpGzip):
+          if enc == "gzip": return gzip(data)
+        when defined(httpZstd):
+          if enc == "zstd": return zstd(data)
+
+      test "all members of a " & enc & " body are decoded (#459)":
+        writeFile(tmp / "many", pack("first ") & pack("") & pack(expected) &
+                                pack("") & pack(" last") & pack(""))
+        for h2 in [false, true]:
+          let (status, body) = post(h2, enc, tmp / "many")
+          check status == 200
+          check body == "first " & expected & " last"
+
+      test "maxBodySize bounds the members of a " & enc & " body together (#459)":
+        let half = 'x'.repeat(maxBody div 2)
+        writeFile(tmp / "full", pack(half) & pack(half) & pack("") & pack(""))
+        check post(false, enc, tmp / "full") == (200, half & half)
+        writeFile(tmp / "over", pack(half) & pack(half) & pack("x"))
+        check post(false, enc, tmp / "over")[0] == 413
+        writeFile(tmp / "bombs", pack(half).repeat(500))
+        check post(false, enc, tmp / "bombs")[0] == 413
+
+      test "the number of " & enc & " members is bounded (#459)":
+        const most = 1000 + maxBody div (16 * 1024)
+        for one in [pack(""), pack("x")]:
+          for (n, want) in {most: 200, most + 1: 400, maxBody div one.len: 400}:
+            checkpoint $n & " of " & $one.len & " bytes"
+            writeFile(tmp / "tiny", one.repeat(n))
+            for h2 in [false, true]:
+              let (status, body) = post(h2, enc, tmp / "tiny")
+              check status == want
+              if want == 200: check body.len == (if one == pack(""): 0 else: n)
+
+      test "a " & enc & " body in blocks of 64 KiB, as bgzip makes them (#459)":
+        var blocks, whole = ""
+        for i in 0 ..< maxBody div (64 * 1024):
+          let part = repeat(char(ord('a') + i mod 26), 64 * 1024)
+          blocks.add pack(part)
+          whole.add part
+        writeFile(tmp / "blocks", blocks & pack(""))
+        check post(false, enc, tmp / "blocks") == (200, whole)
+
   test "a route's own maxBodySize bounds the decoded size over HTTP/3 (#429)":
     let h3 = findH3Curl()
     if h3.len > 0:

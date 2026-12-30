@@ -9,7 +9,7 @@ import std/[unittest, net, httpcore, strutils, atomics, posix, times, os]
 import vortex/[settings, request, server, routing, staticfiles]
 import vortex/asyncdispatch
 import vortex/http2/frames
-from vortex/connection import conn, fileChunkCap, totalPins
+from vortex/connection import conn, fileChunkStream, totalPins
 from vortex/http2/codec import h2Stream
 import ./h2client
 
@@ -106,9 +106,9 @@ rt.get("/longlen", lengthRoute(declaredLen + 1))
 const
   fileBytes = 3 * 1024 * 1024     ## the file the read-ahead test downloads
   fileWindow = 32 * 1024          ## per-stream window it advertises
-  fileReadAheadBound = 3 * fileChunkCap
-    ## fileReadAhead (one chunk) + the chunk that passes the gate + the chunk
-    ## already in flight when the gate closes (request.nim: fileReadAhead).
+  fileReadAheadBound = 128 * 1024
+    ## Two 64 KiB chunks: the one that was written and the one already being read
+    ## (#477).
 
 let filePath = getTempDir() / ("vortex_h2_readahead_" & $getCurrentProcessId())
 block:
@@ -146,11 +146,10 @@ rt.get("/peek", peekBacklogRoute)
 
 const
   shrinkBytes = 4 * 1024 * 1024   ## size stat sees, so the length the head declares
-  shrinkTo = 5 * fileChunkCap     ## size the file is truncated to mid-download
+  shrinkTo = 5 * fileChunkStream   ## size the file is truncated to mid-download
   shrinkTrigger = 64 * 1024       ## bytes received before that truncation
-    ## The server runs ahead of the client by at most the read-ahead budget plus
-    ## two chunks (request.fileReadAhead) plus the 32 KiB stream window -- under
-    ## 900 KiB -- so truncating once shrinkTrigger bytes have arrived always
+    ## The server runs ahead of the client by at most two chunks plus the 32 KiB
+    ## stream window, so truncating once shrinkTrigger bytes have arrived always
     ## lands before the hop that reads past shrinkTo, which is the hop that then
     ## cannot deliver what Content-Length already promised.
 
@@ -547,11 +546,8 @@ suite "HTTP/2 streaming download":
 
   test "sendFile read-ahead keeps the backlog bounded and completes (#340)":
     # A slow reader (32 KiB stream window) against a 3 MiB sendFile: the backlog
-    # is bounded and the transfer still completes, byte for byte. The bound is
-    # the read-ahead budget plus two chunks -- the chunk that passes the gate,
-    # plus the one already in flight, which is always written when it lands. With
-    # the gate moved ahead of the write (#340) but the budget left at two chunks
-    # this test sees ~960 KiB instead of ~736 KiB.
+    # is bounded and the transfer still completes, byte for byte. It was 736 KiB:
+    # 1000 stalled downloads were a gigabyte (#477).
     peakBacklog.store(0)
     peekRuns.store(0)
     let r = fileDownload(srv.port)

@@ -11,7 +11,7 @@
 
 import std/[unittest, net, nativesockets, posix, os, osproc, strutils, atomics,
             httpcore]
-import vortex/[settings, request, server, routing, staticfiles]
+import vortex/[settings, lifecycle, request, server, routing, staticfiles]
 import vortex/http2/frames
 import ./helper
 import ./drainhelper
@@ -472,6 +472,45 @@ suite "graceful drain: ws.blocking (#435)":
     check k.finishClose() < prompt
     check finished.load == 1
     c.close()
+
+when not defined(plainHttp):
+  import ./h3client
+  suite "requests beside a blocking: body, at the forced close (#491)":
+    test "h3: reported, with the client told, while the body still runs":
+      var completed, gone: Atomic[int]
+      reset()
+      let (cert, key) = makeCertPair("vortex_forced_h3_")
+      defer: removeDir(cert.parentDir)
+      let r = newRouter()
+      r.get("/gated", gated)
+      r.get("/park", proc (req: Request, res: Response) {.gcsafe.} =
+        discard entered.fetchAdd(1)
+        req.onDisconnect(proc (req: Request) {.gcsafe.} = gone.atomicInc))
+      let srv = newVortex(r.toHandler, initVortexConfig(
+        numThreads = 1, workerThreads = 1, shutdownGrace = 3,
+        shutdownHardTimeout = 60, certFile = cert, keyFile = key,
+        onComplete = proc (info: RequestInfo) {.gcsafe.} =
+          if info.outcome == RequestOutcome.Aborted: completed.atomicInc)).start(0)
+      let c = h3Connect(int(srv.port))
+      let held = c.start(headers(request("GET", "/gated")))
+      var parked: seq[int64]
+      for _ in 0 ..< 3: parked.add c.start(headers(request("GET", "/park")))
+      check c.waitFor(10, entered.load == 4)
+      let controls = c.serverControl
+      var k: Closer
+      k.beginClose(srv)
+      check c.waitFor(2, c.serverControl > controls)    # a GOAWAY, at once
+      check c.closed == -1
+      check c.waitFor(15, c.closed != -1)
+      check until(proc (): bool = completed.load == 4)
+      check gone.load == 3
+      check finished.load == 0                 # the body has not returned
+      for id in parked & held: check c.answer(id).status == 0
+      gate.store(true)
+      check k.finishClose() < prompt
+      check finished.load == 1
+      check completed.load == 4
+      c.close()
 
 removeFile(bigPath)
 echo "drain blocking ok"

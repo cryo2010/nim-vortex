@@ -502,7 +502,7 @@ suite "ws.abort (#431)":
         s.close()
         srv.close()
 
-suite "an onDrain that raises ends its WebSocket (#430)":
+suite "an onDrain that raises has its WebSocket closed (#430, #455)":
   test "h1: the connection, once the client has what was sent":
     let srv = start(limit = 0)
     let s = openWs(srv.port, timeoutMs = 10_000).sock
@@ -516,10 +516,9 @@ suite "an onDrain that raises ends its WebSocket (#430)":
       let n = posix.recv(s.getFd, addr buf[0], buf.len, cint(0))
       if n <= 0: break
       total += n
-    check total == behind + behind div chunk * 10       # and no close frame
+    check total == behind + behind div chunk * 10 + 4   # and the close frame
     check until(proc(): bool = closes.load == 1)
-    check closeCode.load == 1006
-    check aborted.load
+    check closeCode.load == 1011
     s.close()
     srv.close()
 
@@ -534,11 +533,12 @@ suite "an onDrain that raises ends its WebSocket (#430)":
     f.addWindowUpdate(1, 10_000_000)
     c.sendRaw(f)
     let fr = c.readFrames(10_000, until = proc(fr: seq[Frame]): bool =
-      fr.rstError(1) >= 0)
-    check fr.wsData(1).len == 10
-    check fr.rstError(1) == int(errCancel)
+      fr.rstError(1) >= 0 or fr.wsData(1).len > 10)
+    let got = fr.wsData(1)
+    check got.len == 11 and got[^1].op == 8 and got[^1].payload == "\x03\xF3"   # 1011
+    check fr.rstError(1) == -1
     check until(proc(): bool = closes.load == 1)
-    check closeCode.load == 1006
+    check closeCode.load == 1011
     check c.echoes(3, "still here")
     c.close()
     srv.close()

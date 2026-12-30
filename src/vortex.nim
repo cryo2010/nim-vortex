@@ -18,6 +18,7 @@ import std/json
 import vortex/lifecycle
 import vortex/settings
 import vortex/request
+import vortex/clientjson
 import vortex/server
 import vortex/routing
 import vortex/cors
@@ -31,14 +32,18 @@ export json                 ## so req.json / res.send(json) are usable without a
 export lifecycle except RequestLife, newRequestLife, setTarget, setHead,
                         conclude    # internal
 export settings
-export request except dispatchBlockingData, dispatchBlockingResult,
+export request except closeDue, dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
-                      clientLeftMsg, answeredMsg,  # internal; use req.blocking
+                      clientLeftMsg, answeredMsg, cutOffMsg, cutOff,  # internal
                       isStreamed, bodyUnclaimed, noteBodyDropped,  # internal
                       emitFileStart, applyFileStart, applyFileChunk,
                       fileChunkFailed,
-                      failSink, attachSink, promptBody, BodySink, noteRoute, reportError,
-                      handlerRaised, setBodyLimit
+                      failRequest, addDrainWaiter, turnSpent, attachSink,
+                      promptBody, BodySink, noteRoute, reportError,
+                      handlerRaised, setBodyLimit,
+                      withPending, codingFor, codedHeaders,
+                      cutStreamed, ownsConnection, dropRanges
+export clientjson
 export server
 export routing
 export cors

@@ -257,7 +257,8 @@ suite "slow-reader defenses (writeTimeout)":
   test "a client that stops draining a large response is reaped":
     let s = askFor("/big", 4096)
     defer: s.close()
-    sleep(4000)                       # never read: the 2 s writeTimeout fires
+    # Never read: the 2 s writeTimeout fires, which may be up to 2 s late (#458).
+    sleep(6000)
     let resp = s.recvUntilClose(1000)
     check resp.len < slowBodyLen      # truncated, not the whole 4 MiB response
 

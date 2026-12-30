@@ -27,6 +27,7 @@ const
   SSL_ERROR_SYSCALL = cint(5)
   SSL_ERROR_ZERO_RETURN = cint(6)
   SSL_CTRL_MODE = cint(33)
+  SSL_CTRL_CLEAR_MODE = cint(78)
   SSL_CTRL_EXTRA_CHAIN_CERT = cint(14)     # append a cert to the chain (add0)
   SSL_CTRL_CHAIN_CERT = cint(89)           # add0/add1 a chain cert
   SSL_CTRL_CLEAR_CHAIN_CERTS = cint(88)    # drop the built chain (for in-place reload)
@@ -44,6 +45,7 @@ const
   X509_V_OK = clong(0)
   SSL_MODE_ENABLE_PARTIAL_WRITE = clong(1)
   SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER = clong(2)
+  SSL_MODE_AUTO_RETRY = clong(4)
   SSL_CTRL_SET_SESS_CACHE_MODE = cint(44)
   SSL_OP_NO_RENEGOTIATION = uint64(1) shl 30   # <openssl/ssl.h> SSL_OP_BIT(30)
   # SSL_OP_BIT(22). OpenSSL 3.5, this project's minimum, spells this bit only
@@ -1009,6 +1011,11 @@ proc buildTlsCtx(meth: pointer, m: TlsMaterial, verify: cint,
   discard SSL_CTX_ctrl(ctx, SSL_CTRL_MODE,
       SSL_MODE_ENABLE_PARTIAL_WRITE or SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
       nil)
+  # On by default: SSL_read then goes on by itself past records that carry no
+  # application data. A client that sends KeyUpdates without a pause kept the loop
+  # thread inside one SSL_read for as long as it liked (#478). Without it such a
+  # record ends the call with WANT_READ, and the selector reports what follows.
+  discard SSL_CTX_ctrl(ctx, SSL_CTRL_CLEAR_MODE, SSL_MODE_AUTO_RETRY, nil)
   # Session resumption. OpenSSL already resumes by default -- server session
   # cache (SSL_SESS_CACHE_SERVER) for TLS 1.2 and stateless tickets for TLS 1.3
   # (we never set SSL_OP_NO_TICKET) -- and the SSL_CTX is shared across all loop

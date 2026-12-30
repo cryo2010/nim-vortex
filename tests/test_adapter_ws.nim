@@ -5,7 +5,7 @@
 ## conformance/h3websocket.
 
 import std/[unittest, net, os, strutils, atomics, monotimes, times]
-from std/posix import SHUT_WR
+from std/posix import SHUT_WR, setsockopt
 import vortex/[settings, server, routing]
 when defined(vortexChronos):
   import vortex/chronos
@@ -57,6 +57,22 @@ proc late(req: Request, res: Response) {.async.} =
   ws.messages(msg): ws.send(msg)
   discard ended.fetchAdd(1)
 
+var phase: Atomic[int]             ## 1: a handler of gap waits, 2: it may go on
+
+proc gap(req: Request, res: Response) {.async.} =
+  ## Waits for something before it accepts, or between that and its first message.
+  let early = req.path == "/early"
+  var ws: WebSocket
+  if early: ws = req.acceptWebSocket()
+  phase.store(1)
+  while phase.load != 2: await nap(5)
+  if not early: ws = req.acceptWebSocket()
+  for _ in 0 .. 1:                          # asked again it says the same
+    ws.messages(msg): discard got.fetchAdd(1)
+  ws.installWsReader()
+  let m = await ws.receive()
+  if m.closed: discard ended.fetchAdd(1)
+
 proc tally(req: Request, res: Response) {.async.} =
   ## Counts the messages, and the closes that arrived with their code.
   let ws = req.acceptWebSocket()
@@ -70,8 +86,39 @@ proc tally(req: Request, res: Response) {.async.} =
   ws.clearWsReader()
   discard ended.fetchAdd(1)
 
+var lateHandle: Atomic[int]       ## what `tardy` got: 1 a dead handle, 2 a live one
+
+proc audited(req: Request, res: Response) {.async.} =
+  ## Answers, goes on, and raises.
+  res.send(Http200, "ok")
+  while not gate.load: await nap(10)
+  discard ended.fetchAdd(1)
+  raise newException(ValueError, "the audit log is down")
+
+proc refused(req: Request, res: Response) {.async.} =
+  ## The same with a handshake that it does not accept.
+  res.send(Http403, "no")
+  while not gate.load: await nap(10)
+  discard ended.fetchAdd(1)
+  raise newException(ValueError, "the audit log is down")
+
+proc tardy(req: Request, res: Response) {.async.} =
+  ## Accepts a handshake that it has refused.
+  res.send(Http403, "no")
+  while not gate.load: await nap(10)
+  let ws = req.acceptWebSocket()
+  lateHandle.store(if ws.isAlive: 2 else: 1)
+  ws.send("not yours")
+  ws.close(4002)
+  discard ended.fetchAdd(1)
+
 var app = newRouter()
+app.get("/audited", audited)
+app.ws("/refused", refused)
+app.ws("/tardy", tardy)
 app.ws("/late", late)
+app.ws("/gap", gap)
+app.ws("/early", gap)
 app.ws("/tally", tally)
 app.ws("/", handler)
 app.ws("/leave", handler)
@@ -140,6 +187,27 @@ suite backend & ": the ws.messages queue (#431)":
     check until(proc(): bool = ended.load == 1)
     s.close()
     srv.close()
+
+  test "h1: no limit, and one that every message passes (#469)":
+    for limit in [0, 1]:
+      checkpoint $limit
+      const some = 3000
+      let srv = start(limit = limit)
+      let s = openWs(srv.port, timeoutMs = 20_000).sock
+      var all = ""
+      for i in 0 ..< some: all.add buildFrame(0x1, numbered(i))
+      var th: Thread[(Socket, string)]
+      createThread(th, proc (a: (Socket, string)) {.thread.} =
+        (try: a[0].send(a[1]) except CatchableError: discard), (s, all))
+      check until(proc(): bool = held.load == 1)
+      gate.store(true)
+      check until(proc(): bool = got.load == some, 30_000)
+      check disorder.load == 0
+      joinThread th
+      s.sendText("echo")
+      check s.recvFrame().payload == "echo"
+      s.close()
+      srv.close()
 
   test "h1: messages without a payload count as well":
     let srv = start(limit = 10_000)
@@ -230,6 +298,77 @@ suite backend & ": the ws.messages queue (#431)":
     check fr.wsData(1).len == 1
     c.close()
     srv.close()
+
+  test "a client that leaves before the first ws.messages ends the handler (#520)":
+    let srv = start()
+    var n = 0
+    proc left(what: string) =
+      sleep(200)                            # the server has seen it go
+      phase.store(2)
+      inc n
+      checkpoint what
+      check until(proc(): bool = ended.load == n, 5000)
+    for path in ["/gap", "/early"]:
+      for reset in [false, true]:
+        phase.store(0)
+        let s = connectTimeout(srv.port)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+          "Connection: Upgrade\r\nSec-WebSocket-Key: " & wsTestKey & "\r\n" &
+          "Sec-WebSocket-Version: 13\r\n\r\n")
+        check until(proc(): bool = phase.load == 1)
+        if reset:
+          var hard = posix.TLinger(l_onoff: 1, l_linger: 0)
+          discard posix.setsockopt(s.getFd, posix.SOL_SOCKET, posix.SO_LINGER,
+                                   addr hard, posix.SockLen(sizeof(hard)))
+        s.close()
+        left("h1 " & path & (if reset: " reset" else: " closed"))
+      for how in ["stream reset", "connection closed", "close frame"]:
+        phase.store(0)
+        var c = newH2TestConn(srv.port)
+        c.openStream(1, path)
+        check until(proc(): bool = phase.load == 1)
+        case how
+        of "stream reset":
+          var f = ""
+          f.addRstStream(1, 8)
+          c.sendRaw(f)
+        of "connection closed": c.close()
+        else:
+          if path == "/early":              # before the accept it would be lost
+            var f = ""
+            f.addData(1, buildFrame(0x8, "\x03\xe8"))
+            c.sendRaw(f)
+          else: c.close()
+        left("h2 " & path & " " & how)
+        if how == "stream reset" or (how == "close frame" and path == "/early"): c.close()
+    srv.close()
+
+  test "h1: a handler of an earlier request leaves the WebSocket alone (#518)":
+    proc handshake(path: string): string =
+      "GET " & path & " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+        "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
+        "Sec-WebSocket-Key: " & wsTestKey & "\r\n\r\n"
+    for (path, code) in {"/audited": 200, "/refused": 403, "/tardy": 403}:
+      checkpoint path
+      let srv = start()
+      lateHandle.store(0)
+      let s = connectTimeout(srv.port, 5000)
+      s.send(handshake(path))
+      check (" " & $code & " ") in s.readHttpResponse(5000).head
+      s.send(handshake("/late"))
+      check " 101 " in s.readHttpResponse(5000).head
+      s.sendText("one")
+      check s.recvFrame().payload == "one"
+      gate.store(true)
+      check until(proc(): bool = ended.load >= 1)
+      sleep(300)                         # what its raise does to the connection
+      s.sendText("two")
+      let answer = s.recvFrame()
+      check answer.op == 0x1
+      check answer.payload == "two"
+      if path == "/tardy": check lateHandle.load == 1
+      s.close()
+      srv.close()
 
   test "what a client sends right before it closes the connection arrives (#432)":
     const rounds = 20

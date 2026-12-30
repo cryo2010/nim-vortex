@@ -4,7 +4,7 @@
 ## (workers respond through the protocol-neutral outbox).
 
 import std/[tables, strutils, json, deques, options, sets]
-from std/httpcore import Http413, `$`
+from std/httpcore import HttpCode, Http413, Http501, Http503, `$`
 import ./frames, ./hpack
 import ../connection
 import ../lifecycle
@@ -31,6 +31,7 @@ type
     respTrailers*: seq[(string, string)] ## response trailers to emit at END_STREAM
     body*: string
     sendWindow*: int32
+    sendWindowTop: int32        ## the most it has been: how large the client's window is
     recvRemaining*: int              ## bytes the peer may still send into this
                                      ## stream's receive window (we enforce it)
     endStreamSeen*: bool             ## client half-closed
@@ -60,6 +61,7 @@ type
     pendingPos*: int
     pendingIsLast*: bool
     respBackedUp*: bool              ## write() hit the window; onDrain pending
+    inResumeQ: bool                  ## in H2Conn.resumeQ
     drainTold: bool                  ## had its onDrain called by the connection's end
     bodyManualAck*: bool             ## defer stream WINDOW_UPDATE to req.ackBody
     isWsConnect*: bool               ## RFC 8441 Extended CONNECT websocket
@@ -95,16 +97,24 @@ type
   H2Conn* = ref object of RootObj
     core*: ptr LoopCore              ## owning loop core (for WS callbacks)
     streams*: Table[uint32, H2Stream]
+    ready*: Deque[uint32]            ## streams whose handler is to be called
     decoder*: HpackDecoder
     parsePos*: int                   ## consumed offset in conn.rbuf
     connSendWindow*: int32
-    peerMaxFrame*: int
+    connWindowTop: int32             ## as H2Stream.sendWindowTop
+    heldSince: int64                 ## loop second since which DATA is held back for
+                                     ## a larger window (tinyWindow); 0 if none is
+    sendHeld: bool                   ## h2SendHeld is running: hold nothing back
     peerInitialWindow*: int32
     prefaceDone*: bool
     sawFirstFrame*: bool      ## the first frame after the preface was seen
                               ## (RFC 9113 3.4: it MUST be a SETTINGS frame)
     contStream*: uint32              ## awaiting CONTINUATION for this stream
     contEndStream*: bool
+    peerDone: bool                   ## see h2PeerDone
+    idleStream: uint32               ## lastStreamId and
+    idleMoves: uint64                ## Connection.outMoves when the keep-alive time
+                                     ## began, see h2StillIdle
     headAt*: int64                   ## nowSec since which a header block (or the
                                      ## preface) has been arriving; 0 = none is.
                                      ## See h2NoteHead
@@ -212,6 +222,7 @@ type
     scheduling*: bool         ## reentrancy guard for h2Schedule
     resuming*: bool           ## reentrancy guard for h2ResumeProducers
     resumeQueued: bool        ## one waits its turn (resumeLater)
+    resumeCut*: bool          ## one waits for the next pass (LoopCore.resumes)
     # Deadline counters (#339): h2Input recomputes the connection's timeout
     # policy on EVERY input event, and h2AwaitingClient / h2BlockedOnPeerWindow
     # used to walk the whole stream table to answer it -- O(open streams) per
@@ -237,16 +248,22 @@ type
     windowBlockedStreams*: int     ## of those, the ones with sendWindow <= 0
                                    ## (the connection window is a single value,
                                    ## so it is checked directly, not counted)
-    backedUpProducers*: int   ## streams with respBackedUp set: lets
-                              ## h2ResumeProducers skip the full stream-table
-                              ## scan when nothing is parked (the common case).
-                              ## Maintained only via setBackedUp/clearBackedUp.
+    resumeQ: Deque[uint32]    ## streams whose parked producer may go on, for
+                              ## h2ResumeProducers: see offerResume. A search of
+                              ## the stream table for them, on each WINDOW_UPDATE,
+                              ## cost a client with 100 parked downloads 13 bytes
+                              ## a time (#478)
     # RFC 9218 PRIORITY_UPDATE that arrived before a stream's HEADERS: the raw
     # Priority field value, applied when the stream opens. Capped to bound a flood.
     pendingPriority*: Table[uint32, string]
 
 const
   ourMaxFrameSize = defaultMaxFrameSize
+  sentMaxFrame = defaultMaxFrameSize
+    # Largest frame we send, also to a peer that would take more (up to 16 MiB).
+    # Streams take turns by the frame, and the write buffer is checked after
+    # each: one of 8 MiB held the other streams back for as long, and left no
+    # backlog that ws.onDrain could report the end of (#480).
   defaultUrgency* = 3'u8          ## RFC 9218 default urgency when none is signalled
   maxPendingPriority = 128        ## cap on buffered pre-HEADERS PRIORITY_UPDATEs
 
@@ -291,6 +308,21 @@ proc parsePriorityField(v: string, urgency: var uint8, incremental: var bool) =
 proc h2Conn*(c: ptr Connection): H2Conn {.inline.} =
   H2Conn(c.h2)
 
+template closing(c: ptr Connection): bool =
+  ## Nothing more of its input is to be taken, or it is closed already.
+  c.state in {csClosing, csFree}
+
+proc gone(h2: H2Conn, c: ptr Connection): bool {.inline, raises: [].} =
+  ## Has the connection been closed since `h2` was taken from it? Any call into the
+  ## application can do that: what it writes to another stream may find that the
+  ## client has left. The slot is then free, and nothing may be queued on it, nor
+  ## another stream ended under a generation that belongs to the next client. So
+  ## whoever walks the streams, or goes on with one, asks after each such call
+  ## (#481). Also true if only a worker's pin still holds the close up, but not
+  ## while the close itself runs the last callbacks.
+  cast[pointer](c.h2) != cast[pointer](h2) or
+    (c.closeRequested and not c.closeInProgress)
+
 proc findStream(h2: H2Conn, sid: uint32): ptr H2Stream {.inline, raises: [].} =
   ## nil if gone. One lookup for a proc that reads many fields: `h2.streams[sid]`
   ## hashes and probes each time it is written, and those lookups were most of the
@@ -308,7 +340,7 @@ proc newH2Conn*(core: ptr LoopCore, maxBody, maxHeaderList,
     core: core,
     decoder: initHpackDecoder(4096, maxDecoded = maxHeaderList),
     connSendWindow: defaultInitialWindow,
-    peerMaxFrame: defaultMaxFrameSize,
+    connWindowTop: defaultInitialWindow,
     peerInitialWindow: defaultInitialWindow,
     maxBody: maxBody,
     maxHeaderList: maxHeaderList,
@@ -357,9 +389,10 @@ proc goawayLast(h2: H2Conn): uint32 {.inline.} =
   if h2.goingAway: h2.goawayLastId else: h2.lastStreamId
 
 proc connError(h2: H2Conn, c: ptr Connection, err: uint32) =
+  if h2.gone(c): return
   # Freeze the cutoff here too, rather than relying on this being the last GOAWAY
   # the connection ever sends. It is, today, only because h2Feed's loop condition
-  # (`while c.state != csClosing`) stops parsing the moment this runs -- a
+  # (`while not c.closing`) stops parsing the moment this runs -- a
   # non-local invariant for a MUST NOT in RFC 9113 6.8. Setting goingAway makes
   # goawayLast return the value announced below for every later caller, so the
   # guarantee holds even if a future path manages to queue a second GOAWAY (or
@@ -466,19 +499,14 @@ proc absorbAfterReset(h2: H2Conn, sid: uint32, length: int,
   if left < 0 or endStream: h2.serverReset.del(sid)
   left >= 0
 
-proc setBackedUp(h2: H2Conn, st: var H2Stream) {.inline.} =
-  ## Mark a stream's producer parked and keep h2.backedUpProducers exact.
-  ## Idempotent: a re-mark does not double-count.
-  if not st.respBackedUp:
-    st.respBackedUp = true
-    inc h2.backedUpProducers
-
-proc clearBackedUp(h2: H2Conn, st: var H2Stream) {.inline.} =
-  ## Clear the parked flag (resume, finish, or teardown) and keep the counter
-  ## exact. Idempotent, so every teardown path can call it unconditionally.
-  if st.respBackedUp:
-    st.respBackedUp = false
-    dec h2.backedUpProducers
+proc offerResume(h2: H2Conn, sid: uint32, st: var H2Stream) {.inline.} =
+  ## Queue a parked producer for h2ResumeProducers if its backlog has room again.
+  ## To be called wherever that may have become true: a drain callback was
+  ## registered (h2ArmDrain), or some of the backlog went out (emitOneFrame).
+  if st.respBackedUp and not st.inResumeQ and
+      st.pendingBody.len - st.pendingPos < respHighWater:
+    st.inResumeQ = true
+    h2.resumeQ.addLast sid
 
 proc syncSendState(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## Reconcile a stream's contribution to backlogStreams / windowBlockedStreams
@@ -578,9 +606,11 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
   # withValue (not h2.streams[sid]) so this stays raises:[] -- the Table `[]`
   # accessor raises KeyError, which would flag the whole res.send path in the
   # strict-effect async build even behind the membership guard.
+  if h2.gone(c): return                   # its close ends them all
+  let (fd, gen) = (c.fd, c.gen)           # the callbacks may free the slot
   var w: WsConn = nil
   var bodyCb: BodyCb = nil
-  var drainCb: RespDrainCb = nil
+  var drainCb: RespDrain = nil
   h2.streams.withValue(sid, st):
     if not st.endStreamSeen:
       # Closed with the client still sending: its in-flight frames may race this
@@ -593,13 +623,14 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
       h2.bufferedBytes -= st.bufferedCounted
       st.bufferedCounted = 0
     noteIfClientLeft(h2, c, sid, st[])
+    h2.core.keep reqKey(c.fd, c.gen, sid, 0)      # knows by that what to keep
     endLife(h2.core, st.rs, outcome)
     w = detachWs(h2, st[])
     bodyCb = st.rs.onBodyCb
     st.rs.onBodyCb = nil
     drainCb = st.rs.onRespDrain
     st.rs.onRespDrain = nil
-    clearBackedUp(h2, st[])               # drop from the parked-producer count
+    st.respBackedUp = false
     dropStreamCounters(h2, st[])          # and from the deadline counters (#339)
   do:
     return                                # not present (already gone)
@@ -607,7 +638,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
   dec h2.activeStreams
   if w != nil: wsStreamClosed(h2.core, c, w)
   h2.core.endSink(bodyCb)
-  h2.core.endDrain(drainCb, c.fd, c.gen, sid)
+  h2.core.endDrain(drainCb, fd, gen, sid)
 
 proc streamError(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
   # RFC 9113 5.1 forbids RST_STREAM on an idle stream id (one never opened): a
@@ -615,6 +646,7 @@ proc streamError(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
   # reset for an id we have actually seen (<= lastStreamId); an idle-id caller
   # (e.g. a self-dependency PRIORITY on stream 2^n never opened) just tears down
   # whatever is present (nothing) without an illegal reset.
+  if h2.gone(c): return
   if sid != 0 and sid <= h2.lastStreamId:
     c.wbuf.addRstStream(sid, err)
   h2.teardownStream(c, sid)
@@ -667,6 +699,8 @@ const
     ## cannot decide what a correct client owes us, but no correct client asks
     ## for more data in sub-256-byte pieces while holding the window it is
     ## crediting under 256 bytes.
+  minWindow = 1024'i32
+    ## A window smaller than this may be worth waiting on (tinyWindow).
   windowCreditCap = 4
     ## windowCredit is capped at this many times maxControlFrames, so a long
     ## quiet download cannot bank an unbounded flood allowance.
@@ -779,47 +813,36 @@ func isWindowDribble(inc, window: int, waiting: bool): bool {.inline.} =
   ## that pays for it.
   waiting and inc < windowCreditBytes and window < windowCreditBytes
 
+func tinyWindow(window, top: int32): bool {.inline.} =
+  ## Should DATA that does not fit `window` wait for more of it, as most of the
+  ## window the client gave (`top`) is still to come back? A client that returns
+  ## credit for each frame returns a tiny piece for a tiny frame, and a tiny frame
+  ## sent into that brings the next: the pieces never merge again. A download next
+  ## to a WebSocket with small messages came down to frames of 4 bytes, and as
+  ## window updates of that size are what a flood looks like (isWindowDribble), to
+  ## a GOAWAY (#471). RFC 1122 4.2.3.4 has the same rule for TCP.
+  ##
+  ## Half of a small window is enough, so a client that only ever has a few bytes
+  ## to offer gets them at once. For one that sends nothing before it has all of
+  ## its window back, or means to take a few bytes at a time, h2SendHeld ends the
+  ## wait after a second.
+  window < min(minWindow, top div 2)
+
 # --- response serialization ------------------------------------------------
 
-proc encodeExtraHeader(hb: var string, name, val: string) =
-  ## Encode one handler-supplied response header, dropping the connection-
-  ## specific fields RFC 9113 8.2.2 forbids an h2 endpoint from generating
-  ## (connection, keep-alive, transfer-encoding, upgrade, proxy-connection). A
-  ## strict client (nghttp2-based, browsers) treats a response carrying them as
-  ## malformed and cancels the stream, so h1-portable handler code would break on
-  ## h2. The inbound direction is already filtered; this closes the outbound gap
-  ## (#240.3). Names are lowercased to h2 wire form regardless.
-  ##
-  ## The forbidden-set check is allocation-free (eqIgnoreAsciiCase), and the
-  ## `toLowerAscii` copy is taken only when the name is not already lowercase --
-  ## an h2-aware handler using lowercase names then pays no per-header alloc.
-  if isForbiddenResponseField(name):             # shared set (fieldrules), also h1/h3
-    return
-  if isLowerAscii(name): encodeHeader(hb, name, val)
-  else: encodeHeader(hb, name.toLowerAscii, val)
+proc encodeValue(hb: var string, name, val: string) =
+  if validFieldValue(val): encodeHeader(hb, name, val)
+  else: encodeHeader(hb, name, wireValue(val))
 
-proc encodeTrailerField(hb: var string, name, val: string) =
-  ## Encode one handler-supplied response TRAILER field. A trailer section drops
-  ## more than a header section does: the shared predicate
-  ## (fieldrules.forbiddenResponseTrailerField, also h1's chunked trailer writer
-  ## and h3's trailer submission) adds `te`, which RFC 9113 8.2.2 forbids on a
-  ## response at all, and content-length, which RFC 9110 6.5.1 forbids generating
-  ## in a trailer section: framing the client has already acted on, and a
-  ## primitive for an intermediary that believes the later value. Dropping them
-  ## matters most where a handler relays an upstream's trailers verbatim.
-  ##
-  ## A pseudo-header name, a non-token name and a CR/LF/NUL (or edge-whitespace)
-  ## value go the same way, as they already do on h3 (#257): HPACK carries them
-  ## with no complaint, so it is a relay re-serializing the trailer section to h1
-  ## that would see a split response. Names go out lowercase, as HPACK requires.
-  if name.len == 0 or name[0] == ':': return
-  if forbiddenResponseTrailerField(name): return
-  if not validFieldValue(val): return
-  if isLowerAscii(name):
-    if validFieldName(name): encodeHeader(hb, name, val)
-  else:
-    let ln = name.toLowerAscii
-    if validFieldName(ln): encodeHeader(hb, ln, val)
+proc encodeField(hb: var string, name, val: string) =
+  ## Encode one header or trailer field the application supplied, by the rule that
+  ## all protocols share (fieldrules.sendableField). HPACK would carry anything,
+  ## and a relay that writes the section out as HTTP/1.1 would then see a split
+  ## response. Names go out lowercase; the copy for that is only made for a name
+  ## that is not.
+  if not sendableField(name): return
+  if isLowerAscii(name): hb.encodeValue(name, val)
+  else: hb.encodeValue(name.toLowerAscii, val)
 
 proc emitTableSizeUpdate(h2: H2Conn, hb: var string) =
   ## Prepend a pending HPACK dynamic-table-size-update instruction (RFC 7541
@@ -835,13 +858,13 @@ proc emitTableSizeUpdate(h2: H2Conn, hb: var string) =
 proc emitHeaderBlock(h2: H2Conn, c: ptr Connection, sid: uint32,
                      hb: string, firstFrameFlags: uint8 = 0) =
   ## Chunk an encoded header block into a HEADERS frame followed by CONTINUATION
-  ## frames, each <= peerMaxFrame, with END_HEADERS on the last fragment (RFC
+  ## frames, each <= sentMaxFrame, with END_HEADERS on the last fragment (RFC
   ## 9113 6.2 / 6.10). `firstFrameFlags` (e.g. flagEndStream) rides the first
   ## frame only. One home for the easy-to-get-wrong CONTINUATION-splitting rule.
   var off = 0
   var first = true
   while first or off < hb.len:
-    let chunk = min(hb.len - off, h2.peerMaxFrame)
+    let chunk = min(hb.len - off, sentMaxFrame)
     var flags = if off + chunk >= hb.len: flagEndHeaders else: 0'u8
     if first: flags = flags or firstFrameFlags
     c.wbuf.addFrameHeader(chunk,
@@ -862,7 +885,7 @@ proc emitTrailers(h2: H2Conn, c: ptr Connection, sid: uint32) =
   var hb = ""
   h2.emitTableSizeUpdate(hb)
   for (name, val) in st.respTrailers:
-    encodeTrailerField(hb, name, val)
+    encodeField(hb, name, val)
   emitHeaderBlock(h2, c, sid, hb, flagEndStream)
   h2.completeStream(c, sid)
 
@@ -926,9 +949,18 @@ proc noteDataSent(h2: H2Conn, c: ptr Connection, isWs: bool) {.inline.} =
     c.stall.moved = true
     c.stall.respEnd = c.stall.taken + pendingOut(c)
 
+proc holdBack(h2: H2Conn, st: H2Stream, want: int): bool =
+  ## Is a frame of `want` bytes, the most this stream could send now, to wait for a
+  ## larger window? See tinyWindow. A piece that ends the backlog never waits.
+  if want == 0 or h2.sendHeld or min(st.sendWindow, h2.connSendWindow) >= want:
+    return false
+  result = tinyWindow(h2.connSendWindow, h2.connWindowTop) or
+           tinyWindow(st.sendWindow, st.sendWindowTop)
+  if result and h2.heldSince == 0: h2.heldSince = h2.core.nowSec
+
 proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
-  ## Emit exactly one DATA frame for a stream, bounded by the peer max frame
-  ## size and both flow-control windows. Returns true if a body frame went out.
+  ## Emit exactly one DATA frame for a stream, bounded by sentMaxFrame
+  ## and both flow-control windows. Returns true if a body frame went out.
   ## Terminal handling for an empty backlog that owes END_STREAM: emit trailers
   ## (trailing HEADERS) or a bare END_STREAM DATA, then drop the stream.
   let st = h2.findStream(sid)
@@ -942,9 +974,8 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
         c.wbuf.addFrameHeader(0, ftData, flagEndStream, sid)
         h2.completeStream(c, sid)
     return false
-  var chunk = min(remaining, h2.peerMaxFrame)
-  chunk = min(chunk, int(st.sendWindow))
-  chunk = min(chunk, int(h2.connSendWindow))
+  let chunk = min(min(remaining, sentMaxFrame),
+                  int(min(st.sendWindow, h2.connSendWindow)))
   if chunk <= 0: return false                # blocked on a window; re-enter on UPDATE
   # With trailers pending the last DATA must NOT carry END_STREAM; the trailing
   # HEADERS frame closes the stream instead. WebSocket DATA never ends the stream.
@@ -963,6 +994,7 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   h2.noteDataProgress(chunk)   # outbound progress decays the flood budget (#335)
   compactPendingBody(st[]) # reclaim the sent prefix, not only on a full drain (#331)
   h2.syncSendState(st[])   # backlog / send window both moved (#339)
+  h2.offerResume(sid, st[])
   if last:
     h2.completeStream(c, sid)
   true
@@ -975,14 +1007,15 @@ proc expectWsTail(h2: H2Conn, sid: uint32) {.raises: [].} =
   h2.streams.withValue(sid, st):
     if not st.endStreamSeen: h2.recordServerReset(sid, st.recvRemaining)
 
-proc h2WsHeld*(c: ptr Connection, w: WsConn): bool =
+proc h2WsHeld*(c: ptr Connection, w: WsConn, reads: bool): bool =
   ## Asked by the keepalive sweep: is output of this WebSocket queued behind other
   ## streams of the connection, rather than held back by its peer? Then its clocks
   ## must not run. The peer has left this stream's window open, and DATA has gone
-  ## out on the connection since the last sweep, so the turn will come.
+  ## out on the connection since the last sweep, or left the socket's buffer for the
+  ## peer (`reads`, wsReads), so the turn will come.
   let h2 = h2Conn(c)
   if h2 == nil: return false
-  let moved = c.outMoves != w.outSeen
+  let moved = reads or c.outMoves != w.outSeen
   w.outSeen = c.outMoves
   h2.streams.withValue(w.stream, st):
     result = moved and st.pendingBody.len > st.pendingPos and st.sendWindow > 0
@@ -1010,6 +1043,21 @@ proc h2WsFinalize(h2: H2Conn, c: ptr Connection, sid: uint32) =
   h2.expectWsTail(sid)
   h2.teardownStream(c, sid)
 
+proc takeWsOutput(h2: H2Conn, st: var H2Stream, w: WsConn) =
+  ## Move what the WebSocket produced to its stream's pending outbound, as far as it
+  ## goes there (wscodec.put).
+  if w.outBuf.len > 0:
+    compactPendingBody(st)               # reclaim the sent prefix first (#331)
+    st.pendingBody.add w.outBuf
+    w.outBuf.setLen 0
+  var chunk: string
+  if st.pendingBody.len == st.pendingPos and w.takeWaiting(chunk):
+    st.pendingBody = move chunk
+    st.pendingPos = 0
+  st.pendingIsLast = false
+  h2.syncSendState(st)                   # backlog grew (#339)
+  w.h2Pending = st.pendingBody.len - st.pendingPos
+
 proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## WebSocket post-emit bookkeeping after the scheduler pushed a frame for this
   ## stream: finalize on close, clear/fire onDrain backpressure, or RST a close
@@ -1017,16 +1065,15 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   if sid notin h2.streams or h2.streams[sid].ws == nil: return
   let w = WsConn(h2.streams[sid].ws)
   template st: H2Stream = h2.streams[sid]
-  let backlog = st.pendingBody.len - st.pendingPos
-  w.h2Pending = backlog
-  wsOutputMoved(w, backlog)
+  let before = w.h2Pending
+  w.h2Pending = st.pendingBody.len - st.pendingPos
+  wsOutputMoved(c, w, before - w.h2Pending)
+  h2.takeWsOutput(st, w)
   wsNoteBacklog(h2.core, c, w)
-  if backlog == 0:
+  if w.h2Pending == 0:
     if w.wantClose:
       h2WsFinalize(h2, c, sid)
-    elif w.backedUp:
-      w.backedUp = false
-      wsFireDrain(h2.core, w)
+    else: wsEmptied(h2.core, w)
   else:
     w.backedUp = true
     # Do NOT RST_STREAM(CANCEL) a close just because a send window is exhausted.
@@ -1045,36 +1092,44 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## Resume streamed-response producers parked on the connection write-buffer
   ## cap (respHighWater), now that a scheduler pass, a socket drain or a
   ## WINDOW_UPDATE left room. A parked producer may have no backlog at all, so
-  ## it is NOT in the ready-queue -- only this scan finds it, which is why every
-  ## registration marks (h2ArmDrain, #403). Collect
-  ## ids first (an onRespDrain callback may res.write and mutate the table) and
-  ## stop early if a resumed producer refills the buffer.
+  ## it is NOT in the ready-queue -- only resumeQ has it, which is why every
+  ## registration marks (h2ArmDrain, #403). Those queued meanwhile wait for the
+  ## next call, and so do the rest once a resumed producer refills the buffer. Those
+  ## left when the connection's turn is over get the next pass of the loop: nothing
+  ## else may come for them, as their bytes are gone (#478).
   if h2.resuming: return
-  if h2.backedUpProducers == 0: return   # nothing parked: skip the table scan
+  if h2.resumeQ.len == 0: return         # nothing to resume
   if pendingOut(c) >= respHighWater: return
   if h2.core.deep:
     h2.resumeLater(c.fd, c.gen)
     return
   h2.resuming = true
-  var resumable: seq[uint32]
-  for sid in h2.streams.keys:
-    template st: H2Stream = h2.streams[sid]
-    if st.respBackedUp and st.rs.onRespDrain != nil and
-       st.pendingBody.len - st.pendingPos < respHighWater:
-      resumable.add sid
-  for sid in resumable:
-    if pendingOut(c) >= respHighWater: break
-    if sid notin h2.streams: continue
-    template st: H2Stream = h2.streams[sid]
-    if not st.respBackedUp or st.rs.onRespDrain == nil: continue
-    clearBackedUp(h2, st)
+  for _ in 0 ..< h2.resumeQ.len:
+    if h2.resumeQ.len == 0 or pendingOut(c) >= respHighWater: break
+    let sid = h2.resumeQ.popFirst()
+    let st = h2.findStream(sid)
+    if st == nil: continue
+    st.inResumeQ = false
+    # Not one that has gone on or filled up since. It is offered again when that
+    # changes.
+    if not st.respBackedUp or st.rs.onRespDrain == nil or
+        st.pendingBody.len - st.pendingPos >= respHighWater: continue
+    st.respBackedUp = false
     # Fires once; the producer re-registers if it backs up again (res.write ->
     # enqueue+schedule).
-    if not h2.core.callDrain(st.rs.onRespDrain, c.fd, c.gen, sid):
+    let going = h2.core.callDrain(st.rs.onRespDrain, c.fd, c.gen, sid)
+    if h2.gone(c): break
+    if not going:
       # It will not go on with the response: cut that, or the client waits for
       # the end of it. As in runDrainKicks.
       try: h2StreamAbort(c, sid)
       except Exception: discard
+      if h2.gone(c): break
+    if h2.resumeQ.len > 0 and h2.core.turnOver:
+      if not h2.resumeCut:
+        h2.resumeCut = true
+        h2.core.resumes.add (c.fd, c.gen)
+      break
   h2.resuming = false
 
 proc resumeLater(h2: H2Conn, fd: int32, gen: uint32) =
@@ -1104,8 +1159,12 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
   ## by the connection send window and the write-buffer cap (respHighWater) so no
   ## level monopolises the wire or buffers a whole response in RAM. When the pass
   ## ends with room, resume any producer parked on the buffer cap.
-  if h2.scheduling: return
+  if h2.scheduling or h2.gone(c): return
   h2.scheduling = true
+  # Streams passed over for a stream whose bytes fit what is left of the
+  # connection's window. A few, so that a pass costs the same with many waiting.
+  var passed: array[8, uint32]
+  var nPassed = 0
   while h2.connSendWindow > 0 and pendingOut(c) < respHighWater:
     let u = h2.h2NextUrgency()
     if u < 0: break
@@ -1116,18 +1175,34 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
     if st == nil: continue
     st.inSendQ = false
     let isWs = st.ws != nil
+    if h2.holdBack(st[], min(st.pendingBody.len - st.pendingPos, sentMaxFrame)):
+      if isWs: WsConn(st.ws).backedUp = true
+      if tinyWindow(h2.connSendWindow, h2.connWindowTop):
+        st.inSendQ = true
+        passed[nPassed] = sid
+        inc nPassed
+        if nPassed == passed.len: break
+      # Else it is its own window: the WINDOW_UPDATE for that queues it again.
+      continue
     discard emitOneFrame(h2, c, sid)
+    if h2.gone(c): break
     st = h2.findStream(sid)
     if st == nil: continue                   # emitted a terminal frame and dropped
     if isWs:
       h2.h2WsAfterEmit(c, sid)               # WebSockets interleave (incremental)
+      if h2.gone(c): break
       if sid in h2.streams and h2.h2Sendable(h2.streams[sid]): h2.h2Enqueue(sid)
     elif h2.h2Sendable(st[]):
       st.inSendQ = true
       if st.incremental: h2.sendQ[st.urgency].addLast(sid)   # round-robin
       else: h2.sendQ[st.urgency].addFirst(sid)               # keep this stream's turn
+  for i in countdown(nPassed - 1, 0):          # back where they were
+    let st = h2.findStream(passed[i])
+    if st == nil: continue
+    if st.ws != nil: h2.wsQ[st.urgency].addFirst(passed[i])
+    else: h2.sendQ[st.urgency].addFirst(passed[i])
   h2.scheduling = false
-  h2.h2ResumeProducers(c)
+  if not h2.gone(c): h2.h2ResumeProducers(c)
 
 proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
                    data: openArray[char], last = false): int =
@@ -1153,7 +1228,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
   ##   * the write buffer is under respHighWater, the same cap the scheduler
   ##     stops at, re-checked per frame so one write cannot buffer a whole
   ##     response in RAM.
-  ## Frame shape is emitOneFrame's: bounded by SETTINGS_MAX_FRAME_SIZE and both
+  ## Frame shape is emitOneFrame's: bounded by sentMaxFrame and both
   ## flow-control windows, never padded. `last` says that `data` ends the response
   ## (a buffered one, h2Respond): the frame with its last byte then carries
   ## END_STREAM, and the caller completes the stream. A mid-body write leaves it
@@ -1166,9 +1241,9 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
   var frames = 0
   while off < data.len and h2.connSendWindow > 0 and st.sendWindow > 0 and
         pendingOut(c) < respHighWater:
-    var chunk = min(data.len - off, h2.peerMaxFrame)
-    chunk = min(chunk, int(st.sendWindow))
-    chunk = min(chunk, int(h2.connSendWindow))
+    let want = min(data.len - off, sentMaxFrame)
+    if h2.holdBack(st[], want): break
+    let chunk = min(want, int(min(st.sendWindow, h2.connSendWindow)))
     let ends = last and off + chunk == data.len
     c.wbuf.addFrameHeader(chunk, ftData, (if ends: flagEndStream else: 0'u8), sid)
     let oldLen = c.wbuf.len
@@ -1188,6 +1263,19 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
     h2.syncSendState(st[])     # the send window moved (#339)
   off
 
+proc h2SendHeld*(c: ptr Connection): bool =
+  ## Asked by the timeout sweep: send what holdBack has kept for a second or more,
+  ## in whatever window there is. True if it kept something.
+  let h2 = h2Conn(c)
+  if h2.heldSince == 0 or h2.core.nowSec - h2.heldSince < 2: return false
+  h2.heldSince = 0
+  h2.sendHeld = true
+  for sid, st in h2.streams:
+    if st.hadBacklog: h2.h2Enqueue(sid)
+  h2.h2Schedule(c)
+  h2.sendHeld = false
+  true
+
 proc h2Reprioritize(h2: H2Conn, sid: uint32, fieldVal: string) =
   ## Apply an RFC 9218 Priority field value to an open stream (Priority request
   ## header or PRIORITY_UPDATE frame). If the stream is already queued it stays
@@ -1205,7 +1293,7 @@ proc handlePriorityUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   if fh.streamId != 0: h2.connError(c, errProtocol); return
   if fh.length < 4: h2.connError(c, errFrameSize); return
   h2.noteControlFrame(c)
-  if c.state == csClosing: return
+  if c.closing: return
   let psid = get32(c.rbuf, payloadPos) and 0x7fffffff'u32
   if psid == 0 or (psid and 1'u32) == 0:
     h2.connError(c, errProtocol); return       # must name a client-initiated stream
@@ -1228,18 +1316,13 @@ proc wsFlushH2(core: ptr LoopCore, c: ptr Connection,
   if h2 == nil or sid notin h2.streams:
     w.outBuf.setLen 0
     return
-  template st: H2Stream = h2.streams[sid]
-  if w.outBuf.len > 0:
-    compactPendingBody(st)               # reclaim the sent prefix first (#331)
-    st.pendingBody.add w.outBuf
-    w.outBuf.setLen 0
-    st.pendingIsLast = false
-    h2.syncSendState(st)                 # backlog grew (#339)
-    w.h2Pending = st.pendingBody.len - st.pendingPos
-    if st.sendWindow <= 0 or h2.connSendWindow <= 0: w.backedUp = true
+  h2.takeWsOutput(h2.streams[sid], w)
   h2.creditStream(c, sid, wsTakeCredit(w))
   h2.h2Enqueue(sid)
   h2.h2Schedule(c)
+  # Not only behind a shut window: also behind the connection's own output, which a
+  # client that does not read the socket never takes.
+  if w.h2Pending > 0: w.backedUp = true
   wsNoteBacklog(core, c, w)              # nothing went out: a shut window
 
 proc h2SetPriority*(c: ptr Connection, sid: uint32, urgency: uint8,
@@ -1258,7 +1341,7 @@ proc h2MarkRespBackedUp*(c: ptr Connection, sid: uint32) =
   ## even though this stream's send window still has room.
   let h2 = h2Conn(c)
   if h2 != nil and sid in h2.streams:
-    setBackedUp(h2, h2.streams[sid])
+    h2.streams[sid].respBackedUp = true
 
 proc h2ArmDrain*(c: ptr Connection, sid: uint32) =
   ## A drain callback was just registered on `sid` (`res.onDrain`, which
@@ -1284,9 +1367,10 @@ proc h2ArmDrain*(c: ptr Connection, sid: uint32) =
   if h2 == nil: return
   h2.streams.withValue(sid, st):
     if st.ws == nil and st.respPhase in {rpNone, rpStreaming}:
-      setBackedUp(h2, st[])
+      st.respBackedUp = true
+      h2.offerResume(sid, st[])
 
-proc h2DrainKick*(c: ptr Connection, sid: uint32): RespDrainCb =
+proc h2DrainKick*(c: ptr Connection, sid: uint32): RespDrain =
   ## The loop pass a registration on `sid` is owed (request.runDrainKicks,
   ## #403). Runs one scheduler pass, so whatever the ready-queue can emit goes
   ## into the write buffer, but with the resume scan suppressed; then, only if
@@ -1317,7 +1401,7 @@ proc h2DrainKick*(c: ptr Connection, sid: uint32): RespDrainCb =
   if not st.respBackedUp or st.rs.onRespDrain == nil or
       st.pendingBody.len > st.pendingPos or pendingOut(c) > 0:
     return nil
-  clearBackedUp(h2, st)
+  st.respBackedUp = false
   result = st.rs.onRespDrain
   st.rs.onRespDrain = nil
 
@@ -1335,10 +1419,9 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
                  extraHeaders: openArray[(string, string)], altSvc = "",
                  contentLength: int64 = -1) =
   ## Send a streamed response's HEADERS (no END_STREAM) and open the body.
-  ## Subsequent bytes flow via h2StreamWrite/h2StreamFinish. `contentLength` is
-  ## the length the caller already declared in `extraHeaders` (-1 = none); it is
-  ## not encoded here, only remembered, so h2StreamFinish can reconcile it
-  ## against what the body actually wrote (#345).
+  ## Subsequent bytes flow via h2StreamWrite/h2StreamFinish. `contentLength`, if it
+  ## is not -1, is declared, and h2StreamFinish reconciles it against what the body
+  ## actually wrote (#345).
   let h2 = h2Conn(c)
   if h2 == nil or sid notin h2.streams or h2.streams[sid].rs.responded: return
   template st: H2Stream = h2.streams[sid]
@@ -1358,11 +1441,13 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
   if not hasField(extraHeaders, "date"):
     encodeHeader(hb, "date", dateStr)
   if contentType.len > 0:
-    encodeHeader(hb, "content-type", contentType)
+    hb.encodeValue("content-type", contentType)
+  if contentLength >= 0:
+    encodeHeader(hb, "content-length", $contentLength)
   if altSvc.len > 0:
     encodeHeader(hb, "alt-svc", altSvc)
   for (name, val) in extraHeaders:
-    encodeExtraHeader(hb, name, val)
+    encodeField(hb, name, val)
   emitHeaderBlock(h2, c, sid, hb, if st.isHead: flagEndStream else: 0'u8)
   if st.isHead:
     h2.completeStream(c, sid)
@@ -1395,7 +1480,7 @@ proc h2StreamWrite*(c: ptr Connection, sid: uint32,
   h2.streams[sid].pendingBody.len - h2.streams[sid].pendingPos
 
 proc takeEndedDrain(h2: H2Conn, c: ptr Connection,
-                    st: var H2Stream): RespDrainCb {.raises: [].} =
+                    st: var H2Stream): RespDrain {.raises: [].} =
   ## Detach the drain callback of a response that h2StreamAbort / h2StreamFinish
   ## is about to end (#408). It is called once, AFTER that, so it observes a dead
   ## response: `res.write` returns false and is a no-op, `res.drained()` completes
@@ -1428,9 +1513,10 @@ proc h2StreamAbort*(c: ptr Connection, sid: uint32) =
     return
   h2.streams[sid].rs.responded = true
   h2.streams[sid].respPhase = rpAborted
+  let (fd, gen) = (c.fd, c.gen)
   var drainCb = h2.takeEndedDrain(c, h2.streams[sid])
   h2.streamError(c, sid, errInternal)
-  h2.core.endDrain(drainCb, c.fd, c.gen, sid)
+  h2.core.endDrain(drainCb, fd, gen, sid)
 
 proc h2StreamFinish*(c: ptr Connection, sid: uint32,
                      trailers: openArray[(string, string)] = []) =
@@ -1460,8 +1546,9 @@ proc h2StreamFinish*(c: ptr Connection, sid: uint32,
     h2StreamAbort(c, sid)      # tears the stream down, fires a parked drain
     return
   st.respPhase = rpFinished
+  let (fd, gen) = (c.fd, c.gen)
   var drainCb = h2.takeEndedDrain(c, st)
-  clearBackedUp(h2, st)            # finished: never let a drain path resume it
+  st.respBackedUp = false          # finished: never let a drain path resume it
   if not st.isHead:                # HEAD: the stream already closed at its head
     st.pendingIsLast = true
     if trailers.len > 0: st.respTrailers = @trailers
@@ -1480,7 +1567,7 @@ proc h2StreamFinish*(c: ptr Connection, sid: uint32,
       c.wbuf.addFrameHeader(0, ftData, flagEndStream, sid)
       h2.completeStream(c, sid)
   # `st` may be gone by now (completeStream, or the scheduler finishing it).
-  h2.core.endDrain(drainCb, c.fd, c.gen, sid)
+  h2.core.endDrain(drainCb, fd, gen, sid)
 
 proc h2WsLookup(cp: pointer, stream: uint32): RootRef {.nimcall, gcsafe.} =
   ## LoopCore.hooks.wsStreamLookup: resolve a stream's WsConn for the public API.
@@ -1538,7 +1625,7 @@ proc h2NotifyClosed*(c: ptr Connection) =
   # responds (res.write/res.send mutating the streams table) cannot invalidate
   # the iterator we are walking.
   var bodyCbs: seq[BodyCb]
-  var drainCbs: seq[(uint32, RespDrainCb)]
+  var drainCbs: seq[(uint32, RespDrain)]
   template takeDrain(sid: uint32, st: var H2Stream) =
     # Once per stream: one that always registers another would never let go.
     if st.rs.onRespDrain != nil and not st.drainTold:
@@ -1546,6 +1633,7 @@ proc h2NotifyClosed*(c: ptr Connection) =
       st.drainTold = true
   for sid, st in h2.streams.mpairs:
     noteIfClientLeft(h2, c, sid, st)
+    h2.core.keep reqKey(c.fd, c.gen, sid, 0)
     if st.rs.onBodyCb != nil:
       bodyCbs.add move st.rs.onBodyCb
     takeDrain(sid, st)
@@ -1557,6 +1645,20 @@ proc h2NotifyClosed*(c: ptr Connection) =
     if drainCbs.len == 0: break
     var due = move drainCbs
     for (sid, cb) in due.mitems: h2.core.endDrain(cb, c.fd, c.gen, sid)
+
+proc h2IdleArmed*(c: ptr Connection) =
+  ## The keep-alive time begins now.
+  let h2 = h2Conn(c)
+  h2.idleStream = h2.lastStreamId
+  h2.idleMoves = c.outMoves
+
+proc h2StillIdle*(c: ptr Connection): bool =
+  ## Has nothing happened since then that starts it over? That takes a request, or
+  ## response DATA on its way out. What concerns the connection alone, a PING above
+  ## all, does not: a client could keep a connection for ever with one now and then
+  ## (#482).
+  let h2 = h2Conn(c)
+  h2.idleStream == h2.lastStreamId and h2.idleMoves == c.outMoves
 
 proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   ## True if any open stream owes response bytes (queued in pendingBody) it
@@ -1619,12 +1721,16 @@ proc h2SweepStall*(c: ptr Connection, now, limit: int64): StallSweep =
   if stalled.len == 0 or not (alive or fresh): return ssClose
   c.stall.since = 0
   for sid in stalled:
+    if h2.gone(c): break
     if sid in h2.streams: h2.streamError(c, sid, errCancel)
   ssReset
 
 proc h2CreditStall*(c: ptr Connection, gap: int64) =
   ## The loop thread did not run for `gap` seconds (see the loop's creditStall).
-  if c.stall.since == 0 or c.h2 == nil or c.inputPausePins > 0: return
+  if c.h2 == nil: return
+  for st in h2Conn(c).streams.mvalues:
+    if st.rs.waitSince != 0: st.rs.waitSince += gap
+  if c.stall.since == 0 or c.inputPausePins > 0: return
   for st in h2Conn(c).streams.mvalues:
     if st.hadBacklog: st.owedAt += gap
 
@@ -1653,13 +1759,10 @@ proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
     c.dlKind = dkNone
     c.deadline = 0
   # Hand over any frames the client pipelined with the CONNECT handshake
-  # (buffered in st.body before acceptance). They are pumped once the handler
-  # installs onMessage (see h2Input), not here, so no message is dispatched
-  # into a nil callback.
-  if st.body.len > 0:
-    w.inBuf.add st.body
-    st.body.setLen(0)
-  w.preAcceptFin = st.endStreamSeen
+  # (buffered in st.body before acceptance), with the stream credit they have yet
+  # to get, and its END_STREAM.
+  wsHandOver(h2.core, w, move st.body, st.endStreamSeen,
+             h2.streamRecvWindow - st.recvRemaining - st.pendingWindow)
   var hb = ""
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, 200)
@@ -1676,15 +1779,18 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
                 dateStr, serverHeader, contentType: string,
                 extraHeaders: openArray[(string, string)],
                 body: openArray[char], altSvc = "",
-                secHeaders: openArray[(string, string)] = []) =
+                secHeaders: openArray[(string, string)] = []): bool {.discardable.} =
+  ## False if the stream is gone or has its response, so that this did nothing.
   let h2 = h2Conn(c)
   if h2 == nil: return
   let st = h2.findStream(sid)
   if st == nil or st.rs.responded: return
+  result = true
   st.rs.responded = true
   st.rs.noteStatus(code)
   let skipBody = st.isHead
   dropGone(h2.core, st.rs)
+  if h2.gone(c): return
   let bodiless = bodilessStatus(code)
   var hb = newStringOfCap(256)
   h2.emitTableSizeUpdate(hb)
@@ -1695,18 +1801,18 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   if not hasField(extraHeaders, "date"):
     encodeHeader(hb, "date", dateStr)
   if contentType.len > 0 and not bodiless:
-    encodeHeader(hb, "content-type", contentType)
+    hb.encodeValue("content-type", contentType)
   if not bodiless:
     encodeHeader(hb, "content-length", $body.len)
   if altSvc.len > 0:
     encodeHeader(hb, "alt-svc", altSvc)
   for (name, val) in extraHeaders:
-    encodeExtraHeader(hb, name, val)
+    encodeField(hb, name, val)
   for (name, val) in secHeaders:               # OWASP baseline; app header wins
     var shadowed = false
     for (hn, _) in extraHeaders:
       if cmpIgnoreCase(hn, name) == 0: shadowed = true; break
-    if not shadowed: encodeExtraHeader(hb, name, val)
+    if not shadowed: encodeField(hb, name, val)
   let noBody = body.len == 0 or skipBody or bodiless
   emitHeaderBlock(h2, c, sid, hb, if noBody: flagEndStream else: 0'u8)
   if noBody:
@@ -1747,7 +1853,7 @@ proc h2SendInformational*(c: ptr Connection, code: int, sid: uint32,
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, code)
   for (name, val) in headers:
-    encodeExtraHeader(hb, name, val)
+    encodeField(hb, name, val)
   emitHeaderBlock(h2, c, sid, hb)                        # no END_STREAM (1xx)
 
 # --- receive-window replenishment (batched WINDOW_UPDATE) -------------------
@@ -1757,7 +1863,7 @@ proc creditStream(h2: H2Conn, c: ptr Connection, sid: uint32, n: int) =
   ## and emit a WINDOW_UPDATE only once the un-returned credit reaches half the
   ## window. The peer keeps >= half the window to send into, so it never stalls,
   ## while a large upload emits far fewer control frames (as nghttp2 / Go do).
-  if n <= 0 or sid notin h2.streams: return
+  if n <= 0 or h2.gone(c) or sid notin h2.streams: return
   template st: H2Stream = h2.streams[sid]
   st.pendingWindow += n
   if st.pendingWindow * 2 >= h2.streamRecvWindow:
@@ -1771,7 +1877,7 @@ proc creditStream(h2: H2Conn, c: ptr Connection, sid: uint32, n: int) =
 proc creditConn(h2: H2Conn, c: ptr Connection, n: int) {.gcsafe, raises: [].} =
   ## Connection-level counterpart, batched at half the connection window;
   ## accumulates across all streams on the connection.
-  if n <= 0: return
+  if n <= 0 or h2.gone(c): return
   h2.pendingConnWindow += n
   if h2.pendingConnWindow * 2 >= h2.connRecvWindow:
     c.wbuf.addWindowUpdate(0, h2.pendingConnWindow)
@@ -1830,14 +1936,6 @@ proc h2DeliverBody(h2: H2Conn, c: ptr Connection, sid: uint32, last: bool) =
       h2.creditStream(c, sid, buf.len)
       h2.creditConn(c, buf.len)
 
-proc h2BodyWhole*(c: ptr Connection, sid: uint32): bool =
-  ## Whether `sid` is dispatched with nothing more of its body to come: a
-  ## buffered request, or a WebSocket handshake (Request.bodyWhole, #434).
-  let h2 = h2Conn(c)
-  if h2 == nil: return false
-  h2.streams.withValue(sid, st):
-    result = st.rs.bodyEnded and not st.rs.reqStreaming
-
 proc unackedBody(h2: H2Conn, sid: uint32): int =
   ## Body bytes `sid`'s manualAck sink was given and has not acked.
   template st: H2Stream = h2.streams[sid]
@@ -1891,6 +1989,20 @@ proc overLimit(h2: H2Conn, st: H2Stream, more: int): bool =
   let have = if st.rs.reqStreaming: st.bodyReceived else: int64(st.body.len)
   int64(more) > int64(st.rs.bodyCap(h2.maxBody)) - have
 
+proc answerOver(h2: H2Conn, c: ptr Connection, sid: uint32, code: HttpCode) =
+  ## Answer a request over its handler's head.
+  template st: H2Stream = h2.streams[sid]
+  if h2.core.respHeaders.len > 0:
+    h2.core.respHeaders.del reqKey(c.fd, c.gen, sid, 0)
+  # Its handler, if it runs, did not end the request itself (#431, #433).
+  noteIfClientLeft(h2, c, sid, st)
+  fireGone(h2.core, st.rs)
+  h2Respond(c, int(code), sid, h2.core.dateStr, h2.core.serverHeader, "text/plain",
+            [], $code, h2.core.altSvc, h2.core.secHeaders)
+  # Usually the response is out and the stream with it, sink included. Not if
+  # the client's window is shut: the handler must not wait for that.
+  if sid in h2.streams: h2.core.endSink(st.rs.onBodyCb)
+
 proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## The request body is over its limit: answer 413, unless the handler has
   ## answered already, and take no more of it. A response that is still being
@@ -1904,32 +2016,46 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
     h2.bufferedBytes -= st.bufferedCounted
     st.bufferedCounted = 0
   st.body.setLen(0)
-  if h2.core.respHeaders.len > 0:
-    h2.core.respHeaders.del reqKey(c.fd, c.gen, sid, 0)
-  # Its handler, if it runs, did not end the request itself (#431, #433).
-  noteIfClientLeft(h2, c, sid, st)
-  fireGone(h2.core, st.rs)
-  h2Respond(c, 413, sid, h2.core.dateStr, h2.core.serverHeader, "text/plain", [],
-            $Http413, h2.core.altSvc, h2.core.secHeaders)
-  # Usually the response is out and the stream with it, sink included. Not if
-  # the client's window is shut: the handler must not wait for that.
-  if sid in h2.streams: h2.core.endSink(st.rs.onBodyCb)
+  h2.answerOver(c, sid, Http413)
 
-proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
-  ## The request was answered 413 by the codec: its handler must not start.
+proc h2SweepUnanswered*(c: ptr Connection, now, limit: int64): bool =
+  ## responseTimeout: answer 503 on each stream whose handler has not answered in
+  ## time. The time starts over while a worker has a task of the request (h2Held), as
+  ## that cannot be stopped. True if there was one.
+  let h2 = h2Conn(c)
+  for (sid, _) in c.h2Held.bodies:
+    h2.streams.withValue(sid, st): st.rs.waitSince = now
+  var late: seq[uint32]
+  for sid, st in h2.streams.mpairs:
+    if st.dispatched and st.ws == nil and st.rs.unanswered(now, limit): late.add sid
+  for sid in late:
+    if h2.gone(c): break
+    if sid in h2.streams and not h2.streams[sid].rs.responded:  # by a callback of
+      h2.answerOver(c, sid, Http503)                            # the one before
+  late.len > 0
+
+proc h2Dispatchable*(c: ptr Connection, sid: uint32, whole: var bool): bool =
+  ## Is the handler of `sid` to be called, whose turn has come? Not if the client has
+  ## reset the stream meanwhile, or the codec has answered it 413. `whole`: nothing
+  ## more of its body is to come, as it is a buffered request or a WebSocket
+  ## handshake (Request.bodyWhole, #434).
   let h2 = h2Conn(c)
   if h2 == nil: return false
-  h2.streams.withValue(sid, st): result = st.bodyRefused
+  let st = h2.findStream(sid)
+  if st == nil or st.bodyRefused: return false
+  whole = st.rs.bodyEnded and not st.rs.reqStreaming
+  true
 
 # --- request validation / dispatch -----------------------------------------
 
 proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
-                   endStream: bool, ready: var seq[uint32]) =
+                   endStream: bool) =
   ## Decode the accumulated header block and validate the request head.
   h2.headAt = 0                     # a block that follows has its own time
   var fields: seq[(string, string)]
+  var fits: bool
   try:
-    h2.decoder.decodeHeaderBlock(h2.headerBlock, 0, h2.headerBlock.len, fields)
+    fits = h2.decoder.decodeHeaderBlock(h2.headerBlock, 0, h2.headerBlock.len, fields)
   except HpackError:
     h2.connError(c, errCompression)
     return
@@ -1939,12 +2065,17 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
   if st.headersDone and st.bodyRefused and endStream:
     h2.noteEndStream(st[])           # trailers of a body already answered 413
     return
+  if not fits:                       # larger than maxHeaderList (#466)
+    h2.streamError(c, sid, errEnhanceYourCalm)
+    return
   if st.headersDone:
     # Trailers: allowed only with END_STREAM. Capture the fields for
     # req.trailers; a pseudo-header in the trailer section is malformed
     # (RFC 9113 8.1), so reject it rather than expose it.
-    if not endStream:
-      # A malformed request is a STREAM error (RFC 9113 8.1, as Go's http2
+    if not endStream or st.isWsConnect:
+      # RFC 9113 8.5: a CONNECT stream carries DATA and nothing else; left alone, a
+      # WebSocket whose peer had ended it so stayed until the keepalive (#470).
+      # Otherwise a malformed request is a STREAM error (RFC 9113 8.1, as Go's http2
       # does), not a connection teardown that would abort every concurrent
       # request on the connection (#239).
       h2.streamError(c, sid, errProtocol)
@@ -1988,22 +2119,17 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if klass == rhInvalid:
       h2.streamError(c, sid, errProtocol)
       return
+    if klass == rhProtocol:
+      st.headersDone = true
+      st.bodyRefused = true          # and what follows is not read
+      if endStream: h2.noteEndStream(st[])
+      h2.answerOver(c, sid, Http501)
+      return
     st.isWsConnect = klass == rhWebSocket
-    # h2-local concerns: header-list size accounting, connection-specific
-    # field bans (RFC 9113 8.2.2), and content-length capture.
-    var listSize = 0
+    # h2-local concerns: the priority and content-length capture.
     for (name, val) in fields:
-      listSize += name.len + val.len + 32
       if name[0] == ':': continue        # pseudo-headers validated above
       case name
-      of "connection", "proxy-connection", "keep-alive",
-         "transfer-encoding", "upgrade":
-        h2.streamError(c, sid, errProtocol)
-        return
-      of "te":
-        if val != "trailers":
-          h2.streamError(c, sid, errProtocol)
-          return
       of "priority":
         parsePriorityField(val, st.urgency, st.incremental)  # RFC 9218 request signal
       of "content-length":
@@ -2018,9 +2144,6 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
           h2.streamError(c, sid, errProtocol)
           return
       else: discard
-    if listSize > h2.maxHeaderList:
-      h2.streamError(c, sid, errEnhanceYourCalm)
-      return
     st.headers = move(fields)
     st.headersDone = true
     st.isHead = meth == "HEAD"
@@ -2029,7 +2152,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if not st.isWsConnect and hasStreamRoute(h2.core):
       let streaming = callStreamRoute(h2.core, c.fd, c.gen, sid)
       st = h2.findStream(sid)            # the predicate may be user code
-      if st == nil: return
+      if st == nil or h2.gone(c): return
       if streaming: st.rs.reqStreaming = true    # dispatch on headers; DATA -> onBody
     if st.contentLength > int64(st.rs.bodyCap(h2.maxBody)):
       if st.isWsConnect: h2.streamError(c, sid, errRefusedStream)
@@ -2041,7 +2164,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     # Dispatch as soon as the headers are in; DATA becomes WebSocket framing.
     st.rs.bodyEnded = true         # a handshake has no request body to wait for
     st.dispatched = true
-    ready.add sid
+    h2.ready.addLast sid
   elif st.rs.reqStreaming and not st.dispatched:
     # Streaming route: run the handler now so it can register req.onBody; the
     # body is delivered as DATA frames arrive.
@@ -2058,7 +2181,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       return
     st.rs.bodyEnded = st.endStreamSeen
     st.dispatched = true
-    ready.add sid
+    h2.ready.addLast sid
   elif st.endStreamSeen and not st.dispatched:
     # Dispatched (END_STREAM reached here, e.g. on the initial HEADERS or via a
     # trailer section): release any un-dispatched buffered-body reservation (#235).
@@ -2070,12 +2193,12 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       return
     st.rs.bodyEnded = true
     st.dispatched = true
-    ready.add sid
+    h2.ready.addLast sid
 
 # --- frame ingestion --------------------------------------------------------
 
 proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                payloadPos: int, ready: var seq[uint32]) =
+                payloadPos: int) =
   template payload(i: int): char = c.rbuf[payloadPos + i]
   let sid = fh.streamId
   if sid == 0: h2.connError(c, errProtocol); return
@@ -2122,7 +2245,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     # non-reading peer would otherwise grow wbuf without bound) -- #234. The
     # frame that trips the budget must not also emit its RST after the GOAWAY.
     h2.noteControlFrame(c)
-    if c.state != csClosing:
+    if not c.closing:
       h2.streamError(c, sid, errStreamClosed)
   else:
     var dataStart = payloadPos
@@ -2154,13 +2277,12 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # the connection window credited below.
       if (fh.flags and flagEndStream) != 0: h2.noteEndStream(st)
       if not st.bodyRefused: h2.refuseBody(c, sid)
-    elif st.isWsConnect and st.body.len + dataLen > h2.maxBody:
-      h2.streamError(c, sid, errRefusedStream)
     elif st.isWsConnect:
-      # WebSocket frames can arrive in the same read batch as the Extended
-      # CONNECT HEADERS, before the handler runs acceptWebSocket. Buffer them
-      # in st.body (bounded by the check above); h2WsAccept moves them
-      # into the WsConn's inBuf, pumped once the handler installs onMessage.
+      # WebSocket frames can arrive before the handler runs acceptWebSocket, in the
+      # same read batch as the Extended CONNECT HEADERS or while it awaits. Buffer
+      # them in st.body, which h2WsAccept hands to the WsConn. The stream gets no
+      # credit for them until then, so its window bounds them (#493).
+      wsHeld = true
       if dataLen > 0:
         let old = st.body.len
         st.body.setLen(old + dataLen)
@@ -2236,7 +2358,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         elif not st.dispatched:
           st.rs.bodyEnded = true
           st.dispatched = true
-          ready.add sid
+          h2.ready.addLast sid
   # Replenish the connection window eagerly (so a slow stream can't starve
   # the others), EXCEPT a streaming body's DATA payload, which is credited on
   # consumption (h2DeliverBody / ackBody) so the connection window bounds the
@@ -2253,7 +2375,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.creditStream(c, fh.streamId, fh.length)
 
 proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                   payloadPos: int, ready: var seq[uint32]) =
+                   payloadPos: int) =
   template payload(i: int): char = c.rbuf[payloadPos + i]
   let sid = fh.streamId
   if sid == 0 or (sid mod 2) == 0: h2.connError(c, errProtocol); return
@@ -2313,8 +2435,8 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # CONTINUATION refusal): a peer can repeat this frame for free otherwise,
       # and each one costs an HPACK decode plus an RST_STREAM on the wire.
       h2.noteControlFrame(c)
-      if c.state != csClosing: h2.streamError(c, sid, errStreamClosed)
-      if c.state == csClosing: return     # the budget or a teardown callback
+      if not c.closing: h2.streamError(c, sid, errStreamClosed)
+      if c.closing: return     # the budget or a teardown callback
                                           # closed us out
       # refuseErr stays 0: the RST is already queued in wbuf, and the stream is
       # now gone from the table, so finishHeaders decodes and dispatches nothing.
@@ -2374,7 +2496,8 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.recordEarlyClosed(sid)
     if refuseErr == 0:
       h2.streams[sid] = H2Stream(
-        sendWindow: h2.peerInitialWindow, contentLength: -1,
+        sendWindow: h2.peerInitialWindow,
+        sendWindowTop: h2.peerInitialWindow, contentLength: -1,
         recvRemaining: h2.streamRecvWindow, urgency: defaultUrgency,
         awaitsClient: true)
       beginLife(h2.core, h2.streams[sid].rs, HttpProtocol.Http2, c.remoteAddr)
@@ -2386,20 +2509,20 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         h2.pendingPriority.del(sid)
       h2.noteControlProgress()     # a real request: decay the flood budget
   if (fh.flags and flagEndHeaders) != 0:
-    h2.finishHeaders(c, sid, (fh.flags and flagEndStream) != 0, ready)
+    h2.finishHeaders(c, sid, (fh.flags and flagEndStream) != 0)
     # finishHeaders decoded the block; a refused stream is not in the table so
     # it returned without dispatching. Budget the refusal (overhead) then RST
     # it. Skip if decoding or the budget already tore the connection down.
-    if refuseErr != 0 and refuseErr != refuseSilent and c.state != csClosing:
+    if refuseErr != 0 and refuseErr != refuseSilent and not c.closing:
       h2.noteControlFrame(c)
-      if c.state != csClosing: h2.streamError(c, sid, refuseErr)
+      if not c.closing: h2.streamError(c, sid, refuseErr)
   else:
     h2.contStream = sid
     h2.contEndStream = (fh.flags and flagEndStream) != 0
     h2.contRefuse = refuseErr
 
 proc handleContinuation(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                        payloadPos: int, ready: var seq[uint32]) =
+                        payloadPos: int) =
   if h2.contStream == 0 or fh.streamId != h2.contStream:
     h2.connError(c, errProtocol)
     return
@@ -2408,7 +2531,7 @@ proc handleContinuation(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # below, so count them against the control-frame budget, which resets only on
   # real stream progress.
   h2.noteControlFrame(c)
-  if c.state == csClosing: return
+  if c.closing: return
   if h2.headerBlock.len + fh.length > satAdd(h2.maxHeaderList, h2.maxHeaderList):
     h2.connError(c, errEnhanceYourCalm)
     return
@@ -2421,11 +2544,11 @@ proc handleContinuation(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     h2.contStream = 0
     let refuse = h2.contRefuse
     h2.contRefuse = 0
-    h2.finishHeaders(c, sid, h2.contEndStream, ready)
-    if refuse != 0 and refuse != refuseSilent and c.state != csClosing:
+    h2.finishHeaders(c, sid, h2.contEndStream)
+    if refuse != 0 and refuse != refuseSilent and not c.closing:
       # decoded above; now refuse (#233/#239)
       h2.noteControlFrame(c)
-      if c.state != csClosing: h2.streamError(c, sid, refuse)
+      if not c.closing: h2.streamError(c, sid, refuse)
 
 proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
                     payloadPos: int) =
@@ -2445,7 +2568,7 @@ proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # window (O(entries x streams)). One budget unit per frame let that amplify
   # for free (#234).
   h2.noteControlFrame(c, max(1, fh.length div 6))
-  if c.state == csClosing: return
+  if c.closing: return
   var i = 0
   var initialWindowChanged = false
   while i < fh.length:
@@ -2466,12 +2589,14 @@ proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         if nw > 0x7fffffff'i64 or nw < -0x80000000'i64:
           h2.connError(c, errFlowControl); return
         st.sendWindow = int32(nw)
+        st.sendWindowTop = int32(clamp(int64(st.sendWindowTop) + int64(delta),
+                                       0'i64, 0x7fffffff'i64))
         h2.syncSendState(st)             # the send window moved (#339)
       initialWindowChanged = true
     of setMaxFrameSize:
       if value < 16384'u32 or value > 16777215'u32:
         h2.connError(c, errProtocol); return
-      h2.peerMaxFrame = int(value)
+      # Nothing to keep: what we send fits the smallest one allowed (sentMaxFrame).
     of setEnablePush:
       if value > 1'u32: h2.connError(c, errProtocol); return
     of setHeaderTableSize:
@@ -2500,7 +2625,7 @@ proc handlePing(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # Budget PING AND its ACK: a PING-ACK flood (we never solicit one) is pure
   # overhead that the ACK-only guard used to let through unbudgeted (#234).
   h2.noteControlFrame(c)
-  if c.state == csClosing: return
+  if c.closing: return
   if (fh.flags and flagAck) == 0:
     c.wbuf.addPingAck(c.rbuf.toOpenArray(payloadPos, payloadPos + 7))
 
@@ -2522,7 +2647,7 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # and on an already-closed id the stream error tears nothing down, so the
       # peer can repeat it forever: budget it before answering (#234).
       h2.noteControlFrame(c)
-      if c.state != csClosing:
+      if not c.closing:
         h2.streamError(c, fh.streamId, errProtocol)
     return
   if fh.streamId == 0:
@@ -2530,19 +2655,25 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.connError(c, errFlowControl); return
     let wasBlocked = h2.connSendWindow <= 0
     h2.connSendWindow += int32(inc32)
+    h2.connWindowTop = max(h2.connWindowTop, h2.connSendWindow)
     # A sliver of connection window handed to a stream that is waiting on it is
     # a data dribble: charge it to the budget before the scheduler pass it
     # forces, so the 1-byte DATA frames cannot pay for themselves (#234).
-    let dribble = isWindowDribble(int(inc32), int(h2.connSendWindow),
-                                  h2.backlogStreams > 0)
-    if dribble:
-      h2.noteControlFrame(c)
-      if c.state == csClosing: return
+    # Unless it is so little that the stream goes on waiting (tinyWindow): then
+    # it is one more update that unblocked nothing, and a client that returns
+    # credit for each small frame owes us that one.
+    let tiny = h2.backlogStreams > 0 and
+               tinyWindow(h2.connSendWindow, h2.connWindowTop)
+    let dribble = not tiny and isWindowDribble(int(inc32), int(h2.connSendWindow),
+                                               h2.backlogStreams > 0)
+    if tiny: h2.noteIdleWindowUpdate(c)
+    elif dribble: h2.noteControlFrame(c)
+    if c.closing: return
     if h2.h2NextUrgency() >= 0 or (wasBlocked and h2.connSendWindow > 0):
       # The connection window moved: run a scheduler pass. The ready-queue
       # already holds the stream-sendable streams, so no scan is needed.
       h2.h2Schedule(c)
-    elif not dribble:
+    elif not dribble and not tiny:
       # Unblocked nothing: the normal shape of a legitimate client's flow
       # control on a long download (the connection window is wide open, so the
       # credit it returns never unblocks anything), but also the shape of a
@@ -2550,34 +2681,36 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # that (#335): charging every one of these tore working downloads down
       # with GOAWAY after ~1000 frames.
       #
-      # No h2ResumeProducers here, deliberately: this branch is the flood path,
-      # and the scan it would add is O(streams) on EVERY connection-level update
-      # including the dribbles. A producer parked on the connection write buffer
+      # No h2ResumeProducers here: a producer parked on the connection write buffer
       # is resumed by the socket drain (h2DrainResume) or by the scheduler pass
-      # the branch above runs; connection credit that unblocks nothing frees
-      # neither, so there is nothing here for the scan to find.
+      # the branch above runs. Connection credit that unblocks nothing frees
+      # neither.
       h2.noteIdleWindowUpdate(c)
-      if c.state == csClosing: return
+      if c.closing: return
   elif fh.streamId in h2.streams:
     template st: H2Stream = h2.streams[fh.streamId]
     if int64(st.sendWindow) + int64(inc32) > 0x7fffffff'i64:
       h2.streamError(c, fh.streamId, errFlowControl); return
     st.sendWindow += int32(inc32)
+    st.sendWindowTop = max(st.sendWindowTop, st.sendWindow)
     h2.syncSendState(st)                 # the send window moved (#339)
     # A sliver of stream window against a stream that has a backlog is a data
     # dribble: the #234 headline vector (one forced 1-byte DATA frame and one
     # scheduler pass per 13-byte update). Charged to the budget before the pass
     # it forces, never to the credit pool (isWindowDribble).
-    let dribble = isWindowDribble(int(inc32), int(st.sendWindow),
-                                  st.pendingBody.len > st.pendingPos)
+    # Again unless the stream goes on waiting for more.
+    let backlog = st.pendingBody.len > st.pendingPos
+    let tiny = backlog and tinyWindow(st.sendWindow, st.sendWindowTop)
+    let dribble = not tiny and
+                  isWindowDribble(int(inc32), int(st.sendWindow), backlog)
     h2.h2Enqueue(fh.streamId)            # a no-op unless the new credit made the
                                          # stream sendable; h2Sendable ignores
                                          # the connection window, so a stream
                                          # queued here is what a later
                                          # connection WINDOW_UPDATE finds ready
-    if dribble:
-      h2.noteControlFrame(c)
-      if c.state == csClosing: return
+    if tiny: h2.noteIdleWindowUpdate(c)
+    elif dribble: h2.noteControlFrame(c)
+    if c.closing: return
     if h2.h2Sendable(st):
       h2.h2Schedule(c)
     else:
@@ -2590,7 +2723,7 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         # was, 13 bytes per frame against an open stream, so charge them exactly
         # like the connection-level and closed-stream updates (#234, #335).
         h2.noteIdleWindowUpdate(c)
-        if c.state == csClosing: return
+        if c.closing: return
       h2.h2ResumeProducers(c)            # the skipped pass would have run this
   elif fh.streamId > h2.lastStreamId:
     h2.connError(c, errProtocol)   # WINDOW_UPDATE on idle stream
@@ -2628,6 +2761,7 @@ proc handleRstStream(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
   # onRespDrain so a handler suspended in await req.read()/res.drained()
   # resumes instead of leaking a zombie coroutine (#232).
   h2.teardownStream(c, fh.streamId, RequestOutcome.ClientGone)
+  if h2.gone(c): return
   # Rapid Reset (CVE-2023-44487): a peer that opens then immediately
   # resets streams costs handler work while never holding concurrency.
   # Cap cumulative resets per connection.
@@ -2643,7 +2777,7 @@ proc handlePriority(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # streamError (one RST per frame) and return *before* noteControlFrame, so it
   # was entirely unbudgeted (#234). PRIORITY has no productive use here anyway.
   h2.noteControlFrame(c)
-  if c.state == csClosing: return
+  if c.closing: return
   if (get32(c.rbuf, payloadPos) and 0x7fffffff'u32) == fh.streamId:
     # Self-dependency is a PROTOCOL_ERROR (RFC 7540 5.3.1). On an opened stream
     # it is a STREAM error (RST_STREAM, connection survives -- Go/nghttp2). On
@@ -2669,7 +2803,7 @@ proc handleGoaway(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
   h2.peerGoneAway = true
 
 proc handleFrame(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                 payloadPos: int, ready: var seq[uint32]) =
+                 payloadPos: int) =
   if h2.contStream != 0 and
       (fh.typ != uint8(ftContinuation) or fh.streamId != h2.contStream):
     h2.connError(c, errProtocol)
@@ -2686,9 +2820,9 @@ proc handleFrame(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     return
 
   case FrameType(fh.typ)
-  of ftData: h2.handleData(c, fh, payloadPos, ready)
-  of ftHeaders: h2.handleHeaders(c, fh, payloadPos, ready)
-  of ftContinuation: h2.handleContinuation(c, fh, payloadPos, ready)
+  of ftData: h2.handleData(c, fh, payloadPos)
+  of ftHeaders: h2.handleHeaders(c, fh, payloadPos)
+  of ftContinuation: h2.handleContinuation(c, fh, payloadPos)
   of ftSettings: h2.handleSettings(c, fh, payloadPos)
   of ftPing: h2.handlePing(c, fh, payloadPos)
   of ftWindowUpdate: h2.handleWindowUpdate(c, fh, payloadPos)
@@ -2709,9 +2843,10 @@ proc bringsRequest(h2: H2Conn, fh: FrameHeader): bool =
   elif fh.typ == uint8(ftHeaders): fh.streamId > h2.lastStreamId or awaited
   else: fh.typ == uint8(ftContinuation)
 
-proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
-  ## Consume the connection preface and all complete frames from the
-  ## receive buffer; append stream ids ready for handler dispatch.
+proc h2Feed*(c: ptr Connection): bool =
+  ## Consume the connection preface and the complete frames in the receive
+  ## buffer; append stream ids ready for handler dispatch to `ready`. True if the
+  ## turn was over first (turnOver) and input is left, to be fed next time.
   let h2 = h2Conn(c)
   if not h2.prefaceDone:
     if c.rlen - h2.parsePos < connectionPreface.len:
@@ -2728,7 +2863,7 @@ proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
   # is enough) and connection-level ones must not: they would keep re-arming the
   # body deadline of a stalled upload sharing the connection (#436).
   h2.requestInput = h2.wsStreams == 0
-  while c.state != csClosing:
+  while not c.closing:
     let avail = c.rlen - h2.parsePos
     if avail < frameHeaderLen: break
     let fh = parseFrameHeader(c.rbuf, h2.parsePos)
@@ -2750,7 +2885,10 @@ proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
         break
     let payloadPos = h2.parsePos + frameHeaderLen
     h2.parsePos += frameHeaderLen + fh.length
-    h2.handleFrame(c, fh, payloadPos, ready)
+    h2.handleFrame(c, fh, payloadPos)
+    if h2.core.turnOver:
+      result = h2.parsePos < c.rlen and not c.closing
+      break
   # Compact consumed bytes.
   if h2.parsePos > 0:
     if h2.parsePos >= c.rlen:
@@ -2776,6 +2914,35 @@ proc h2NoteHead*(c: ptr Connection, now: int64) =
 
 proc h2ActiveStreams*(c: ptr Connection): int =
   if c.h2 == nil: 0 else: h2Conn(c).activeStreams
+
+proc h2PeerDone*(c: ptr Connection) =
+  ## The client sends nothing more, and what it had sent has been handled. End the
+  ## streams that wait for it, and let those that only owe a response finish
+  ## (#481). The GOAWAY is for a client that has left altogether: its host answers
+  ## with a reset, which a plain silence would not bring out.
+  let h2 = h2Conn(c)
+  if h2.peerDone: return
+  h2.peerDone = true
+  var cut: seq[uint32]
+  for sid, st in h2.streams:
+    if not st.endStreamSeen: cut.add sid
+  for sid in cut:
+    if h2.gone(c): return                # by a callback of the one before
+    let st = h2.findStream(sid)          # one of them may have ended it as well
+    if st == nil: continue
+    if st.ws != nil:
+      h2.noteEndStream(st[])
+      wsPeerClosed(h2.core, c, WsConn(st.ws))
+    else:
+      c.wbuf.addRstStream(sid, errCancel)
+      h2.teardownStream(c, sid, RequestOutcome.ClientGone)
+  if h2.activeStreams > 0 and not h2.gone(c): h2Goaway(c)
+
+proc h2AllDone*(c: ptr Connection): bool =
+  ## After h2PeerDone: is there nothing left to answer, and the connection to be
+  ## closed? Not one that a callback has closed meanwhile.
+  let h2 = h2Conn(c)
+  h2 != nil and h2.peerDone and h2.activeStreams == 0
 
 proc h2AwaitingClient*(c: ptr Connection): bool =
   ## True if any open stream is still expecting bytes from the client (its
@@ -2838,16 +3005,15 @@ proc h2CheckCounters*(c: ptr Connection) =
   when not defined(release):
     if c.h2 == nil: return
     let h2 = h2Conn(c)
-    var awaiting, backlogged, blocked, parked, websockets = 0
+    var awaiting, backlogged, blocked, websockets = 0
     var buffered = 0
-    var orphaned = -1
+    var orphaned, unoffered = -1
     for sid, st in h2.streams.mpairs:   # mpairs: no per-stream value copy
       if not st.endStreamSeen and st.ws == nil: inc awaiting
       if st.ws != nil: inc websockets
       if st.pendingBody.len > st.pendingPos:
         inc backlogged
         if st.sendWindow <= 0: inc blocked
-      if st.respBackedUp: inc parked
       # A drain callback on an open response that is not marked backed up is
       # one h2ResumeProducers will never fire, whatever is or is not queued:
       # the scan only visits marked streams. This used to be asserted only with
@@ -2864,6 +3030,10 @@ proc h2CheckCounters*(c: ptr Connection) =
       if orphaned < 0 and st.rs.onRespDrain != nil and not st.respBackedUp and
           st.ws == nil and st.respPhase in {rpNone, rpStreaming}:
         orphaned = int(sid)
+      if unoffered < 0 and st.rs.onRespDrain != nil and st.respBackedUp and
+          not st.inResumeQ and st.pendingBody.len - st.pendingPos < respHighWater and
+          st.ws == nil and st.respPhase in {rpNone, rpStreaming}:
+        unoffered = int(sid)
       buffered += st.bufferedCounted
     assert awaiting == h2.awaitingClientStreams,
       "h2 awaitingClientStreams drift: " & $h2.awaitingClientStreams & " vs " & $awaiting
@@ -2875,10 +3045,10 @@ proc h2CheckCounters*(c: ptr Connection) =
       "h2 windowBlockedStreams drift: " & $h2.windowBlockedStreams & " vs " & $blocked
     assert buffered == h2.bufferedBytes,
       "h2 bufferedBytes drift: " & $h2.bufferedBytes & " vs " & $buffered
-    assert parked == h2.backedUpProducers,
-      "h2 backedUpProducers drift: " & $h2.backedUpProducers & " vs " & $parked
     assert orphaned < 0,
       "h2 stream " & $orphaned & " parked an onDrain nothing will fire"
+    assert unoffered < 0,
+      "h2 stream " & $unoffered & " may go on but is not in resumeQ"
 
 proc h2StreamAlive*(c: ptr Connection, sid: uint32): bool =
   c.h2 != nil and sid in h2Conn(c).streams

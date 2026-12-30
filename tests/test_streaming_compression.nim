@@ -36,6 +36,8 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     for _ in 0 ..< nChunks:
       discard res.write(chunkText)
     res.finish()
+  of "/content":
+    req.serveContent(res, chunkText.repeat(100), "text/plain")
   of "/fixed":
     # A declared length (file-serving shape): negotiated compression drops it,
     # so a GET is chunked and a HEAD takes the no-length path (#410).
@@ -55,11 +57,14 @@ let smallText = chunkText.repeat(100)              # ~4.5 KiB: buffered on the w
 let largeText = chunkText.repeat(16 * 1024)        # ~720 KiB: above the stream threshold
 writeFile(assetDir / "small.txt", smallText)
 writeFile(assetDir / "large.txt", largeText)
+writeFile(assetDir / "empty.txt", "")
+writeFile(assetDir / "tiny.txt", "tiny")               # too small to compress
 
 let r = newRouter()
 r.get("/assets/*", staticHandler(assetDir))
 r.get("/stream", RequestHandler(handler))
 r.get("/fixed", RequestHandler(handler))
+r.get("/content", RequestHandler(handler))
 var srv = newVortex(r.toHandler(),
   initVortexConfig(numThreads = 1, workerThreads = 2, compress = true)).start(0)
 let base = "http://127.0.0.1:" & $srv.port
@@ -140,6 +145,44 @@ when defined(httpGzip):
         s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
         let r = s.readHttpResponse()
         check r.ok and r.body == expected
+
+  suite "a range is never compressed (#476)":
+    for h2 in [false, true]:
+      for (path, whole) in [("/assets/small.txt", smallText),
+                            ("/assets/large.txt", largeText),
+                            ("/content", smallText)]:
+        test (if h2: "HTTP/2 " else: "HTTP/1.1 ") & path:
+          let last = whole.len - 2               # large.txt: a streamed one
+          let (outp, rc) = execCmdEx(curlBin & " -s " &
+            (if h2: "--http2-prior-knowledge " else: "") &
+            "-H 'Accept-Encoding: gzip, br' -r 1-" & $last & " -D - -o " &
+            (tmp / "body.bin") & " " & base & path)
+          check rc == 0
+          let head = outp.toLowerAscii
+          check " 206" in head
+          check "content-encoding" notin head
+          check "content-length: " & $last in head
+          check readFile(tmp / "body.bin") == whole[1 .. last]
+
+  suite "HEAD of a file has the headers of the GET (#476)":
+    proc headOf(h2: bool, args, path: string): seq[string] =
+      ## The response's header fields, without the time.
+      let (outp, rc) = execCmdEx(curlBin & " -s " &
+        (if h2: "--http2-prior-knowledge " else: "") & args & " -o " &
+        (tmp / "body.bin") & " -D - " & base & path)
+      check rc == 0
+      for line in outp.splitLines:
+        if line.len > 0 and not line.toLowerAscii.startsWith("date:"): result.add line
+
+    for h2 in [false, true]:
+      for file in ["empty.txt", "tiny.txt", "small.txt", "large.txt"]:
+        test (if h2: "HTTP/2 " else: "HTTP/1.1 ") & file:
+          for accept in ["", "-H 'Accept-Encoding: gzip' "]:
+            for range in ["", "-H 'Range: bytes=1-3000' "]:
+              let get = headOf(h2, accept & range, "/assets/" & file)
+              checkpoint accept & range & $get
+              check get.len > 4
+              check headOf(h2, "-I " & accept & range, "/assets/" & file) == get
 
 srv.close()
 removeDir(tmp)

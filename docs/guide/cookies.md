@@ -38,6 +38,11 @@ res.send(Http200, body,
            setCookie("theme", "dark", httpOnly = false, maxAge = 31536000)])
 ```
 
+`setCookie` and `setSignedCookie` raise `ValueError` for a `;` or a control character in the name, the value,
+`path`, `domain` or `sameSite`, and for a name that is empty or has a `=` or whitespace: a client that chooses the
+value could otherwise add attributes of its own, such as `Domain`. Encode a value that may have them (`encodeUrl`
+from `std/uri`) and decode it when you read it back.
+
 ## Reading cookies
 
 Reading cookies from the request uses `req.cookies`.

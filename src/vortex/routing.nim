@@ -3,9 +3,10 @@
 ## in the path) and a trailing unnamed `*`. Handlers run on the loop threads,
 ## so the router is built once before `start` and never mutated after.
 
-import std/[strutils, httpcore, uri]
+import std/[strutils, httpcore, rlocks, uri]
 import ./request
 import ./connection
+import ./sharedrefs
 
 proc decodeSegment(s: string): string =
   ## Percent-decode one path segment for matching and param capture (RFC 3986):
@@ -40,12 +41,11 @@ type
     pattern: string           ## of the first route added here, reported for a
                               ## method no route serves (405, OPTIONS)
   RouteNode = ref RouteNodeObj
-    ## The trie is built once, then shared read-only across loop threads for the
-    ## process lifetime (GC-pinned in toHandler / streamPredicate). Serving-time
-    ## traversal returns `ptr RouteNodeObj` and uses `{.cursor.}` locals so it
-    ## touches no ORC refcount: an owning copy of a shared node/handler would
-    ## incref/decref one non-atomic refcount from several threads at once and
-    ## corrupt the cycle collector (an intermittent SIGSEGV under load).
+    ## The trie is built once, then shared read-only across loop threads while a
+    ## server runs. Serving-time traversal returns `ptr RouteNodeObj` and uses
+    ## `{.cursor.}` locals so it touches no ORC refcount: that keeps the threads
+    ## off one another's cache lines, and is what keeps `--mm:arc` right here
+    ## (with ORC, `share` in sharedrefs.nim makes such a count safe).
 
   RouteEntry = object
     ## A registration as it was made, for mounting this router into another.
@@ -63,8 +63,11 @@ type
     root: RouteNode
     entries: seq[RouteEntry]  ## every route, in registration order
     failSlots: int            ## how many nodes have a failSlot
-    notFound*: RequestHandler ## default: plain 404
+    notFound: RequestHandler  ## default: plain 404
     middleware: seq[Middleware]
+    made: RequestHandler      ## `toHandler`'s last result, with so many middleware
+    madeOf: int
+    predicate: StreamRouteCb  ## and that of `streamPredicate`
 
   RouteConflictError* = object of CatchableError
     ## Raised at registration when the same (method, path) is registered twice
@@ -84,6 +87,16 @@ proc defaultNotFound(req: Request, res: Response) {.gcsafe.} =
 
 proc newRouter*(): Router =
   Router(root: RouteNode(), notFound: defaultNotFound)
+
+walkThrough(newRouter())
+walkThrough(RouteNode())
+
+proc notFound*(router: Router): RequestHandler = router.notFound
+  ## What answers a request that no route matches. Default: a plain 404.
+
+proc `notFound=`*(router: Router, handler: RequestHandler) =
+  router.notFound = handler
+  shareAdded(router)
 
 type SegmentKind = enum skExact, skParam, skRest
 
@@ -191,6 +204,7 @@ proc addRoute*(router: Router, meth: HttpMethod, path: string,
   node.hasRoute = true
   router.entries.add RouteEntry(meth: meth, path: path, handler: handler,
                                 streaming: streaming, maxBodySize: maxBodySize)
+  shareAdded(router)
 
 proc use*(r: Router, mw: Middleware) =
   ## Register a middleware. Middleware run in registration order (the first
@@ -200,6 +214,7 @@ proc use*(r: Router, mw: Middleware) =
   ## middleware that reads `req.body` is only meaningful for buffered routes
   ## (a `stream` route has no body yet when it is dispatched).
   r.middleware.add mw
+  shareAdded(r)
 
 proc use*(parent: Router, prefix: string, child: Router) =
   ## Mount `child`'s routes under `prefix`: `parent.use("/users", userRouter)`
@@ -296,7 +311,7 @@ proc match(node: RouteNode, m: var Matcher, start: int): ptr RouteNodeObj =
   ## Match the path from `start` against `node`'s children: literals, then the
   ## one-segment capture, then the multi-segment one. A node no route ends at is
   ## no match, so a longer pattern passing through it cannot hide a more general
-  ## one. Returns a raw `ptr` into the (pinned) trie -- see RouteNode -- so no
+  ## one. Returns a raw `ptr` into the shared trie -- see RouteNode -- so no
   ## shared ORC refcount is touched during a concurrent lookup.
   var i = start
   while i < m.path.len and m.path[i] == '/': inc i
@@ -331,7 +346,7 @@ proc match(node: RouteNode, m: var Matcher, start: int): ptr RouteNodeObj =
 proc matchPath(router: Router, req: Request, m: var Matcher): ptr RouteNodeObj =
   ## Strip the query string off the request path and match it against the trie,
   ## filling `m`. Shared by `route` and `streamPredicate` so their path
-  ## normalization cannot drift apart. Returns a ptr into the pinned trie, or nil.
+  ## normalization cannot drift apart. Returns a ptr into the shared trie, or nil.
   m.path = req.path
   let q = m.path.find('?')
   if q >= 0: m.path.setLen(q)
@@ -347,7 +362,7 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   ## Look up and invoke the handler for a request; captured route
   ## parameters become req.params.
   var m: Matcher
-  let node = router.matchPath(req, m)        # ptr into the pinned trie
+  let node = router.matchPath(req, m)        # ptr into the shared trie
   if node == nil:
     router.notFound(req, res)
     return
@@ -383,19 +398,27 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
     req.setParams(move params)
   h(req, res)
 
+var making: RLock      ## for `made` and `predicate`: a handler may be the first to call
+initRLock making       ## these for a router that it captured, on all loops at once (#489)
+
 proc toHandler*(router: Router): RequestHandler =
-  ## Adapt a router into the server's RequestHandler. The router is
-  ## GC-pinned: it is shared read-only across loop threads for the
-  ## process lifetime. Any middleware registered with `use` is folded around
-  ## the route dispatch here (first registered = outermost).
-  GC_ref(router)
-  let r = router
-  var h: RequestHandler = proc (req: Request, res: Response) {.gcsafe.} =
-    {.gcsafe.}:
-      r.route(req, res)
-  for i in countdown(r.middleware.high, 0):
-    h = r.middleware[i](h)
-  h
+  ## Adapt a router into the server's RequestHandler, which keeps the router
+  ## alive. It is shared read-only across loop threads while a server runs. Any
+  ## middleware registered with `use` is folded around the route dispatch here
+  ## (first registered = outermost), once: a later call returns the same handler,
+  ## unless middleware was added.
+  withRLock making:
+    if router.made != nil and router.madeOf == router.middleware.len: return router.made
+    let r = router
+    var h: RequestHandler = proc (req: Request, res: Response) {.gcsafe.} =
+      {.gcsafe.}:
+        r.route(req, res)
+    for i in countdown(r.middleware.high, 0):
+      h = r.middleware[i](h)
+    r.made = h                 # kept, since what a server used is never freed
+    r.madeOf = r.middleware.len
+    shareAdded(r)
+    result = h
 
 proc hasStreamRoutes*(router: Router): bool =
   ## True if any route was registered with `streaming = true`.
@@ -412,16 +435,19 @@ proc streamPredicate*(router: Router): StreamRouteCb =
     for e in router.entries:
       if e.streaming or e.maxBodySize >= 0: break needed
     return nil
-  GC_ref(router)
-  let r = router
-  proc (core: ptr LoopCore, fd: int32, gen: uint32,
-        stream: uint32): bool {.gcsafe.} =
-    {.gcsafe.}:
-      let req = requestFor(core, fd, gen, stream)   # live serial (#407)
-      var m: Matcher
-      let node = r.matchPath(req, m)        # ptr into the pinned trie
-      if node == nil: return false
-      let route {.cursor.} = node.routes[node.slotFor(req.method)]
-      if route.handler == nil: return false # a 405 or an automatic OPTIONS
-      if route.maxBodySize >= 0: setBodyLimit(req, route.maxBodySize)
-      route.streaming
+  withRLock making:
+    if router.predicate != nil: return router.predicate
+    let r = router
+    r.predicate = proc (core: ptr LoopCore, fd: int32, gen: uint32,
+          stream: uint32): bool {.gcsafe.} =
+      {.gcsafe.}:
+        let req = requestFor(core, fd, gen, stream)   # live serial (#407)
+        var m: Matcher
+        let node = r.matchPath(req, m)        # ptr into the shared trie
+        if node == nil: return false
+        let route {.cursor.} = node.routes[node.slotFor(req.method)]
+        if route.handler == nil: return false # a 405 or an automatic OPTIONS
+        if route.maxBodySize >= 0: setBodyLimit(req, route.maxBodySize)
+        route.streaming
+    shareAdded(r)
+    result = r.predicate

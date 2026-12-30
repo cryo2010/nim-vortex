@@ -1,34 +1,18 @@
-## The suites are built with ORC. This is all that is checked of `--mm:refc`: a
-## program built with it compiles, serves a request and drops its server.
+## The server needs ORC or atomic ARC. With `--mm:refc` it compiled, and then crashed
+## under load in a release build (#523): now it says so.
 
-import std/[os, osproc, unittest]
-
-const program = """
-import std/httpclient except Response
-import vortex/[settings, server, request]
-proc hello(req: Request, res: Response) {.gcsafe.} = res.send(Http200, "hi")
-proc run() =
-  let v = newVortex(RequestHandler(hello), initVortexConfig(numThreads = 1))
-  v.start(0)
-  let c = newHttpClient()
-  doAssert c.getContent("http://127.0.0.1:" & $v.port.int) == "hi"
-  c.close()
-  v.close()
-run()
-GC_fullCollect()
-echo "refc ok"
-"""
+import std/[os, osproc, strutils, unittest]
 
 suite "--mm:refc":
-  test "a server compiles, serves and is dropped":
+  test "is refused with a hint at what to use (#523)":
     let dir = getTempDir() / ("vortex_refc_" & $getCurrentProcessId())
     createDir dir
-    writeFile(dir / "prog.nim", program)
+    writeFile(dir / "prog.nim", "import vortex\ndiscard newRouter()\n")
     let src = currentSourcePath().parentDir.parentDir / "src"
     let (output, code) = execCmdEx(quoteShellCommand([
-      "nim", "c", "-r", "--mm:refc", "--threads:on", "--hints:off",
-      "--warnings:off", "-d:plainHttp", "--path:" & src,
-      "--nimcache:" & dir / "cache", "-o:" & dir / "prog", dir / "prog.nim"]))
+      "nim", "check", "--mm:refc", "--threads:on", "--hints:off", "--warnings:off",
+      "-d:plainHttp", "--path:" & src, dir / "prog.nim"]))
     checkpoint output
-    check code == 0
+    check code != 0
+    check "Use --mm:orc" in output
     removeDir dir

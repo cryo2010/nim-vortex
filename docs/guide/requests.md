@@ -52,7 +52,7 @@ proc handler(req: Request, res: Response) =
 |--------|------|-------------|
 | `req.body` | `string` | request body (decompressed if `decompressRequest`) |
 | `req.bodyComplete` | `bool` | did the whole body really arrive? Check it before storing or acknowledging a streamed upload: false when the client left or the body was otherwise cut short, and whenever the answer is not known (see [Upload](/guide/streaming#upload)) |
-| `req.json` | `JsonNode` | body parsed as JSON, cached per request; empty body is `{}`; raises `JsonParsingError` on malformed input |
+| `req.json` | `JsonNode` | body parsed as JSON, cached per request; empty body is `{}`; raises `JsonParsingError` on malformed input, and on an object whose keys were picked to collide in a hash table |
 | `req.form` | `FormFields` | form fields from an `application/x-www-form-urlencoded` body *or* the text parts of `multipart/form-data` (decoded, `+` is a space); indexed like `req.headers`; `[]` is the first value ("" if absent), `in` tests presence, iterate for all (first wins on a repeat). Empty for other content types; uploaded files are on `req.files` |
 | `req.files` | `UploadedFiles` | uploaded files of a `multipart/form-data` body, keyed by form field name; `req.files["avatar"]` is the first `UploadedFile` (`.filename` / `.contentType` / `.content`) and raises `KeyError` if absent (check `"avatar" in req.files` first), with `in` and iteration |
 

@@ -10,7 +10,7 @@ from h2 import config as h2_config, connection as h2_connection, events as h2_ev
 from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3Connection
-from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.h3.events import HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated, StreamReset
 
@@ -215,8 +215,6 @@ class Client(QuicConnectionProtocol):
         self.http = H3Connection(self._quic)
         self.answer = asyncio.get_running_loop().create_future()
 
-        self.body, self.ended = b"", asyncio.Event()
-
     def settle(self, what):
         if not self.answer.done():
             self.answer.set_result(what)
@@ -229,13 +227,9 @@ class Client(QuicConnectionProtocol):
         for e in self.http.handle_event(event):
             if isinstance(e, HeadersReceived):
                 self.settle(dict(e.headers).get(b":status", b"?").decode())
-            if isinstance(e, DataReceived):
-                self.body += e.data
-            if getattr(e, "stream_ended", False):
-                self.ended.set()
 
 
-async def h3(fields, body, keep=None):
+async def h3(fields, body):
     config = QuicConfiguration(is_client=True, alpn_protocols=["h3"], server_name=HOST)
     config.load_verify_locations(CA)
     async with connect(HOST, PORT, configuration=config, create_protocol=Client) as c:
@@ -245,35 +239,9 @@ async def h3(fields, body, keep=None):
             c.http.send_data(stream, body, end_stream=True)
         c.transmit()
         try:
-            answer = await asyncio.wait_for(asyncio.shield(c.answer), 3)
-            if keep is not None and answer == "200":
-                await asyncio.wait_for(c.ended.wait(), 3)
-                keep.append(json.loads(c.body))
-            return answer
+            return await asyncio.wait_for(asyncio.shield(c.answer), 3)
         except TimeoutError:
             return "silence"
-
-
-# nghttp3 removes a field like these from a request before vortex sees it, and nothing
-# tells vortex that it did. Then what goes on has to be the request without the field.
-DROPPED_BY_NGHTTP3 = [
-    "CR LF in a value", "LF in a value", "NUL in a value", "CR in a name",
-    "a separator in a name", "a colon in a name", "a leading space in a value",
-    "a trailing tab in a value"]
-
-
-def run_dropped():
-    def seen(fields):
-        got = []
-        answer = asyncio.run(h3(fields + [("x-id", "ok")], b"", keep=got))
-        return got[0] if got else answer
-    plain = seen(head())
-    if not isinstance(plain, dict) or plain["target"] != "/reflect":
-        failures.append("h3: a plain request was answered %r" % (plain,))
-    for name in DROPPED_BY_NGHTTP3:
-        got = seen(FIELDS[name][0])
-        if got != plain:
-            failures.append("h3: %s was passed on: %s" % (name, got))
 
 
 # Only the end of the body shows that these are malformed. If it comes in a packet of its
@@ -284,8 +252,6 @@ late = set()
 
 def run_fields(proto, exchange):
     for name, (fields, body) in FIELDS.items():
-        if proto == "h3" and name in DROPPED_BY_NGHTTP3:
-            continue
         m = marker()
         if name in FOUND_LATE:
             late.add(m)
@@ -504,7 +470,6 @@ def run_leftovers():
 run_h1()
 run_fields("h2", h2)
 run_fields("h3", lambda f, b: asyncio.run(h3(f, b)))
-run_dropped()
 run_half_closed()
 raw_origin()
 run_answers()
@@ -525,7 +490,6 @@ for f in failures:
     print("FAIL  request smuggling:", f)
 if not failures:
     print("ok    request smuggling: %d malformed requests over h1, h2 and h3 refused, none whole at "
-          "an origin (%d broken off); %d more over h3 passed on without their malformed field; "
-          "%d odd responses; leftover bytes of %d more reached nobody" % (sent, broken_off,
-          len(DROPPED_BY_NGHTTP3), len(ANSWERS), 6 * len(LEFTOVERS)))
+          "an origin (%d broken off); %d odd responses; leftover bytes of %d more reached nobody" %
+          (sent, broken_off, len(ANSWERS), 6 * len(LEFTOVERS)))
 sys.exit(1 if failures else 0)

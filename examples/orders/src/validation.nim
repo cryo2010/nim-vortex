@@ -3,6 +3,7 @@
 
 import std/[base64, json, strutils, unicode]
 import apierror
+from vortex/clientjson import parseClientJson
 
 const
   maxItems* = 100
@@ -26,7 +27,7 @@ proc parseBody*(mediaType, body: string): JsonNode =
     raise newApiError(415, "unsupported_media_type", "send application/json")
   if validateUtf8(body) >= 0:
     raise newApiError(400, "malformed_json", "the body is not UTF-8")
-  try: result = parseJson(body)
+  try: result = parseClientJson(body)
   except ValueError, OverflowDefect:    # JsonParsingError is a ValueError
     raise newApiError(400, "malformed_json", "the body is not valid JSON")
   if result.kind != JObject:

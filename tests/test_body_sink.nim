@@ -198,7 +198,7 @@ withServer(rt.toHandler, cfg, srv):                 # no predicate: all buffered
       checkSink(a, 5, true)
       checkSink(b, 0, false)
       reset()
-      discard srv.port.uploadH2("/twice", "hello")
+      check srv.port.uploadH2("/twice", "hello").data == "hello"   # as above (#500)
       checkSink(a, 5, true)
       checkSink(b, 0, false)
 
@@ -420,6 +420,12 @@ when not defined(plainHttp):
                 check output.strip == $size & ",true"
                 checkSink(a, size, true)
               else: checkSink(a, 0, true)
+            if not predicate:              # req.body is untouched here too (#500)
+              reset()
+              check h3curl(bin, "-d hello https://localhost:" & $srv3.port &
+                           "/twice") == ("hello", 0)
+              checkSink(a, 5, true)
+              checkSink(b, 0, false)
   removeDir(certFile.parentDir)
 
 echo "server shut down cleanly"

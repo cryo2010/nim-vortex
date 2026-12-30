@@ -71,7 +71,7 @@ proc app(): Router =
   r.get("/most", proc (req: Request, res: Response) {.gcsafe.} =
     # Written in steps, so that it can end: more than the socket takes.
     res.sendHead(Http200, "text/plain")
-    while res.write(repeat('b', 10_000)): discard
+    while res.bufferedAmount < 64 * 1024: res.write(repeat('b', 10_000))
     res.finish())
   r.post("/up", proc (req: Request, res: Response) {.gcsafe.} =
     req.stream(chunk, last):
@@ -493,11 +493,14 @@ else:
           check i.line.endsWith("HTTP/3 client gone")
           check i.bytesSent in 1'i64 ..< int64(bigLen)
 
-    test "a request the server resets, and a connection it closes":
+    test "a request the server resets":
       withH3 srv, u:
-        # More than was declared is a connection error: the server's doing.
-        discard h3curl(h3, "-H 'Content-Length: 5' -X POST -T - " & u &
-                       "/cut < " & filePath)
+        # More than was declared is an error of the stream: the server's doing. The
+        # excess comes once the handler has the request, as one refused before it
+        # is dispatched has no route to report.
+        discard execCmdEx("(printf 12345; sleep 1; cat " & filePath & ") | " & h3 &
+          " -sk --http3-only -m 20 -H 'Content-Length: 5' -X POST -T - '" & u &
+          "/cut'")
         check take1().line == "POST /cut /cut 0 0 HTTP/3 aborted"
 
     test "a stream that outlives its request is not reported again":

@@ -36,6 +36,8 @@ type
     ## HAProxy PROXY protocol on the listener, for recovering the real client
     ## address behind an L4 / TLS-passthrough load balancer (feeds
     ## req.remoteAddress). Only honored from a trusted peer (trustedProxies).
+    ## For HTTP/1.1 and HTTP/2: HTTP/3 has no such header, and is served without
+    ## one under Require too.
     Disabled,  ## never read a PROXY header (default)
     Optional,  ## from a trusted peer, consume a PROXY header if present;
                ## otherwise treat the bytes as normal traffic
@@ -87,6 +89,7 @@ type
                               ## with 503 once this many tasks are queued waiting
                               ## for a free worker (0 = unbounded). Bounds a slow/
                               ## stuck blocking endpoint from queuing without limit.
+                              ## Never cuts a `sendFile` that has begun
     onWorkerStart*: WorkerHook ## run by each worker before its first
                               ## `blocking:` body, on the worker's own thread, to
                               ## open what the bodies use: `start` returns only
@@ -171,11 +174,16 @@ type
                                   ## limit across all of a connection's streams.
                                   ## Should be >= h3StreamWindow.
 
-    # Timeouts (seconds, coarse; 0 disables)
+    # Timeouts (seconds; 0 disables). Never early, up to about two seconds late.
     headerTimeout*: int       ## from first byte of a request to end of headers
     bodyTimeout*: int         ## from end of headers to end of body
-    keepAliveTimeout*: int    ## idle time between requests
-    responseTimeout*: int     ## end of request to first response byte (0 disables)
+    keepAliveTimeout*: int    ## idle time between requests, not counting the time a
+                              ## response is being written (see writeTimeout).
+                              ## HTTP/3: with no request or WebSocket under way
+    responseTimeout*: int     ## end of request to first response byte (0 disables):
+                              ## a 503, on every protocol. Not while the request has
+                              ## a `blocking:` body queued or running; the time
+                              ## starts over when that is done
     writeTimeout*: int        ## max time the socket may stay unwritable (no send
                               ## progress) while output is pending; bounds a slow-
                               ## reading client that never drains the response.
