@@ -357,6 +357,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `maxResetStreams` also counts the requests that a client makes the server end early.
+  A stream error over HTTP/2 (#535), or an upload over its route's limit over HTTP/2 and
+  HTTP/3 (#536), freed the request's place on the connection while its handler could
+  run on, so one connection could have any number of async handlers running
+  (CVE-2025-8671). Such a request counts once, and only if its handler had started.
+- HTTP/3: what the server ends for its own reasons no longer counts towards
+  `maxResetStreams`: `res.abort`, a response finished at another length than it
+  declared, `ws.abort`, and a WebSocket whose client is too far behind. Enough of them
+  closed the connection, and its other requests with it. (#537)
 - An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
   request that was answered from its `req.onBody` callback, or refused in the middle of
   its body, was stopped while ngtcp2 delivered parts of it that had arrived out of
