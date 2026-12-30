@@ -332,6 +332,15 @@ type
     bytes*: int                     ## their sum
     maxBytes*, maxTasks*: int       ## input pauses at either; maxTasks 0 = no limit
 
+  AsyncHandlers* = object
+    ## The async handlers of one connection that were called and have not ended,
+    ## whatever became of their requests: a client gets the place of a stream back
+    ## with the end of its response or its WebSocket, long before a handler that
+    ## goes on after that is done. At `maxHandlers` the next request waits for one
+    ## of them to end, while everything else on the connection goes on.
+    running*: int32
+    held*: bool               ## requests wait for that: see handlerDone
+
   Connection* = object
     fd*: int32
     gen*: uint32              ## bumped on close; part of the Request handle
@@ -403,6 +412,7 @@ type
                               ## while it is mid-stream, instead of starving
                               ## them until the read unpins. Loop-thread only.
     h2Held*: HeldWork         ## what the workers of an HTTP/2 connection hold
+    handlers*: AsyncHandlers
     flushHold*: int32         ## > 0 while a batch of loop-thread output is being
                               ## produced on this connection (a WebSocket read
                               ## batch, an outbox drain). Producers still append
@@ -530,6 +540,7 @@ type
                               ## type as Connection for one code path
     held*: HeldWork           ## what the workers of the connection hold
     holding*: bool            ## at that bound: the client gets no more credit
+    handlers*: AsyncHandlers
     stallSkipped*: bool       ## the last stall sweep found the slot pinned
     closeReq*: bool           ## free deferred until unpinned
 
@@ -557,6 +568,8 @@ type
     compress*: bool           ## gzip/brotli eligible responses (needs the flags)
     decompressRequest*: bool  ## decode gzip/br/zstd request bodies into req.body
     maxDecompressedBody*: int ## cap on a decoded request body (decompression bomb)
+    maxHandlers*: int         ## async handlers a connection may have running at once
+                              ## (maxConcurrentStreams; 0 = no limit)
     trustedProxies*: seq[string]  ## CIDR/IP allowlist; forwarded headers
                                   ## (X-Forwarded-*, RFC 7239) are honored only
                                   ## from a peer in this list (empty = none)
@@ -786,6 +799,11 @@ type
     runningKept: int          ## how many of `running` have such an entry
     awaited: Table[ReqKey, int]
       ## Those whose async handler is suspended, with the number of such futures.
+    awaitedWs: Table[ReqKey, int]
+      ## The same for the handlers and message tasks of WebSockets.
+    unheld*: seq[(int32, uint32)]
+      ## The (fd, gen) of connections that may call their next handler again, see
+      ## AsyncHandlers. While non-empty the selector does not wait.
     kept*: Table[ReqKey, KeptEntry]
       ## What is left of requests that ended before their async handler: see `keep`.
     keptAnswered*, keptLeft*: int
@@ -1671,7 +1689,6 @@ proc isRunning(core: ptr LoopCore, key: ReqKey): bool =
 
 proc putAwaited(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
   if core.count(entry): core.kept[key] = entry
-  else: core.awaited.del key           # nothing to let go of when it is done
 
 proc putKept*(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
   ## Internal, for `keepRequest`. Without room for it the request reads as empty from
@@ -1742,18 +1759,61 @@ template handling*(core: ptr LoopCore, key: ReqKey, call: untyped) =
   try: call
   finally: core.doneRunning handled
 
+func full*(core: ptr LoopCore, h: AsyncHandlers): bool {.inline.} =
+  ## Must the connection's next handler wait? Whoever holds a request back for that
+  ## sets `held`.
+  core.config.maxHandlers > 0 and h.running >= core.config.maxHandlers
+
+template withHandlers(core: ptr LoopCore, key: ReqKey, h, body: untyped) =
+  ## Nothing if the connection has gone: the slot may be another client's by now.
+  let (fd, gen) = (key[0], key[1])
+  if fd < 0:
+    let idx = h3SlotOf(fd)
+    if idx in 0 ..< core.h3slots.len and core.h3slots[idx].gen == gen:
+      template h: untyped = core.h3slots[idx].handlers
+      body
+  else:
+    let c = core.conn(fd, gen)
+    if c != nil:
+      template h: untyped = c.handlers
+      body
+
+proc begin(core: ptr LoopCore, tasks, others: var Table[ReqKey, int], key: ReqKey) =
+  ## A request that became a WebSocket can be in both, and counts once.
+  let n = addr tasks.mgetOrPut(key, 0)
+  inc n[]
+  if n[] == 1 and (others.len == 0 or key notin others):
+    core.withHandlers(key, h): inc h.running
+
+proc finish(core: ptr LoopCore, tasks, others: var Table[ReqKey, int],
+            key: ReqKey): bool =
+  ## Was it the last one of `key` in `tasks`?
+  tasks.withValue(key, n):
+    dec n[]
+    result = n[] == 0
+  if not result: return
+  tasks.del key
+  if others.len > 0 and key in others: return
+  core.withHandlers(key, h):
+    assert h.running > 0
+    dec h.running
+    if h.held:
+      h.held = false
+      core.unheld.add (key[0], key[1])
+
 proc handlerWaits*(core: ptr LoopCore, key: ReqKey) =
   ## A future of the request's handler is not finished yet: `handlerDone` follows.
-  inc core.awaited.mgetOrPut(key, 0)
+  core.begin(core.awaited, core.awaitedWs, key)
 
 proc handlerDone*(core: ptr LoopCore, key: ReqKey) =
-  var last = false
-  core.awaited.withValue(key, n):
-    dec n[]
-    last = n[] == 0
-  if last:
-    core.awaited.del key
-    core.release key
+  if core.finish(core.awaited, core.awaitedWs, key): core.release key
+
+proc wsHandlerWaits*(core: ptr LoopCore, key: ReqKey) =
+  ## The same for the handler of a WebSocket, which has no request to be kept.
+  core.begin(core.awaitedWs, core.awaited, key)
+
+proc wsHandlerDone*(core: ptr LoopCore, key: ReqKey) =
+  discard core.finish(core.awaitedWs, core.awaited, key)
 
 const maxCallDepth* = 16
   ## How deep the callbacks that streams, responses and connections get at their end,
@@ -2180,6 +2240,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.alpn = ""
   c.h2 = nil
   c.h2Held = default(HeldWork)
+  c.handlers = default(AsyncHandlers)
   c.ws = nil
   c.upgraded = nil
   c.deadline = 0

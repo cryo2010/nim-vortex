@@ -146,7 +146,13 @@ proc watchWs(ws: WebSocket, fut: Future[void], accepts = Request()) =
     return
   let watched = fut
   let target = ws
+  # One place in AsyncHandlers for all that runs for this WebSocket.
+  let key = if accepts.core != nil: reqKey(accepts.fd, accepts.gen,
+                                           accepts.stream, accepts.serial)
+            else: reqKey(ws.fd, ws.gen, ws.stream, 0)
+  ws.core.wsHandlerWaits key
   onCompleted(watched):
+    target.core.wsHandlerDone key
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)

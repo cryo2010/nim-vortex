@@ -2066,16 +2066,27 @@ proc h2SweepUnanswered*(c: ptr Connection, now, limit: int64): bool =
 
 proc h2Start*(c: ptr Connection, sid: uint32, whole: var bool): bool =
   ## The turn of `sid` has come: is its handler to be called? It counts as started
-  ## then. Not if the client has reset the stream meanwhile, or the codec has
-  ## answered it 413. `whole`: nothing more of its body is to come, as it is a
+  ## then. Not if the client has reset the stream meanwhile, or the server has
+  ## answered it 413 or 503. `whole`: nothing more of its body is to come, as it is a
   ## buffered request or a WebSocket handshake (Request.bodyWhole, #434).
   let h2 = h2Conn(c)
   if h2 == nil: return false
   let st = h2.findStream(sid)
-  if st == nil or st.bodyRefused: return false
+  if st == nil or st.bodyRefused or st.rs.responded: return false
   whole = st.rs.bodyEnded and not st.rs.reqStreaming
   st.started = true
+  if st.isWsConnect: h2.creditGiven = true     # to be accepted: see h2BodyStillMoving
   true
+
+proc h2HoldReady*(c: ptr Connection) =
+  ## No handler can be called now (AsyncHandlers), and `ready` keeps the ids of
+  ## streams that have ended: drop those now and then, as a client may open and end
+  ## streams all the while.
+  let h2 = h2Conn(c)
+  if h2.ready.len <= 2 * h2.maxConcurrentStreams: return
+  for _ in 0 ..< h2.ready.len:
+    let sid = h2.ready.popFirst()
+    if sid in h2.streams: h2.ready.addLast sid
 
 # --- request validation / dispatch -----------------------------------------
 
@@ -3014,6 +3025,9 @@ proc h2BodyStillMoving*(c: ptr Connection): bool =
   var uploads = 0
   for st in h2.streams.mvalues:
     if not st.awaitsClient: continue
+    if st.isWsConnect and not st.started:      # it waits for its handler's turn
+      inc uploads
+      continue
     # An answered or refused one is not waiting for its handler to read.
     if st.bodyRefused or (st.rs.responded and st.respPhase != rpStreaming):
       return false

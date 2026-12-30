@@ -225,7 +225,9 @@ type
     vq: ptr VqConn
     streams*: Table[uint64, H3Stream]
     ready: Deque[uint64]    ## streams whose handler is to be called; while it has
-                            ## any, the connection is in gReady
+                            ## any, the connection is in gReady, or its handlers are
+                            ## held (AsyncHandlers)
+    inReady: bool           ## it is in gReady
     resumeQ: Deque[uint64]  ## streams whose onDrain is due, but the turn was over
                             ## (h3ResumeProducers); while it has any, the connection
                             ## is in LoopCore.resumes
@@ -328,7 +330,8 @@ proc h3StreamAlive*(conn: H3Conn, sid: uint64): bool =
   ## false (see cutOff). `live` is stricter.
   conn != nil and sid in conn.streams and not conn.streams[sid].rejected
 proc h3StreamRejected*(conn: H3Conn, sid: uint64): bool =
-  ## True when this request was answered 413 for the size of its body, or its
+  ## True when this request was answered 413 for the size of its body, or 503 as it
+  ## waited too long for its handler's turn (AsyncHandlers), or its
   ## stream has been reset for a malformed request-body length but is still in
   ## the table (so cbStreamClose can return its flow-control credit).
   ## The dispatcher checks it before running a handler the ready list still
@@ -336,7 +339,8 @@ proc h3StreamRejected*(conn: H3Conn, sid: uint64): bool =
   ## finishes before the ready list is drained, so without this a request the
   ## server already rejected would still reach a streaming route (#237).
   sid in conn.streams and
-    (conn.streams[sid].rejected or conn.streams[sid].refused)
+    (conn.streams[sid].rejected or conn.streams[sid].refused or
+     conn.streams[sid].rs.responded)
 
 proc h3Drained*(conn: H3Conn): bool =
   ## Nothing on this connection is still worth waiting for in a graceful
@@ -382,7 +386,10 @@ proc h3Fail*(conn: H3Conn) =
   conn.failed = true
   h3GracefulClose(conn, 0x0102)                # H3_INTERNAL_ERROR
 
-proc h3Failed*(conn: H3Conn): bool = conn.failed
+proc h3Failed*(conn: H3Conn): bool =
+  ## Is this connection about to be closed for an error, ours (h3Fail) or one the
+  ## shim found, such as too many resets?
+  conn.failed or conn.vq == nil or vqConnFailed(conn.vq) != 0
 
 template containing(h3c: H3Conn, sid: uint64, body: untyped) =
   ## Run user code from a shim callback. A raise must not leave one: the C++ code
@@ -407,6 +414,7 @@ proc cbAccept(user: pointer, conn: ptr VqConn, peerIp: cstring): pointer {.cdecl
                    remoteAddr: (if peerIp != nil: $peerIp else: ""))
   core.h3slots[idx].conn = h3c
   core.h3slots[idx].holding = false
+  core.h3slots[idx].handlers = default(AsyncHandlers)
   core.h3slots[idx].held = HeldWork(maxTasks: gMaxStreams,
                                     maxBytes: max(int(gConnWindow), gMaxBody))
   cast[pointer](h3c)
@@ -526,11 +534,19 @@ proc openStream(h3c: H3Conn, usid: uint64) =
                                  respDeclaredLen: -1)
     beginLife(h3c.core, h3c.streams[usid].rs, HttpProtocol.Http3, h3c.remoteAddr)
 
+proc queueReady*(h3c: H3Conn) =
+  if h3c.inReady or h3c.ready.len == 0: return
+  h3c.inReady = true
+  gReady.addLast (h3c.slot, h3c.core.h3slots[h3c.slot].gen)
+
 proc noteReady(h3c: H3Conn, usid: uint64) =
   ## This stream's handler is to be called, see ngNextReady.
   h3c.ready.addLast usid
-  if h3c.ready.len == 1:
-    gReady.addLast (h3c.slot, h3c.core.h3slots[h3c.slot].gen)
+  if not h3c.core.h3slots[h3c.slot].handlers.held: h3c.queueReady()
+  elif h3c.ready.len > 2 * gMaxStreams:        # as in h2HoldReady
+    for _ in 0 ..< h3c.ready.len:
+      let usid = h3c.ready.popFirst()
+      if usid in h3c.streams: h3c.ready.addLast usid
 
 proc rejectHead(h3c: H3Conn, usid: uint64) =
   ## A malformed request head: an error of its stream (RFC 9114 4.1.2).
@@ -935,8 +951,9 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
         st.rejected or st.refused: continue
     let acked = st.respBodyWritten - int64(vqStreamUnacked(conn.vq, int64(sid)))
     # A CONNECT has no time for being out of credit: its handler reads nothing
-    # before it accepts, and that it does not is what ends it here.
-    if holding or not st.isWsConnect and
+    # before it accepts, and that it does not is what ends it here. Once called:
+    # until then it waits for others to end (AsyncHandlers).
+    if holding or st.isWsConnect and not st.started or not st.isWsConnect and
         (connSpent or st.uncredited.spent(gStreamWindow)):
       st.bodyAt = now + 1                  # it may end any time before the next look
     elif acked > st.ackedSeen: st.bodyAt = now
@@ -1376,8 +1393,12 @@ proc ngNextReady*(next: var tuple[slot: int, gen: uint32, sid: uint64]): bool =
     let (slot, gen) = gReady.popFirst()
     let h3c = h3ConnOf(gCore, h3SlotFd(slot), gen)
     if h3c == nil: continue
+    h3c.inReady = false
+    if gCore.full(gCore.h3slots[slot].handlers):
+      gCore.h3slots[slot].handlers.held = true
+      continue
     next = (slot, gen, h3c.ready.popFirst())
-    if h3c.ready.len > 0: gReady.addLast (slot, gen)
+    h3c.queueReady()
     return true
 proc ngAnyReady*(): bool = gReady.len > 0
 
