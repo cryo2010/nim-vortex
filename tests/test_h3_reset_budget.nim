@@ -64,6 +64,10 @@ when not defined(plainHttp):
   config.maxResetStreams = 0
   var unlimited = app.start(0, config = config)
   let unlimitedPort = int(unlimited.port)
+  config.maxResetStreams = budget
+  config.bodyTimeout = 1
+  var strict = app.start(0, config = config)
+  let strictPort = int(strict.port)
 
   proc startHandler(c: H3Raw, verb, path: string,
                     more: openArray[(string, string)] = [], fin = false): int64 =
@@ -240,6 +244,17 @@ when not defined(plainHttp):
       check c.get("/").body == "ok"
       c.close()
 
+    test "nor an upload that is cut because it stands still":
+      let c = h3Connect(strictPort)
+      var ids: seq[int64]
+      for n in 1 .. budget * 3: ids.add c.startHandler("POST", "/park")
+      for id in ids: check c.finish(id).reset == 0x010c
+      c.settle(50)
+      check c.closed == -1
+      check c.get("/").body == "ok"
+      c.close()
+
   srv.close()
   hasty.close()
   unlimited.close()
+  strict.close()
