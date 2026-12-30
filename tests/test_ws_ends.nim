@@ -563,6 +563,19 @@ for kind in Kind:
       check closedOnce()
       p.close()
 
+    test "a client is not closed while it sends one large message (#510)":
+      start()
+      var p = open(kind, quick = true)
+      let body = repeat('m', 60_000)
+      let frame = text(body)
+      for i in 0 ..< 14:                 # a part each second, for 14 seconds
+        p.send frame[i * frame.len div 14 ..< (i + 1) * frame.len div 14]
+        p.take(1000)
+      check p.sees(p.texts.len == 1)
+      check p.texts == @[body]
+      check closes.load == 0
+      p.close()
+
     if kind != h3:                   # there the client's acknowledgements tell
       proc askSlowly(p: var Peer): Socket =
         ## Have a download sent into small socket buffers and an open window.

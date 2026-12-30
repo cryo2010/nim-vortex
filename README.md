@@ -1796,7 +1796,7 @@ reading is paused:
 Works over `ws://` and, with a cert, `wss://`. Fragmented messages are
 reassembled (bounded by `maxWsMessageSize`), ping/pong and the close handshake
 are handled for you, and received text is validated as UTF-8. After `wsPingInterval`
-seconds without a frame the server pings, and closes the connection if no reply
+seconds without a byte from the client the server pings, and closes the connection if no reply
 arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). A client that
 is slow to read what was sent before the ping has that time from when it got there. Over
 HTTP/2 and HTTP/3 a close frame the peer will not take is also given up on after

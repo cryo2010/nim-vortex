@@ -852,20 +852,22 @@ proc wsInput*(core: ptr LoopCore, c: ptr Connection) =
   ## Parse and dispatch every complete frame in the receive buffer, then
   ## compact. Loop thread only; called from the event loop's processInput.
   let w = WsConn(c.ws)
+  let had = c.rlen
   let consumed = wsPump(core, c, w, c.rbuf, c.rlen)
   wsFlushH1(core, c, w)                     # may set close
   if w.isOver:
     c.rlen = 0
     freeInput(w)
+    return
+  if consumed >= c.rlen:
+    c.rlen = 0
   elif consumed > 0:
-    if consumed >= c.rlen:
-      c.rlen = 0
-    else:
-      moveMem(addr c.rbuf[0], addr c.rbuf[consumed], c.rlen - consumed)
-      c.rlen -= consumed
-    # An inbound frame (pong or data) means the peer is alive: restart the
-    # idle timer, which also cancels a pending pong deadline.
-    if c.ws != nil: armWsPing(core, c)
+    moveMem(addr c.rbuf[0], addr c.rbuf[consumed], c.rlen - consumed)
+    c.rlen -= consumed
+  # Anything inbound means the peer is alive: restart the idle timer, which also
+  # cancels a pending pong deadline. Part of a frame too, as over HTTP/2 and HTTP/3
+  # (wsFeed): a pong cannot come before the end of a large one (#510).
+  if had > 0 and c.ws != nil: armWsPing(core, c)
 
 proc concludePeer(c: ptr Connection, w: WsConn) =
   ## The peer ended its side: queue a normal close.
