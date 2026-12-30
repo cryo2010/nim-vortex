@@ -354,6 +354,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
+  within `maxBodySize` together, and answers `400` to a body with anything after its
+  end. The handler got the first member or frame, and the rest was dropped without a
+  word. (#459)
 - Header and trailer fields from the application follow one rule on every protocol,
   wherever they are passed: a control character in a value becomes a space, spaces at
   its ends are dropped, and a field is left out if its name is not a valid one or

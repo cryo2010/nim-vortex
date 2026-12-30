@@ -301,7 +301,9 @@ adding `Content-Encoding` + `Vary: Accept-Encoding`. Negotiation honors q-values
 on a tie the server prefers **br**, then **zstd**, then **gzip**. A `blocking:` body negotiates from its own request, but a kept `Response` answered from a worker or a thread your application owns has no request to read `Accept-Encoding` from, so it negotiates nothing and goes out as identity.
 
 The **inbound** direction is opt-in with `config.decompressRequest`: a request
-whose `Content-Encoding` is `gzip`, `br`, or `zstd` is transparently decoded into `req.body`.
+whose `Content-Encoding` is `gzip`, `br`, or `zstd` is transparently decoded into `req.body`,
+a gzip body of several members and a zstd one of several frames included. A body that does not
+decode, or has anything after its end, is answered `400`; one larger than `maxBodySize` decoded, `413`.
 Streaming routes (`streaming = true`) are not decoded: `req.onBody`, `req.stream` and
 `req.read` give the encoded bytes, with `Content-Encoding` still in the request headers,
 so the handler decodes them and bounds the decoded size itself.

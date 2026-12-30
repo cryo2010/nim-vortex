@@ -11,7 +11,7 @@ when not defined(httpGzip) and not defined(httpBrotli) and not defined(httpZstd)
   echo "SKIP: request decompression needs -d:httpGzip, -d:httpBrotli and/or -d:httpZstd"
   quit 0
 
-import std/[unittest, os, osproc, strutils, httpcore, net]
+import std/[unittest, os, osproc, strutils, httpcore, net, monotimes, times]
 import vortex/[settings, request, server, routing]
 import ./helper
 when defined(httpGzip): import vortex/gzip
@@ -86,6 +86,48 @@ suite "request-body decompression":
         check body.len == bomb.len
         check getFileSize(tmp / ("ok." & enc)) < 1000     # only decoded over it
         check post(h2, enc, tmp / ("ok." & enc), "/echo/lowered")[0] == 413
+
+    test "nothing may follow the end of the " & enc & " body (#459)":
+      let good = readFile(tmp / ("ok." & enc))
+      for junk in ["\0", "junk", "\x1f", "\x1f\x8b", "\x28\xb5\x2f\xfd",
+                   good[0 .. ^2]]:
+        writeFile(tmp / "junk", good & junk)
+        for h2 in [false, true]:
+          check post(h2, enc, tmp / "junk")[0] == 400
+
+    if enc != "br":                      # it has no such thing
+      proc pack(data: string): string =
+        when defined(httpGzip):
+          if enc == "gzip": return gzip(data)
+        when defined(httpZstd):
+          if enc == "zstd": return zstd(data)
+
+      test "all members of a " & enc & " body are decoded (#459)":
+        writeFile(tmp / "many", pack("first ") & pack("") & pack(expected) &
+                                pack("") & pack(" last") & pack(""))
+        for h2 in [false, true]:
+          let (status, body) = post(h2, enc, tmp / "many")
+          check status == 200
+          check body == "first " & expected & " last"
+
+      test "maxBodySize bounds the members of a " & enc & " body together (#459)":
+        let half = 'x'.repeat(maxBody div 2)
+        writeFile(tmp / "full", pack(half) & pack(half) & pack("") & pack(""))
+        check post(false, enc, tmp / "full") == (200, half & half)
+        writeFile(tmp / "over", pack(half) & pack(half) & pack("x"))
+        check post(false, enc, tmp / "over")[0] == 413
+        writeFile(tmp / "bombs", pack(half).repeat(500))
+        check post(false, enc, tmp / "bombs")[0] == 413
+
+      test "a body of tiny " & enc & " members takes linear time (#459)":
+        for one in [pack(""), pack("x")]:
+          let n = maxBody div one.len
+          writeFile(tmp / "tiny", one.repeat(n))
+          let t0 = getMonoTime()
+          let (status, body) = post(false, enc, tmp / "tiny")
+          check status == 200
+          check body.len == (if one == pack(""): 0 else: n)
+          check getMonoTime() - t0 < initDuration(seconds = 10)
 
   test "a route's own maxBodySize bounds the decoded size over HTTP/3 (#429)":
     let h3 = findH3Curl()

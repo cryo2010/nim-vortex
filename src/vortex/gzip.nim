@@ -100,7 +100,9 @@ method compress*(s: GzipStream, data: openArray[char], last: bool): string
 const inflateAutoWindowBits = cint(15 + 32)   # auto-detect gzip/zlib headers
 
 proc gunzip*(data: openArray[char], maxOut: int): DecodeResult =
-  ## `tooLarge` distinguishes an over-cap body (-> 413) from a corrupt one.
+  ## `tooLarge` distinguishes an over-cap body (-> 413) from a corrupt one. A gzip
+  ## body may have several members (RFC 1952 2.2), whose contents follow each other;
+  ## `maxOut` bounds them together. Anything else after a member is corrupt (#459).
   if maxOut <= 0: return (false, false, "")
   var strm: ZStream
   if inflateInit2(addr strm, inflateAutoWindowBits, zlibVersion(),
@@ -114,8 +116,13 @@ proc gunzip*(data: openArray[char], maxOut: int): DecodeResult =
     proc(dst: ptr uint8, cap: int): tuple[produced: int, state: InflateState] =
       strm.nextOut = dst
       strm.availOut = cuint(cap)
-      let rc = inflate(addr strm, zNoFlush)
+      var rc = inflate(addr strm, zNoFlush)
+      # The next member is started here, not in the next step: one that is empty
+      # needs no room, so it must not count as going over the cap.
+      while rc == zStreamEnd and strm.availIn > 0 and strm.nextIn[] == 0x1f:
+        discard inflateReset(addr strm)
+        rc = inflate(addr strm, zNoFlush)
       let produced = cap - int(strm.availOut)
-      if rc == zStreamEnd: (produced, infDone)
-      elif rc != zOk: (produced, infError)               # corrupt/truncated
-      else: (produced, infMore))
+      if rc == zStreamEnd: (produced, if strm.availIn == 0: infDone else: infError)
+      elif rc == zOk or rc == zBufError and strm.availOut == 0: (produced, infMore)
+      else: (produced, infError))                        # corrupt/truncated
