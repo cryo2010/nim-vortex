@@ -1619,9 +1619,7 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
       conn.streams[sid].wsFinished = true
       vqStreamFinish(conn.vq, int64(sid))
       wsStreamClosed(core, nil, w)
-    elif w.backedUp:
-      w.backedUp = false
-      wsFireDrain(core, w)
+    else: wsEmptied(core, w)
 
 proc h3WsHeld*(w: WsConn): bool =
   ## h3 twin of h2WsHeld: queued behind other streams, not held back by the peer.

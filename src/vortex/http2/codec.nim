@@ -1052,9 +1052,7 @@ proc h2WsAfterEmit(h2: H2Conn, c: ptr Connection, sid: uint32) =
   if w.h2Pending == 0:
     if w.wantClose:
       h2WsFinalize(h2, c, sid)
-    elif w.backedUp:
-      w.backedUp = false
-      wsFireDrain(h2.core, w)
+    else: wsEmptied(h2.core, w)
   else:
     w.backedUp = true
     # Do NOT RST_STREAM(CANCEL) a close just because a send window is exhausted.

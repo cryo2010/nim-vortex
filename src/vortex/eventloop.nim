@@ -1287,7 +1287,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         loop.closeConn(c)
       return
     elif c.ws != nil:
-      wsDrained(addr loop.core, c)   # fire onDrain if this WS was backed up
+      wsDrained(addr loop.core, c)
       return
     elif c.rs.respStreaming and c.respBackedUp:
       if c.rs.onRespDrain != nil and loop.core.deep:
@@ -3153,7 +3153,8 @@ proc releaseBatchFlushes(loop: Loop): bool {.discardable.} =
 proc driveWsDue(loop: Loop) =
   ## Settle what a `send`, a flush or a `resumeReading` left to the loop (see
   ## wsQueueDue): drop the WebSockets that are too far behind, close those whose
-  ## onDrain raised, and go on with those whose reading was resumed.
+  ## onDrain raised, call the onDrain of the others whose backlog is gone, and go on
+  ## with those whose reading was resumed.
   if loop.core.wsDue.len == 0: return
   loop.beginPhase()
   let due = takeDue(addr loop.core)
@@ -3162,11 +3163,19 @@ proc driveWsDue(loop: Loop) =
     if i > 0 and loop.phaseOver:           # the rest keep their place
       putBackDue(addr loop.core, due.toOpenArray(i, due.high))
       break
-    if w.ended: continue
     let c = if w.fd >= 0: conn(addr loop.core, w.fd, w.gen) else: nil
-    if w.fd >= 0 and (c == nil or c.closeRequested or c.state != csActive):
-      continue
+    template gone: bool =
+      w.ended or (w.fd >= 0 and
+                  (c == nil or c.closeRequested or c.state != csActive))
+    if gone: continue
     try:
+      if wsTurnDue(w):
+        loop.beginTurn()
+        # Held, or a producer of small messages would pay a send() for each.
+        if c != nil: holdFlush(c)
+        wsNextTurn(addr loop.core, c, w)
+        if c != nil and releaseFlushHold(c) and c.pendingOut > 0: loop.flushOut(c)
+        if gone: continue
       if wsOverLimit(addr loop.core, c, w): loop.dropSlowWs(c, w)
       elif w.failDue:
         w.failDue = false

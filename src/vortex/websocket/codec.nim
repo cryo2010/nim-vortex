@@ -56,6 +56,7 @@ type
     onClose*: WsCloseCb
     onDrain*: WsDrainCb       ## fired when the write backlog empties
     backedUp*: bool          ## the socket refused bytes; onDrain owes a call
+    told: bool               ## `bufferedAmount` reported some, the same
     frag: string             ## reassembly buffer for a fragmented message
     fragOp: WsOpcode         ## opcode of the message being assembled
     fragging: bool
@@ -393,7 +394,7 @@ proc wsNoteBacklog*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   let key: WsKey = (w.fd, w.gen, w.stream)
   if backlog != w.published or core.outbox.wsUnsettled(key):
     w.published = backlog
-    core.outbox.noteWsBacklog(key, backlog)
+    if core.outbox.noteWsBacklog(key, backlog): w.told = true
   if backlog > 0 and wsOverLimit(core, c, w): wsQueueDue(core, w)
 
 proc wsRefused(core: ptr LoopCore, c: ptr Connection, w: WsConn,
@@ -1030,8 +1031,7 @@ proc wsMarkAborted*(w: WsConn) =
   w.overflow = true
 
 proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
-  ## One that raises has its WebSocket closed (wsFail). By the loop, as this may be
-  ## inside a `ws.send` that emptied the backlog.
+  ## One that raises has its WebSocket closed, by the loop (wsFail).
   if w.onDrain == nil or w.isOver: return
   noteDrainFire(core)             # #421
   forgetReported()
@@ -1045,23 +1045,33 @@ proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
         wsQueueDue(core, w)
     core.letGo cb
 
-proc callWsDrainLater(core: ptr LoopCore, w: WsConn) =
-  core.later(proc () {.gcsafe, raises: [].} = callWsDrain(core, w))
+proc wsEmptied*(core: ptr LoopCore, w: WsConn) =
+  ## Nothing is left of the backlog, on any protocol: have the loop call onDrain
+  ## (wsNextTurn) if somebody may wait for it. Not only after the socket refused
+  ## bytes: a sender stops for what `bufferedAmount` reports, and that counts frames
+  ## that wait for the end of the batch, or for the loop to take them over, and which
+  ## then leave at once (#506).
+  if w.backedUp or w.told:
+    w.backedUp = false
+    w.told = true
+    wsQueueDue(core, w)
 
-proc wsFireDrain*(core: ptr LoopCore, w: WsConn) {.raises: [].} =
-  ## Call `onDrain`, on every protocol.
-  if core.deep: callWsDrainLater(core, w)
-  else: callWsDrain(core, w)
+proc wsTurnDue*(w: WsConn): bool = w.told and not w.failDue
+
+proc wsNextTurn*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
+  ## Called by the loop, in a turn of its own: onDrain is called if it is due. Never
+  ## from inside a `send`: a producer that goes on from onDrain would run within
+  ## itself, and send out of order.
+  if w.told and wsOwnBacklog(c, w) == 0:
+    w.told = false
+    callWsDrain(core, w)
 
 proc wsDrained*(core: ptr LoopCore, c: ptr Connection) =
-  ## The write buffer just emptied. If this connection had been backed up,
-  ## clear the flag and fire onDrain so the app can resume sending. Loop
-  ## thread only; called from the event loop's flushOut.
+  ## The write buffer just emptied. Loop thread only; called from the event loop's
+  ## flushOut.
   let w = WsConn(c.ws)
   wsNoteBacklog(core, c, w)
-  if w.backedUp:
-    w.backedUp = false
-    wsFireDrain(core, w)
+  wsEmptied(core, w)
 
 # --- public send/close API --------------------------------------------------
 
@@ -1264,9 +1274,9 @@ proc `onClose=`*(ws: WebSocket, cb: WsCloseCb) =
 
 proc `onDrain=`*(ws: WebSocket, cb: WsDrainCb) =
   ## Set a callback fired (on the loop thread) when the write backlog drains
-  ## back to zero after send() was throttled by a slow peer. Pair it with
-  ## `bufferedAmount` to stop sending while the backlog is high and resume
-  ## from here. No-op if the connection is gone. Loop-thread only (see
+  ## back to zero after a slow peer throttled send(), or after `bufferedAmount`
+  ## reported one. Pair it with that to stop sending while the backlog is high and
+  ## resume from here. No-op if the connection is gone. Loop-thread only (see
   ## onMessage=).
   withWsConn(ws, _, w):
     w.onDrain = cb
@@ -1287,6 +1297,7 @@ proc bufferedAmount*(ws: WebSocket): int {.raises: [].} =
   let (c, w) = wsConnOf(ws)
   if w != nil:
     result = wsOwnBacklog(c, w) + ws.core.outbox.wsQueuedBytes(key, onLoop = true)
+    if result > 0: w.told = true
 
 proc pauseReading*(ws: WebSocket) {.raises: [].} =
   ## Stop reading this WebSocket, for an application that is behind with its

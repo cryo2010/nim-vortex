@@ -2884,8 +2884,22 @@ proc hKeepsUp(req: Request, res: Response) {.async.} =
   await keepsUp(res, req.param("how"))
   res.finish()
 
+proc hWsKeepsUp(req: Request, res: Response) {.async.} =
+  let ws = req.acceptWebSocket()
+  ws.messages(msg):
+    let p = msg.split(' ')                 # mark, bytes, ms
+    let mark = parseInt(p[0])
+    if p[2] == "0": await sleepMs(1)       # from the pump, then
+    for i in 1 .. keepsUpWrites:
+      sleep(parseInt(p[2]))
+      keepsUpDone.atomicInc
+      wsSafeSend(ws, repeat('t', parseInt(p[1])))
+      if ws.bufferedAmount >= mark: await wsDrainedFut(ws)
+    ws.close(4000)
+
 block:
   let keepsUpRouter = newRouter()
+  keepsUpRouter.ws("/ws", hWsKeepsUp)
   keepsUpRouter.get("/ticks/:how/:when", hKeepsUp)
   keepsUpRouter.get("/", proc (req: Request, res: Response) {.async.} =
     res.send(Http200, $keepsUpDone.load))
@@ -2920,6 +2934,29 @@ block:
         check c.streamData(1, (proc (acc: string): bool =
           acc.count("tick") == keepsUpWrites), tries = 2 * keepsUpWrites
           ).count("tick") == keepsUpWrites
+        c.close()
+
+    # The pump holds the flush, so a task saw a backlog that then left in one go.
+    for mark in [1, 32_000, 100_000]:
+      test "a task that waits for a WebSocket to drain goes on: " & $mark & " (#506)":
+        var srv = newVortex(keepsUpRouter.toHandler,
+                            initVortexConfig(numThreads = 1)).start(0)
+        defer: srv.close()
+        let command = $mark & " 1000 0"
+        let s = openWs(srv.port, "/ws").sock
+        s.sendText(command)
+        check s.recvUntilClose(10_000).count('t') == 1000 * keepsUpWrites
+        s.close()
+        var c = newH2TestConn(srv.port)
+        check c.extendedConnect(1, "/ws") == "200"
+        var f = ""
+        f.addWindowUpdate(0, 1 shl 20)
+        f.addWindowUpdate(1, 1 shl 20)
+        f.addData(1, buildFrame(1, command))
+        c.sendAll(f)
+        check c.streamData(1, (proc (acc: string): bool =
+          acc.count('t') == 1000 * keepsUpWrites), tries = 2 * keepsUpWrites
+          ).count('t') == 1000 * keepsUpWrites
         c.close()
 
 # --- an awaitable blocking call on a gone request (#433) ---------------------

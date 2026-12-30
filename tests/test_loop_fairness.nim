@@ -73,9 +73,59 @@ app.get("/burst", proc (req: Request, res: Response) {.gcsafe.} =
   for i in 1 .. 20_000: s.send("x")
   burstMs.store(int((getMonoTime() - t0).inMilliseconds))
   s.close())
+
+type Feed = object             ## messages a WebSocket producer has yet to send
+  mark, size, ms, left: int
+proc feed(ws: WebSocket, todo: Feed) {.gcsafe.} =
+  ## The pattern of the guide: send until the backlog is over the mark, and go on
+  ## from onDrain. Closes with 4000 after the last message.
+  var f = todo
+  while f.left > 0:
+    sleep(f.ms)
+    calls.atomicInc
+    dec f.left
+    ws.send(($f.left & " ").alignLeft(f.size))        # numbered, down to 0
+    if ws.bufferedAmount >= f.mark:
+      ws.onDrain = proc (ws: WebSocket) {.gcsafe.} = feed(ws, f)
+      return
+  ws.onDrain = nil
+  ws.close(4000)
+var drained: Atomic[bool]
 proc accept(req: Request, res: Response) {.gcsafe.} =
   let ws = req.acceptWebSocket()
   ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    let n = data.split(' ')
+    if n.len == 5:
+      let f = Feed(mark: parseInt(n[1]), size: parseInt(n[2]), ms: parseInt(n[3]),
+                   left: parseInt(n[4]))
+      case n[0]
+      of "feed": feed(ws, f)
+      of "task":
+        ws.loop.post((ws, f), proc (arg: (WebSocket, Feed)) {.nimcall, gcsafe.} =
+          feed(arg[0], arg[1]))
+      of "work":
+        ws.onDrain = proc (ws: WebSocket) {.gcsafe.} = drained.store(true)
+        ws.blocking(data):
+          let n = msg.split(' ')
+          var left = parseInt(n[4])
+          while left > 0:
+            dec left
+            drained.store(false)
+            ws.send(($left & " ").alignLeft(parseInt(n[2])))
+            if ws.bufferedAmount < parseInt(n[1]): continue
+            for _ in 0 ..< 5000:
+              if drained.load: break
+              sleep(1)
+            if not drained.load:
+              ws.close(4001)   # nobody told it
+              break
+          ws.close(4000)
+      else:                    # "burst": a source that never looks at the backlog
+        for left in countdown(f.left - 1, 0):
+          sleep(f.ms)
+          ws.send(($left & " ").alignLeft(f.size))
+        ws.close(4000)
+      return
     if data.startsWith("slow"):
       sleep(5)
       calls.atomicInc
@@ -86,7 +136,8 @@ app.addRoute(HttpConnect, "/ws", accept)
 let (cert, key) = makeCertPair("vortex_fair_")
 
 proc serve(tls = false): Vortex =
-  var cfg = initVortexConfig(numThreads = 1, shutdownGrace = 1)
+  var cfg = initVortexConfig(numThreads = 1, shutdownGrace = 1,
+                             maxWsSendBacklog = 8 shl 20)
   cfg.onLoopStop = proc (loop: LoopHandle) {.gcsafe.} = stopped.store(true)
   if tls:
     cfg.certFile = cert
@@ -381,3 +432,99 @@ suite "a producer whose client keeps up lets the others have a turn (#502)":
     check "refused" notin s.readHttpResponse(10_000).body
     s.close()
     srv.close()
+
+# --- a client of a WebSocket producer -----------------------------------------
+
+type
+  Proto = enum h1, h2, h3
+  Reader = object
+    port: Port
+    proto: Proto
+    command: string
+var
+  bytes: Atomic[int]         # of the messages it got
+  code: Atomic[int]          # of the close frame
+  disorder: Atomic[int]      # messages that did not carry the next number
+  last: Atomic[int]
+
+proc note(frames: seq[WsFrame]) =
+  for f in frames:
+    if f.op == 8: code.store(int(uint8(f.payload[0])) shl 8 or int(uint8(f.payload[1])))
+    else:
+      discard bytes.fetchAdd(f.payload.len)
+      let n = parseInt(f.payload[0 ..< f.payload.find(' ')])
+      if n != last.fetchSub(1) - 1: disorder.atomicInc
+
+proc readAll(r: Reader) =
+  ## A client that sends the command and then reads as fast as it can.
+  case r.proto
+  of h1:
+    let s = openWs(r.port, "/ws", timeoutMs = 10_000).sock
+    s.sendText(r.command)
+    try:
+      while code.load == 0: note(@[s.recvFrame()])
+    except IOError: discard
+    s.close()
+  of h2:
+    var c = newH2TestConn(r.port)
+    var batch = ""
+    batch.addWindowUpdate(0, 1 shl 29)
+    c.sendAll(batch)
+    if c.extendedConnect(1, "/ws") == "200":
+      batch = ""
+      batch.addWindowUpdate(1, 1 shl 29)
+      batch.addData(1, buildFrame(1, r.command))
+      c.sendAll(batch)
+      var got = ""
+      for f in c.readFrames(20_000, until = (proc (f: seq[Frame]): bool =
+          for x in f:
+            if x.typ == uint8(ftRstStream) or (x.typ == uint8(ftData) and
+                (x.flags and flagEndStream) != 0): return true)):
+        if f.typ == uint8(ftData): got.add f.payload
+      note(parseFrames(got)[0])
+    c.close()
+  of h3:
+    when not defined(plainHttp):
+      let c = h3Connect(int(r.port))
+      let id = c.start(headers(@[(":method", "CONNECT"), (":protocol", "websocket"),
+        (":scheme", "https"), (":authority", "localhost"), (":path", "/ws"),
+        ("sec-websocket-version", "13")]), fin = false)
+      discard c.waitFor(10, c.answer(id).status == 200)
+      c.send(id, data(buildFrame(1, r.command)))
+      discard c.waitFor(60, c.answer(id).body.endsWith("\x88\x02\x0f\xa0") or
+                            c.answer(id).body.endsWith("\x88\x02\x0f\xa1"))
+      note(parseFrames(c.answer(id).body)[0])
+      c.close()
+
+proc read(r: Reader) {.thread.} =
+  {.cast(gcsafe).}: readAll(r)
+
+template during(what: Proto, cmd: string, body: untyped) =
+  bytes.store(0)
+  code.store(0)
+  disorder.store(0)
+  last.store(parseInt(cmd.split(' ')[^1]))
+  var srv {.inject.} = serve(tls = what == h3)
+  var t: Thread[Reader]
+  createThread(t, read, Reader(port: srv.port, proto: what, command: cmd))
+  body
+  joinThread(t)
+  srv.close()
+  checkpoint $what
+
+suite "a WebSocket producer that stops for a backlog goes on (#506)":
+  # However small its mark is, from wherever it sends, and in order: the loop calls
+  # onDrain, never a send of the producer's own.
+  for what in h1 .. (when defined(plainHttp): h2 else: h3):
+    for mark in [1, 32_000, 200_000]:
+      for source in ["feed", "task", "work"]:
+        test $what & ", at " & $mark & " bytes, from " &
+            (case source
+             of "feed": "onMessage"
+             of "task": "a posted task"
+             else: "a worker"):
+          let n = if mark == 1: 100 else: 1000      # one round trip each on h3
+          during what, source & " " & $mark & " 1000 0 " & $n: discard
+          check code.load == 4000
+          check bytes.load == 1000 * n
+          check disorder.load == 0

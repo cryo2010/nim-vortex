@@ -354,6 +354,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ws.onDrain` is called after every backlog that `ws.bufferedAmount` has reported.
+  It was only if the socket had refused bytes, while `bufferedAmount` also counts
+  frames that wait for the end of the batch (below 64 KiB, HTTP/1.1) or that another
+  thread has just sent. A producer that stopped for one of these, in an `onMessage`, an
+  async task or a `ws.blocking` body, waited for good. Nor is `onDrain` called inside a
+  `ws.send` any more, where a producer that goes on from it ran within itself and could
+  send messages twice or out of order. (#506)
 - A client that left while an `onDrain` callback was sending could leave its event
   loop unable to hear of new connections (macOS and the BSDs), until the socket's
   number was used again: the flush that had called the callback went on with the
