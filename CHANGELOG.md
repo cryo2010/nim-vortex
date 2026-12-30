@@ -362,6 +362,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/3 (#536), freed the request's place on the connection while its handler could
   run on, so one connection could have any number of async handlers running
   (CVE-2025-8671). Such a request counts once, and only if its handler had started.
+- One connection can have at most `maxConcurrentStreams` async handlers running. A
+  client can complete a request while its handler goes on, with a `HEAD` on a streamed
+  route or by closing a WebSocket whose handler is busy, and so had any number of them
+  running: 100,000 after 0.2 seconds. At the limit the next request, over HTTP/1.1 too,
+  waits until a handler of its connection ends. The rest of the connection goes on.
+  (#CAP)
+- A request that `responseTimeout` had answered 503 while it was queued could still have
+  its handler called. (#CAP)
+- HTTP/3: a connection that is about to be closed for what its client did no longer
+  starts the handlers that are queued. (#CAP)
 - HTTP/3: what the server ends for its own reasons no longer counts towards
   `maxResetStreams`: `res.abort`, a response finished at another length than it
   declared, `ws.abort`, a WebSocket whose client is too far behind, an upload for which
@@ -371,7 +381,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   being sent. (#537)
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
-  it until `shutdownHardTimeout`, 15 seconds by default.
+  it until `shutdownHardTimeout`, 15 seconds by default. (#RES)
 - An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
   request that was answered from its `req.onBody` callback, or refused in the middle of
   its body, was stopped while ngtcp2 delivered parts of it that had arrived out of

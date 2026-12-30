@@ -198,6 +198,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_router_patterns.nim` | Route patterns (#429): multi-segment captures anywhere in a path, precedence between literal, one-segment and multi-segment matches, per-route capture names, patterns refused at registration, and a lookup built to backtrack that must stay cheap |
 | `test_router_mount.nim` | Mounting a child router under a path prefix: `:params` carry over, child middleware scoped to its routes |
 | `test_shared_closures.nim` | Closures that application closures make on every loop: what they capture outlives the load, the server and a restart, and the parts of Nim's ORC that `src/vortex/sharedrefs.nim` relies on (#489) |
+| `test_handler_cap.nim` | One connection has at most `maxConcurrentStreams` async handlers running, over HTTP/1.1, HTTP/2 and HTTP/3 on either async adapter: after HEAD on a streamed route or a closed WebSocket, requests that wait are served, reset, timed out or shut down, and other connections and open streams go on |
 | `test_adapter_closures.nim` | The same for coroutines, on either async adapter (#489) |
 | `test_shared_vtables.nim` | Methods of a captured object, built with `--experimental:vtables` (#489) |
 | `test_shared_refs.nim` | A captured plain ref that every loop copies, built with `-d:gcAtomicArc` (#489) |

@@ -530,7 +530,7 @@ rejection when exceeded, and the handler never runs for a rejected request:
 | `maxWsSendBacklog` | 64 MiB | unsent bytes one WebSocket may have; a client further behind is dropped (`onClose` 1006); 0 = no limit |
 | `maxWsReceiveQueue` | 1 MiB | bytes of messages `ws.messages` holds for a slow handler before the server stops reading that WebSocket; 0 = no limit |
 | `initialBufferSize` | 8 KiB | per-connection read/write buffer starting size (grows as needed) |
-| `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection |
+| `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection, and async handlers one connection (HTTP/1.1 too) may have running; at that number its next request waits for one to end |
 | `maxResetStreams` | 512 | requests an HTTP/2 or HTTP/3 peer may end early over a connection's life before it is closed (rapid-reset defense): by a reset, or by an error or an upload over its limit once the handler has started. Over HTTP/3 a malformed request always counts |
 | `maxControlFrames` | 1000 | HTTP/2 PING/SETTINGS/etc. between stream progress (flood defense) |
 | `h2StreamWindow` | 1 MiB | HTTP/2 per-stream receive window (`SETTINGS_INITIAL_WINDOW_SIZE`) — upload flow control; larger raises upload throughput on higher-latency links |
