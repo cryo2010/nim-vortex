@@ -485,6 +485,15 @@ for kind in Kind:
         check p.sees(p.texts.len == count + 1, 30)
         p.close()
 
+    test "those behind one that aborts do not reach the application":
+      start()
+      var p = open(kind, "/onMessage/abort")
+      p.send repeat(text("a"), 20)             # one read has them all
+      check closedOnce()
+      check code.load == 1006
+      check handled.load == 1
+      p.close()
+
     test "one that is too big gets a 1009 (#486)":
       for how in ["one frame", "fragments", "the limit"]:
         checkpoint how
