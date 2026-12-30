@@ -56,7 +56,20 @@ proc streamed304(req: Request, res: Response) {.gcsafe.} =
   res.sendHead(Http304, "text/plain", @[("ETag", "\"v\"")], contentLength = 100)
   res.finish()
 
+proc notFinal(req: Request, res: Response) {.gcsafe.} =
+  let code = parseInt(req.query["code"])
+  case req.query["how"]
+  of "send": res.send(code, "x")
+  of "empty": res.send(code)
+  of "head":
+    res.sendHead(HttpCode(code), "text/plain")
+    res.write("x")
+    res.finish()
+  else:
+    req.blocking(code): res.send(code, "x")
+
 var rt = newRouter()
+rt.get("/not-final", notFinal)
 rt.use(poweredBy)
 rt.get("/plain", plain)
 rt.get("/html", html)
@@ -118,21 +131,21 @@ suite "res.headers":
     check rc == 0
     check "x-powered-by: vortex" in output.toLowerAscii
 
-suite "what a proxy passes on (#432)":
-  # The heads of two responses on one HTTP/1.1 connection: the second proves that
-  # the first ended where the client thinks it did.
-  proc h1Head(path: string): string =
-    let raw = rawExchange(srv.port,
-      "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n" &
-      "GET /plain HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
-    check raw.endsWith("\r\n\r\nhi")
-    let second = raw.rfind("HTTP/1.1 200")
-    raw[0 ..< second].toLowerAscii
-  proc h2Head(path: string): string =
-    let (o, rc) = h2curl("-m 10 -D - -o /dev/null " & base & path)
-    check rc == 0
-    o.toLowerAscii
+# The heads of two responses on one HTTP/1.1 connection: the second proves that
+# the first ended where the client thinks it did.
+proc h1Head(path: string): string =
+  let raw = rawExchange(srv.port,
+    "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n" &
+    "GET /plain HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+  check raw.endsWith("\r\n\r\nhi")
+  let second = raw.rfind("HTTP/1.1 200")
+  raw[0 ..< second].toLowerAscii
+proc h2Head(path: string): string =
+  let (o, rc) = h2curl("-m 10 -D - -o /dev/null " & base & path)
+  check rc == 0
+  o.toLowerAscii
 
+suite "what a proxy passes on (#432)":
   test "the application's Date and Server replace the automatic ones":
     for path in ["/own-date", "/own-date-stream"]:
       for head in [h1Head(path), h2Head(path)]:
@@ -156,6 +169,15 @@ suite "what a proxy passes on (#432)":
       check "content-length" notin head
       check "content-type" notin head
     check " 204" in h2Head("/s204")
+
+suite "a status that ends no request (#495)":
+  test "is answered 500, on HTTP/1.1 and HTTP/2":
+    for code in ["100", "103", "101", "0", "99"]:
+      for how in ["send", "empty", "head", "blocking"]:
+        let path = "/not-final?how=" & how & "&code=" & code
+        checkpoint path
+        check h1Head(path).startsWith("http/1.1 500")
+        check " 500" in h2Head(path).splitLines[0]
 
 suite "redirect status codes":
   test "302 default (temporary, may downgrade to GET)":

@@ -471,6 +471,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
+- A handler that answers with a 1xx status, or none at all (`res.send(0)`), gets a
+  `500` sent and a line in the log. The client took it for an interim response and
+  waited on, or for a broken one. (#495)
 - `res.earlyHints` and `res.informational` do nothing for an HTTP/1.0 client, which
   took the `103` for the response, nor with status `101`, which told the client that
   the connection was no longer HTTP. (#494)

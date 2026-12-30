@@ -15,6 +15,7 @@ import ./connection
 from ./fieldrules import wireValue
 import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
+from ./oplog import opLog
 import ./multipart
 import ./clientcert
 export clientcert
@@ -1554,8 +1555,17 @@ proc applyOnLoop(res: Response, code: int, contentType: string,
     # directly, with its own resume, so it never reaches this.
     kickConn(res)
 
+proc finalCode(code: HttpCode): HttpCode =
+  ## `code`, or 500 if it does not end a request: after a 1xx the client goes on
+  ## waiting for the response, and what is below is no HTTP status (#495).
+  if int(code) >= 200: return code
+  opLog("a handler answered with status " & $int(code) &
+        ", which is not a final one: sent 500 instead")
+  Http500
+
 proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
              contentType: string, headers: openArray[(string, string)]) =
+  let code = finalCode(code)
   if currentThreadId() != res.core.threadId:
     # Off-loop (a worker or an app-owned thread): pack protocol-neutrally; the
     # loop serializes. Each push is one OutMsg carrying res.relKind as its pin
@@ -2471,6 +2481,7 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
   ## framing, `contentLength` is ignored, and `write` and `finish` do nothing.
   try:
     if currentThreadId() != res.core.threadId: return
+    let code = finalCode(code)
     if bodilessStatus(int(code)):
       sendRaw(res, code, "", "", headers)
       return
