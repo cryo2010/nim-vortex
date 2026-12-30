@@ -94,7 +94,8 @@ using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
 struct Body {
   std::deque<std::string> q;
   uint64_t base = 0;    // absolute offset of q.front()[0]
-  uint64_t handed = 0;  // absolute offset already handed to nghttp3
+  uint64_t handed = 0;  // absolute offset already handed to nghttp3...
+  size_t handedIdx = 0; // ...as a chunk of q: whole ones are
   uint64_t end = 0;     // absolute offset just past the last enqueued byte
   uint64_t sent = 0;    // absolute offset already put in a packet...
   size_t sentIdx = 0, sentIn = 0;  // ...as a chunk of q and a position in it
@@ -116,25 +117,21 @@ struct Body {
   }
   // Point v at the next un-handed run; false if nothing new is buffered.
   bool next(nghttp3_vec *v) {
-    if (handed >= end) return false;
-    uint64_t off = base;
-    for (auto &c : q) {
-      if (handed < off + c.size()) {
-        size_t within = static_cast<size_t>(handed - off);
-        v->base = reinterpret_cast<uint8_t *>(&c[0]) + within;
-        v->len = c.size() - within;
-        handed = off + c.size();
-        return true;
-      }
-      off += c.size();
-    }
-    return false;
+    // Not by a walk from the front: all that is unacknowledged is there, so that
+    // each of many small messages cost a look at all before it (#529).
+    if (handedIdx >= q.size()) return false;
+    std::string &c = q[handedIdx++];
+    v->base = reinterpret_cast<uint8_t *>(&c[0]);
+    v->len = c.size();
+    handed += c.size();
+    return true;
   }
   void ack(uint64_t nAbs) {  // nAbs = cumulative acked byte offset
     while (!q.empty() && base + q.front().size() <= nAbs) {
       base += q.front().size();
       q.pop_front();
       if (sentIdx) --sentIdx;
+      if (handedIdx) --handedIdx;
     }
   }
   // What is in no packet yet, nghttp3's part included: it is handed whole chunks,
@@ -2966,6 +2963,7 @@ void vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error) {
     s->cut = !s->peerReset;
     s->body.q.clear();
     s->body.base = s->body.handed = s->body.end;
+    s->body.handedIdx = s->body.sentIdx = s->body.sentIn = 0;
     s->body.fin = true;
   }
 }

@@ -357,6 +357,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Many small WebSocket messages, or small `res.write` chunks, to one HTTP/3 client no
+  longer cost more for each one that it has not acknowledged yet. (#529)
 - `maxWsSendBacklog` also bounds what an HTTP/3 client leaves unacknowledged. One that
   acknowledged all but a single packet had the server keep everything it sent after
   that, 200 MB in ten seconds. Now twice the setting, or the setting and 16 MiB if that
