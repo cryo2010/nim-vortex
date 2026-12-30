@@ -29,9 +29,6 @@ type
 proc setTimeout(c: var H2TestConn, ms: int) =
   c.sock.setRecvTimeout(ms)
 
-proc sendRaw*(c: var H2TestConn, data: string) =
-  if data.len > 0: c.sock.send(data)
-
 proc sendAll*(c: var H2TestConn, data: string) =
   ## posix send with correct partial-write handling: std/net's `send` re-sends
   ## from offset 0 after a partial write (duplicating bytes on the wire) and then
@@ -47,6 +44,8 @@ proc sendAll*(c: var H2TestConn, data: string) =
     let n = posix.send(c.sock.getFd, unsafeAddr data[off], data.len - off, noSig)
     if n <= 0: return
     off += n
+
+proc sendRaw*(c: var H2TestConn, data: string) = c.sendAll(data)
 
 when defined(linux):
   var TIOCOUTQ {.importc, header: "<sys/ioctl.h>".}: culong
@@ -94,7 +93,7 @@ proc newH2TestConn*(port: Port): H2TestConn =
   result.sock = connectTimeout(port, 0)      # 0: none, as readFrames sets its own
   var hello = preface
   hello.addFrameHeader(0, ftSettings, 0, 0)
-  result.sock.send(hello)
+  result.sendAll(hello)                      # the server may have refused it
 
 # Frame builders append to a buffer so a flood can be sent in one write
 # (sending many frames and only then reading avoids a send/recv deadlock
