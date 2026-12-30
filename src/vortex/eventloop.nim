@@ -1816,7 +1816,18 @@ proc endHalfClosed(loop: Loop, c: ptr Connection, wrote: bool) =
     # a WebSocket, whose sender may close right behind them, or the last frames of
     # an HTTP/2 upload (#432).
     discard
-  elif c.ws != nil: loop.closeConn(c)
+  elif c.ws != nil:
+    # The client may have closed only its write side, and wait for the answers. So
+    # the connection stays until those are out, with a close frame behind them as
+    # over HTTP/2 and HTTP/3, and as long as messages of it wait for a ws.blocking
+    # body or for resumeReading, each of which comes back here (#487). A client
+    # that is gone altogether shows as a reset at the first write, if not before.
+    if c.inputPausePins == 0 and not (WsConn(c.ws).readPaused and c.rlen > 0):
+      wsPeerClosed(addr loop.core, c, WsConn(c.ws))
+    if c.pendingOut > 0 or c.closeAfterFlush: loop.flushOut(c)
+    if c.state == csActive:
+      c.deadline = 0                 # it can answer no ping
+      loop.refreshInterest(c)
   elif c.h2 != nil:
     if c.inputPausePins > 0: return    # there may be more requests, see releasePin
     let owed = wrote or c.pendingOut > 0
@@ -1963,7 +1974,7 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
       loop.flushOut(c)           # ended with nothing left to write: no message
                                  # handler would flush, so start the close here
     if c.state == csFree: return false
-  if c.h2 != nil and c.peerHalfClosed and c.state == csActive:
+  if (c.h2 != nil or c.ws != nil) and c.peerHalfClosed and c.state == csActive:
     loop.endHalfClosed(c, wrote = true)
     if c.state == csFree: return false
   loop.sslResumeCheck(c)   # TLS: the pin that stopped the recv loop is gone, and
@@ -2171,8 +2182,8 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     ## side, after a complete request, and now be waiting for the response (a
     ## legitimate client pattern), so process what is buffered and close after
     ## replying rather than dropping the request. HTTP/2 does the same for its
-    ## open streams (h2PeerDone). For a WebSocket it is the end of the
-    ## connection, once what came before it is handled.
+    ## open streams (h2PeerDone). A WebSocket gets its
+    ## answers and a close frame (endHalfClosed).
     c.peerHalfClosed = true
     if c.h2 == nil and c.ws == nil:
       fireGone(addr loop.core, c.rs) # all that HTTP/1 shows of a client leaving
@@ -2347,7 +2358,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # A held connection has room again if its body was streamed out of rbuf just
   # now: then the selector has to go on reporting what waits.
   if c.state == csActive and (nowPaused or
-      (c.wsReadHeld and not c.closeAfterFlush) or
+      (c.wsReadHeld and not c.closeAfterFlush and not c.peerHalfClosed) or
       (pinnedFull and c.readsHeld and c.rlen == c.rbuf.len)):
     loop.parkReads(c)
     return
@@ -3143,6 +3154,8 @@ proc driveWsDue(loop: Loop) =
           wsFeed(addr loop.core, c, w, "")
         else:
           if c.inputPausePins == 0: loop.processInput(c)
+          if c.peerHalfClosed and c.state == csActive:
+            loop.endHalfClosed(c, wrote = true)
           if c.state == csActive: loop.sslResumeCheck(c)
     except Exception as e:       # a callback raised: as in run()
       reportWsError(addr loop.core, w.fd, w.stream, e)

@@ -254,7 +254,7 @@ suite "HTTP/1 half-close: every response is whole":
     let got = s.recvUntilClose(20_000)
     s.close()
     check "101 Switching" in got
-    check got.endsWith("hello")
+    check got.endsWith("hello\x88\x02\x03\xe8")    # and a close frame, 1000
 
   srv2.close()
 

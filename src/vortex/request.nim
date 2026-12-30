@@ -4428,13 +4428,12 @@ proc acceptWebSocket*(req: Request,
                    req.core.config.maxWsMessage,
                    req.listField("sec-websocket-extensions"),
                    req.listField("sec-websocket-protocol"), protocols)
-  if c.peerHalfClosed:
-    c.closeAfterFlush = true   # the client is done sending: no close handshake
-                               # can follow, and nothing else would end this
+  # Outside the dispatch what came behind the request, or its FIN, is still to be
+  # looked at: no event is to come for either.
+  if c.awaitingResponse or c.peerHalfClosed: wsPumpLater(req.core, c)
   if c.awaitingResponse:
     # The dispatch returned without an answer, and here it is.
     c.awaitingResponse = false
-    wsPumpLater(req.core, c)
     flushHandshake(req)
 
 type

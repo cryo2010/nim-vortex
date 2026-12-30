@@ -1,6 +1,6 @@
 ## How a WebSocket ends, and what a client can make one hold, the same over HTTP/1.1,
 ## HTTP/2 and HTTP/3: the client that never reads (#483, #484), that sends more than the application keeps
-## up with (#469). The conforming paths are in
+## up with (#469), that ends its side while its messages wait (#487). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
@@ -377,6 +377,27 @@ for kind in Kind:
       for i in 1 ..< p.texts.len: check p.texts[i] == align($(i - 1), 4000)
       check closes.load == 0
       p.close()
+
+  suite "the end, " & $kind:
+    test "what came before the client's end is handled first (#487)":
+      for how in ["close frame", "end only", "close frame alone"]:
+        checkpoint how
+        start()
+        var p = open(kind)
+        p.send text("hold")
+        check p.sees(handled.load == 1)
+        var rest = text("one") & text("two")
+        if how != "end only": rest.add buildFrame(opClose, "\x03\xe8")
+        p.send(rest, fin = how != "close frame alone")
+        p.take(300)
+        check closes.load == 0
+        release.store(true)
+        check p.sees(p.ended)
+        check p.texts == @["held", "one", "two"]
+        check p.closeCode == 1000
+        check closedOnce()
+        check code.load == (if how == "end only": 1006 else: 1000)
+        p.close()
 
 when not defined(plainHttp): secure.close()
 plain.close()

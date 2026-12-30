@@ -169,9 +169,10 @@ proc armWsPing*(core: ptr LoopCore, c: ptr Connection) =
   ##
   ## While the connection's reads are parked no pong could be seen, so the timer
   ## rests until they are not (the loop's unparkReads comes back here). Nor does it
-  ## run behind our close frame, which no ping may follow.
+  ## run for a peer that has ended its side, or behind our close frame, which no
+  ## ping may follow.
   if core.config.wsPingInterval > 0 and not c.readParked and
-      not c.closeAfterFlush:
+      not c.peerHalfClosed and not c.closeAfterFlush:
     c.dlKind = dkWsPing
     c.deadline = deadlineIn(core.config.wsPingInterval)
   else:
@@ -342,7 +343,7 @@ proc wsPumpLater*(core: ptr LoopCore, c: ptr Connection) =
   ## An HTTP/1 WebSocket was accepted outside the dispatch: what the client sent
   ## behind its request is here already, or held back in the kernel until the request
   ## was answered. No event is to come for either.
-  if c.rlen > 0 or c.readParked:
+  if c.rlen > 0 or c.readParked or c.peerHalfClosed:
     let w = WsConn(c.ws)
     w.resumeDue = true
     wsQueueDue(core, w)
@@ -887,9 +888,10 @@ proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection,
 proc wsPeerClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## The transport reports the peer closed without a WebSocket close frame
   ## (e.g. an h2 stream END_STREAM): queue a normal close and flush it. Frames held
-  ## back came first, so then it waits for them (wsFeed).
+  ## back came first, and so does what a ws.blocking body answers: then it waits for
+  ## them (wsFeed, #487).
   if w.isOver: return
-  if (w.readPaused or w.cut) and w.inBuf.len > 0:
+  if w.pinnedByWorker or ((w.readPaused or w.cut) and w.inBuf.len > 0):
     w.peerFin = true
     return
   concludePeer(c, w)

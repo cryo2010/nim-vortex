@@ -1403,7 +1403,7 @@ block:
           "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", tls = tls)
         check "101 Switching" in raw
-        check raw.endsWith("hello")
+        check raw.endsWith("hello\x88\x02\x03\xe8")    # and a close frame, 1000
         # recvUntilClose also gives up, after 20 s, on a socket left open.
         check (getMonoTime() - t0).inMilliseconds < 15_000
 
