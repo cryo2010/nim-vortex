@@ -242,6 +242,29 @@ suite "a request whose client left (#492)":
     let want = "left POST /late/left/7 id=7 body="
     check noted() == @["here", want, "here", want]
 
+  test "it stays readable when the whole connection ends":
+    let want = @["here", "left POST /late/left/7 id=7 body="]
+    forget()
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, {":method": "POST", ":scheme": "http", ":authority": "x",
+                     ":path": "/late/left/7"}, endStream = false)
+    f.addData(1, "abc", endStream = true)
+    c.sendRaw(f)
+    check until(proc (): bool = noted().len == 1)
+    c.close()
+    check until(proc (): bool = noted().len == 2)
+    check noted() == want
+    when not defined(plainHttp):
+      forget()
+      let q = h3Connect(int(tls.port))
+      discard q.start(headers(request("POST", "/late/left/7")) & data("abc"))
+      check q.waitFor(10, noted().len == 1)
+      q.send(q.control, frame(4, ""))        # a second SETTINGS: the server closes it
+      check q.waitFor(10, noted().len == 2)
+      q.close()
+      check noted() == want
+
   test "nor is its body kept if it leaves in the middle of the response (#492)":
     let want = @["left POST /half/7 id=7 body="]
     template left(name: string, response: untyped) =
