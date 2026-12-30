@@ -1320,7 +1320,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       if c.state == csFree or c.closeRequested: return   # a resumed producer's own
                                                          # write found the client gone
       if c.pendingOut == 0:                 # nothing more to send: done
-        if c.peerHalfClosed and c.h2 != nil and h2AllDone(c):
+        if c.h2 != nil and h2AllDone(c):
           loop.beginLingerClose(c)
         return
       inc refills
