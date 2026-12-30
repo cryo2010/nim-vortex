@@ -2781,12 +2781,16 @@ void vq_engine_recv_handed(VqEngine *eng, const uint8_t *pkt, size_t len,
   auto *e = reinterpret_cast<Engine *>(eng);
   ngtcp2_version_cid vc;
   if (ngtcp2_pkt_decode_version_cid(&vc, pkt, len, kScidLen) != 0) return;
+  // The address comes behind the packet, so at any alignment (#472).
+  sockaddr_storage from{};
+  if (peer_len > sizeof from) return;
+  memcpy(&from, peer, peer_len);
   const std::string cid = cidKey(vc.dcid, vc.dcidlen);
   auto it = e->byCid.find(cid);
   if (it != e->byCid.end())
-    feedConn(it->second, pkt, len, peer, peer_len, now_ns);
+    feedConn(it->second, pkt, len, &from, peer_len, now_ns);
   else
-    answerClosed(e, cid, len, peer, peer_len, now_ns);
+    answerClosed(e, cid, len, &from, peer_len, now_ns);
 }
 
 void vq_engine_pump(VqEngine *eng, uint64_t now_ns) {

@@ -357,6 +357,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/3 packet that one event loop hands to another has its sender's address read
+  at an aligned place. x86-64 and ARM64 forgive that; others may not. (#472)
 - `res.abort`, and dropping a WebSocket whose client is too far behind, free over HTTP/3
   too what the client did not take, at once. It stayed until the client had
   acknowledged the reset and ended the request, which it may never do. (#530)
