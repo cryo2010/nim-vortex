@@ -247,8 +247,9 @@ int h3c_handshaked(void *p) { return static_cast<Client *>(p)->handshaked; }
 // Connect to 127.0.0.1:port and complete the handshake, or have it refused
 // (h3c_handshaked); null if there is not even a socket. `window`: all that the server
 // may send on a request stream, 0 for no such end. Without `alpn` the ClientHello has
-// no such extension.
-void *h3c_connect(int port, uint64_t window, int alpn) {
+// no such extension. `uniWindow` is what the server may send on each of its
+// unidirectional streams.
+void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   using namespace h3client;
   static std::once_flag once;
   std::call_once(once, [] { ngtcp2_crypto_ossl_init(); });
@@ -299,7 +300,7 @@ void *h3c_connect(int port, uint64_t window, int alpn) {
   ngtcp2_transport_params_default(&tp);
   tp.initial_max_data = 16 << 20;
   tp.initial_max_stream_data_bidi_local = window ? window : 4 << 20;
-  tp.initial_max_stream_data_uni = 1 << 20;
+  tp.initial_max_stream_data_uni = uniWindow;
   tp.initial_max_streams_uni = 100;
   tp.max_idle_timeout = 60 * NGTCP2_SECONDS;
   tp.active_connection_id_limit = 8;
@@ -336,6 +337,28 @@ void h3c_send(void *p, long long id, const char *data, size_t n, int fin) {
   Stream &s = static_cast<Client *>(p)->streams[id];
   if (n) s.out.emplace_back(data, n);
   if (fin) s.finQueued = true;
+}
+
+// RESET_STREAM, and STOP_SENDING for the other direction.
+void h3c_abandon(void *p, long long id, unsigned long long code) {
+  auto *c = static_cast<Client *>(p);
+  c->streams[id].stopped = true;
+  ngtcp2_conn_shutdown_stream(c->conn, 0, id, code);
+}
+
+// Leave with a CONNECTION_CLOSE.
+void h3c_leave(void *p, unsigned long long code) {
+  auto *c = static_cast<Client *>(p);
+  uint8_t buf[1452];
+  ngtcp2_path_storage ps;
+  ngtcp2_path_storage_zero(&ps);
+  ngtcp2_pkt_info pi;
+  ngtcp2_ccerr err;
+  ngtcp2_ccerr_set_application_error(&err, code, nullptr, 0);
+  const auto n = ngtcp2_conn_write_connection_close(
+      c->conn, &ps.path, &pi, buf, sizeof buf, &err, h3client::now());
+  if (n > 0) send(c->fd, buf, static_cast<size_t>(n), 0);
+  c->closed = true;
 }
 
 size_t h3c_in_len(void *p, long long id) {

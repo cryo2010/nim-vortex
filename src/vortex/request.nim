@@ -2782,7 +2782,8 @@ proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
           # head yet): false, not the "writable" a zero backlog would read as,
           # so a producer resumed on an ended response stops (#408).
           let st = h3StreamPtr(h3c, uint64(res.stream))
-          if st == nil or not st.rs.respStreaming: return false
+          if st == nil or not st.rs.respStreaming or
+              not h3c.live(uint64(res.stream)): return false
           when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
             let comp = h3RespComp(h3c, uint64(res.stream))
             if comp != nil:

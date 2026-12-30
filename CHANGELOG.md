@@ -448,6 +448,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the answer of a `ws.blocking:` body that ran for longer than `wsPingInterval` +
   `wsPongTimeout`, was pinged and closed with 1011 in place of the answer: it can
   send no pong any more. The keepalive leaves it alone now, as over HTTP/1.1. (#507)
+- A client that closed its HTTP/3 connection could end the server process, if a
+  `blocking:` body still ran for that connection and one of its WebSocket requests was
+  accepted after the close. Whatever a handler does with a request or response of such
+  a connection now has no effect, and `res.write` returns false, which said to go on.
+  Requests that still waited for their handler are dropped. (#511)
 - A client that left while an `onDrain` callback was sending could leave its event
   loop unable to hear of new connections (macOS and the BSDs), until the socket's
   number was used again: the flush that had called the callback went on with the

@@ -2777,16 +2777,17 @@ when not defined(plainHttp):
           loop.core.h3slots[slot].gen == gen and
           loop.core.h3slots[slot].conn != nil:
         # The entry was queued while the engine parsed the request head; the rest
-        # of that read batch may have invalidated it. A stream the backend reset
-        # and removed (an oversize pre-accept WebSocket handshake) is gone from
-        # the table, and one reset for a content-length mismatch stays in the
-        # table only so its flow-control credit can be returned, flagged
-        # rejected. Either way the request was already refused on the wire, so
-        # running the handler now would give a rejected request its side effects
-        # (the h2 twin returns before adding the stream to its ready list, in
-        # finishHeaders) (#237).
+        # of that read batch may have invalidated it. A stream that was reset may
+        # be gone from the table, or still in it, flagged rejected, so that its
+        # flow-control credit can be returned. Either way the request was already
+        # refused on the wire, so running the handler now would give a rejected
+        # request its side effects (the h2 twin returns before adding the stream
+        # to its ready list, in finishHeaders) (#237). Nor is there anybody to
+        # answer if the connection went while the request waited for a later pass,
+        # which a worker's pin lets one see (#511).
         let ready = h3ConnOf(addr loop.core, h3SlotFd(slot), gen)
         if ready == nil or not h3StreamAlive(ready, sid) or
+            loop.core.h3slots[slot].closeReq or
             h3StreamRejected(ready, sid) or h3Failed(ready):
           continue
         # A raise ends its own connection and no more: other clients' requests may

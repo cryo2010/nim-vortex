@@ -310,8 +310,18 @@ proc h3SyncHold*(core: ptr LoopCore, idx: int) =
 proc h3StreamPtr*(conn: H3Conn, sid: uint64): ptr H3Stream =
   if sid in conn.streams: addr conn.streams[sid] else: nil
 
+proc live*(conn: H3Conn, sid: uint64): bool =
+  ## Can anything be sent or read on this stream still? The one question to ask
+  ## ahead of a shim call, for whatever the application or a worker may start: a
+  ## connection that is gone keeps its slot and its streams while a worker's pin
+  ## holds them, and `vq` is nil then (#511).
+  conn != nil and conn.vq != nil and sid in conn.streams
+
 proc h3StreamAlive*(conn: H3Conn, sid: uint64): bool =
-  sid in conn.streams and not conn.streams[sid].rejected
+  ## For `req.isAlive`, which over every protocol stays true while a worker's pin
+  ## holds back the teardown of a connection that is gone, as `res.ended` stays
+  ## false (see cutOff). `live` is stricter.
+  conn != nil and sid in conn.streams and not conn.streams[sid].rejected
 proc h3StreamRejected*(conn: H3Conn, sid: uint64): bool =
   ## True when this request was answered 413 for the size of its body, or its
   ## stream has been reset for a malformed request-body length but is still in
@@ -873,7 +883,7 @@ proc h3SweepStall*(conn: H3Conn, now, limit: int64): StallSweep =
   if stalled.len == 0 or not (alive or fresh): return ssClose
   conn.stall.since = 0
   for sid in stalled:
-    if conn.vq == nil or sid notin conn.streams: continue     # a callback's doing
+    if not conn.live(sid): continue          # a callback's doing
     vqStreamCut(conn.vq, int64(sid), 0x010c)         # H3_REQUEST_CANCELLED
     dropStream(conn, sid, RequestOutcome.Aborted)
   ssReset
@@ -921,7 +931,7 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
     elif now - st.bodyAt > limit: late.add sid
     st.ackedSeen = max(st.ackedSeen, acked)
   for sid in late:
-    if conn.vq == nil or sid notin conn.streams: continue     # a callback's doing
+    if not conn.live(sid): continue          # a callback's doing
     template st: H3Stream = conn.streams[sid]
     if st.rs.responded and not st.rs.respStreaming:
       # Answered in full, and the client was told to stop (stopIfRequestOpen). It
@@ -1372,7 +1382,7 @@ proc stopIfRequestOpen(conn: H3Conn, sid: uint64) =
   ## h2's RST_STREAM(NO_ERROR) (#404). An accepted WebSocket never gets here
   ## (responded at accept), and a finished or already-reset request is skipped.
   ## cbStreamClose still finalizes the sink and credit once the client resets.
-  if conn.vq == nil or sid notin conn.streams: return
+  if not conn.live(sid): return
   template st: H3Stream = conn.streams[sid]
   if st.finSeen or st.ws != nil or st.rejected: return
   # 1: stopped. 0: nothing to do (the client already reset the stream, so its
@@ -1385,7 +1395,7 @@ proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
                 contentType: string, extraHeaders: openArray[(string, string)],
                 body: openArray[char],
                 secHeaders: openArray[(string, string)] = []) =
-  if conn.vq == nil or sid notin conn.streams or conn.streams[sid].rs.responded: return
+  if not conn.live(sid) or conn.streams[sid].rs.responded: return
   template st: H3Stream = conn.streams[sid]
   st.rs.responded = true
   let bodiless = bodilessStatus(code)
@@ -1407,7 +1417,7 @@ proc h3SendHead*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
   ## Send a streamed response's HEADERS and open the body. `contentLength`, if it is
   ## not -1, is declared, and h3StreamFinish reconciles it against what the body
   ## actually wrote (#345).
-  if conn.vq == nil or sid notin conn.streams or conn.streams[sid].rs.responded: return
+  if not conn.live(sid) or conn.streams[sid].rs.responded: return
   template st: H3Stream = conn.streams[sid]
   st.rs.responded = true
   st.rs.noteStatus(code)
@@ -1423,7 +1433,7 @@ proc h3SendHead*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
     stopIfRequestOpen(conn, sid)
 
 proc h3StreamWrite*(conn: H3Conn, sid: uint64, data: openArray[char]): int =
-  if conn.vq == nil or sid notin conn.streams or not conn.streams[sid].rs.respStreaming: return 0
+  if not conn.live(sid) or not conn.streams[sid].rs.respStreaming: return 0
   if data.len > 0:
     conn.streams[sid].respBodyWritten += data.len   # reconciled at finish (#345)
     conn.streams[sid].rs.noteSent(data.len)
@@ -1434,7 +1444,7 @@ proc h3StreamWrite*(conn: H3Conn, sid: uint64, data: openArray[char]): int =
 proc h3StreamAbort*(conn: H3Conn, sid: uint64) =
   ## Reset a streamed response mid-body (H3_INTERNAL_ERROR). A parked drain
   ## callback is detached first and fired after the reset (#408).
-  if conn.vq == nil or sid notin conn.streams or
+  if not conn.live(sid) or
       not (conn.streams[sid].rs.respStreaming or conn.streams[sid].rs.fileDue): return
   conn.streams[sid].rs.responded = true
   conn.streams[sid].rs.respStreaming = false
@@ -1454,7 +1464,7 @@ proc h3StreamFinish*(conn: H3Conn, sid: uint64,
   ##
   ## A parked drain callback is detached first and fired once after the FIN
   ## (or by h3StreamAbort on the mismatch), #408.
-  if conn.vq == nil or sid notin conn.streams or not conn.streams[sid].rs.respStreaming: return
+  if not conn.live(sid) or not conn.streams[sid].rs.respStreaming: return
   if conn.streams[sid].respDeclaredLen >= 0 and
       conn.streams[sid].respBodyWritten != conn.streams[sid].respDeclaredLen:
     h3StreamAbort(conn, sid)   # resets the stream, fires a parked drain
@@ -1477,12 +1487,12 @@ proc h3StreamFinish*(conn: H3Conn, sid: uint64,
   conn.fireEndedDrain(sid, drainCb)
 
 proc h3StreamBacklog*(conn: H3Conn, sid: uint64): int =
-  if conn.vq == nil or sid notin conn.streams: return 0
+  if not conn.live(sid): return 0
   int(vqStreamBacklog(conn.vq, int64(sid)))
 
 proc h3StreamUnsent*(conn: H3Conn, sid: uint64): int =
   ## The backlog and what of the chunks nghttp3 has is in no packet yet.
-  if conn.vq == nil or sid notin conn.streams: return 0
+  if not conn.live(sid): return 0
   int(vqStreamUnsent(conn.vq, int64(sid)))
 
 proc h3RespComp*(conn: H3Conn, sid: uint64): RootRef =
@@ -1516,8 +1526,7 @@ proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) {.gcsafe.} =
   ## auto-ack default replenishes in deliverBody instead.
   ## Never more than the sink was given and has not acked: one that was taken
   ## over (h3SetOnBody) may still ack.
-  if conn.vq != nil and sid in conn.streams and
-      conn.streams[sid].rs.reqStreaming:   # a buffered body was credited already
+  if conn.live(sid) and conn.streams[sid].rs.reqStreaming:   # a buffered body was credited already
     let owed = min(n, conn.streams[sid].uncredited - conn.streams[sid].body.len)
     if owed > 0:
       vqStreamConsume(conn.vq, int64(sid), csize_t(owed))
@@ -1584,7 +1593,7 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   ## then finalize on close or fire onDrain when the backlog empties.
   let conn = H3Conn(w.h3conn)
   let sid = uint64(w.stream)
-  if conn == nil or conn.vq == nil or sid notin conn.streams:
+  if not conn.live(sid):
     w.outBuf.setLen 0
     return
   let credit = wsTakeCredit(w)
@@ -1636,8 +1645,7 @@ proc h3WsAbort*(w: WsConn) =
   ## deliver onClose (1006) if it is still owed.
   let conn = H3Conn(w.h3conn)
   let sid = uint64(w.stream)
-  if conn == nil or conn.vq == nil or sid notin conn.streams or
-      conn.streams[sid].ws != w: return
+  if not conn.live(sid) or conn.streams[sid].ws != w: return
   noteIfClientLeft(conn, sid, conn.streams[sid])
   conn.streams[sid].ws = nil
   conn.streams[sid].wsFinished = true
@@ -1649,7 +1657,7 @@ proc h3WsAccept*(core: ptr LoopCore, conn: H3Conn, sid: uint64, fd: int32,
                  serverProtocols: openArray[string]): bool =
   ## Accept an Extended CONNECT WebSocket: 200 headers (no FIN, stream stays
   ## open) and attach a WsConn whose frames tunnel through h3 DATA.
-  if sid notin conn.streams: return false
+  if not conn.live(sid): return false
   template st: H3Stream = conn.streams[sid]
   if not st.isWsConnect or st.rs.responded or st.ws != nil: return false
   st.rs.responded = true

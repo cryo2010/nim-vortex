@@ -19,7 +19,7 @@ type
     ended*: bool                 ## the response is complete
     reset*: int64                ## the code of a RESET_STREAM, -1 without one
 
-proc cConnect(port: cint, window: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
+proc cConnect(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
 proc cHandshaked(p: pointer): cint {.importc: "h3c_handshaked", cdecl.}
 proc cMove(p: pointer, newCid: cint): cint {.importc: "h3c_move", cdecl.}
 proc cDeaf(p: pointer, on: cint) {.importc: "h3c_deaf", cdecl.}
@@ -29,6 +29,8 @@ proc cPoll(p: pointer, ms: cint): cint {.importc: "h3c_poll", cdecl.}
 proc cOpen(p: pointer, uni: cint): clonglong {.importc: "h3c_open", cdecl.}
 proc cSend(p: pointer, id: clonglong, data: cstring, n: csize_t, fin: cint)
   {.importc: "h3c_send", cdecl.}
+proc cAbandon(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_abandon", cdecl.}
+proc cLeave(p: pointer, code: culonglong) {.importc: "h3c_leave", cdecl.}
 proc cInLen(p: pointer, id: clonglong): csize_t {.importc: "h3c_in_len", cdecl.}
 proc cIn(p: pointer, id: clonglong): pointer {.importc: "h3c_in", cdecl.}
 proc cFin(p: pointer, id: clonglong): cint {.importc: "h3c_fin", cdecl.}
@@ -79,11 +81,12 @@ proc request*(verb, path: string,
 proc send*(c: H3Raw, id: int64, bytes: string, fin = false) =
   cSend(c.p, id, bytes.cstring, csize_t(bytes.len), cint(fin))
 
-proc h3Connect*(port: int, window = 0): H3Raw =
+proc h3Connect*(port: int, window = 0, uniWindow = 1 shl 20): H3Raw =
   ## Connected, with an empty SETTINGS frame sent. With a `window`, the server
   ## may send that many bytes on a request stream and no more, as to a client that
-  ## does not read.
-  result = H3Raw(p: cConnect(cint(port), uint64(window), 1))
+  ## does not read. `uniWindow` is the same for each of its unidirectional streams,
+  ## which carry its SETTINGS and QPACK instructions.
+  result = H3Raw(p: cConnect(cint(port), uint64(window), uint64(uniWindow), 1))
   doAssert result.p != nil and cHandshaked(result.p) != 0, "no HTTP/3 connection"
   result.control = cOpen(result.p, 1)
   result.send(result.control, "\0" & frame(4, ""))
@@ -104,11 +107,19 @@ proc closed*(c: H3Raw): int64 = cClosed(c.p)
 proc poll*(c: H3Raw, ms = 10) = discard cPoll(c.p, cint(ms))
 
 proc close*(c: H3Raw) = cFree(c.p)
+  ## Without a word to the server.
+
+proc leave*(c: H3Raw) = cLeave(c.p, 0x100)
+  ## Close the connection as a client does that is done. `close` is still to come.
+
+proc abandon*(c: H3Raw, id: int64, code = 0x10c) =
+  ## Give up on the stream, in both directions.
+  cAbandon(c.p, id, culonglong(code))
 
 proc connectWithoutAlpn*(port: int): int64 =
   ## The code a client that offers no ALPN protocol is refused with, -1 if it is
   ## let in.
-  let p = cConnect(cint(port), 0, 0)
+  let p = cConnect(cint(port), 0, 1 shl 20, 0)
   doAssert p != nil
   defer: cFree(p)
   if cHandshaked(p) != 0: -1'i64 else: cClosed(p)
@@ -175,6 +186,10 @@ proc finish*(c: H3Raw, id: int64, seconds = 10): Answer =
   discard c.waitFor(seconds, c.closed != -1 or cFin(c.p, id) != 0 or
                              cReset(c.p, id) != -1)
   c.answer(id)
+
+proc connectWs*(path: string): Fields =
+  @[(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"),
+    (":authority", "localhost"), (":path", path), ("sec-websocket-version", "13")]
 
 proc get*(c: H3Raw, path: string): Answer =
   c.finish(c.start(headers(request("GET", path))))
