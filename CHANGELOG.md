@@ -354,6 +354,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/2 and HTTP/3: a request whose headers or trailers are over `maxHeaderSize` is
+  reset at once (`ENHANCE_YOUR_CALM`, `H3_EXCESSIVE_LOAD`) and its connection goes on.
+  Over HTTP/3 the limit was announced but not applied: from the default 16 KiB up to
+  64 KiB such a request was neither refused nor answered, above that the connection
+  was closed, and a small section that names a large table entry many times could use
+  any amount of memory. Over HTTP/2 the connection was closed. (#466)
 - HTTP/3: a malformed request (a pseudo-header that is missing or sent twice, a
   connection-specific field, a body that does not match its content-length, bad
   trailers) resets its own stream with `H3_MESSAGE_ERROR`, as over HTTP/2. It closed

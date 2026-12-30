@@ -1928,8 +1928,9 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
   ## Decode the accumulated header block and validate the request head.
   h2.headAt = 0                     # a block that follows has its own time
   var fields: seq[(string, string)]
+  var fits: bool
   try:
-    h2.decoder.decodeHeaderBlock(h2.headerBlock, 0, h2.headerBlock.len, fields)
+    fits = h2.decoder.decodeHeaderBlock(h2.headerBlock, 0, h2.headerBlock.len, fields)
   except HpackError:
     h2.connError(c, errCompression)
     return
@@ -1938,6 +1939,9 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
   if st == nil: return               # e.g. trailers for a reset stream
   if st.headersDone and st.bodyRefused and endStream:
     h2.noteEndStream(st[])           # trailers of a body already answered 413
+    return
+  if not fits:                       # larger than maxHeaderList (#466)
+    h2.streamError(c, sid, errEnhanceYourCalm)
     return
   if st.headersDone:
     # Trailers: allowed only with END_STREAM. Capture the fields for
@@ -1989,10 +1993,8 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       h2.streamError(c, sid, errProtocol)
       return
     st.isWsConnect = klass == rhWebSocket
-    # h2-local concerns: header-list size accounting and content-length capture.
-    var listSize = 0
+    # h2-local concerns: the priority and content-length capture.
     for (name, val) in fields:
-      listSize += name.len + val.len + 32
       if name[0] == ':': continue        # pseudo-headers validated above
       case name
       of "priority":
@@ -2009,9 +2011,6 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
           h2.streamError(c, sid, errProtocol)
           return
       else: discard
-    if listSize > h2.maxHeaderList:
-      h2.streamError(c, sid, errEnhanceYourCalm)
-      return
     st.headers = move(fields)
     st.headersDone = true
     st.isHead = meth == "HEAD"

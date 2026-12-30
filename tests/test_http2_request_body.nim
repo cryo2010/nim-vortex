@@ -523,10 +523,8 @@ suite "HTTP/2 request trailer field validation (#238)":
 
   test "the trailer block is bounded by maxHeaderSize":
     # The decoded field-list cap applies to a trailer block as well, so trailers
-    # cannot be used to park unbounded memory on a stream. Over the cap the
-    # HPACK decoder fails, which is a connection COMPRESSION_ERROR (the dynamic
-    # table is no longer in sync at that point, so the connection cannot
-    # continue).
+    # cannot be used to park unbounded memory on a stream. Over the cap only the
+    # stream is refused: the block is still read, so the dynamic table is in sync.
     var c = newH2TestConn(srv.port)
     c.drainHello()
     var huge: seq[(string, string)]
@@ -536,11 +534,14 @@ suite "HTTP/2 request trailer field validation (#238)":
                  endStream = false)
     f.addData(1, "body", endStream = false)
     f.addRequest(1, huge, endStream = true)
+    f.addHeaders(3)
     c.sendAll(f)
-    let fs = c.readFrames(1500,
-      until = proc(fs: seq[Frame]): bool = fs.goawayError() >= 0)
-    check fs.goawayError() == int(errCompression)
+    let fs = c.readFrames(5000,
+      until = proc(fs: seq[Frame]): bool = fs.hasResponse(3))
+    check fs.rstError(1) == int(errEnhanceYourCalm)
     check not fs.hasResponse(1)
+    check fs.hasResponse(3)
+    check fs.goawayError() < 0
     c.close()
 
 srv.close()

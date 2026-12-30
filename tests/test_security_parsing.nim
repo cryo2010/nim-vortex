@@ -176,12 +176,28 @@ proc hpackBomb(entryValueLen, refCount: int): string =
 
 suite "HPACK decompression bomb should be rejected":
   test "block expanding far beyond the header list limit should raise":
-    # Entry ~3 KB, 60 refs => ~180 KB decoded from a ~3 KB block.
-    let bomb = hpackBomb(entryValueLen = 3000, refCount = 60)
+    # Entry ~3 KB, 100 refs => ~300 KB decoded from a ~3 KB block.
+    let bomb = hpackBomb(entryValueLen = 3000, refCount = 100)
     var d = initHpackDecoder()
     var headers: seq[(string, string)]
     expect HpackError:
       d.decodeHeaderBlock(bomb, 0, bomb.len, headers)
+
+  test "one that is somewhat over the limit is read to its end":
+    # So the dynamic table is right for the next request (#466).
+    var block1 = hpackBomb(entryValueLen = 3000, refCount = 20)      # 64 KB
+    block1.add char(0x40)                  # one more entry, past the limit
+    encodeInt7(block1, 1, 0x00)
+    block1.add "y"
+    encodeInt7(block1, 1, 0x00)
+    block1.add "z"
+    var d = initHpackDecoder(maxDecoded = 20_000)
+    var headers: seq[(string, string)]
+    check not d.decodeHeaderBlock(block1, 0, block1.len, headers)
+    check headers.len == 6
+    headers.setLen(0)
+    check d.decodeHeaderBlock("\xBE", 0, 1, headers)
+    check headers == @[("y", "z")]
 
   test "a normal small block should still decode":
     let bomb = hpackBomb(entryValueLen = 20, refCount = 3)

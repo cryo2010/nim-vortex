@@ -239,6 +239,8 @@ struct Conn {
     return it == streams.end() ? nullptr : it->second.get();
   }
 
+  uint64_t fieldSectionLimit() const;
+
   // Free the ngtcp2/nghttp3/OpenSSL resources this Conn owns, in the same order
   // the reap path used (h3, conn, ossl, ssl). A destructor (RAII) means every
   // exit unwinds them -- including acceptConn's early returns, which previously
@@ -332,6 +334,11 @@ void failConn(Conn *c, int nghttp3_rv) {
   ngtcp2_ccerr_set_application_error(
       &c->ccerr, nghttp3_err_infer_quic_app_error_code(nghttp3_rv), nullptr, 0);
   c->wantClose = true;
+}
+
+uint64_t Conn::fieldSectionLimit() const {
+  const int n = engine->cfg.max_field_section_size;
+  return n > 0 ? static_cast<uint64_t>(n) : UINT64_MAX;
 }
 
 // Allow the client `n` more request streams. nghttp3 has to be told as well: it
@@ -579,8 +586,8 @@ int cbStreamOpen(ngtcp2_conn *, int64_t stream_id, void *user_data) {
 // alone, as HTTP/2 does (#465). So a request's frames are followed here first.
 // A field section is held back until it is complete, decoded, and given to
 // on_headers, which judges it by the rules shared with HTTP/2; then nghttp3 gets
-// its bytes. What on_headers refuses, and a body that does not match its
-// content-length, never reach nghttp3: the stream is reset and nghttp3 told to
+// its bytes. What on_headers refuses, a section that is too large (#466), and a
+// body that does not match its content-length never reach nghttp3: the stream is reset and nghttp3 told to
 // forget it. Everything that is an error of the connection (frames that are cut
 // short or out of place, QPACK that does not decode) is left to nghttp3.
 //
@@ -633,10 +640,61 @@ int refuseRequest(Conn *c, Stream *s, uint64_t app_error) {
   return dropRequest(c, s);
 }
 
+// Has the field section a name or a value longer than nghttp3 decodes? It fails
+// the connection over those (#466). A section that is broken has not: the
+// decoder will find out.
+bool tooLongForNghttp3(const uint8_t *p, size_t n) {
+  constexpr uint64_t kMaxName = 256, kMaxValue = 65536;
+  const uint8_t *end = p + n;
+  bool ok = true;
+  auto number = [&](int prefix) -> uint64_t {        // RFC 9204 4.1.1
+    if (p == end) return ok = false;
+    const uint64_t mask = (1u << prefix) - 1;
+    uint64_t v = *p++ & mask;
+    if (v < mask) return v;
+    for (int shift = 0; shift < 56; shift += 7) {
+      if (p == end) return ok = false;
+      const uint8_t b = *p++;
+      v += static_cast<uint64_t>(b & 0x7f) << shift;
+      if (!(b & 0x80)) return v;
+    }
+    return ok = false;
+  };
+  // A string whose length has `prefix` bits, after the bit that says it is
+  // Huffman coded. nghttp3 then goes by the longest it may decode to.
+  auto tooLong = [&](int prefix, uint64_t max) {
+    const bool huffman = p != end && (*p >> prefix & 1);
+    const uint64_t len = number(prefix);
+    if (!ok) return false;
+    if ((huffman ? len * 8 / 5 : len) > max) return true;
+    if (len > static_cast<uint64_t>(end - p)) return ok = false;
+    p += len;
+    return false;
+  };
+  number(8);                      // Required Insert Count
+  if (ok) number(7);              // Base
+  while (ok && p != end) {        // RFC 9204 4.5
+    const uint8_t b = *p;
+    if (b & 0x80) { number(6); continue; }                  // indexed
+    if ((b & 0xf0) == 0x10) { number(4); continue; }        // post-base indexed
+    if (b & 0x40) number(4);                                // name reference
+    else if (b & 0x20) { if (tooLong(3, kMaxName)) return true; }
+    else number(3);                                         // post-base name ref.
+    if (ok && tooLong(7, kMaxValue)) return true;
+  }
+  return false;
+}
+
 // Decode the complete field section `p`, `n` into `store` (name, value, name,
-// ...). Returns 0, or the nghttp3 error that ends the connection.
+// ...). Returns 0, 1 if it is larger than the client may send, or the nghttp3
+// error that ends the connection.
 int decodeSection(Conn *c, const uint8_t *p, size_t n,
                   std::vector<std::string> &store) {
+  // nghttp3 announces the limit but does not apply it, and a byte of a section can
+  // stand for a whole entry of the dynamic table.
+  const uint64_t limit = c->fieldSectionLimit();
+  uint64_t size = 0;
+  if (tooLongForNghttp3(p, n)) return 1;
   nghttp3_qpack_stream_context_reset(c->qctx);
   for (;;) {
     nghttp3_qpack_nv nv;
@@ -653,6 +711,8 @@ int decodeSection(Conn *c, const uint8_t *p, size_t n,
       store.emplace_back(reinterpret_cast<char *>(v.base), v.len);
       nghttp3_rcbuf_decref(nv.name);
       nghttp3_rcbuf_decref(nv.value);
+      size += k.len + v.len + 32;             // RFC 9114 4.2.2
+      if (size > limit) return 1;
     }
     if (flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) return 0;
     // It needs table entries that have not arrived. We allow no stream to wait
@@ -680,6 +740,7 @@ int feedSection(Conn *c, Stream *s, const uint8_t *p, size_t n) {
   if (n > 0) {
     int rv = decodeSection(c, p, n, store);
     discardDecoderStream(c);
+    if (rv > 0) return refuseRequest(c, s, NGHTTP3_H3_EXCESSIVE_LOAD);
     if (rv != 0) {
       failConn(c, rv);
       return rv;
@@ -751,6 +812,10 @@ int feedRequest(Conn *c, Stream *s, const uint8_t *p, size_t n, int fin) {
           return refuse(NGHTTP3_H3_MESSAGE_ERROR);
         if (pass(p, 0) != 0) return -1;
         if (s->dropped) return rest();
+        // No need to wait for it: a field takes at most 32 bytes more on the
+        // wire than its name and value, which the limit counts as well.
+        if (rd.left > c->fieldSectionLimit())
+          return refuse(NGHTTP3_H3_EXCESSIVE_LOAD);
         rd.at = R::kHeaders;
         if (rd.left > 0) continue;
         rd.at = R::kType;

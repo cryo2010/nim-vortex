@@ -10,7 +10,7 @@ rejection when exceeded, and the handler never runs for a rejected request:
 
 | Field | Default | Enforcement |
 |-------|---------|-------------|
-| `maxHeaderSize` | 16 KiB | request line + headers combined. HTTP/1.1 answers `431`, or `414` when the request line alone is too long; HTTP/2 and HTTP/3 reject the request at the protocol level, without a status |
+| `maxHeaderSize` | 16 KiB | request line + headers combined. HTTP/1.1 answers `431`, or `414` when the request line alone is too long; HTTP/2 and HTTP/3 reset the request at once, without a status, and keep the connection (HTTP/2 closes it over headers several times the limit). It bounds a trailer section there too |
 | `maxHeaderCount` | 100 | number of header fields; `431` when exceeded (HTTP/1; HTTP/2 and HTTP/3 bound the decoded header list by size) |
 | `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, the request is answered `413`, on every protocol. A route can have [its own](#a-body-limit-per-route) |
 | `maxWsMessageSize` | 1 MiB | largest inbound WebSocket message; close `1009` over it |
