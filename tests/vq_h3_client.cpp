@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace h3client {
 
@@ -50,6 +51,8 @@ struct Client {
   bool deaf = false;         // drop what arrives, as a lossy network would
   long long dropped = 0;     // datagrams lost that way
   uint64_t closeCode = 0;
+  bool hold = false;         // keep what is to go out in `held`
+  std::vector<std::string> held;
   int64_t holeId = -1;       // the packets with byte `holeAt` of this stream are
   uint64_t holeAt = 0;       // never taken, nor acknowledged
 
@@ -208,7 +211,8 @@ void flush(Client *c) {
     }
     if (n < 0) { c->closed = true; return; }
     if (n == 0) return;
-    send(c->fd, buf, static_cast<size_t>(n), 0);
+    if (c->hold) c->held.emplace_back(reinterpret_cast<char *>(buf), n);
+    else send(c->fd, buf, static_cast<size_t>(n), 0);
   }
 }
 
@@ -286,6 +290,17 @@ int h3c_move(void *p, int newCid) {
   }
   close(old);
   return 0;
+}
+
+// Send what there is to send now with the last datagram first, as a network may.
+void h3c_flush_reversed(void *p) {
+  auto *c = static_cast<Client *>(p);
+  c->hold = true;
+  h3client::flush(c);
+  c->hold = false;
+  for (auto it = c->held.rbegin(); it != c->held.rend(); ++it)
+    send(c->fd, it->data(), it->size(), 0);
+  c->held.clear();
 }
 
 // Lose every datagram that arrives from now on, or stop losing them.

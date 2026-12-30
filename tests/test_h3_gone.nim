@@ -85,6 +85,13 @@ when not defined(plainHttp):
     req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
       if chunk.len > 0: res.send(Http200, "early"))
   app.post("/early", early, streaming = true)
+  proc earlyLater(req: Request, res: Response) {.gcsafe.} =
+    ## Answers in the second packet of the body or later.
+    var got = 0
+    req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+      got += chunk.len
+      if got >= 2000 and not res.ended: res.send(Http200, "early"))
+  app.post("/early/later", earlyLater, streaming = true)
   proc onAck(req: Request, res: Response) {.gcsafe.} =
     ## Ends its response when the first part was acknowledged.
     res.sendHead(Http200, "text/plain")
@@ -211,6 +218,25 @@ when not defined(plainHttp):
       let c = h3Connect(int(srv.port))
       c.fill()
       c.fill()
+      check c.get("/").body == "ok"
+      check c.closed == -1
+      c.close()
+      srv.close()
+
+  suite "HTTP/3 packets out of order (#531)":
+    test "a body sink that answers while ngtcp2 delivers what it had put aside":
+      # Stopping the request there made ngtcp2 before 1.27 free the buffer that the rest of
+      # the body was still being read from.
+      var srv = start()
+      let c = h3Connect(int(srv.port))
+      for _ in 1 .. 20:
+        let id = c.start(headers(request("POST", "/early/later")), fin = false)
+        c.settle 20                              # its handler has run
+        c.send(id, repeat(data("0123456789"), 500))
+        c.flushReversed()
+        let answer = c.finish(id)
+        check answer.status == 200
+        check answer.body == "early"
       check c.get("/").body == "ok"
       check c.closed == -1
       c.close()

@@ -208,6 +208,9 @@ struct Conn {
   nghttp3_conn *h3 = nullptr;         // null once it has failed (failConn)
   nghttp3_conn *h3Failed = nullptr;   // what it was, while a call into it runs
   int h3Calls = 0;                    // such calls, see H3Call
+  bool reading = false;               // ngtcp2 reads a packet
+  struct Shut { int64_t id; bool both; uint64_t app_error; };
+  std::vector<Shut> shutLater;        // see shutStream
   // A second decoder of the client's field sections, see feedRequest.
   nghttp3_qpack_decoder *qdec = nullptr;
   nghttp3_qpack_stream_context *qctx = nullptr;
@@ -435,6 +438,21 @@ struct H3Call {
   H3Call(const H3Call &) = delete;
   H3Call &operator=(const H3Call &) = delete;
 };
+
+// Stop reading a stream (STOP_SENDING), and with `both` sending on it, too
+// (RESET_STREAM). Called while ngtcp2 reads a packet, it is done after that: ngtcp2
+// before 1.27 frees at once what it had put aside of a stream whose packets came out
+// of order, which is what the callback may be reading from (#531). Until then the
+// stream is `dropped`, so that nothing of it reaches the application.
+int shutStream(Conn *c, int64_t id, bool both, uint64_t app_error) {
+  if (!c->conn) return 0;
+  if (c->reading) {
+    c->shutLater.push_back({id, both, app_error});
+    return 0;
+  }
+  return both ? ngtcp2_conn_shutdown_stream(c->conn, 0, id, app_error)
+              : ngtcp2_conn_shutdown_stream_read(c->conn, 0, id, app_error);
+}
 
 // What a callback of nghttp3 returns: whether that is to go on.
 int h3GoOn(Conn *c) { return c->h3 ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE; }
@@ -2694,7 +2712,12 @@ static void feedConn(Conn *c, const uint8_t *pkt, size_t len, const void *peer,
       const_cast<sockaddr *>(reinterpret_cast<const sockaddr *>(peer)),
       static_cast<socklen_t>(peer_len), nullptr);
   ngtcp2_pkt_info pi{};
+  c->reading = true;
   int r = ngtcp2_conn_read_pkt(c->conn, &ps.path, &pi, pkt, len, now_ns);
+  c->reading = false;
+  for (const Conn::Shut &s : c->shutLater)
+    if (r == 0) r = shutStream(c, s.id, s.both, s.app_error);
+  c->shutLater.clear();
   if (r != 0) {
     switch (r) {
     case NGTCP2_ERR_DRAINING:
@@ -2952,7 +2975,7 @@ int vq_stream_write_shut(VqConn *conn, int64_t stream_id) {
 
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
-  if (c->conn) ngtcp2_conn_shutdown_stream(c->conn, 0, stream_id, app_error);
+  shutStream(c, stream_id, true, app_error);
   if (c->h3) nghttp3_conn_shutdown_stream_write(c->h3, stream_id);
   // The Stream stays until the client has acknowledged the reset and ended its own
   // side, which it may never do, so the body goes now (#530). Nothing reads it
@@ -2985,8 +3008,7 @@ int vq_stream_stop_sending(VqConn *conn, int64_t stream_id) {
   // connection is undefined after an error, #362), a CONNECTION_CLOSE carrying
   // the mapped transport error for ngtcp2.
   if (int rv = cancelSection(c, s); rv != 0) return rv;
-  int rv = ngtcp2_conn_shutdown_stream_read(c->conn, 0, stream_id,
-                                            NGHTTP3_H3_NO_ERROR);
+  int rv = shutStream(c, stream_id, false, NGHTTP3_H3_NO_ERROR);
   if (rv != 0) {
     if (!c->wantClose && !c->closed) {
       ngtcp2_ccerr_set_liberr(&c->ccerr, rv, nullptr, 0);

@@ -37,6 +37,7 @@ proc cFin(p: pointer, id: clonglong): cint {.importc: "h3c_fin", cdecl.}
 proc cReset(p: pointer, id: clonglong): clonglong {.importc: "h3c_reset", cdecl.}
 proc cClosed(p: pointer): clonglong {.importc: "h3c_closed", cdecl.}
 proc cHole(p: pointer, id: clonglong, at: culonglong) {.importc: "h3c_hole", cdecl.}
+proc cFlushReversed(p: pointer) {.importc: "h3c_flush_reversed", cdecl.}
 type FieldCb = proc (u, n: pointer, nl: csize_t, v: pointer, vl: csize_t) {.cdecl.}
 proc cDecode(src: pointer, n: csize_t, cb: FieldCb, u: pointer): cint
   {.importc: "h3c_decode", cdecl.}
@@ -136,6 +137,9 @@ proc `deaf=`*(c: H3Raw, on: bool) = cDeaf(c.p, cint(on))
   ## Lose every datagram that arrives, or stop losing them.
 proc dropped*(c: H3Raw): int = int(cDropped(c.p))
   ## Datagrams lost while deaf.
+
+proc flushReversed*(c: H3Raw) = cFlushReversed(c.p)
+  ## Send what is due now with the last datagram first, as a network may.
 
 proc neverTake*(c: H3Raw, id: int64, at: int) =
   ## Neither take nor acknowledge a packet with byte `at` of what the server sends

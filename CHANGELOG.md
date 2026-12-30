@@ -357,6 +357,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
+  request that was answered from its `req.onBody` callback, or refused in the middle of
+  its body, was stopped while ngtcp2 delivered parts of it that had arrived out of
+  order, and ngtcp2 freed what vortex went on to read. (#531)
 - An HTTP/3 packet that one event loop hands to another has its sender's address read
   at an aligned place. x86-64 and ARM64 forgive that; others may not. (#472)
 - `res.abort`, and dropping a WebSocket whose client is too far behind, free over HTTP/3
