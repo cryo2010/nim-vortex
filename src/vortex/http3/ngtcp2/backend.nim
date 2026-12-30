@@ -351,20 +351,11 @@ proc h3BodyWhole*(conn: H3Conn, sid: uint64): bool =
   st != nil and st.rs.bodyEnded and not st.rs.reqStreaming
 
 # --- header validation (RFC 9114 pseudo-header rules; pure) -----------------
-type H3HeaderKind* = enum h3hInvalid, h3hRequest, h3hWebSocket, h3hProtocol
-
-proc classifyH3Headers*(headers: openArray[(string, string)]): H3HeaderKind =
-  ## Validate the pseudo-header set and classify it as a normal request, an
-  ## RFC 9220 Extended CONNECT websocket, or invalid. Delegates to the machine
-  ## shared with the h2 codec (fieldrules.classifyRequestHead), so h3 enforces
-  ## the same name/value byte rules itself rather than trusting nghttp3's
-  ## wire-level checks. Pure (no live connection), so it is unit-testable.
+proc classifyH3Headers*(headers: openArray[(string, string)]): RequestHeadClass =
+  ## classifyRequestHead (fieldrules, shared with the h2 codec), for a caller that
+  ## needs no more than the class.
   var meth, path, scheme, authority, protocol: string
-  case classifyRequestHead(headers, meth, path, scheme, authority, protocol)
-  of rhInvalid: h3hInvalid
-  of rhRequest: h3hRequest
-  of rhWebSocket: h3hWebSocket
-  of rhProtocol: h3hProtocol
+  classifyRequestHead(headers, meth, path, scheme, authority, protocol)
 
 # --- shim callbacks (all loop-thread) ---------------------------------------
 const h3NoError = 0x0100'u64                   # RFC 9114 8.1
@@ -579,16 +570,16 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
                     toStr(arr[i].value, arr[i].value_len))
   st.rs.life.setHead(st.headers)
   case classifyH3Headers(st.headers)
-  of h3hInvalid:
+  of rhInvalid:
     rejectHead(h3c, usid)
     return
-  of h3hWebSocket: st.isWsConnect = true
-  of h3hProtocol:                   # as in the h2 codec (#488)
+  of rhWebSocket: st.isWsConnect = true
+  of rhProtocol:                   # as in the h2 codec (#488)
     st.headersDone = true
     st.refused = true
     h3c.answerOver(usid, Http501)
     return
-  of h3hRequest: discard
+  of rhRequest: discard
   for (name, val) in st.headers:
     if name == ":method": st.isHead = val == "HEAD"
     elif name == "content-length":
