@@ -212,6 +212,7 @@ struct Conn {
   SSL *ssl = nullptr;
   ngtcp2_crypto_ossl_ctx *ossl = nullptr;
   void *conn_ud = nullptr;            // vortex h3-slot handle (from on_accept)
+  std::vector<std::string> cids;      // its keys in Engine::byCid, a handful
   std::string peer_ip;
   std::vector<uint8_t> peer_sa;       // sockaddr copy for on_send addressing
   std::vector<uint8_t> local_sa;
@@ -307,6 +308,11 @@ std::string cidKey(const uint8_t *d, size_t n) {
   return std::string(reinterpret_cast<const char *>(d), n);
 }
 
+void addCid(Conn *c, const uint8_t *d, size_t n) {
+  c->cids.push_back(cidKey(d, n));
+  c->engine->byCid[c->cids.back()] = c;
+}
+
 ngtcp2_conn *getConnFromRef(ngtcp2_crypto_conn_ref *ref) {
   return static_cast<Conn *>(ref->user_data)->conn;
 }
@@ -362,13 +368,15 @@ int cbGetNewCid(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
   if (RAND_bytes(cid->data, static_cast<int>(cidlen)) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
   cid->datalen = cidlen;
   if (RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
-  c->engine->byCid[cidKey(cid->data, cid->datalen)] = c;
+  addCid(c, cid->data, cid->datalen);
   return 0;
 }
 
 int cbRemoveCid(ngtcp2_conn *, const ngtcp2_cid *cid, void *user_data) {
   auto *c = static_cast<Conn *>(user_data);
-  c->engine->byCid.erase(cidKey(cid->data, cid->datalen));
+  const std::string key = cidKey(cid->data, cid->datalen);
+  c->engine->byCid.erase(key);
+  c->cids.erase(std::remove(c->cids.begin(), c->cids.end(), key), c->cids.end());
   return 0;
 }
 
@@ -1326,8 +1334,8 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
                                      idle_sec * NGTCP2_SECONDS / 3);
 
   // Route the client's original DCID and our SCID to this conn.
-  e->byCid[cidKey(vc->dcid, vc->dcidlen)] = c;
-  e->byCid[cidKey(scid.data, scid.datalen)] = c;
+  addCid(c, vc->dcid, vc->dcidlen);
+  addCid(c, scid.data, scid.datalen);
 
   if (e->cfg.cb.on_accept)
     c->conn_ud = e->cfg.cb.on_accept(e->cfg.user, reinterpret_cast<VqConn *>(c),
@@ -2528,7 +2536,7 @@ void vq_engine_pump(VqEngine *eng, uint64_t now_ns) {
   for (auto &c : e->conns) writeConn(c.get(), now_ns);
 
   // Reap closed/draining connections.
-  for (auto i = e->conns.begin(); i != e->conns.end();) {
+  for (auto i = e->conns.begin(); i != e->conns.end(); ++i) {
     Conn *c = i->get();
     // Reap a connection in the DRAINING period too (peer sent CONNECTION_CLOSE):
     // in_closing_period is true only when WE sent the close, so without this a
@@ -2540,13 +2548,12 @@ void vq_engine_pump(VqEngine *eng, uint64_t now_ns) {
     if (dead) {
       if (e->cfg.cb.on_conn_close && c->conn_ud)
         e->cfg.cb.on_conn_close(e->cfg.user, c->conn_ud);
-      for (auto it = e->byCid.begin(); it != e->byCid.end();)
-        it = (it->second == c) ? e->byCid.erase(it) : std::next(it);
-      i = e->conns.erase(i);   // ~Conn frees h3/conn/ossl/ssl in order
-    } else {
-      ++i;
+      for (const std::string &key : c->cids) e->byCid.erase(key);
+      i->reset();              // ~Conn frees h3/conn/ossl/ssl in order
     }
   }
+  e->conns.erase(std::remove(e->conns.begin(), e->conns.end(), nullptr),
+                 e->conns.end());
 }
 
 uint64_t vq_engine_next_expiry_ns(VqEngine *eng, uint64_t) {

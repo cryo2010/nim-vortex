@@ -354,6 +354,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Closing many HTTP/3 connections at once no longer holds up their event loop: for
+  each one it looked through the connection ids of all the others. (#472)
 - A QUIC client that offers no ALPN protocol is refused with
   `no_application_protocol`, as RFC 9001 requires. It was let in. (#475)
 - An HTTP/3 connection survives a client that changes its address several times
