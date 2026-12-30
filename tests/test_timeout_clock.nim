@@ -3,10 +3,12 @@
 ## answers after 300 ms used to get a 503 now and then. Nor is a connection idle
 ## while a response is still being written to a client that takes its time.
 
-import std/[unittest, net, nativesockets, posix, httpcore, strutils, monotimes, times, os]
+import std/[unittest, net, nativesockets, posix, httpcore, strutils, sequtils,
+            monotimes, times, os]
 import vortex/[settings, request, server, routing]
 import vortex/http2/frames
 import ./helper
+import ./h2client
 
 const
   bigLen = 6 * 1024 * 1024
@@ -96,6 +98,52 @@ suite "no timeout is early (#458)":
       sleep(5)
     check probes.len == 0                  # all of them timed out
     srv.close()
+
+  test "shutdownGrace, begun at any point of a second (#458)":
+    # HTTP/1.1 and HTTP/2 requests that never get an answer keep their connections
+    # until the grace period is over.
+    type Case = object
+      srv: Vortex
+      socks: array[2, Socket]
+      start: MonoTime
+      open: int
+    var cases: seq[Case]
+    for i in 0 ..< 8:
+      var c = Case(open: 2, srv: newVortex(r.toHandler, initVortexConfig(
+        numThreads = 1, shutdownGrace = 1 + i mod 2)).start(0))
+      for s in c.socks.mitems: s = connectTimeout(c.srv.port, 10_000)
+      c.socks[0].send(h1Head % ["/never", ""])
+      var f = connectionPreface
+      f.addFrameHeader(0, ftSettings, 0, 0)
+      f.addRequest(1, @[(":method", "GET"), (":scheme", "http"),
+                        (":path", "/never"), (":authority", "x")], endStream = true)
+      c.socks[1].send(f)
+      for s in c.socks: s.getFd.setBlocking(false)
+      cases.add c
+    sleep(300)                             # the requests are with their handlers
+    for c in cases.mitems:
+      c.start = getMonoTime()
+      c.srv.requestShutdown()
+      sleep(130)
+    let began = getMonoTime()
+    while cases.anyIt(it.open > 0) and began.since < 20:
+      for i, c in cases.mpairs:
+        for s in c.socks.mitems:
+          if s == nil: continue
+          var buf: array[4096, char]
+          let n = recv(s.getFd, addr buf[0], buf.len, cint(0))
+          if n > 0 or (n < 0 and errno != ECONNRESET): continue   # a GOAWAY, or nothing
+          let took = c.start.since
+          checkpoint("grace " & $(1 + i mod 2) & ": " & $took & " s")
+          check took >= float(1 + i mod 2)
+          check took < 10.0
+          s.close()
+          s = nil
+          dec c.open
+      sleep(5)
+    for c in cases:
+      check c.open == 0
+      c.srv.waitFor()
 
 suite "a response on its way is not an idle connection (#454)":
   proc smallWindow(port: Port): Socket =
