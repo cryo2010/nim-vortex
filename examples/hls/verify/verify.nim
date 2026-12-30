@@ -569,9 +569,10 @@ proc hold() {.async.} =
     " s after the signal; the endless PUT was ", await endless.within(15_000, "the PUT")
   let size = await steady.within(20_000, "the steady download")
   must size == big.len, "the steady download ended at " & $size
-  # The server gives up 9 s after the signal. Then what is left in the socket buffers
-  # need not be read at a crawl.
-  await sleepAsync(max(0, 11_000 - int(stopping.seconds * 1000)))
+  # The server gives up 14 s after the signal at the latest: 5 s for uploads and the two
+  # shutdownGrace of 1 and 4 s, each up to 2 s late. Then what is left in the socket
+  # buffers need not be read at a crawl.
+  await sleepAsync(max(0, 15_000 - int(stopping.seconds * 1000)))
   hurry = true
   let part = await crawling.within(20_000, "the crawling download")
   must part < big.len, "the crawling download cannot have finished"

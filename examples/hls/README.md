@@ -113,7 +113,7 @@ after a day.
 3. Every parked request is answered with 503 and `Retry-After`.
 4. The ingest closes, then the edge, where downloads under way get 4 seconds.
 
-The process exits with 0 after about 10 seconds at most.
+The process exits with 0 after about 14 seconds at most.
 
 ## Settings
 

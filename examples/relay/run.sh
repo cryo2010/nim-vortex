@@ -274,9 +274,9 @@ stop_relay() { # name signal; checks the exit
   t=$(( $(date +%s) - t ))
   echo "  $1 exited with $code after $t s"
   if [ "$2" = TERM ]; then
-    # 2 s notice + 5 s to spread the goodbyes + 5 s grace
+    # 2 s notice + 5 s to spread the goodbyes + 5 s grace, up to 2 s late
     [ "$code" = 0 ] || fail "$1 exited with $code"
-    [ $t -le 13 ] || fail "$1 took $t s to exit"
+    [ $t -le 15 ] || fail "$1 took $t s to exit"
   fi
 }
 
