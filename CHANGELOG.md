@@ -471,6 +471,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
+- `res.earlyHints` and `res.informational` do nothing for an HTTP/1.0 client, which
+  took the `103` for the response, nor with status `101`, which told the client that
+  the connection was no longer HTTP. (#494)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a

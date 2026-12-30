@@ -5,15 +5,28 @@
 import std/[unittest, net, strutils, httpcore]
 import vortex/[settings, request, server, routing]
 import vortex/http2/frames
-import ./h2client
+import ./[h2client, helper]
 
 proc page(req: Request, res: Response) {.gcsafe.} =
   res.earlyHints(["</app.css>; rel=preload; as=style"])
   res.earlyHints(["<https://cdn.example>; rel=preconnect"])   # a second hint
   res.send(Http200, "PAGE")
 
+proc switching(req: Request, res: Response) {.gcsafe.} =
+  res.informational(Http101)
+  res.send(Http200, "PAGE")
+
+proc streamed(req: Request, res: Response) {.gcsafe.} =
+  res.earlyHints(["</app.css>; rel=preload; as=style"])
+  res.sendHead(Http200, "text/plain")
+  discard res.write("PAGE")
+  res.finish()
+
 let rt = newRouter()
 rt.get("/", page)
+rt.get("/switching", switching)
+rt.get("/streamed", streamed)
+rt.post("/streamed", streamed, streaming = true)
 var srv = newVortex(rt.toHandler, initVortexConfig(numThreads = 1)).start(0)
 
 suite "103 Early Hints over HTTP/1.1":
@@ -32,6 +45,25 @@ suite "103 Early Hints over HTTP/1.1":
     check "rel=preconnect" in resp                       # second hint too
     check resp.find("103 Early Hints") < resp.find("200 OK")   # ordering
     check resp.endsWith("PAGE")
+
+  test "an HTTP/1.0 client gets one response and no 1xx (#494)":
+    for (request, body) in [("GET / HTTP/1.0\r\n\r\n", "PAGE"),
+                            ("GET /streamed HTTP/1.0\r\n\r\n", "PAGE"),
+                            ("GET /streamed HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+                             "PAGE"),
+                            ("POST /streamed HTTP/1.0\r\nExpect: 100-continue\r\n" &
+                             "Content-Length: 2\r\n\r\nhi", "PAGE")]:
+      let resp = rawExchange(srv.port, request)
+      checkpoint resp
+      check resp.startsWith("HTTP/1.1 200")
+      check resp.count("HTTP/1.1 ") == 1
+      check "transfer-encoding" notin resp.toLowerAscii
+      check resp.endsWith("\r\n\r\n" & body)
+
+  test "101 is not an informational response the handler can send (#494)":
+    let resp = rawExchange(srv.port,
+      "GET /switching HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+    check resp.startsWith("HTTP/1.1 200")
 
 suite "103 Early Hints over HTTP/2 (h2c)":
   test "an informational HEADERS frame arrives before the final response":

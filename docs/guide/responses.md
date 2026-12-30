@@ -66,7 +66,7 @@ with a space, a colon or a control character) or belongs to the server:
 | Member | Type | Description |
 |--------|------|-------------|
 | `res.headers` | `var ResponseHeaders` | response headers to send with the eventual `send`: `res.headers["X-Request-Id"] = id`, `res.headers.add("Set-Cookie", c)`. `[]=` overwrites by name, `add` keeps duplicates. The `send` call's own `headers` win per name. Set it from middleware or a handler; loop-thread only (see [Middleware](/guide/middleware#response-headers)) |
-| `res.informational(code, headers = [])` | `void` | send a 1xx response ahead of the final one (repeatable; loop-thread only). h1 + h2; a no-op over h3 |
+| `res.informational(code, headers = [])` | `void` | send a 1xx response ahead of the final one (repeatable; loop-thread only). HTTP/1.1 + h2; a no-op over h3 and for an HTTP/1.0 client |
 | `res.earlyHints(links, headers = [])` | `void` | 103 Early Hints with `Link` headers (RFC 8297) so the client can preload/preconnect while the handler works |
 | `res.setPriority(urgency, incremental = false)` | `void` | RFC 9218 scheduling override for this response over HTTP/2: lower `urgency` (0..7, default 3) is served first; `incremental = true` interleaves with same-urgency streams, `false` delivers it sequentially. Beats the client's `Priority` header / `PRIORITY_UPDATE`. No-op over h1 and h3; loop-thread only |
 

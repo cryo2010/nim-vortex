@@ -1878,9 +1878,11 @@ proc informational*(res: Response, code: HttpCode,
   ## called several times. Loop-thread only (a sync or async handler, before any
   ## `blocking:`); a no-op once the final response is sent. Implemented for
   ## HTTP/1.1 and HTTP/2; over HTTP/3 it is currently a no-op (pending an nghttp3
-  ## submit_info binding), so treat early hints as best-effort.
+  ## submit_info binding), so treat early hints as best-effort. Also a no-op for
+  ## an HTTP/1.0 client, which would take the first head for the response, and for
+  ## 101, which would end HTTP on the connection (that is `acceptWebSocket`'s).
   let ci = int(code)
-  if ci < 100 or ci > 199: return
+  if ci < 100 or ci > 199 or ci == 101: return
   if currentThreadId() != res.core.threadId: return   # loop-thread only
   if res.fd < 0: return                                # h3: not yet supported
   let c = liveConn(res)
@@ -1888,7 +1890,7 @@ proc informational*(res: Response, code: HttpCode,
   if res.stream != 0:
     h2SendInformational(c, ci, res.stream, headers)
   else:
-    if c.rs.responded: return
+    if c.rs.responded or c.parser.minor == 0: return    # RFC 9110 15.2 (#494)
     var s = "HTTP/1.1 " & $code & "\r\n"
     for (n, v) in headers: s.addField(n, v)
     s.add "\r\n"
