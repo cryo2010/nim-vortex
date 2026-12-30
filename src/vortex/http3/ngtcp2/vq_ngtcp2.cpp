@@ -775,6 +775,7 @@ nghttp3_ssize toNghttp3(Conn *c, int64_t stream_id, const uint8_t *p, size_t n,
 // Nothing more of this request is read: we reset it, or are about to.
 int dropRequest(Conn *c, Stream *s) {
   s->dropped = true;
+  s->headDone = true;             // no more to wait for (vq_conn_head_pending)
   std::string().swap(s->rd.section);
   if (!c->h3) return NGHTTP3_ERR_CALLBACK_FAILURE;       // failed in on_malformed
   return cancelSection(c, s);

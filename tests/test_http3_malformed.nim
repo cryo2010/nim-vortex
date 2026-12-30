@@ -26,6 +26,8 @@ when not defined(plainHttp):
 
   proc vqTestMalformedH3(): cint {.importc: "vq_test_malformed_h3", cdecl.}
 
+  proc vqTestRefusedH3(): cint {.importc: "vq_test_refused_h3", cdecl.}
+
   proc vqTestFailedInCallback(): cint {.importc: "vq_test_failed_in_callback", cdecl.}
 
   # Bits reported by the harness.
@@ -59,6 +61,10 @@ when not defined(plainHttp):
 
     test "a second STREAM frame in the same datagram is a no-op":
       check (rv and bitSecondNoop) != 0
+
+    test "a refused request does not count as one under way (#514)":
+      # It kept its connection from the keepAliveTimeout.
+      check vqTestRefusedH3() == 0
 
     test "one that fails inside a callback is freed after it (#512)":
       check vqTestFailedInCallback() == 0

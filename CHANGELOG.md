@@ -448,6 +448,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the answer of a `ws.blocking:` body that ran for longer than `wsPingInterval` +
   `wsPongTimeout`, was pinged and closed with 1011 in place of the answer: it can
   send no pong any more. The keepalive leaves it alone now, as over HTTP/1.1. (#507)
+- What a client sends on HTTP/3 WebSockets that no handler has accepted yet is limited
+  to one `h3ConnWindow` for its connection. It could be an `h3StreamWindow` for each
+  stream, 256 MiB with the defaults. And a request that was refused before its header
+  section had arrived no longer keeps the connection from `keepAliveTimeout`. (#514)
 - A `:path` with a tab in it is refused as malformed over HTTP/2 and HTTP/3. Over
   HTTP/3 it closed the connection, with every other request on it. (#513)
 - An error of an HTTP/3 connection could be found while nghttp3 was calling the

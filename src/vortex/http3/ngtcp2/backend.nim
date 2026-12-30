@@ -699,14 +699,15 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     # awaits, arrives while there is no WsConn to feed; h3WsAccept hands it over
     # (#259). These are WebSocket bytes, not a request body, so they stay out of the
     # per-connection buffered-body aggregate, which is meant for request bodies
-    # (#263). The connection's window gets its credit at once, as above, the
-    # stream's only once they are consumed, so that window bounds them (#493).
+    # (#263). Neither window gets its credit back before the handler accepts, or
+    # the stream goes: they bound what waits here, on one stream (#493) and on
+    # all of the connection's (#514).
     if len > 0:
       st.bodyAt = h3c.core.nowSec                   # (h3SweepUploads)
       let old = st.body.len
       st.body.setLen(old + int(len))
       copyMem(addr st.body[old], data, int(len))
-      if h3c.vq != nil: vqConnConsume(h3c.vq, len)
+      st.uncredited += int(len)
     return
   # The route's own limit counts the whole body; the server's applies to a body
   # held in memory, so not to a streaming route's (see overLimit in the h2 codec).
@@ -779,9 +780,10 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
 proc creditRemainder(h3c: H3Conn, st: var H3Stream) =
   ## A streaming stream is going away with body bytes received but never
   ## credited (handler never read them, or a manualAck consumer stopped
-  ## early). They counted against the connection's MAX_DATA, so return them
-  ## there or the shared window leaks (QUIC code 1 eventually); the stream
-  ## window needs nothing (the stream is gone). Mirrors the oversize path.
+  ## early), or it is a WebSocket that is being accepted and has some waiting.
+  ## They counted against the connection's MAX_DATA, so return them there or the
+  ## shared window leaks (QUIC code 1 eventually); the stream window needs nothing
+  ## (the stream is gone, or wsFlushH3ng sees to it). Mirrors the oversize path.
   ##
   ## Only in-order-received-but-app-uncredited bytes are tracked here. On a
   ## client RESET_STREAM ngtcp2 reclaims the connection window itself for both
@@ -925,7 +927,10 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
     if not st.headersDone or st.finSeen or st.ws != nil or st.wsFinished or
         st.rejected or st.refused: continue
     let acked = st.respBodyWritten - int64(vqStreamUnacked(conn.vq, int64(sid)))
-    if connSpent or st.uncredited.spent(gStreamWindow):
+    # A CONNECT has no time for being out of credit: its handler reads nothing
+    # before it accepts, and that it does not is what ends it here.
+    if holding or not st.isWsConnect and
+        (connSpent or st.uncredited.spent(gStreamWindow)):
       st.bodyAt = now + 1                  # it may end any time before the next look
     elif acked > st.ackedSeen: st.bodyAt = now
     elif now - st.bodyAt > limit: late.add sid
@@ -1671,6 +1676,7 @@ proc h3WsAccept*(core: ptr LoopCore, conn: H3Conn, sid: uint64, fd: int32,
   # handshake (#259), and its FIN (#261), as h2WsAccept does: DATA that arrived
   # while there was no WsConn is in st.body.
   let held = st.body.len
+  creditRemainder(conn, st)      # the connection's; the stream's as w consumes them
   wsHandOver(core, w, move st.body, st.finSeen, held)
   var hdrs: seq[(string, string)] = @[(":status", "200")]
   if core.serverHeader.len > 0: hdrs.add ("server", core.serverHeader)

@@ -7,7 +7,7 @@ import ./helper
 
 when not defined(plainHttp):
   import ./h3client
-  from vortex/http3/ngtcp2/backend import h3ConnOf, h3StreamUnsent
+  from vortex/http3/ngtcp2/backend import h3ConnOf, h3StreamUnsent, h3StreamPtr
 
   let certs = makeCertPair("vortex_h3_conn_")
   let bigFile = getTempDir() / "vortex_h3_big_" & $getCurrentProcessId()
@@ -35,6 +35,28 @@ when not defined(plainHttp):
 
   app.get("/generation", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, $req.gen))
+
+  var waiting {.threadvar.}: seq[Request]                    # the loop's
+  app.addRoute(HttpConnect, "/late", proc (req: Request, res: Response) {.gcsafe.} =
+    waiting.add req)
+  app.get("/late/held", proc (req: Request, res: Response) {.gcsafe.} =
+    ## Bytes that wait on them.
+    var n = 0
+    for r in waiting:
+      let conn = h3ConnOf(r.core, r.fd, r.gen)
+      if conn != nil and h3StreamPtr(conn, r.stream) != nil:
+        n += h3StreamPtr(conn, r.stream).body.len
+    res.send(Http200, $n))
+  app.get("/late/accept", proc (req: Request, res: Response) {.gcsafe.} =
+    for r in waiting:
+      let ws = r.acceptWebSocket()
+      ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+        ws.send($data.len)
+    waiting.setLen 0
+    res.send(Http200, "ok"))
+  app.get("/late/forget", proc (req: Request, res: Response) {.gcsafe.} =
+    waiting.setLen 0
+    res.send(Http200, "ok"))
 
   suite "HTTP/3 generations":
     test "start where a client cannot know (#522)":
@@ -95,9 +117,58 @@ when not defined(plainHttp):
           else: c.rebind()
           require c.get("/").body == "ok"
           check c.closed == -1
+          # Moves in quicker succession than ngtcp2 retires connection ids for end
+          # one connection in fifteen, with CONNECTION_ID_LIMIT_ERROR.
+          c.settle 50
         let big = c.finish(c.start(headers(request("GET", "/file"))), 60)
         check big.body.len == 4 shl 20
         c.close()
+      srv.close()
+
+  suite "HTTP/3 WebSockets that are not accepted yet (#514)":
+    const
+      window = 128 * 1024
+      each = 60_000                      # one message, below the stream's window
+      frame = "\x82\xfe" & char(each shr 8) & char(each and 255) & "\0\0\0\0"
+    let cfg = initVortexConfig(numThreads = 1, certFile = certs.cert,
+      keyFile = certs.key, h3StreamWindow = 64 * 1024, h3ConnWindow = window)
+
+    proc connect8(c: H3Raw): seq[int64] =
+      for _ in 1 .. 8:
+        result.add c.start(headers(connectWs("/late")) &
+                           data(frame & repeat('x', each)), fin = false)
+
+    test "have one connection's window between them, and get all of it handled":
+      var srv = app.start(0, config = cfg)
+      let c = h3Connect(int(srv.port))
+      let d = h3Connect(int(srv.port))
+      let socks = c.connect8()
+      c.settle 1000
+      let held = parseInt(d.get("/late/held").body)
+      check held > each
+      check held <= window
+      # The rest of them arrive once those are accepted and their bytes consumed.
+      proc answered(): int =
+        discard d.get("/late/accept")
+        for id in socks:
+          if c.answer(id).body.endsWith($each): inc result
+      check c.waitFor(20, answered() == 8)
+      check c.closed == -1
+      c.close()
+      d.close()
+      srv.close()
+
+    test "give it back when the client gives up on them":
+      var srv = app.start(0, config = cfg)
+      let c = h3Connect(int(srv.port))
+      for _ in 1 .. 3:
+        let socks = c.connect8()
+        c.settle 300
+        for id in socks: c.abandon(id)
+        check c.finish(c.start(headers(request("POST", "/")) &
+                               data(repeat('y', 200_000)))).body == "ok"
+      check c.get("/late/forget").body == "ok"
+      c.close()
       srv.close()
 
   suite "HTTP/3 keepAliveTimeout (#473)":

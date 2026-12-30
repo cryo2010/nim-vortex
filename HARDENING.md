@@ -52,7 +52,7 @@ reference below.
 | (requests kept for async handlers) | 16 MiB answered, 4 MiB given up on, per loop thread | An async handler can go on after its response is complete, or after its client left. Its request stays readable until it returns: with its body if the response was complete, without if the client left before that. Past either limit a request that ends reads as empty from then on; one alone is kept whatever its size, so a body as large as `maxBodySize` allows is not lost. Middleware behind `next`, and a handler that does not wait, always find theirs. The limits count memory, not characters |
 | (async work after the request) | none | Such handlers no longer count against `maxConcurrentStreams` or `maxConnections`, whatever they hold themselves. Bound that work yourself, or hand it to a queue |
 | `h3StreamWindow` | 1 MiB | HTTP/3 per-stream receive window (upload flow control) |
-| `h3ConnWindow` | 4 MiB | HTTP/3 per-connection receive window (aggregate cap on buffered uploads) |
+| `h3ConnWindow` | 4 MiB | HTTP/3 per-connection receive window: the cap, over all streams, on request bodies that a streaming route has not read and on what a client sends on WebSockets that are not accepted yet. Bodies of buffered routes together get `max(h3ConnWindow, maxBodySize)`, or the largest route `maxBodySize` a buffered request on the connection had; the stream that crosses it is reset with `H3_REQUEST_REJECTED` (retryable). Accepted WebSockets are bounded one by one, see `maxWsReceiveQueue` |
 
 The HTTP/3 rows above bound *buffered upload bytes*. The UDP socket underneath
 them is bounded separately, in work rather than memory, and has its own residual

@@ -62,6 +62,31 @@ int vq_test_malformed_h3(void) {
   return result;   // ~Conn tolerates h3 == nullptr (no double nghttp3_conn_del)
 }
 
+// 0 if a request that was refused is not waited for any more, though the client has
+// neither finished nor reset it (#514). A client that uses ngtcp2 cannot do that:
+// it answers our STOP_SENDING.
+int vq_test_refused_h3(void) {
+  Engine e;
+  e.cfg.max_field_section_size = 1000;
+  Conn c;
+  c.engine = &e;
+  nghttp3_settings settings;
+  nghttp3_settings_default(&settings);
+  static const nghttp3_callbacks cbs{};
+  if (nghttp3_conn_server_new(&c.h3, &cbs, &settings, nullptr, &c) != 0)
+    return -1;
+  auto s = std::make_unique<Stream>();
+  s->id = 0;
+  c.streams[0] = std::move(s);
+  auto *conn = reinterpret_cast<VqConn *>(&c);
+  if (vq_conn_head_pending(conn) != 1) return -2;
+  const uint8_t tooLarge[] = {0x01, 0x47, 0xd1};      // HEADERS of 2001 bytes
+  if (cbRecvStreamData(nullptr, 0, 0, 0, tooLarge, sizeof tooLarge, &c,
+                       nullptr) != 0 || !c.streams[0]->dropped)
+    return -3;
+  return vq_conn_head_pending(conn);
+}
+
 // 0 if a connection that fails while nghttp3 calls back (#512) is gone for every
 // other caller at once, but freed only when nghttp3 has returned.
 int vq_test_failed_in_callback(void) {
