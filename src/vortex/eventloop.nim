@@ -1176,6 +1176,9 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       # watches writability (#372). Always false on a plaintext connection. A
       # parked connection reads nothing, so there the retry waits for unparkReads.
       loop.disarmWrite(c)
+    if progress and c.dlKind == dkIdle and c.deadline != 0:
+      # The last response has only now left: the time between requests starts here.
+      c.setDeadline(loop, dkIdle)
     if c.closeAfterFlush:
       # Close gracefully after writing a response on an HTTP/1 connection: a bare
       # close() while the kernel still holds untransmitted response bytes and the
@@ -3355,6 +3358,11 @@ proc sweepTimeouts(loop: Loop) =
       if c.rs.responded: c.deadline = 0
       elif c.totalPins > 0: c.setDeadline(loop, dkResponse)
     if c.deadline == 0 or c.deadline > loop.core.nowSec:
+      continue
+    if c.dlKind == dkIdle and c.pendingOut > 0:
+      # Not idle: a response is still being written, however long that takes a slow
+      # client. writeTimeout ends one that takes nothing, and flushOut starts the
+      # idle time once it is through.
       continue
     if c.dlKind == dkWsPing:
       loop.sweepWsPing(c)          # idle: ping, then wait for the pong

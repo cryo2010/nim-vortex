@@ -175,7 +175,8 @@ type
     # Timeouts (seconds; 0 disables). Never early, up to about two seconds late.
     headerTimeout*: int       ## from first byte of a request to end of headers
     bodyTimeout*: int         ## from end of headers to end of body
-    keepAliveTimeout*: int    ## idle time between requests
+    keepAliveTimeout*: int    ## idle time between requests, not counting the time a
+                              ## response is being written (see writeTimeout)
     responseTimeout*: int     ## end of request to first response byte (0 disables):
                               ## a 503, on every protocol. Not while the request has
                               ## a `blocking:` body queued or running; the time

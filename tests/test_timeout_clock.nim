@@ -96,3 +96,67 @@ suite "no timeout is early (#458)":
       sleep(5)
     check probes.len == 0                  # all of them timed out
     srv.close()
+
+suite "a response on its way is not an idle connection (#454)":
+  proc smallWindow(port: Port): Socket =
+    ## The kernels between them must not take the response in one go.
+    result = newSocket(buffered = false)
+    var size = cint(64 * 1024)
+    discard setsockopt(result.getFd, SOL_SOCKET, SO_RCVBUF, addr size,
+                       SockLen(sizeof(size)))
+    result.connect("127.0.0.1", port)
+    result.setRecvTimeout(20_000)
+
+  test "read steadily for longer than keepAliveTimeout, and the idle time counts from its end":
+    var srv = newVortex(r.toHandler,
+      initVortexConfig(numThreads = 1, keepAliveTimeout = 2)).start(0)
+    let s = smallWindow(srv.port)
+    s.send(h1Head % ["/big", ""])
+    let start = getMonoTime()
+    var got, headLen = 0
+    var last = start
+    var buf = newString(64 * 1024)
+    while true:
+      let n = recv(s.getFd, addr buf[0], buf.len, cint(0))
+      if n <= 0: break
+      if got == 0: headLen = buf.find("\r\n\r\n") + 4
+      got += n
+      last = getMonoTime()
+      sleep(60)
+    let total = start.since
+    check got == headLen + bigLen
+    check total > 5.0                      # else it proves nothing
+    check last.since < 8.0                 # and is closed in the end
+    s.close()
+    srv.close()
+
+  test "read in pieces, each a little before writeTimeout":
+    # 2 s, begun at any point of a second, used to be over after 1 to 2.
+    var srv = newVortex(r.toHandler,
+      initVortexConfig(numThreads = 1, writeTimeout = 2)).start(0)
+    var socks: array[5, Socket]            # at different points of a second
+    var got: array[5, int]
+    for s in socks.mitems:
+      s = smallWindow(srv.port)
+      s.send(h1Head % ["/big", ""])
+      sleep(200)
+    var buf = newString(64 * 1024)
+    for round in 0 ..< 4:
+      let start = getMonoTime()
+      for i, s in socks:
+        # As much as makes the server's kernel take more, on any system.
+        let until = got[i] + 1024 * 1024
+        while got[i] < until:
+          let n = recv(s.getFd, addr buf[0], buf.len, cint(0))
+          if n <= 0: break
+          got[i] += n
+      sleep(max(0, 1700 - int(start.since * 1000)))
+    for i, s in socks:
+      while true:
+        let n = recv(s.getFd, addr buf[0], buf.len, cint(0))
+        if n <= 0: break
+        got[i] += n
+        if got[i] > bigLen: break          # the rest is the head, not awaited
+      check got[i] > bigLen
+      s.close()
+    srv.close()

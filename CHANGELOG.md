@@ -409,6 +409,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ws.onDrain` that raises closes its WebSocket with 1011 as well, instead of cutting
   it, and so does a handler that raises after `acceptWebSocket`. A `router.ws` handler
   that raises before it accepts is answered `500`; it was not answered at all. (#455)
+- `keepAliveTimeout` no longer cuts a response short that is still being written. It
+  ran from the moment `res.send` returned, so a client that took longer than that to
+  read a large response, 60 seconds by default, lost the rest of it. It now starts once
+  the response has left; until then `writeTimeout` watches the client. (#454)
 - HTTP/1.1: a HEAD request that the event loop itself answers with an error gets no
   body after the head: the 500 for a handler that raised, a 413 or another parser
   error, the 503 of `responseTimeout`. A client that reused the connection, or a proxy,
