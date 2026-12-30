@@ -209,6 +209,7 @@ type
     windowShut: bool         ## the last sweep saw the client's window shut on them
     bodyAt: int64            ## nowSec from which bodyTimeout counts (h3SweepUploads)
     ackedSeen: int64         ## response body bytes the client had acknowledged then
+    resumeQueued: bool       ## it is in H3Conn.resumeQ
 
   H3Conn* = ref object of RootObj
     core*: ptr LoopCore
@@ -223,6 +224,9 @@ type
     streams*: Table[uint64, H3Stream]
     ready: Deque[uint64]    ## streams whose handler is to be called; while it has
                             ## any, the connection is in gReady
+    resumeQ: Deque[uint64]  ## streams whose onDrain is due, but the turn was over
+                            ## (h3ResumeProducers); while it has any, the connection
+                            ## is in LoopCore.resumes
     closing: bool
     failed: bool              ## see h3Fail
     routeCap: int           ## the largest route maxBodySize a buffered request on
@@ -979,6 +983,38 @@ proc h3CreditStall*(conn: H3Conn, gap: int64) =
   for st in conn.streams.mvalues:
     if st.owedAt != 0: st.owedAt += gap
 
+proc mayResume(h3c: H3Conn, st: H3Stream, usid: uint64): bool =
+  ## Is an onDrain due? Under the mark is enough, as over HTTP/2: a producer that is
+  ## resumed only once nothing is left has the client wait for each chunk it makes
+  ## (#517). (Not so for runDrainKicks, which would spin.)
+  st.rs.onRespDrain != nil and
+    int(vqStreamBacklog(h3c.vq, int64(usid))) < respHighWater
+
+proc resume(h3c: H3Conn, usid: uint64) =
+  ## Call it. A producer that raised will not go on with its response: cut that, as in
+  ## request.runDrainKicks.
+  if not h3c.core.callDrain(h3c.streams[usid].rs.onRespDrain, h3SlotFd(h3c.slot),
+                            h3c.core.h3slots[h3c.slot].gen, uint32(usid)):
+    h3StreamAbort(h3c, usid)
+
+proc h3ResumeProducers*(h3c: H3Conn) =
+  ## Call the onDrain callbacks that cbStreamWritable left, until the turn is over:
+  ## then the loop calls this again on its next pass (driveResumes, #478). Those of
+  ## streams that ended meanwhile were called at their end, as were all of them if the
+  ## connection has.
+  while h3c.resumeQ.len > 0:
+    if h3c.vq == nil:
+      h3c.resumeQ.clear()
+      return
+    let usid = h3c.resumeQ.popFirst()
+    if usid notin h3c.streams: continue
+    h3c.streams[usid].resumeQueued = false
+    if not h3c.mayResume(h3c.streams[usid], usid): continue
+    h3c.resume(usid)
+    if h3c.resumeQ.len > 0 and h3c.core.turnOver:
+      h3c.core.resumes.add (h3SlotFd(h3c.slot), h3c.core.h3slots[h3c.slot].gen)
+      return
+
 proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
   let usid = uint64(sid)
@@ -994,22 +1030,25 @@ proc cbStreamWritable(user, connUd: pointer, sid: int64) {.cdecl.} =
       try: w.flush(h3c.core, nil, w)
       except Exception as e: reportWsError(h3c.core, w.fd, w.stream, e)
       if usid notin h3c.streams: return
-    # Under the mark is enough, as over HTTP/2: a producer that is resumed only once
-    # nothing is left has the client wait for each chunk it makes (#517). (Not so
-    # for runDrainKicks, which would spin.)
-    if st.rs.onRespDrain != nil and
-        int(vqStreamBacklog(h3c.vq, sid)) < respHighWater:
+    if h3c.mayResume(st, usid):
+      # One acknowledgement may free any number of streams. Once the turn is over the
+      # rest wait for the next, and for their place in the queue (#478).
+      if h3c.resumeQ.len > 0 or h3c.core.turnOver:
+        if not st.resumeQueued:
+          st.resumeQueued = true
+          if h3c.resumeQ.len == 0:
+            h3c.core.resumes.add (h3SlotFd(h3c.slot),
+                                  h3c.core.h3slots[h3c.slot].gen)
+          h3c.resumeQ.addLast usid
+        return
       # One-shot: clear the callback before firing. nghttp3's acked_stream_data
       # can fire on_stream_writable more than once below the mark (before
       # the drain callback has queued and written the next chunk); re-firing would
       # dispatch the next file read twice (two workers reading the same offset ->
       # duplicate bytes past Content-Length -> the client aborts the stream). The
       # drain re-registers itself per chunk (res.onDrain in applyFileChunk).
-      # A producer that raised will not go on with its response: cut that, as in
-      # request.runDrainKicks. (Called from the engine only, so never `deep`.)
-      if not h3c.core.callDrain(st.rs.onRespDrain, h3SlotFd(h3c.slot),
-                                h3c.core.h3slots[h3c.slot].gen, uint32(usid)):
-        h3StreamAbort(h3c, usid)
+      # (Called from the engine only, so never `deep`.)
+      h3c.resume(usid)
 
 proc cbConnClose(user, connUd: pointer) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)

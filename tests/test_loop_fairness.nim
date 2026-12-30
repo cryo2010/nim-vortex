@@ -20,6 +20,7 @@ const floodSecs = 15           ## far longer than any of the answers below may t
 
 var
   calls: Atomic[int]           ## slow requests and messages so far
+  shuts: Atomic[int]           ## requests for /shut that got to their handler
   bodyBytes: Atomic[int]
   lastBody: Atomic[bool]
   stop: Atomic[bool]           ## ends the flood
@@ -61,6 +62,16 @@ app.get("/parked", proc (req: Request, res: Response) {.gcsafe.} =
     {.gcsafe.}: drains[calls.load] = (res.stream, res.core.pass)
     calls.atomicInc
     discard res.write("y".repeat(3000))
+    res.finish())
+app.get("/shut", proc (req: Request, res: Response) {.gcsafe.} =
+  ## The same for a client whose window takes a part of what it is sent.
+  shuts.atomicInc
+  res.sendHead(Http200, "text/plain")
+  discard res.write("x".repeat(3000))
+  res.onDrain proc (res: Response) {.gcsafe.} =
+    sleep(5)
+    {.gcsafe.}: drains[calls.load] = (res.stream, res.core.pass)
+    calls.atomicInc
     res.finish())
 proc produce(res: Response) {.gcsafe.} =
   while res.write("x".repeat(65536)): discard
@@ -166,6 +177,7 @@ proc serve(tls = false): Vortex =
     cfg.keyFile = key
     cfg.http3 = true
   calls.store(0)
+  shuts.store(0)
   bodyBytes.store(0)
   lastBody.store(false)
   stop.store(false)
@@ -454,6 +466,55 @@ suite "one client's work is spread over turns, and none of it is lost (#478)":
       check first.status == 200
       check parseInt(first.body) < 45
       for id in ids: check c.finish(id, 20).status == 200
+      c.close()
+      other.close()
+      srv.close()
+
+    proc shutAll(c: H3Raw): seq[int64] =
+      ## `parked` responses with an onDrain each, freed by a few acknowledgements: the
+      ## client has nothing else to do and takes all there is before it answers.
+      for _ in 1 .. parked: result.add c.start(headers(request("GET", "/shut")))
+      check c.waitFor(10, calls.load > 0)
+
+    test "onDrain of many HTTP/3 streams, once each (#478)":
+      var srv = serve(tls = true)
+      let c = h3Connect(int(srv.port), window = 200)
+      let other = h3Connect(int(srv.port))
+      discard c.shutAll()
+      let first = other.get("/")
+      check first.status == 200
+      check parseInt(first.body) in 1 .. parked div 2
+      check c.waitFor(10, calls.load >= parked)
+      check parseInt(other.get("/").body) == parked       # and not one twice
+      var seen: set[uint16]
+      var inPass, most = 0
+      for i in 0 ..< parked:
+        seen.incl uint16(drains[i].stream)
+        inPass = if i > 0 and drains[i].pass == drains[i - 1].pass: inPass + 1 else: 1
+        most = max(most, inPass)
+      check seen.len == parked
+      check most <= 9          # a turn looks at the clock every eighth time at least
+      check c.closed == -1
+      c.close()
+      other.close()
+      srv.close()
+
+    test "onDrain of many HTTP/3 streams that end after a few (#478)":
+      var srv = serve(tls = true)
+      let c = h3Connect(int(srv.port), window = 200)
+      let other = h3Connect(int(srv.port))
+      let ids = c.shutAll()
+      check c.waitFor(10, shuts.load > parked div 2)
+      for i in countup(0, parked - 1, 3): c.abandon(ids[i])
+      c.settle 50
+      c.leave()
+      check other.waitFor(10, calls.load >= shuts.load)
+      # Some may have been given up before they got to their handler.
+      let n = parseInt(other.get("/").body)
+      check n == shuts.load                              # and not one twice
+      var seen: set[uint16]
+      for i in 0 ..< n: seen.incl uint16(drains[i].stream)
+      check seen.len == n
       c.close()
       other.close()
       srv.close()

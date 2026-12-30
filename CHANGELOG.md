@@ -378,6 +378,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `onDrain` callbacks of one HTTP/2 connection no longer hold the loop until all
   of its streams have had theirs: with 100 streams and callbacks of 5 ms, the other
   connections waited for half a second. (#478)
+- Streamed responses over HTTP/3 are as fast again as they were: a producer that waited
+  for `res.onDrain` or `res.drained()` was resumed only once nothing was left to send,
+  so that the connection ran dry before each write, at up to half the speed. It is now
+  resumed below the backpressure mark of 64 KiB, as over HTTP/2. (#517)
+- A small HTTP/2 request that is answered from inside its handler takes about 12%
+  fewer instructions, one on HTTP/1.1 about 4%. What is kept of it for the rest of the
+  handler is no longer copied, or looked up, more than once. (#478)
+- The `onDrain` callbacks of one HTTP/2 or HTTP/3 connection no longer hold the loop
+  until all of its streams have had theirs: with 100 streams and callbacks of 5 ms, the
+  other connections waited for half a second. (#478)
 - `--mm:refc`, and every other memory manager without destructors, is refused at compile
   time. Such a program compiled, and in a release build crashed at its first requests:
   the collector freed connection tables that the event loops still used. Use `--mm:orc`,

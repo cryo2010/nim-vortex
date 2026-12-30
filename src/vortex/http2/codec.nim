@@ -222,7 +222,7 @@ type
     scheduling*: bool         ## reentrancy guard for h2Schedule
     resuming*: bool           ## reentrancy guard for h2ResumeProducers
     resumeQueued: bool        ## one waits its turn (resumeLater)
-    resumeCut*: bool          ## one waits for the next pass (LoopCore.h2Resumes)
+    resumeCut*: bool          ## one waits for the next pass (LoopCore.resumes)
     # Deadline counters (#339): h2Input recomputes the connection's timeout
     # policy on EVERY input event, and h2AwaitingClient / h2BlockedOnPeerWindow
     # used to walk the whole stream table to answer it -- O(open streams) per
@@ -1128,7 +1128,7 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
     if h2.resumeQ.len > 0 and h2.core.turnOver:
       if not h2.resumeCut:
         h2.resumeCut = true
-        h2.core.h2Resumes.add (c.fd, c.gen)
+        h2.core.resumes.add (c.fd, c.gen)
       break
   h2.resuming = false
 
