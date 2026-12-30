@@ -471,6 +471,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
+- A `res.send`, `res.sendFile` or a worker's answer while a streamed response is open
+  (`res.sendHead` without `res.finish`, `res.sse`) cuts that response, and `onError`
+  is told why. The answer was dropped without a word, and the client waited for the
+  end until something timed out, on every protocol. (#498)
 - HTTP/1.1: the `500` for a handler that raises has what was set in `res.headers`,
   such as CORS headers and a request id, and the security headers, and the connection
   goes on after it. HTTP/2 and HTTP/3 did so already. (#497)

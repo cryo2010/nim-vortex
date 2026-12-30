@@ -40,7 +40,8 @@ export request except dispatchBlockingData, dispatchBlockingResult,
                       failRequest, addDrainWaiter, turnSpent, attachSink,
                       promptBody, BodySink, noteRoute, reportError,
                       handlerRaised, setBodyLimit,
-                      withPending, codingFor, codedHeaders
+                      withPending, codingFor, codedHeaders,
+                      cutStreamed
 export server
 export routing
 export cors

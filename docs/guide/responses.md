@@ -54,7 +54,7 @@ with a space, a colon or a control character) or belongs to the server:
 
 | Member | Type | Description |
 |--------|------|-------------|
-| `res.send(code, body = "", headers = [])` | `void` | queue a buffered response (compressed when eligible). `Content-Type` defaults to `text/plain` unless present in `headers` (which wins). `headers` may be a JSON object (`%*{...}`); also `res.send(code)` and `int`-code overloads |
+| `res.send(code, body = "", headers = [])` | `void` | queue a buffered response (compressed when eligible). While a streamed response is open (`sendHead` without `finish`) that one is cut instead, and `onError` told. `Content-Type` defaults to `text/plain` unless present in `headers` (which wins). `headers` may be a JSON object (`%*{...}`); also `res.send(code)` and `int`-code overloads |
 | `res.send(code, json: JsonNode, headers = [])` | `void` | send `json` stringified; `Content-Type` defaults to `application/json` |
 | `res.send(code, body: T, headers = [])` | `void` | send any `%`-able value as JSON (object, `ref object`, string-keyed `Table`, `seq`, `enum`, `Option`, or a named tuple): `res.send(Http200, user)`, `res.send(Http200, (ok: true, n: 3))`. `Content-Type` defaults to `application/json` |
 | `res.redirect(location, permanent = false, preserveMethod = false, extraHeaders = [])` | `void` | 302 (default) / 301 (`permanent`), or 307 / 308 (`preserveMethod`, keeping the method + body; use for a redirected POST/PUT/PATCH) |

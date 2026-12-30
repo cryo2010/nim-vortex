@@ -1492,6 +1492,28 @@ proc kickConn(res: Response) {.raises: [].} =
   try: res.core.hooks.kick(res.core.loopPtr, res.fd, res.gen, 0, res.serial)
   except Exception: discard
 
+proc abort*(res: Response) {.raises: [], gcsafe.}
+proc answered(req: Request, rs: ptr RequestState): bool {.gcsafe.}
+
+proc cutStreamed*(res: Response, tell = true): bool {.raises: [], gcsafe.} =
+  ## Internal: a whole response has come for a request whose streamed one is open.
+  ## The head is out, so it cannot be sent, and dropped without a word it left the
+  ## client waiting for an end. Cut the open one, so that the client knows, and
+  ## `tell` the developer (#498). A file under way finishes by itself. Loop thread
+  ## only; false if there was nothing to cut.
+  let req = res.request
+  try:
+    let rs = reqState(res)
+    if rs == nil or not rs.responded or rs.fileAnswer or req.answered(rs):
+      return false
+  except Exception: return false
+  if tell:
+    req.reportError(newException(ValueError, "a response was sent after " &
+      "res.sendHead (or res.stream, res.sse): the open one was cut. End it with " &
+      "res.finish, or give it up with res.abort"))
+  res.abort()
+  true
+
 proc applyOnLoop(res: Response, code: int, contentType: string,
                  headers: openArray[(string, string)], body: openArray[char]) =
   ## Apply a buffered response on the loop thread and put it on its way: the
@@ -1587,7 +1609,21 @@ proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
       release: res.relKind))
     res.markWorkerAnswered()
     return
-  applyOnLoop(res, int(code), contentType, headers, body)
+  if not res.cutStreamed():
+    applyOnLoop(res, int(code), contentType, headers, body)
+
+proc failTask(res: Response) =
+  ## The 500 of a worker task whose body raised or did not answer. The error has
+  ## been reported, so unlike a `send` it cuts an open streamed response silently.
+  const msg = "500 Internal Server Error"
+  if currentThreadId() == res.core.threadId:
+    if not res.cutStreamed(tell = false): res.sendRaw(Http500, msg, "text/plain", [])
+  elif not workerTaskAnswered:
+    push(res.core.outbox, OutMsg(
+      fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
+      code: 500, data: packResponse("text/plain", [], msg), n64: 1,
+      release: res.relKind))
+    res.markWorkerAnswered()
 
 when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
   const compressMinSize = 1400   # not worth compressing below ~one MTU
@@ -1739,7 +1775,9 @@ proc send*(res: Response, code: HttpCode | int, body: openArray[char],
   ## Queue the response. `Content-Type` defaults to `text/plain` unless a
   ## `Content-Type` is present in `headers` (which then wins). Safe to call once
   ## per request -- from the handler, later (deferred), or from a worker inside
-  ## `blocking:` -- and a no-op if the connection is gone. With
+  ## `blocking:` -- and a no-op if the connection is gone. While a streamed response
+  ## is open (`sendHead` without `finish`) it cannot answer: that response is cut
+  ## like by `abort`, and `config.onError` is told. With
   ## `settings.compress` and a compression build, an eligible body is compressed.
   ## Every `send` accepts the status as an `HttpCode` or a plain integer.
   sendBody(res, HttpCode(code), body, "text/plain", headers)
@@ -3006,8 +3044,6 @@ proc addDrainWaiter*(res: Response, waiter: DrainWaiter) =
   rs.onRespDrain.waiters.add waiter
   armDrain(res, rs)
 
-proc abort*(res: Response) {.raises: [], gcsafe.}
-
 proc runDrainKicks*(core: ptr LoopCore): int {.discardable, raises: [].} =
   ## The loop pass each `res.onDrain` registration is owed (LoopCore.drainKicks,
   ## #403): fire the callback if the response is ALREADY fully drained, and
@@ -3651,7 +3687,9 @@ proc emitPoolSaturated(req: Request) =
   # handler detached reaches this after the handler's completion kick, and a
   # bare applyResponse only filled the write buffer, so the 503 left with the
   # client's next request, which was never answered (#412).
-  applyOnLoop(response(req), 503, "text/plain", hdrs, body)
+  let res = response(req)
+  if not res.cutStreamed(tell = false):
+    applyOnLoop(res, 503, "text/plain", hdrs, body)
 
 proc undoPin(req: Request, k: PinKind) =
   ## Release a pin taken on this loop thread for a dispatch the pool then refused
@@ -3718,9 +3756,8 @@ template runWorkerBody(lc: ptr LoopCore, req: Request, res: Response,
       body
     except Exception as e:
       req.reportError(e)
-      res.send(Http500, "500 Internal Server Error")
-    if onWorker and not workerTaskAnswered:
-      res.send(Http500, "500 Internal Server Error")
+      res.failTask()
+    if onWorker and not workerTaskAnswered: res.failTask()
   finally:
     # Close the latch even if a fallback send raised (#416): a stale latch
     # would make this thread's next off-task send look like this task's.
@@ -3846,7 +3883,7 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
           fn(workerReq(req.core, req.fd, req.gen, req.stream, req.serial),
              own, data)
         except Exception:
-          own.send(Http500, "500 Internal Server Error")
+          own.failTask()
       else:
         push(req.core.outbox, OutMsg(
           kind: omSendFile, fd: req.fd, gen: req.gen, stream: req.stream,
@@ -4306,7 +4343,9 @@ proc applyFileStart*(res: Response, status: int, contentType: string,
   ## initial read). Unlike applyFileChunk it writes first: a client that reads
   ## nothing at all then costs one chunk (#477).
   let rs = reqState(res)
-  if rs == nil or rs.responded: return      # answered since: the file is dropped
+  if rs == nil or rs.responded:             # answered since: the file is dropped
+    discard res.cutStreamed()
+    return
   rs.fileAnswer = true                      # not set yet if a worker sent this
   res.sendHead(HttpCode(status), contentType, headers,
                contentLength = int(totalLen))

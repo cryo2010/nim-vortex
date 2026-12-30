@@ -115,7 +115,8 @@ type
     user*: pointer            ## omBlockingDone: the boxed result.
                               ## omSendFile: a BlockingDataProc
     buf*: pointer             ## omFileChunk: the pooled read buffer (code = bytes read)
-    n64*: int64               ## total Content-Length (omFileStart)
+    n64*: int64               ## total Content-Length (omFileStart). omHttp: 1
+                              ## for the 500 of a body that raised, see failTask
     release*: PinRelease      ## the pin this message releases when applied
                               ## (prNone = none). Exactly one message per pin
                               ## acquisition carries a non-prNone release: a

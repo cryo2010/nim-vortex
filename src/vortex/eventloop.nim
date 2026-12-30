@@ -2796,6 +2796,12 @@ proc applyFileMessage(loop: Loop, m: OutMsg) =
   else:
     applyFileChunk(res, m.buf, int(m.code), m.file)
 
+proc answersOpen(loop: Loop, m: OutMsg): bool =
+  ## A worker's whole response for a request whose streamed one is open: that is cut
+  ## instead (#498).
+  Response(core: addr loop.core, fd: m.fd, gen: m.gen, stream: m.stream,
+           serial: m.serial).cutStreamed(tell = m.n64 == 0)
+
 proc applySendFile(loop: Loop, m: OutMsg) =
   ## A `sendFile` from another thread (#424): dispatch it, now that this is the
   ## loop. Nothing if the request has been answered since.
@@ -2803,6 +2809,7 @@ proc applySendFile(loop: Loop, m: OutMsg) =
                     stream: m.stream, serial: m.serial)
   if not response(req).responded:
     dispatchBlockingData(req, cast[BlockingDataProc](m.user), m.data)
+  else: discard response(req).cutStreamed()
 
 proc resumeWsStream(loop: Loop, c: ptr Connection, w: WsConn) =
   ## A `ws.blocking:` worker is done with an h2/h3 WebSocket stream (`c` is nil
@@ -2921,11 +2928,12 @@ when not defined(plainHttp):
     # prAwait/prWsBlocking, which have their own dedicated carrier messages.
     doAssert m.release notin {prAwait, prWsBlocking}
     if loop.unpinH3ThenSkip(slot, idx, m.release, m.stream): return
+    h3Touched = true
+    if loop.answersOpen(m): return
     let bodyStart = unpackResponseInto(m.data, loop.unpackCt, loop.unpackHeaders)
     h3Apply(addr loop.core, m.fd, m.gen, m.stream, int(m.code),
             loop.unpackCt, loop.unpackHeaders,
             m.data.toOpenArray(bodyStart, m.data.len - 1))
-    h3Touched = true
 
 proc deferBatchFlush(loop: Loop, c: ptr Connection) =
   ## Hold this connection's flush for the rest of the outbox batch, to be released
@@ -3036,10 +3044,11 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
     loop.closeConn(c)          # connection died while the task ran
     return
   if staleReq: return
-  let bodyStart = unpackResponseInto(m.data, loop.unpackCt, loop.unpackHeaders)
-  applyResponse(addr loop.core, c, m.stream, int(m.code), loop.unpackCt,
-                loop.unpackHeaders,
-                m.data.toOpenArray(bodyStart, m.data.len - 1))
+  if not loop.answersOpen(m):
+    let bodyStart = unpackResponseInto(m.data, loop.unpackCt, loop.unpackHeaders)
+    applyResponse(addr loop.core, c, m.stream, int(m.code), loop.unpackCt,
+                  loop.unpackHeaders,
+                  m.data.toOpenArray(bodyStart, m.data.len - 1))
   if staleConn(c, m.gen) or (m.stream == 0 and c.reqSerial != m.serial):
     return                       # a drain callback it fired moved things on
   loop.resumeAfterRespond(c, m.stream)
