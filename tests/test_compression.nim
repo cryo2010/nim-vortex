@@ -19,7 +19,7 @@ when not defined(httpGzip):
   echo "SKIP: gzip response compression needs -d:httpGzip"
   quit 0
 
-import std/[unittest, os, osproc, strutils, httpcore, net, atomics]
+import std/[unittest, os, osproc, strutils, httpcore, net, atomics, options, times]
 import vortex/[settings, request, server, routing, staticfiles]
 import ./helper
 
@@ -70,6 +70,41 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     {.cast(gcsafe).}:
       appRes = res
     appReady.store(true)
+  of "/content":
+    req.serveContent(res, bigText, "text/plain", etag = "\"v1\"",
+                     lastModified = some(fromUnix(1_700_000_000)))
+  of "/own-206":
+    res.send(HttpCode(206), bigText[100 ..< 3100],
+             @[("Content-Range", "bytes 100-3099/" & $bigText.len)])
+  of "/own-206-stream":
+    res.sendHead(HttpCode(206), "text/plain",
+                 @[("Content-Range", "bytes 100-3099/" & $bigText.len)])
+    discard res.write(bigText[100 ..< 3100])
+    res.finish()
+  of "/pending":
+    # Set ahead of the send, as a middleware does.
+    res.headers["ETag"] = "\"mw\""
+    res.headers["Vary"] = "Origin"
+    res.send(Http200, bigText)
+  of "/pending-worker":
+    res.headers["ETag"] = "\"mw\""
+    res.headers["Vary"] = "Origin"
+    req.blocking: res.send(Http200, bigText)
+  of "/pending-stream":
+    res.headers["ETag"] = "\"mw\""
+    res.headers["Vary"] = "Origin"
+    res.sendHead(Http200, "text/plain")
+    discard res.write(bigText)
+    res.finish()
+  of "/pending-encoded":
+    res.headers["Content-Encoding"] = "x-own"
+    res.send(Http200, bigText)
+  of "/pending-encoded-worker":
+    res.headers["Content-Encoding"] = "x-own"
+    req.blocking: res.send(Http200, bigText)
+  of "/pending-type":
+    res.headers["Content-Type"] = "image/png"
+    res.send(Http200, bigText)
   else:        res.send(Http404)
 
 let tmp = getTempDir() / "vortex_gzip_" & $getCurrentProcessId()
@@ -79,10 +114,17 @@ createDir(assetDir)
 writeFile(assetDir / "doc.txt", bigText)     # buffered (< stream threshold), compressible
 writeFile(assetDir / "doc.bin", bigText)     # buffered, not compressible
 
+writeFile(assetDir / "tiny.txt", "tiny")
+writeFile(assetDir / "large.txt", bigText.repeat(200))   # streamed (> 512 KiB)
+
 let r = newRouter()
 let sh = staticHandler(assetDir)
 r.get("/assets/*", sh)
-for p in ["/big", "/small", "/png", "/worker", "/park", "/answer-kept", "/app"]:
+r.head("/assets/*", sh)
+for p in ["/big", "/small", "/png", "/worker", "/park", "/answer-kept", "/app",
+          "/content", "/own-206", "/own-206-stream", "/pending", "/pending-worker",
+          "/pending-stream", "/pending-encoded", "/pending-encoded-worker",
+          "/pending-type"]:
   r.get(p, RequestHandler(handler))
 var srv = newVortex(r.toHandler(),
   initVortexConfig(numThreads = 1, workerThreads = 2, compress = true)).start(0)
@@ -259,6 +301,129 @@ suite "gzip on a worker-thread send, h1 connection handling (#413)":
     check gunzipBytes(r.body) == bigText
     check s.waitForClose()
 
+proc field(head, name: string): string =
+  ## The value of a response field, several joined as one list.
+  for ln in head.splitLines:
+    let c = ln.find(':')
+    if c > 0 and cmpIgnoreCase(ln[0 ..< c], name) == 0:
+      result.add (if result.len > 0: ", " else: "") & ln[c + 1 .. ^1].strip
+
+proc rangeSuite(proto, exe, origin: string) =
+  ## Ranges and conditions beside compression (#490), over one protocol.
+  proc get(path: string, fields: varargs[string]): (string, string) =
+    let bodyf = tmp / "range.bin"
+    writeFile(bodyf, "")
+    var cmd = exe & " -s -k -m 10 -D - -o " & bodyf
+    for f in fields: cmd.add " -H '" & f & "'"
+    let (head, rc) = execCmdEx(cmd & " " & origin & path)
+    check rc == 0
+    (head, readFile(bodyf))
+
+  suite "ranges and conditional requests with compression, " & proto & " (#490)":
+    for path in ["/assets/doc.txt", "/content"]:
+      test "a part of a body is never compressed: " & path:
+        let (plain, _) = get(path)
+        let (head, body) = get(path, "Accept-Encoding: gzip", "Range: bytes=100-3099")
+        checkpoint head
+        check " 206" in head.splitLines[0]
+        check head.field("content-encoding") == ""
+        check head.field("content-range") == "bytes 100-3099/" & $bigText.len
+        check body == bigText[100 .. 3099]
+        check head.field("etag") == plain.field("etag")
+        check not head.field("etag").startsWith("W/")
+
+      test "the compressed copy has a weak tag, revalidates, and cannot be resumed: " & path:
+        let (plain, _) = get(path)
+        let (head, packed) = get(path, "Accept-Encoding: gzip")
+        checkpoint head
+        check head.field("content-encoding") == "gzip"
+        check head.field("etag") == "W/" & plain.field("etag")
+        check head.field("accept-ranges") == ""
+        let tag = head.field("etag")
+        # The 304 is the one of the response the client holds.
+        for t in [tag, plain.field("etag")]:
+          let (nm, _) = get(path, "Accept-Encoding: gzip", "If-None-Match: " & t)
+          checkpoint nm
+          check " 304" in nm.splitLines[0]
+          check nm.field("etag") == tag
+          check nm.field("vary") == "accept-encoding"
+        let (nm, _) = get(path, "If-None-Match: " & plain.field("etag"))
+        check " 304" in nm.splitLines[0]
+        check nm.field("etag") == plain.field("etag")
+        # Neither its tag nor its date makes a part of the plain bytes fit.
+        for v in [tag, head.field("last-modified")]:
+          let (again, body) = get(path, "Accept-Encoding: gzip",
+                                  "Range: bytes=100-", "If-Range: " & v)
+          checkpoint again
+          check " 200" in again.splitLines[0]
+          check body == packed
+        # A client that holds the plain bytes goes on with them.
+        let (more, rest) = get(path, "Accept-Encoding: gzip",
+                               "Range: bytes=100-", "If-Range: " & plain.field("etag"))
+        check " 206" in more.splitLines[0]
+        check rest == bigText[100 .. ^1]
+        let (byDate, _) = get(path, "Range: bytes=100-",
+                              "If-Range: " & plain.field("last-modified"))
+        check " 206" in byDate.splitLines[0]
+
+    test "a large part of a streamed file is not compressed":
+      let (head, body) = get("/assets/large.txt", "Accept-Encoding: gzip",
+                             "Range: bytes=1-")
+      check " 206" in head.splitLines[0]
+      check head.field("content-encoding") == ""
+      check body == bigText.repeat(200)[1 .. ^1]
+      let (whole, _) = get("/assets/large.txt", "Accept-Encoding: gzip")
+      check whole.field("content-encoding") == "gzip"
+      check whole.field("etag").startsWith("W/")
+      check whole.field("accept-ranges") == ""
+
+    test "an application's own 206 is not compressed":
+      for path in ["/own-206", "/own-206-stream"]:
+        let (head, body) = get(path, "Accept-Encoding: gzip")
+        checkpoint path & "\n" & head
+        check head.field("content-encoding") == ""
+        check body == bigText[100 ..< 3100]
+
+    test "headers set in res.headers count, and Vary keeps what it had":
+      for path in ["/pending", "/pending-worker", "/pending-stream"]:
+        let (head, body) = get(path, "Accept-Encoding: gzip")
+        checkpoint path & "\n" & head
+        check head.field("content-encoding") == "gzip"
+        check head.field("vary") == "Origin, accept-encoding"
+        check head.field("etag") == "W/\"mw\""
+        check gunzipBytes(body) == bigText
+      for path in ["/pending-encoded", "/pending-encoded-worker"]:
+        let (head, body) = get(path, "Accept-Encoding: gzip")
+        check head.field("content-encoding") == "x-own"
+        check body == bigText
+      let (head, body) = get("/pending-type", "Accept-Encoding: gzip")
+      check head.field("content-type") == "image/png"
+      check head.field("content-encoding") == ""
+      check body == bigText
+
+    test "HEAD says what GET does, small, compressed or streamed":
+      for name in ["tiny.txt", "doc.txt", "large.txt"]:
+        let path = "/assets/" & name
+        for coding in ["identity", "gzip"]:
+          let (head, _) = get(path, "Accept-Encoding: " & coding)
+          let (asked, _) = get(path & " -I", "Accept-Encoding: " & coding)
+          checkpoint name & " " & coding & "\n" & head & asked
+          check head.field("etag").len > 0
+          for field in ["etag", "content-encoding", "content-length", "vary",
+                        "accept-ranges", "last-modified"]:
+            check asked.field(field) == head.field(field)
+
+    test "If-Match takes the tag of the plain bytes, and no weak one":
+      let (plain, _) = get("/assets/doc.txt")
+      for (tag, code) in {plain.field("etag"): " 200",
+                          "W/" & plain.field("etag"): " 412"}:
+        let (head, _) = get("/assets/doc.txt", "Accept-Encoding: gzip",
+                            "If-Match: " & tag)
+        check code in head.splitLines[0]
+
+rangeSuite("HTTP/1.1", curlBin, base)
+rangeSuite("HTTP/2", curlBin & " --http2-prior-knowledge", base)
+
 stopApp.store(true)
 joinThread(appThread)
 srv.close()
@@ -286,6 +451,8 @@ else:
         check low.startsWith("http/3 200")
         check "content-encoding: gzip" in low
         check gunzipBytes(readFile(bodyf)) == bigText
+    rangeSuite("HTTP/3", h3curlBin & " --http3-only",
+               "https://localhost:" & $srv3.port)
   removeDir(certFile.parentDir)
 removeDir(tmp)
 echo "gzip compression ok"

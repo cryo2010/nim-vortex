@@ -300,6 +300,10 @@ An eligible response is compressed with the best encoding `Accept-Encoding` offe
 adding `Content-Encoding` + `Vary: Accept-Encoding`. Negotiation honors q-values (`gzip;q=0` opts out);
 on a tie the server prefers **br**, then **zstd**, then **gzip**. A range (`206`) is never compressed. A `blocking:` body negotiates from its own request, but a kept `Response` answered from a worker or a thread your application owns has no request to read `Accept-Encoding` from, so it negotiates nothing and goes out as identity.
 
+A compressed response has other bytes than the ones its `ETag` was made for, so a strong tag becomes a weak one
+(`"v1"` is sent as `W/"v1"`), and `Accept-Ranges` is left out. `If-None-Match` still gets its `304` from
+`res.sendFile`, `staticHandler` and `req.serveContent`; if you compare tags yourself, ignore the `W/`.
+
 The **inbound** direction is opt-in with `config.decompressRequest`: a request
 whose `Content-Encoding` is `gzip`, `br`, or `zstd` is transparently decoded into `req.body`,
 a gzip body of several members and a zstd one of several frames included. A body that does not
@@ -1149,7 +1153,7 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
   applies the same rules.)
 - **Byte ranges**: `Range` yields `206 Partial Content` with `Content-Range`
   (single range; `If-Range` honored), `416` when unsatisfiable, and
-  `Accept-Ranges: bytes` is always advertised. (Multiple ranges on a streamed
+  `Accept-Ranges: bytes` is advertised, except on a [compressed](#compression) copy. (Multiple ranges on a streamed
   file serve the full `200`; `req.serveContent` emits `multipart/byteranges`.)
 - **Traversal safety**: the request path is percent-decoded and normalized, any
   `..` escape or NUL is refused, and the resolved path (symlinks included) must

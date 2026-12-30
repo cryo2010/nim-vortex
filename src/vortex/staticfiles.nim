@@ -224,10 +224,15 @@ proc serveResolved(req: Request, res: Response, data: string)
   # If-None-Match / If-Modified-Since -> 304. Shared with request.serveContent.
   let condEtag = if useEtag: etag else: ""
   let condLastMod = if useLastMod: some(mtime) else: none(Time)
+  let mime = if contentType.len > 0: contentType else: mimeType(real)
+  # Whether the whole file would go out compressed, see serveContent (#490).
+  let coded = res.codingFor(200, mime, size, res.withPending(hdrs)).len > 0
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       condEtag, condLastMod, req.method in {HttpGet, HttpHead})
-  of pcNotModified: res.send(Http304, "", hdrs & caching); return
+  of pcNotModified:
+    res.send(Http304, "", (if coded: codedHeaders(hdrs, "") else: hdrs) & caching)
+    return
   of pcFailed:      res.send(HttpCode(412), "", hdrs); return
   of pcProceed:     discard
 
@@ -240,7 +245,8 @@ proc serveResolved(req: Request, res: Response, data: string)
   let rangeHdr = if req.method in {HttpGet, HttpHead}: req.header("range")
                  else: ""             # RFC 9110 14.2: no other method has ranges
   if rangeHdr.len > 0 and size > 0:
-    if ifRangeApplies(req.header("if-range"), condEtag, condLastMod):
+    if ifRangeApplies(req.header("if-range"), condEtag,
+                      if coded: none(Time) else: condLastMod):
       let (satisfiable, ranges) = parseRanges(rangeHdr, size)
       if not satisfiable:
         hdrs.add ("Content-Range", "bytes */" & $size)
@@ -252,7 +258,6 @@ proc serveResolved(req: Request, res: Response, data: string)
         s = ranges[0].start; e = ranges[0].finish; partial = true
   hdrs.add caching
 
-  let mime = if contentType.len > 0: contentType else: mimeType(real)
   # The byte window to serve: the requested range, or the whole file.
   let startOff = if partial: s else: 0'i64
   let respLen  = if partial: e - s + 1 else: size

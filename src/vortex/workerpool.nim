@@ -28,6 +28,8 @@ type
     target*: string                    ## raw request-target (path + query)
     headers*: seq[(string, string)]    ## all request headers, pseudo-headers kept
     trailers*: seq[(string, string)]   ## request trailers (fields after the body)
+    respHeaders*: seq[(string, string)] ## res.headers as of the dispatch: what
+                                       ## a worker's send is merged with
     body*: string
     params*: seq[(string, string)]     ## route params captured by the router
     remoteAddr*: string

@@ -358,6 +358,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loop unable to hear of new connections (macOS and the BSDs), until the socket's
   number was used again: the flush that had called the callback went on with the
   closed socket (#504)
+- A download that `compress` packed can be resumed. The compressed `200` had the
+  strong `ETag` of the plain bytes, so a client that asked for the rest of its copy
+  was given plain bytes to append. A compressed response now has a weak `ETag`
+  (`W/"..."`) and no `Accept-Ranges`, and so has the `304` that stands for one:
+  `If-None-Match` still works, and `If-Range` gets the whole file. Compression also
+  takes note of what is set in `res.headers`: a `Content-Encoding` there means the
+  body is encoded already, and a `Vary`, such as `cors()` sets, is added to and no
+  longer replaced. (#490)
 - With `compress`, a byte range of a file or of `serveContent` goes out as it is. It
   was compressed on its own, under a `Content-Range` that counts uncompressed bytes,
   so a client that resumed a download put together a corrupt file. (#476)

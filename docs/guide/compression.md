@@ -12,6 +12,10 @@ An eligible response is compressed with the best encoding `Accept-Encoding` offe
 adding `Content-Encoding` + `Vary: Accept-Encoding`. Negotiation honors q-values (`gzip;q=0` opts out);
 on a tie the server prefers **br**, then **zstd**, then **gzip**. A range (`206`) is never compressed. A `blocking:` body negotiates from its own request, but a kept `Response` answered from a worker or a thread your application owns has no request to read `Accept-Encoding` from, so it negotiates nothing and goes out as identity.
 
+A compressed response has other bytes than the ones its `ETag` was made for, so a strong tag becomes a weak one
+(`"v1"` is sent as `W/"v1"`), and `Accept-Ranges` is left out. `If-None-Match` still gets its `304` from
+`res.sendFile`, `staticHandler` and `req.serveContent`; if you compare tags yourself, ignore the `W/`.
+
 ## Requests
 
 The **inbound** direction is opt-in with `config.decompressRequest`: a request

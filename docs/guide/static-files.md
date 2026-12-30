@@ -29,7 +29,7 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
   applies the same rules.)
 - **Byte ranges**: `Range` yields `206 Partial Content` with `Content-Range`
   (single range; `If-Range` honored), `416` when unsatisfiable, and
-  `Accept-Ranges: bytes` is always advertised. (Multiple ranges on a streamed
+  `Accept-Ranges: bytes` is advertised, except on a [compressed](/guide/compression) copy. (Multiple ranges on a streamed
   file serve the full `200`; `req.serveContent` emits `multipart/byteranges`.)
 - **Traversal safety**: the request path is percent-decoded and normalized, any
   `..` escape or NUL is refused, and the resolved path (symlinks included) must

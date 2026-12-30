@@ -39,7 +39,8 @@ export request except dispatchBlockingData, dispatchBlockingResult,
                       fileChunkFailed,
                       failRequest, addDrainWaiter, turnSpent, attachSink,
                       promptBody, BodySink, noteRoute, reportError,
-                      handlerRaised, setBodyLimit
+                      handlerRaised, setBodyLimit,
+                      withPending, codingFor, codedHeaders
 export server
 export routing
 export cors

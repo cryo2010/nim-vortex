@@ -1621,15 +1621,6 @@ when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
     negotiate(ae, offered, matchEncoding)
 
   # --- streaming compression (res.sendHead/write/finish, SSE, file streaming) --
-  proc negotiateStreamEnc(res: Response, contentType: string,
-                          headers: openArray[(string, string)]): string =
-    ## The encoding to stream a sendHead body with, or "" for identity. Same
-    ## eligibility as send() minus the size threshold (the length is unknown).
-    if not res.core.config.compress or not compressibleType(contentType) or
-        encodingSettled(headers):
-      return ""
-    chooseEncoding(res.request)
-
   proc makeStreamComp(enc: string): RootRef =
     ## A streaming compressor for `enc` (a CompressStream, stored type-erased as
     ## RootRef), or nil. The one place the algorithm name selects a backend.
@@ -1653,6 +1644,53 @@ proc contentTypeOf(headers: openArray[(string, string)]): string =
   for (n, v) in headers:
     if cmpIgnoreCase(n, "content-type") == 0: return v
 
+proc withPending*(res: Response,
+                 headers: openArray[(string, string)]): seq[(string, string)] =
+  ## Internal: `headers` as they go out, merged with the pending `res.headers`: from the
+  ## loop's table, or on a worker from the task's snapshot.
+  if currentThreadId() == res.core.threadId:
+    if res.core.respHeaders.len > 0:
+      let key = reqKey(res.fd, res.gen, res.stream, res.serial)
+      if res.core.respHeaders.hasKey(key):
+        return res.core.respHeaders[key].mergedWith(headers)
+  else:
+    let snap = res.request.snap
+    if snap != nil and snap.respHeaders.len > 0:
+      return ResponseHeaders(s: snap.respHeaders).mergedWith(headers)
+  @headers
+
+proc codingFor*(res: Response, code: int, contentType: string, length: int64,
+                headers: openArray[(string, string)]): string =
+  ## Internal: the content coding the server applies to this response, or "" if it
+  ## goes out as it is. `length` is -1 for a body of unknown length. `headers` are
+  ## all of the response (see withPending).
+  when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
+    # A 206 of several ranges has its Content-Range fields in the body (#490).
+    if not res.core.config.compress or code == 206 or
+        length in 0'i64 ..< compressMinSize or
+        not compressibleType(contentType) or encodingSettled(headers):
+      return ""
+    result = chooseEncoding(res.request)
+
+proc codedHeaders*(headers: openArray[(string, string)],
+                   coding: string): seq[(string, string)] =
+  ## Internal: `headers` for a response the server compresses, and with an empty
+  ## `coding` for the 304 that stands for one. The bytes are not those the
+  ## application's entity tag names, so the tag becomes a weak one (RFC 9110
+  ## 8.8.3): it still answers If-None-Match with a 304, and no longer lets
+  ## If-Range join parts of two codings. Ranges are not offered (#490).
+  var vary = ""
+  for (n, v) in headers:
+    case n.toLowerAscii
+    of "accept-ranges": discard
+    of "etag": result.add (n, if v.startsWith("W/"): v else: "W/" & v)
+    of "vary": vary.add (if vary.len > 0: ", " else: "") & v
+    else: result.add (n, v)
+  if coding.len > 0: result.add ("content-encoding", coding)
+  if "accept-encoding" notin vary.toLowerAscii:
+    vary.add (if vary.len > 0: ", " else: "") & "accept-encoding"
+  result.add ("vary", vary)
+
 proc toHeaderPairs(j: JsonNode): seq[(string, string)] =
   ## Header pairs from a JSON object: string values pass through, others are
   ## stringified (`{"X-Count": 5}` -> `("X-Count", "5")`).
@@ -1665,12 +1703,13 @@ proc sendBody(res: Response, code: HttpCode, body: openArray[char],
   ## Shared send path. Content-Type is `defaultCt` unless `headers` already
   ## carries one, which then wins (never a duplicate). Compresses when eligible.
   let ctHdr = contentTypeOf(headers)
-  let effCt = if ctHdr.len > 0: ctHdr else: defaultCt   # for compressibility
   let writeCt = if ctHdr.len > 0: "" else: defaultCt    # skip if headers have it
   when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
-    if res.core.config.compress and body.len >= compressMinSize and
-        compressibleType(effCt) and not encodingSettled(headers):
-      let enc = chooseEncoding(res.request)
+    if res.core.config.compress and body.len >= compressMinSize:
+      let all = res.withPending(headers)
+      let allCt = contentTypeOf(all)
+      let enc = res.codingFor(int(code), if allCt.len > 0: allCt else: defaultCt,
+                              body.len, all)
       var packed = ""
       when defined(httpBrotli):
         if enc == "br": packed = brotli(body)
@@ -1679,11 +1718,9 @@ proc sendBody(res: Response, code: HttpCode, body: openArray[char],
       when defined(httpGzip):
         if enc == "gzip": packed = gzip(body)
       if packed.len > 0 and packed.len < body.len:
-        var hh = newSeqOfCap[(string, string)](headers.len + 2)
-        for h in headers: hh.add h
-        hh.add ("content-encoding", enc)
-        hh.add ("vary", "accept-encoding")
-        sendRaw(res, code, packed, writeCt, hh)
+        # A Content-Type set in res.headers wins over `writeCt`, as ever.
+        sendRaw(res, code, packed, if allCt.len > 0: "" else: writeCt,
+                codedHeaders(all, enc))
         return
   sendRaw(res, code, body, writeCt, headers)
 
@@ -1925,16 +1962,23 @@ proc serveContent*(req: Request, res: Response, body: openArray[char],
   let caching = if cacheControl.len > 0: @[("Cache-Control", cacheControl)]
                 else: @[]
 
+  # Whether the whole body would go out compressed (#490): then its 304 has the
+  # headers of that response, and a date in If-Range is no proof that the client's
+  # part is of the uncompressed one, as both have the same Last-Modified.
+  let coded = res.codingFor(200, contentType, size, res.withPending(hdrs)).len > 0
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       etag, lastModified, isGetHead)
-  of pcNotModified: send(res, Http304, "", hdrs & caching); return
+  of pcNotModified:
+    send(res, Http304, "", (if coded: codedHeaders(hdrs, "") else: hdrs) & caching)
+    return
   of pcFailed:      send(res, HttpCode(412), "", hdrs); return
   of pcProceed:     discard
 
   var ranges: seq[ByteRange]
   if isGetHead and req.header("range").len > 0 and
-      ifRangeApplies(req.header("if-range"), etag, lastModified):
+      ifRangeApplies(req.header("if-range"), etag,
+                     if coded: none(Time) else: lastModified):
     let (ok, rs) = parseRanges(req.header("range"), size)
     if not ok:
       hdrs.add ("Content-Range", "bytes */" & $size)
@@ -2440,9 +2484,6 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
       res.core.respHeaders.del hkey
     else:
       userHeaders = @headers
-    # Inject the security-headers baseline here too (a streaming response's head;
-    # merged once, not per chunk).
-    var hdrs = withSecHeaders(res.core, userHeaders)
     # A Content-Type among the merged headers (a pending res.headers entry or
     # the send argument) wins over the sendHead argument, exactly as in
     # applyResponse's buffered path: every emitter below gets `ct`, so the head
@@ -2452,14 +2493,13 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
              else: contentType
     # Negotiate streaming compression up front: it drops Content-Length (the
     # compressed size is unknown -> chunked) and adds Content-Encoding + Vary.
-    var enc = ""
-    when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
-      let wireCt = if headersHaveCt(userHeaders): contentTypeOf(userHeaders)
-                   else: contentType
-      enc = negotiateStreamEnc(res, wireCt, userHeaders)
-      if enc.len > 0:
-        hdrs.add ("content-encoding", enc)
-        hdrs.add ("vary", "accept-encoding")
+    let wireCt = if headersHaveCt(userHeaders): contentTypeOf(userHeaders)
+                 else: contentType
+    let enc = res.codingFor(int(code), wireCt, contentLength, userHeaders)
+    if enc.len > 0: userHeaders = codedHeaders(userHeaders, enc)
+    # Inject the security-headers baseline here too (a streaming response's head;
+    # merged once, not per chunk).
+    let hdrs = withSecHeaders(res.core, userHeaders)
     let effLen = if enc.len > 0: -1 else: contentLength
     # h2/h3 get effLen as well, so the codec can reconcile what it declared against
     # the body the producer actually writes and reset the stream on a mismatch --
@@ -3513,6 +3553,9 @@ proc snapshotRequest(req: Request): ReqSnapshot =
     result.clientCertDer = tlscodec.peerCertDer(req.clientSsl)
   result.bodyComplete = req.bodyComplete
   result.headers = req.allHeaders
+  if req.core.respHeaders.len > 0:
+    result.respHeaders = req.core.respHeaders.getOrDefault(
+      reqKey(req.fd, req.gen, req.stream, req.serial)).s
   if req.core.config.tracksRequests:
     result.route = req.knownRoute
     result.protocol = req.protocol
