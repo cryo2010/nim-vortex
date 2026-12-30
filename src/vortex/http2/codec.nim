@@ -1723,13 +1723,10 @@ proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
     c.dlKind = dkNone
     c.deadline = 0
   # Hand over any frames the client pipelined with the CONNECT handshake
-  # (buffered in st.body before acceptance). They are pumped once the handler
-  # installs onMessage (see h2Input), not here, so no message is dispatched
-  # into a nil callback.
-  if st.body.len > 0:
-    w.inBuf.add st.body
-    st.body.setLen(0)
-  w.preAcceptFin = st.endStreamSeen
+  # (buffered in st.body before acceptance), with the stream credit they have yet
+  # to get, and its END_STREAM.
+  wsHandOver(h2.core, w, move st.body, st.endStreamSeen,
+             h2.streamRecvWindow - st.recvRemaining - st.pendingWindow)
   var hb = ""
   h2.emitTableSizeUpdate(hb)
   encodeStatus(hb, 200)
@@ -2242,13 +2239,12 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # the connection window credited below.
       if (fh.flags and flagEndStream) != 0: h2.noteEndStream(st)
       if not st.bodyRefused: h2.refuseBody(c, sid)
-    elif st.isWsConnect and st.body.len + dataLen > h2.maxBody:
-      h2.streamError(c, sid, errRefusedStream)
     elif st.isWsConnect:
-      # WebSocket frames can arrive in the same read batch as the Extended
-      # CONNECT HEADERS, before the handler runs acceptWebSocket. Buffer them
-      # in st.body (bounded by the check above); h2WsAccept moves them
-      # into the WsConn's inBuf, pumped once the handler installs onMessage.
+      # WebSocket frames can arrive before the handler runs acceptWebSocket, in the
+      # same read batch as the Extended CONNECT HEADERS or while it awaits. Buffer
+      # them in st.body, which h2WsAccept hands to the WsConn. The stream gets no
+      # credit for them until then, so its window bounds them (#493).
+      wsHeld = true
       if dataLen > 0:
         let old = st.body.len
         st.body.setLen(old + dataLen)

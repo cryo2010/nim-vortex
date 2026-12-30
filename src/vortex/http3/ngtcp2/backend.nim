@@ -685,36 +685,18 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     return
   if st.isWsConnect:
     # Same tunnel, before acceptance: the stream dispatched on headers, so DATA
-    # coalesced with the Extended CONNECT handshake arrives while there is no
-    # WsConn to feed. These are WebSocket bytes, not a request body, so bound
-    # them by the ceiling wsFeed applies post-accept and leave them out of the
-    # per-connection buffered-body aggregate: otherwise a client flooding
-    # unaccepted CONNECT streams could park maxBodySize of framing each and pin
-    # that aggregate, which is meant for request bodies (#263). h3WsAccept hands
-    # the bytes to the WsConn (#259).
-    let wsCap = satAdd(h3c.core.config.maxWsMessage, 1024)
-    if len > 0: st.bodyAt = h3c.core.nowSec         # (h3SweepUploads)
-    if st.body.len + int(len) > wsCap:
-      # Over the WebSocket bound before acceptance: there is no WsConn yet to
-      # carry the 1009 close wsFeed would send, so reject the handshake by
-      # resetting the stream (the h3 twin of the h2 REFUSED_STREAM on this same
-      # bound) rather than claiming a malformed request with H3_MESSAGE_ERROR.
-      # Return the connection-window credit for the discarded bytes first, as
-      # the oversize-body path below does, or the shared window leaks.
-      if len > 0 and h3c.vq != nil: vqConnConsume(h3c.vq, len)
-      if h3c.vq != nil: vqStreamReset(h3c.vq, sid, 0x010b)  # H3_REQUEST_REJECTED
-      dropStream(h3c, usid, RequestOutcome.Aborted)   # its handler may be waiting
-      return
+    # coalesced with the Extended CONNECT handshake, or sent while the handler
+    # awaits, arrives while there is no WsConn to feed; h3WsAccept hands it over
+    # (#259). These are WebSocket bytes, not a request body, so they stay out of the
+    # per-connection buffered-body aggregate, which is meant for request bodies
+    # (#263). The connection's window gets its credit at once, as above, the
+    # stream's only once they are consumed, so that window bounds them (#493).
     if len > 0:
+      st.bodyAt = h3c.core.nowSec                   # (h3SweepUploads)
       let old = st.body.len
       st.body.setLen(old + int(len))
       copyMem(addr st.body[old], data, int(len))
-      if h3c.vq != nil:
-        # Credit as tunnel bytes, exactly as the accepted path above does: the
-        # bound here (not the receive window) is what caps the memory held, and
-        # the handover into inBuf does not credit again, so nothing is counted
-        # twice across acceptance.
-        vqStreamConsume(h3c.vq, sid, len)
+      if h3c.vq != nil: vqConnConsume(h3c.vq, len)
     return
   # The route's own limit counts the whole body; the server's applies to a body
   # held in memory, so not to a streaming route's (see overLimit in the h2 codec).
@@ -1676,20 +1658,10 @@ proc h3WsAccept*(core: ptr LoopCore, conn: H3Conn, sid: uint64, fd: int32,
   st.ws = w
   vqStreamTunnel(conn.vq, int64(sid))
   # Hand over any frames the client pipelined with the Extended CONNECT
-  # handshake. An Extended-CONNECT stream dispatches on headers, so DATA that
-  # arrived in the same packet burst landed in st.body while st.ws was nil; move
-  # it into the WsConn instead of dropping it (#259). They are pumped once the
-  # handler installs onMessage (see the post-accept pump in eventloop's h3Drive),
-  # not here, so no message is dispatched into a nil callback. Mirrors h2WsAccept.
-  if st.body.len > 0:
-    w.inBuf.add st.body
-    st.body.setLen(0)
-  # The client may also have half-closed (FIN) the stream before the handler
-  # accepted it: cbStreamEnd could not deliver the peer-close then (there was no
-  # WsConn yet), so carry the FIN over for the post-accept pump to replay,
-  # otherwise the application's onClose never fires and the handle lingers until
-  # the idle sweep reaps it (#261). Twin of h2WsAccept's endStreamSeen.
-  w.preAcceptFin = st.finSeen
+  # handshake (#259), and its FIN (#261), as h2WsAccept does: DATA that arrived
+  # while there was no WsConn is in st.body.
+  let held = st.body.len
+  wsHandOver(core, w, move st.body, st.finSeen, held)
   var hdrs: seq[(string, string)] = @[(":status", "200")]
   if core.serverHeader.len > 0: hdrs.add ("server", core.serverHeader)
   hdrs.add ("date", core.dateStr)

@@ -83,7 +83,6 @@ type
     flush*: WsFlush
     inBuf*: string           ## h2/h3 inbound bytes accumulated from DATA frames
     inPos: int               ## how far of them the pump got
-    preAcceptFin*: bool      ## client half-closed (END_STREAM) before accept
     pinnedByWorker*: bool    ## a per-stream ws.blocking worker holds this h2/h3
                              ## stream (the per-stream twin of pkWsBlocking; at
                              ## most one ws.blocking runs per stream, so a bool
@@ -358,6 +357,19 @@ proc wsPumpLater*(core: ptr LoopCore, c: ptr Connection) =
   ## was answered. No event is to come for either.
   if c.rlen > 0 or c.readParked or c.peerHalfClosed:
     let w = WsConn(c.ws)
+    w.resumeDue = true
+    wsQueueDue(core, w)
+
+proc wsHandOver*(core: ptr LoopCore, w: WsConn, early: sink string, fin: bool,
+                 uncredited: int) =
+  ## An h2/h3 WebSocket was accepted: what the client sent before that, and whether
+  ## it has ended its side. The loop goes on with it (driveWsDue) once the callbacks
+  ## are installed, whether the accept was made in the dispatch or after an `await`:
+  ## no event is to come for it (#493).
+  w.inBuf = early
+  w.uncredited = uncredited
+  w.peerFin = fin
+  if fin or w.inBuf.len > 0:
     w.resumeDue = true
     wsQueueDue(core, w)
 

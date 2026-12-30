@@ -157,7 +157,6 @@ when not defined(plainHttp):
 
   suite "how HTTP/3 requests end":
     var core: LoopCore
-    core.config.maxWsMessage = 1000
     var conn = H3Conn(core: addr core)
     core.h3slots.setLen 1
 
@@ -167,7 +166,7 @@ when not defined(plainHttp):
       addr conn.streams[0]
 
     test "a WebSocket is told of its reset, accepted or not":
-      for how in ["too much data", "bad trailers", "bad trailers, accepted"]:
+      for how in ["bad trailers", "bad trailers, accepted"]:
         checkpoint how
         var drains, closes = 0
         let st = request()
@@ -177,12 +176,8 @@ when not defined(plainHttp):
         if how == "bad trailers, accepted":
           st.ws = WsConn(onClose: proc (ws: WebSocket, code: uint16,
                                         reason: string) {.gcsafe.} = inc closes)
-        if how.startsWith("bad trailers"):
-          var h = VqHeader(name: ":path", name_len: 5, value: "/", value_len: 1)
-          cbHeaders(nil, cast[pointer](conn), 0, addr h, 1)
-        else:
-          var data: array[4096, uint8]
-          cbBody(nil, cast[pointer](conn), 0, addr data[0], csize_t(data.len))
+        var h = VqHeader(name: ":path", name_len: 5, value: "/", value_len: 1)
+        cbHeaders(nil, cast[pointer](conn), 0, addr h, 1)
         check conn.streams.len == 0
         check drains == 1
         check closes == (if how == "bad trailers, accepted": 1 else: 0)

@@ -431,6 +431,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has a turn of about 2 ms on every protocol, and what is left waits for its next one.
   An HTTP/2 `WINDOW_UPDATE` no longer searches all streams for a response that may go on.
   (#478)
+- Over HTTP/2 and HTTP/3, what a client sent before the handler accepted its
+  WebSocket after an `await` was not handled until the client sent more, its close
+  included. It also no longer costs the client the stream if it is more than a
+  message: flow control holds it up. (#493)
 - A WebSocket client that went on sending after it had passed `maxWsSendBacklog`
   could be left connected over HTTP/2 and HTTP/3 although `onClose` had run, with
   all it sent buffered until the server ran out of memory. Once a WebSocket is over,

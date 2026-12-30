@@ -2,7 +2,8 @@
 ## HTTP/2 and HTTP/3: the client that never reads (#483, #484), that is still
 ## sending when the server closes (#468), that sends more than the application keeps
 ## up with (#469), that ends its side in ways it may or may not (#470, #487), or
-## whose message is too big (#486); and the handshakes that are refused (#488). The conforming paths are in
+## whose message is too big (#486); the handshakes that are refused (#488); and what
+## arrives before the handler accepts (#493). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
@@ -400,6 +401,67 @@ for kind in Kind:
           check closedOnce()
           check code.load == 1009
         p.close()
+
+  suite "before the handler accepts, " & $kind:
+    proc accept() =
+      ## By a request on another connection, so nothing arrives on the first one.
+      if kind == h3:
+        when not defined(plainHttp):
+          let q = h3Connect(int(secure.port))
+          check q.get("/accept").status == 200
+          q.close()
+      else:
+        check rawExchange(plain.port, "GET /accept HTTP/1.1\r\nHost: x\r\n" &
+          "Connection: close\r\n\r\n").startsWith("HTTP/1.1 200")
+
+    test "what the client sent is handled without more from it (#493)":
+      for how in ["messages", "close frame", "end"]:
+        checkpoint how
+        start()
+        var p = open(kind, "/late")
+        p.send(text("one") & text("two") &
+               (if how == "close frame": buildFrame(opClose, "\x03\xe8") else: ""),
+               fin = how == "end")
+        p.take(300)
+        check handled.load == 0
+        accept()
+        check p.sees(if how == "messages": handled.load == 2 else: p.ended)
+        p.take(100)
+        if kind == h1:                       # the response head is in front
+          p.buf = p.buf[p.buf.find("\r\n\r\n") + 4 .. ^1]
+        check p.texts == @["one", "two"]
+        if how != "messages":
+          check p.closeCode == 1000
+          check closedOnce()
+        p.close()
+
+    test "it is bounded, and the client held up (#493)":
+      start()
+      var p = open(kind, "/late")
+      const count = 60                       # 3 MB, past any window and message
+      if kind == h2:
+        check p.room > 0
+        var f = ""
+        for i in 0 ..< p.room div 1000:
+          f.addData(1, text("quiet" & repeat('q', 1000 - 13)))
+          p.room -= 1000
+          p.connRoom -= 1000
+        p.c.sendAll(f)
+        p.take(500)
+        check p.granted == 0
+        check p.reset < 0
+      elif kind == h3:
+        for i in 0 ..< count: p.send text("quiet" & repeat('q', 50_000))
+        p.take(500)
+        check p.reset < 0
+      check handled.load == 0
+      accept()
+      if kind == h3: check p.sees(handled.load == count)
+      elif kind == h2: check p.sees(p.granted > 0)
+      p.send text("done")
+      check p.sees("done" in p.texts or kind == h1 and "done" in p.buf)
+      check closes.load == 0
+      p.close()
 
   suite "the end, " & $kind:
     test "a client that is still sending gets the close frame (#468)":

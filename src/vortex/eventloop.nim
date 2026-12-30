@@ -1382,19 +1382,6 @@ proc h2Input(loop: Loop, c: ptr Connection) =
       {.gcsafe.}:
         loop.callHandler(req, response(req))
     except Exception: req.failRequest()
-    # A freshly-accepted RFC 8441 WebSocket may hold frames the client
-    # pipelined with the CONNECT handshake (buffered during accept). Pump them
-    # now that the handler has installed onMessage; deliver a deferred
-    # peer-close if the client half-closed before we accepted.
-    if h2StreamAlive(c, sid):
-      let w = wsConnForStream(addr loop.core, c, sid)
-      if w != nil and (w.inBuf.len > 0 or w.preAcceptFin):
-        if w.inBuf.len > 0:
-          wsFeed(addr loop.core, c, w, "")
-        if w.preAcceptFin and h2StreamAlive(c, sid):
-          w.preAcceptFin = false
-          wsPeerClosed(addr loop.core, c, w)
-        loop.flushOut(c)
     if h2.ready.len > 0 and loop.core.addr.turnOver:
       c.inputLeft = true
       break
@@ -2750,8 +2737,7 @@ when not defined(plainHttp):
         # rejected. Either way the request was already refused on the wire, so
         # running the handler now would give a rejected request its side effects
         # (the h2 twin returns before adding the stream to its ready list, in
-        # finishHeaders). Mirrors the h3StreamAlive check the post-accept
-        # WebSocket pump below makes (#237).
+        # finishHeaders) (#237).
         let ready = h3ConnOf(addr loop.core, h3SlotFd(slot), gen)
         if ready == nil or not h3StreamAlive(ready, sid) or
             h3StreamRejected(ready, sid) or h3Failed(ready):
@@ -2766,26 +2752,6 @@ when not defined(plainHttp):
             {.gcsafe.}:
               loop.callHandler(req, response(req))
           except Exception: req.failRequest()
-          # A freshly-accepted RFC 9220 WebSocket may hold frames the client
-          # pipelined with the Extended CONNECT handshake (they arrived before the
-          # handler ran and were seeded into the WsConn by h3WsAccept). Pump them
-          # now that the handler has installed onMessage -- otherwise they sit in
-          # inBuf until the client happens to send more (#259) -- and deliver a
-          # deferred peer-close if the client half-closed before we accepted
-          # (#261). The ngPump below puts any frames this produced on the wire.
-          # Twin of the h2 post-accept pump in dispatchH2.
-          let h3c = h3ConnOf(addr loop.core, h3SlotFd(slot), gen)
-          if h3c != nil and h3StreamAlive(h3c, sid):
-            # Resolve the WsConn ref before feeding: wsFeed can tear the stream
-            # down, invalidating any ptr into the streams table.
-            let stp = h3StreamPtr(h3c, sid)
-            let w = if stp.ws != nil: WsConn(stp.ws) else: nil
-            if w != nil and (w.inBuf.len > 0 or w.preAcceptFin):
-              if w.inBuf.len > 0:
-                wsFeed(addr loop.core, nil, w, "")
-              if w.preAcceptFin and h3StreamAlive(h3c, sid):
-                w.preAcceptFin = false
-                wsPeerClosed(addr loop.core, nil, w)
         except Exception as e:
           reportWsError(addr loop.core, h3SlotFd(slot), uint32(sid), e)
           h3Fail(ready)
