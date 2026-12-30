@@ -471,6 +471,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
+- A `req.onBody` sink on a route that is not streamed, such as one a middleware sets,
+  leaves `req.body` as it is for the handler over HTTP/2 and HTTP/3 too. It was empty
+  there. (#500)
 - PROXY protocol: a v2 header may be as long as the format allows. Over 520 bytes,
   which a client certificate from HAProxy easily is, the connection was dropped. A v1
   line is refused if its addresses are not of the family it names or a port is not

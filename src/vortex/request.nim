@@ -2257,7 +2257,8 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ##
   ## Bytes that arrived before the registration are delivered, so it may follow
   ## an `await`. If the whole body is already here (always so in a buffered
-  ## handler), `cb` runs once, inside this call, with all of it and `last` true.
+  ## handler), `cb` runs once, inside this call, with all of it and `last` true;
+  ## `req.body` of a buffered handler keeps it.
   ##
   ## One sink per request. A second call takes over the rest of the body; once
   ## the first sink was given any of it, no sink sees all of it and
@@ -2326,6 +2327,15 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
   elif rs != nil and rs.bodyTaken and not rs.bodyEnded: rs.bodySplit = true
   if rs == nil or (rs.bodyTaken and rs.bodyEnded):
     req.endSink(cb)
+    return
+  if (req.fd < 0 or req.stream != 0) and rs.bodyEnded and not rs.reqStreaming and
+      req.method != HttpConnect:
+    # Dispatched as buffered: the sink of a middleware, say, gets a copy, and the
+    # handler still finds the body in req.body, as over HTTP/1.1 below (#500).
+    # (What comes behind the CONNECT of a WebSocket is not a body.)
+    rs.bodyTaken = true
+    let data = req.body
+    cb(data, true)
     return
   if req.fd < 0:
     when not defined(plainHttp):
