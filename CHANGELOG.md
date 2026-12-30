@@ -683,7 +683,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Not covered, and now described in "What handlers share" in the guide, with what to
   do: a plain `ref object` that handlers copy (make it a `ref object of RootObj`, or
   build with `--mm:atomicArc`, or for some types with `-d:gcAtomicArc` after
-  `--mm:orc`: Nim 2.4 drops one before it, #489), a type that refers to itself in a
+  `--mm:orc`: Nim 2.4 drops one before it), a type that refers to itself in a
   table or behind such an object, which `-d:gcAtomicArc` does not help (#489), and
   closures and refs that handlers store in shared state while the server runs (one
   state per loop, or `--mm:atomicArc`). `--mm:arc`, where nothing can be done, gives a warning, and
