@@ -12,7 +12,7 @@ when defined(nimdoc):
   const osInvalidSocket = SocketHandle(-1)
 else:
   import std/[posix, nativesockets, net]
-import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate
+import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs
 when not defined(plainHttp):
   import ./transport/tls
   import ./http3/handover
@@ -164,6 +164,7 @@ type
     handler, streamRoute, onComplete, onError: RawClosure
                                 ## what the loops call, owned by the Vortex
                                 ## object (see abandon)
+    sharedRefs: SharedRefs      ## what those reach, until the loops are gone
     outboxes: seq[ptr Outbox]
     cores: seq[ptr LoopCore]    ## one per loop, never freed; kept after teardown,
                                 ## for `loops`
@@ -372,13 +373,16 @@ proc teardownResources(server: var Server) =
     if server.handover != nil:
       free(cast[ptr Handover](server.handover))
       server.handover = nil
+  unshare server.sharedRefs           # no thread is left that calls them
   server.stopped = true
 
 proc startServer(handler: RequestHandler, settings: VortexConfig,
-                 streamRoute: StreamRouteCb = nil): Server =
+                 streamRoute: StreamRouteCb,
+                 closures, hooks: openArray[ptr pointer]): Server =
   ## Internal: bind, start loops + workers in the background, return immediately.
   ## The public entry point is the `Vortex` object (`newVortex`, `serve`,
-  ## `start`) at the bottom of this module.
+  ## `start`) at the bottom of this module. `closures` and `hooks` are where the
+  ## application's are kept, for `share`.
   validateConfig(settings)
   signal(SIGPIPE, SIG_IGN)   # a mid-response client reset must not kill us
                              # (OpenSSL's raw write on Linux has no MSG_NOSIGNAL)
@@ -420,6 +424,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   # registration included, so a caught-and-retried start() does not leak
   # threads, fds, memory, or one of the registry's 256 slots for good (#418).
   try:
+    result.sharedRefs = share(closures, hooks)   # before any thread can call them
     result.pool = createShared(WorkerPool)
     result.pool.start(numWorkers, settings.maxBlockingQueue, result.shared,
                       settings.onWorkerStart, settings.onWorkerStop)
@@ -770,8 +775,8 @@ proc `=trace`(v: var VortexObj, env: pointer) =
   `=trace`(v.onError, env)
   `=trace`(v.config, env)
 
-proc newVortex*(handler: RequestHandler, config = initVortexConfig(),
-                streamRoute: StreamRouteCb = nil): Vortex =
+proc newVortex*(handler: sink RequestHandler, config = initVortexConfig(),
+                streamRoute: sink StreamRouteCb = nil): Vortex =
   ## Create a server for `handler`. Pass a `config` to override defaults (or edit
   ## `vortex.config` before serving). `streamRoute` (e.g. `router.streamPredicate`)
   ## opts requests into inbound streaming; nil keeps every request buffered.
@@ -784,7 +789,12 @@ proc start*(v: Vortex, port = -1, address = ""): Vortex {.discardable.} =
   ## configured port. Returns `v` for chaining: `newVortex(h).start(0)`.
   if port >= 0: v.config.port = Port(port)
   if address.len > 0: v.config.address = address
-  var server = startServer(v.handler, v.config, v.streamRoute)
+  template environment(closure: untyped): ptr pointer =
+    addr cast[ptr RawClosure](addr closure).env
+  # The program can read the hooks in `config`, and give them to another server.
+  var server = startServer(v.handler, v.config, v.streamRoute,
+    [environment(v.handler), environment(v.streamRoute)],
+    [environment(v.config.onComplete), environment(v.config.onError)])
   abandon(v.server)          # started before and not closed: it goes on running
   v.server = move server     # not a copy: the loops read from its `threads`
   v.onError = v.config.onError

@@ -15,5 +15,6 @@ nim c --mm:orc --threads:on -d:danger --passC:-flto app.nim
 | `-d:plainHttp` | Off | Zero-dependency cleartext build (h1 + h2c); removes OpenSSL and TLS/h2-over-TLS/h3 |
 | `-d:wsDeflate` (`--passL:-lz`) | Off | WebSocket permessage-deflate compression via zlib |
 | `-d:httpGzip` / `-d:httpBrotli` / `-d:httpZstd` | Off | Response + request compression codecs (see [Compression](/guide/compression) for link flags) |
+| `-d:gcAtomicArc` | Off | Atomic reference counts for the plain refs that handlers capture and copy (see [What handlers share](/guide/handlers#what-handlers-share)) |
 
-They are all off by default, so the standard build pulls in no extra compression libraries.
+The codecs are all off by default, so the standard build pulls in no extra compression libraries.

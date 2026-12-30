@@ -6,6 +6,7 @@
 import std/[strutils, httpcore, uri]
 import ./request
 import ./connection
+import ./sharedrefs
 
 proc decodeSegment(s: string): string =
   ## Percent-decode one path segment for matching and param capture (RFC 3986):
@@ -40,12 +41,11 @@ type
     pattern: string           ## of the first route added here, reported for a
                               ## method no route serves (405, OPTIONS)
   RouteNode = ref RouteNodeObj
-    ## The trie is built once, then shared read-only across loop threads for the
-    ## process lifetime (GC-pinned in toHandler / streamPredicate). Serving-time
-    ## traversal returns `ptr RouteNodeObj` and uses `{.cursor.}` locals so it
-    ## touches no ORC refcount: an owning copy of a shared node/handler would
-    ## incref/decref one non-atomic refcount from several threads at once and
-    ## corrupt the cycle collector (an intermittent SIGSEGV under load).
+    ## The trie is built once, then shared read-only across loop threads while a
+    ## server runs. Serving-time traversal returns `ptr RouteNodeObj` and uses
+    ## `{.cursor.}` locals so it touches no ORC refcount: that keeps the threads
+    ## off one another's cache lines, and is what keeps `--mm:arc` right here
+    ## (with ORC, `share` in sharedrefs.nim makes such a count safe).
 
   RouteEntry = object
     ## A registration as it was made, for mounting this router into another.
@@ -84,6 +84,8 @@ proc defaultNotFound(req: Request, res: Response) {.gcsafe.} =
 
 proc newRouter*(): Router =
   Router(root: RouteNode(), notFound: defaultNotFound)
+
+walkThrough(newRouter())
 
 type SegmentKind = enum skExact, skParam, skRest
 
@@ -213,6 +215,7 @@ proc use*(parent: Router, prefix: string, child: Router) =
     result = h                                   # no child middleware -> unchanged
     for i in countdown(child.middleware.high, 0):
       result = child.middleware[i](result)
+  keepShared(child)
   let entries = child.entries
   for e in entries:
     parent.addRoute(e.meth, prefix & "/" & e.path, wrap(e.handler), e.streaming,
@@ -296,7 +299,7 @@ proc match(node: RouteNode, m: var Matcher, start: int): ptr RouteNodeObj =
   ## Match the path from `start` against `node`'s children: literals, then the
   ## one-segment capture, then the multi-segment one. A node no route ends at is
   ## no match, so a longer pattern passing through it cannot hide a more general
-  ## one. Returns a raw `ptr` into the (pinned) trie -- see RouteNode -- so no
+  ## one. Returns a raw `ptr` into the shared trie -- see RouteNode -- so no
   ## shared ORC refcount is touched during a concurrent lookup.
   var i = start
   while i < m.path.len and m.path[i] == '/': inc i
@@ -331,7 +334,7 @@ proc match(node: RouteNode, m: var Matcher, start: int): ptr RouteNodeObj =
 proc matchPath(router: Router, req: Request, m: var Matcher): ptr RouteNodeObj =
   ## Strip the query string off the request path and match it against the trie,
   ## filling `m`. Shared by `route` and `streamPredicate` so their path
-  ## normalization cannot drift apart. Returns a ptr into the pinned trie, or nil.
+  ## normalization cannot drift apart. Returns a ptr into the shared trie, or nil.
   m.path = req.path
   let q = m.path.find('?')
   if q >= 0: m.path.setLen(q)
@@ -347,7 +350,7 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   ## Look up and invoke the handler for a request; captured route
   ## parameters become req.params.
   var m: Matcher
-  let node = router.matchPath(req, m)        # ptr into the pinned trie
+  let node = router.matchPath(req, m)        # ptr into the shared trie
   if node == nil:
     router.notFound(req, res)
     return
@@ -384,11 +387,12 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   h(req, res)
 
 proc toHandler*(router: Router): RequestHandler =
-  ## Adapt a router into the server's RequestHandler. The router is
-  ## GC-pinned: it is shared read-only across loop threads for the
-  ## process lifetime. Any middleware registered with `use` is folded around
-  ## the route dispatch here (first registered = outermost).
-  GC_ref(router)
+  ## Adapt a router into the server's RequestHandler, which keeps the router
+  ## alive. It is shared read-only across loop threads while a server runs. Any
+  ## middleware registered with `use` is folded around the route dispatch here
+  ## (first registered = outermost).
+  keepShared(router)                     # the middleware, by what they return
+  keepShared(rawEnv(router.notFound))
   let r = router
   var h: RequestHandler = proc (req: Request, res: Response) {.gcsafe.} =
     {.gcsafe.}:
@@ -412,14 +416,13 @@ proc streamPredicate*(router: Router): StreamRouteCb =
     for e in router.entries:
       if e.streaming or e.maxBodySize >= 0: break needed
     return nil
-  GC_ref(router)
   let r = router
   proc (core: ptr LoopCore, fd: int32, gen: uint32,
         stream: uint32): bool {.gcsafe.} =
     {.gcsafe.}:
       let req = requestFor(core, fd, gen, stream)   # live serial (#407)
       var m: Matcher
-      let node = r.matchPath(req, m)        # ptr into the pinned trie
+      let node = r.matchPath(req, m)        # ptr into the shared trie
       if node == nil: return false
       let route {.cursor.} = node.routes[node.slotFor(req.method)]
       if route.handler == nil: return false # a 405 or an automatic OPTIONS

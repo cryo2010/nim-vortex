@@ -590,8 +590,8 @@ proc toHandler*(h: AsyncRequestHandler): RequestHandler =
       if req.isStreamed: streamed(req, res)
       else: watch(req, inner(req, res))
 
-proc newVortex*(h: AsyncRequestHandler, config = initVortexConfig(),
-                streamRoute: StreamRouteCb = nil): Vortex =
+proc newVortex*(h: sink AsyncRequestHandler, config = initVortexConfig(),
+                streamRoute: sink StreamRouteCb = nil): Vortex =
   ## Build a server directly from an async handler (wraps it with `toHandler`),
   ## so `newVortex(handler)` works without the explicit wrap. `streamRoute`
   ## decides per request which bodies stream to `req.read()` (see `toHandler`).

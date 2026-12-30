@@ -11,7 +11,7 @@
 import std/[locks, deques, httpcore, atomics]
 import ./lifecycle
 import ./filesource
-import ./connection, ./settings, ./startgate
+import ./connection, ./settings, ./startgate, ./sharedrefs
 from ./oplog import opLog
 
 type
@@ -124,6 +124,7 @@ proc serveTasks(pool: ptr WorkerPool) =
 
 proc workerThread(arg: WorkerArg) {.thread.} =
   let pool = arg.pool
+  guardThread()
   var err = ""
   if pool.onStart != nil:
     try: pool.onStart(arg.worker)
@@ -141,7 +142,7 @@ proc workerThread(arg: WorkerArg) {.thread.} =
   # (20 KB per worker in the adapter suite's leak report, #422) and leaves the
   # process-exit collection a gone thread's buffer to walk. Collect it here, on
   # the owning thread, while it still exists.
-  when defined(gcOrc): GC_fullCollect()
+  unguardThread()
   # Exited cleanly: mark this worker no longer alive so a timed shutdown knows.
   # A worker still running a never-returning body never reaches here -- which is
   # exactly what lets the timed shutdown detect it and detach instead of hang.

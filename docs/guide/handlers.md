@@ -8,6 +8,37 @@ A handler is a plain `proc (req: Request, res: Response)` or `proc (req: Request
 **inline on the event loop**, so it must never block (no sync DB calls, no
 `sleep`). Read the request through `req`, reply through `res`.
 
+## What handlers share
+
+Every event loop calls the same handlers, middleware and hooks, many at a time. What
+such a closure captures, they share:
+
+```nim
+proc greet(name: string): RequestHandler =       # one `name` for all loops
+  result = proc (req: Request, res: Response) =
+    req.onDisconnect(proc (req: Request) = echo name, " was not greeted")
+    res.send(Http200, "Hello, " & name)
+```
+
+- Reading a captured value is safe, and so are closures that a handler makes over
+  it, as above.
+- Changing one is not, unless it is an `Atomic` or a lock guards it. State that each
+  loop can have for itself belongs in a `{.threadvar.}`, opened in `onLoopStart`.
+- Reading *through* a captured `ref` is safe. **Copying** it (`let s = store`, or
+  passing it to an `{.async.}` proc, which keeps its arguments) changes its reference
+  count, which Nim does not do atomically. vortex takes care of the refs that Nim's
+  cycle collector can find: closures, and types that can be part of a cycle. For any
+  other type, a plain `ref object` of strings, say, build with `-d:gcAtomicArc`,
+  which with `--mm:orc` makes the counts of exactly those refs atomic. An inheritable
+  type that is marked `{.acyclic.}` has neither: leave the mark out.
+
+What handlers and middleware capture is freed when the server has closed and is
+dropped. It stays for the life of the process if the program itself refers to it as
+the server starts (the captured variables of a proc that has not returned), if two
+servers shared it, or if `onComplete`, `onError` or `notFound` captured it. This
+matters only to a program that starts servers over and over: let it build each
+application in a proc that returns the router, and call `start` outside of that proc.
+
 ## Blocking work
 
 For synchronous work (a sync DB driver, file IO, CPU-bound work), `req.blocking:`

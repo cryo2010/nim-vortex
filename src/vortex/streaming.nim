@@ -53,11 +53,9 @@ proc streamWhen*(s: StreamRoutes, pred: StreamPredicate) =
 
 proc predicate*(s: StreamRoutes): StreamRouteCb =
   ## Fold the rules into a single `StreamRouteCb`. Returns nil when there are
-  ## no rules, so the server keeps the buffered fast path at zero cost. The
-  ## `StreamRoutes` is GC-pinned: it (and its rule closures) are shared
-  ## read-only across the loop threads for the process lifetime.
+  ## no rules, so the server keeps the buffered fast path at zero cost. Rules
+  ## added later have no effect on it.
   if s.rules.len == 0: return nil
-  GC_ref(s)
   let rules = s.rules
   proc(core: ptr LoopCore, fd: int32, gen: uint32,
        stream: uint32): bool {.gcsafe.} =

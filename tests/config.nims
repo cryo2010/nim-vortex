@@ -1,6 +1,9 @@
 switch("path", "$projectDir/../src")
 # orc by default; CI's memory-manager matrix overrides via NIM_MM (e.g. arc).
 switch("mm", getEnv("NIM_MM", "orc"))
+# As it is in --mm:atomicArc. Closures of the application run on every loop, which
+# plain ARC cannot count (#489); ORC has src/vortex/sharedrefs.nim.
+if getEnv("NIM_MM") == "arc": switch("define", "gcAtomicArc")
 switch("threads", "on")
 # std/httpclient needs -d:ssl to speak HTTPS in the TLS tests.
 switch("define", "ssl")

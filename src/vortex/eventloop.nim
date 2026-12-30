@@ -38,6 +38,7 @@ import ./lifecycle
 import ./oplog
 import ./request
 import ./workerpool
+import ./sharedrefs
 import ./filesource
 import ./startgate
 import ./loops
@@ -4417,6 +4418,7 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   core.config.onError = arg.onError
   core.config.tracksRequests = arg.onComplete.prc != nil or arg.onError.prc != nil
   loopOfThread = core
+  guardThread()
   try:
     let loop = newLoop(core, arg.settings, arg.handler, arg.shared,
                        arg.listenFd, arg.pool, arg.tls, arg.udpFd,
@@ -4445,7 +4447,7 @@ proc runLoopThread*(arg: LoopThreadArg) {.thread, gcsafe.} =
   # collection on the main thread walks this (now-gone) thread's buffer and
   # crashes. Force the collection here, on the owning thread, so nothing is left
   # for teardown to trip over.
-  when defined(gcOrc): GC_fullCollect()
+  unguardThread()
   # The WebSocket pump's reused frame buffer is a thread-local; free it here on
   # both paths, since nothing destroys a thread-local when the thread exits.
   wsReleasePumpBuffer()

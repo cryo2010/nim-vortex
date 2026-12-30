@@ -183,8 +183,9 @@ nim c --mm:orc --threads:on -d:danger --passC:-flto app.nim
 | `-d:plainHttp` | Off | Zero-dependency cleartext build (h1 + h2c); removes OpenSSL and TLS/h2-over-TLS/h3 |
 | `-d:wsDeflate` (`--passL:-lz`) | Off | WebSocket permessage-deflate compression via zlib |
 | `-d:httpGzip` / `-d:httpBrotli` / `-d:httpZstd` | Off | Response + request compression codecs (see [Compression](#compression) for link flags) |
+| `-d:gcAtomicArc` | Off | Atomic reference counts for the plain refs that handlers capture and copy (see [What handlers share](#what-handlers-share)) |
 
-They are all off by default, so the standard build pulls in no extra compression libraries.
+The codecs are all off by default, so the standard build pulls in no extra compression libraries.
 
 ## Choose an implementation
 
@@ -965,6 +966,37 @@ only unforgeable. Keep `secret` private and stable (rotating it invalidates live
 cookies). The HMAC runs through OpenSSL (hardware SHA where available) in the
 default build and falls back to [nimcrypto](https://github.com/cheatfate/nimcrypto)
 (pure Nim) under `-d:plainHttp`; both produce identical tags.
+
+### What handlers share
+
+Every event loop calls the same handlers, middleware and hooks, many at a time. What
+such a closure captures, they share:
+
+```nim
+proc greet(name: string): RequestHandler =       # one `name` for all loops
+  result = proc (req: Request, res: Response) =
+    req.onDisconnect(proc (req: Request) = echo name, " was not greeted")
+    res.send(Http200, "Hello, " & name)
+```
+
+- Reading a captured value is safe, and so are closures that a handler makes over
+  it, as above.
+- Changing one is not, unless it is an `Atomic` or a lock guards it. State that each
+  loop can have for itself belongs in a `{.threadvar.}`, opened in `onLoopStart`.
+- Reading *through* a captured `ref` is safe. **Copying** it (`let s = store`, or
+  passing it to an `{.async.}` proc, which keeps its arguments) changes its reference
+  count, which Nim does not do atomically. vortex takes care of the refs that Nim's
+  cycle collector can find: closures, and types that can be part of a cycle. For any
+  other type, a plain `ref object` of strings, say, build with `-d:gcAtomicArc`,
+  which with `--mm:orc` makes the counts of exactly those refs atomic. An inheritable
+  type that is marked `{.acyclic.}` has neither: leave the mark out.
+
+What handlers and middleware capture is freed when the server has closed and is
+dropped. It stays for the life of the process if the program itself refers to it as
+the server starts (the captured variables of a proc that has not returned), if two
+servers shared it, or if `onComplete`, `onError` or `notFound` captured it. This
+matters only to a program that starts servers over and over: let it build each
+application in a proc that returns the router, and call `start` outside of that proc.
 
 ### Middleware
 
