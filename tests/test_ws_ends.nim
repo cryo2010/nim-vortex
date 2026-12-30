@@ -403,7 +403,7 @@ for kind in Kind:
         check closes.load == 0
         p.send("", fin = true)                 # it is not answered: the window is shut
         check p.sees(closes.load == 1)
-        p.q.close()
+        when not defined(plainHttp): p.q.close()
 
   suite "messages, " & $kind:
     test "a backlog of all sizes arrives in order":
