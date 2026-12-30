@@ -449,11 +449,11 @@ template withCarrier(req: Request; c, h3c, onSnap, onH3, onH2, onH1: untyped) =
   ## owns) it fails closed: no branch runs, so the accessor returns its
   ## empty/default value (#413): "" for `header`/`path`/`body`/
   ## `remoteAddress`, 0 for `contentLength`, and `HttpGet` for `method`, which
-  ## reads as a plausible GET there rather than an obviously empty value. The h2/h1 branches resolve through
-  ## `liveConn`/`conn()`, whose loop-thread assertion (#343) would otherwise
-  ## fire there, and under -d:danger, where the assertion is compiled out, read
-  ## the loop's connection table unsynchronised; the h3 branch has no assertion
-  ## at all. On the loop thread nothing changes: the same branches run and
+  ## reads as a plausible GET there rather than an obviously empty value. The
+  ## h2/h1 branches resolve through `liveConn`/`conn()`, whose loop-thread
+  ## assertion (#343) would otherwise fire there, and under -d:danger, where the
+  ## assertion is compiled out, read the loop's connection table unsynchronised;
+  ## the h3 branch has no assertion at all. On the loop thread nothing changes: the same branches run and
   ## `conn()` keeps its assertion as the backstop for every other caller. The
   ## accessors that read loop state outside this template apply the same rule
   ## through `offLoopNoSnap` (#420).
@@ -2853,9 +2853,10 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
   ## returns, not by what the chunk added: by whether the stream's backlog or the
   ## connection write buffer is still at or above the mark at that point (#399). A
   ## fast peer can absorb a whole 1 MiB chunk inside the call -- on HTTP/2 with a
-  ## wide peer window that is the usual outcome -- and the call returns true. When it does return false, `onDrain` fires once BOTH the
-  ## stream backlog and the connection write buffer are back under the mark, on a
-  ## later pass of the loop if they are already.
+  ## wide peer window that is the usual outcome -- and the call returns true. When
+  ## it does return false, `onDrain` fires once BOTH the stream backlog and the
+  ## connection write buffer are back under the mark, on a later pass of the loop
+  ## if they are already.
   ## Chunk size is therefore purely a memory / callback trade-off: bigger chunks
   ## retain more per stream and yield fewer drain callbacks, smaller chunks the
   ## reverse, and neither can stall the stream.
@@ -2970,13 +2971,11 @@ proc finish*(res: Response) {.raises: [].} =
 proc armDrain(res: Response, rs: ptr RequestState) =
   ## Have what was registered on `rs` called (#403). The drain paths deliver a
   ## callback only to a response they know is waiting: h2ResumeProducers visits
-  ## marked streams and h1's flushOut fires only with c.respBackedUp set, and
-  ## until now only a false verdict from `write` set either. A registration
-  ## without one -- `await res.drained()` after a write that returned true with a
-  ## small backlog left, or an unconditional `res.onDrain` -- was never fired.
-  ## Mark the response the way a false verdict would, so whichever drain event is
-  ## still owed delivers it, and queue one loop pass (runDrainKicks) that fires it
-  ## if the response is already fully drained, for when no event is owed at all.
+  ## marked streams and h1's flushOut fires only with c.respBackedUp set. `write`
+  ## sets either only with a false verdict, and there need not have been one. So
+  ## mark the response the same way, so whichever drain event is still owed
+  ## delivers it, and queue one loop pass (runDrainKicks) that fires it if the
+  ## response is already fully drained, for when no event is owed at all.
   ## h3 needs no mark (its writable callback checks the backlog, not a flag), only
   ## the loop pass. An h1 registration made before the head is marked by sendHead
   ## (h1ArmHeadDrain).
@@ -4334,11 +4333,7 @@ proc dispatchNextRead(res: Response, file: sink FileSource) =
   res.abort()
 
 proc parkNextRead(res: Response, file: FileSource) =
-  ## Hang the next disk read off the response's drain callback. Taken only when
-  ## the write that just ran reported backpressure (see pullAfterWrite): a
-  ## registration now arms itself (onDrain, #403), so parking after a true
-  ## verdict would no longer stall, but it would cost a loop pass to learn what
-  ## the verdict already said.
+  ## Hang the next disk read off the response's drain callback.
   let held = file
   res.onDrain(proc(res2: Response) {.gcsafe.} =
     dispatchNextRead(res2, held))
@@ -4353,40 +4348,23 @@ proc pullNext(res: Response, file: FileSource): bool =
   ## most a response holds when its client stops reading (#477): the one about to
   ## be written and the one being read, which is written when it lands.
   ##
-  ## This is only the DISPATCH half of the read-ahead gate. False means that a slow
-  ## reader must throttle us (issue #273) -- but the decision of HOW to wait belongs
-  ## after the write, in pullAfterWrite, because only the write's own verdict says
-  ## whether a drain is still owed (#399).
+  ## False means that a slow reader must throttle us (#273); how to wait for it is
+  ## decided after the write, in pullAfterWrite.
   result = res.bufferedAmount == 0
   if result: dispatchNextRead(res, file)
 
 proc pullAfterWrite(res: Response, file: FileSource, writable: bool) =
-  ## The DEFER half of the read-ahead gate, run once the chunk has been written:
-  ## `writable` is what `res.write` returned.
-  ##
-  ## Parking used to be decided before the write, on the assumption that a
-  ## backlog at or over respHighWater meant the following write would
-  ## report backpressure and arm the callback. One flush can drain up to
-  ## h2MaxRefillRounds x respHighWater (1 MiB) straight to the socket, so on a
-  ## wide peer window the write routinely comes back TRUE with the backlog and
-  ## the connection write buffer both empty: no socket drain, no WINDOW_UPDATE
-  ## and no scheduler pass is left to come, and the registered callback is never
-  ## fired -- the download stops dead with no RST_STREAM and no GOAWAY, which is
-  ## #399 one layer down from res.write. The same hole existed on h1 (whose
-  ## drain path needs c.respBackedUp) and on h3 (whose on_stream_writable only
-  ## fires on an ack that may already have happened).
-  ##
-  ## So: a false verdict means the producer was marked backed up and an event is
-  ## owed, which is exactly when parking is safe. A true verdict means less than
-  ## respHighWater is left -- dispatch instead of parking on an event
-  ## that will never come.
+  ## Read on after a write that pullNext did not overlap; `writable` is what the
+  ## write returned. Only a false verdict says that a drain is still owed (#399): one
+  ## flush can take the whole chunk, and to park the read then would cost a pass of
+  ## the loop to learn what the verdict already said.
   if writable: dispatchNextRead(res, file)
   else: parkNextRead(res, file)
 
 proc applyFileChunk*(res: Response, buf: pointer, n: int, file: FileSource) =
   ## Loop-side: copy a filled pool buffer into the response; finish on the last
-  ## (`file` is nil), else pull the next read. `buf` is returned to the pool by processOutbox
-  ## after the batch (whether or not the connection is still alive).
+  ## (`file` is nil), else pull the next read. `buf` is returned to the pool by
+  ## processOutbox after the batch (whether or not the connection is still alive).
   ##
   ## The next read is dispatched BEFORE this chunk is written (#340). res.write
   ## is synchronous down to the socket -- on a fast peer flushOut drains the whole
@@ -4394,11 +4372,6 @@ proc applyFileChunk*(res: Response, buf: pointer, n: int, file: FileSource) =
   ## afterwards left the socket idle for the whole disk read every time. Pulling
   ## first hands the read to a worker while the loop thread is still pushing
   ## bytes, which is what the read-ahead was for.
-  ##
-  ## When the gate does NOT pass, the wait is decided AFTER the write instead
-  ## (pullAfterWrite, #399): parking on a drain is only safe once the write has
-  ## actually reported backpressure, and nothing is lost by deferring it because
-  ## that branch dispatches nothing to overlap with in the first place.
   ##
   ## `n == fileChunkFailed` means the read failed or came up short of what the
   ## declared Content-Length still owes: abort (HTTP/1 closes the connection,
@@ -4414,8 +4387,6 @@ proc applyFileChunk*(res: Response, buf: pointer, n: int, file: FileSource) =
   # HTTP/1.1 the outbox's final-chunk resume runs as before (a reset h1
   # response is closing anyway).
   if res.ended: return
-  # `deferred` = the gate held the read back; pullAfterWrite then decides how to
-  # wait, from the write's own verdict.
   let last = file.isNil
   let deferred = not last and not pullNext(res, file)
   let writable =
@@ -4426,9 +4397,9 @@ proc applyFileChunk*(res: Response, buf: pointer, n: int, file: FileSource) =
 proc applyFileStart*(res: Response, status: int, contentType: string,
                      headers: openArray[(string, string)], totalLen: int64,
                      firstChunk: openArray[char], file: FileSource) =
-  ## Loop-side: send the head (Content-Length = totalLen), pull the rest through
-  ## the buffer pool, and write the first chunk (a plain string from the worker's
-  ## initial read). Unlike applyFileChunk it writes first: a client that reads
+  ## Loop-side: send the head (Content-Length = totalLen), write the first chunk (a
+  ## plain string from the worker's initial read), and pull the rest through the
+  ## buffer pool. Unlike applyFileChunk it writes first: a client that reads
   ## nothing at all then costs one chunk (#477).
   let rs = reqState(res)
   if rs == nil or rs.responded:             # answered since: the file is dropped

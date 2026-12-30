@@ -525,8 +525,8 @@ proc cbMalformed(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
   ## The shim found what cbHeaders cannot see: a body that does not match its
   ## content-length (RFC 9110 8.6), at the frame that goes past it or at the end,
   ## a field section over maxHeaderSize, or a request that ended before its head.
-  ## The stream may be on the ready
-  ## list already: `rejected` makes the dispatcher skip it (#237).
+  ## The stream may be on the ready list already: `rejected` makes the dispatcher
+  ## skip it (#237).
   let h3c = cast[H3Conn](connUd)
   let usid = uint64(sid)
   h3c.openStream(usid)

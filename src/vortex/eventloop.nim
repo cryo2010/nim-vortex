@@ -2228,8 +2228,8 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     ## side, after a complete request, and now be waiting for the response (a
     ## legitimate client pattern), so process what is buffered and close after
     ## replying rather than dropping the request. HTTP/2 does the same for its
-    ## open streams (h2PeerDone). A WebSocket gets its
-    ## answers and a close frame (endHalfClosed).
+    ## open streams (h2PeerDone). A WebSocket gets its answers and a close frame
+    ## (endHalfClosed).
     c.peerHalfClosed = true
     if c.h2 == nil and c.ws == nil:
       fireGone(addr loop.core, c.rs) # all that HTTP/1 shows of a client leaving
@@ -3451,9 +3451,8 @@ when not defined(plainHttp):
   proc sweepH3Stalls(loop: Loop) =
     ## headerTimeout, responseTimeout, bodyTimeout and keepAliveTimeout over HTTP/3:
     ## requests that stand still, connections without any, and the HTTP/3 side of
-    ## h2SweepStall. QUIC's idle timeout does not end such a
-    ## connection: our own keep-alive PINGs, which the client's stack answers by
-    ## itself, hold it open.
+    ## h2SweepStall. QUIC's idle timeout does not end such a connection: our own
+    ## keep-alive PINGs, which the client's stack answers by itself, hold it open.
     let limit = loop.settings.bodyTimeout
     if loop.udpFd < 0: return
     var acted = false

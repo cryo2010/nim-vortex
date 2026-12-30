@@ -735,9 +735,10 @@ int cbStreamOpen(ngtcp2_conn *, int64_t stream_id, void *user_data) {
 // A field section is held back until it is complete, decoded, and given to
 // on_headers, which judges it by the rules shared with HTTP/2; then nghttp3 gets
 // its bytes. What on_headers refuses, a section that is too large (#466), and a
-// body that does not match its content-length never reach nghttp3: the stream is reset and nghttp3 told to
-// forget it. Everything that is an error of the connection (frames that are cut
-// short or out of place, QPACK that does not decode) is left to nghttp3.
+// body that does not match its content-length never reach nghttp3: the stream is
+// reset and nghttp3 told to forget it. Everything that is an error of the
+// connection (frames that are cut short or out of place, QPACK that does not
+// decode) is left to nghttp3.
 //
 // Decoding needs the client's dynamic table, hence the decoder of our own, fed
 // with the same encoder stream. What it would write to its decoder stream is
