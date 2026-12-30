@@ -204,6 +204,7 @@ jobs:
         # on how the kernel reports a connection's end. Cleartext, so no library is
         # needed.
         run: |
+          sh conformance/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"
           for t in test_loop_fairness test_ws_ends test_half_close; do
             nim c -r --hints:off -d:plainHttp tests/$t.nim
           done
