@@ -65,6 +65,21 @@ proc late(req: Request, res: Response) {.async.} =
   res.send(Http200, "ok")
   await sleepAsync(300)
   note "after " & req.describe
+proc fields(req: Request, res: Response) {.gcsafe.} =
+  var got = ""
+  for (n, v) in req.headers:
+    if got.len == 0: res.send(Http200, "ok")
+    if n.toLowerAscii.startsWith("x-"): got.add v
+  note "fields " & got
+proc lateFields(req: Request, res: Response) {.async.} =
+  var got = ""
+  for (n, v) in req.headers:
+    if n.toLowerAscii.startsWith("x-"): got.add v
+    if req.param("id") == "7": await sleepAsync(20)
+    elif req.param("id") == "8" and got.len == 2: await sleepAsync(200)
+  if req.param("id") in ["7", "8"]: note "fields " & got
+  else: await sleepAsync(500)
+  res.send(Http200, "ok")
 proc lateRaising(req: Request, res: Response) {.async.} =
   res.send(Http200, "ok")
   await sleepAsync(300)
@@ -126,6 +141,8 @@ app.get("/plain/{id}", plain)
 app.post("/plain/{id}", plain)
 app.post("/parts/{id}", parts)
 app.post("/raising/{id}", raising)
+app.get("/fields/{id}", fields)
+app.get("/late-fields/{id}", lateFields)
 app.post("/late/{id}", late)
 app.post("/late-raising/{id}", lateRaising)
 
@@ -210,6 +227,9 @@ for (name, exchange) in exchanges:
     test "a body sink that raises after it answered":
       exchange.expect("POST", "/sink/7?q=1", "abc",
                       @["sink 7 /sink/7?q=1 true", failed("sink")])
+    test "a loop over its header fields goes on (#524)":
+      exchange.expect("GET", "/fields/7", "", @["fields 12"])
+      exchange.expect("GET", "/late-fields/7", "", @["fields 12"])
     test "nothing is left once the handler is done":
       exchange.expect("POST", "/store/7", "abc", @[])
       exchange.expect("POST", "/stored/8", "abc", @["stored ''"])
@@ -309,6 +329,35 @@ proc release() =
   check until(proc (): bool = waiting.load == 0, 20_000)
   check until(proc (): bool = kept() == (0, 0, 0))
   gate.store false
+
+suite "a loop over the header fields with an await in it (#524)":
+  proc ask(c: var H2TestConn, sid: uint32, id, a, b: string) =
+    var f = ""
+    f.addRequest(sid, {":method": "GET", ":scheme": "http", ":authority": "x",
+                       ":path": "/late-fields/" & id, "x-a": a, "x-b": b})
+    c.sendRaw(f)
+
+  test "while the client opens more streams":
+    forget()
+    var c = newH2TestConn(srv.port)
+    c.ask(1, "8", "o", "k")
+    for i in 1 .. 60: c.ask(uint32(1 + 2 * i), "9", "-", "-")
+    check until(proc (): bool = noted().len == 1)
+    check noted() == @["fields ok"]
+    c.close()
+    check until(proc (): bool = kept() == (0, 0, 0))
+
+  test "while the client resets this one and opens others":
+    forget()
+    var c = newH2TestConn(srv.port)
+    c.ask(1, "8", "o", "k")
+    sleep(50)
+    c.sendRst(1)
+    for i in 1 .. 60: c.ask(uint32(1 + 2 * i), "9", "-", "-")
+    check until(proc (): bool = noted().len == 1)
+    check noted() == @["fields ok"]
+    c.close()
+    check until(proc (): bool = kept() == (0, 0, 0))
 
 suite "what is kept of requests that are over is bounded (#492)":
   const

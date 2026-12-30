@@ -582,31 +582,45 @@ proc path*(req: Request): string =
     result = c.rbuf.substr(int(c.parser.pathStart),
                            int(c.parser.pathStart + c.parser.pathLen) - 1)
 
-iterator items*(h: RequestHeaders): (string, string) =
-  ## Yields (name, value) pairs (`for (n, v) in req.headers`). HTTP/2 and /3
-  ## names are lowercase on the wire; pseudo-headers are skipped.
-  let req = h.req
+proc nextField(req: Request, trailers: bool, at: var int,
+               field: var (string, string)): bool =
+  ## The next header field, or trailer, from index `at` on. Resolved each time: in
+  ## between a loop over them the caller may answer the request, or `await` until its
+  ## stream has moved in the table, or is gone and another's in its place (#524).
+  ## What is kept of the request (`keep`) has the same fields in the same order.
+  template next(fields: untyped) =
+    while at < fields.len:
+      let i = at
+      inc at
+      if trailers or (fields[i][0].len > 0 and fields[i][0][0] != ':'):
+        field = fields[i]
+        return true
   withCarrier(req, c, h3c):
-    for (n, v) in snap.headers:
-      if n.len > 0 and n[0] != ':': yield (n, v)
+    if trailers: next(snap.trailers) else: next(snap.headers)
   do:
     let st = h3StreamPtr(h3c, uint64(req.stream))
     if st != nil:
-      for (n, v) in st.headers:
-        if n.len > 0 and n[0] != ':':
-          yield (n, v)
+      if trailers: next(st.trailers) else: next(st.headers)
   do:
     let st = h2Stream(c, req.stream)
     if st != nil:
-      for (n, v) in st.headers:
-        if n.len > 0 and n[0] != ':':
-          yield (n, v)
+      if trailers: next(st.trailers) else: next(st.headers)
   do:
-    for hs in c.parser.headers:
-      yield (c.rbuf.substr(int(hs.nameStart),
-                           int(hs.nameStart + hs.nameLen) - 1),
-             c.rbuf.substr(int(hs.valStart),
-                           int(hs.valStart + hs.valLen) - 1))
+    let fields = if trailers: addr c.parser.trailers else: addr c.parser.headers
+    if at < fields[].len:
+      let hs = fields[at]
+      inc at
+      field = (c.rbuf.substr(int(hs.nameStart), int(hs.nameStart + hs.nameLen) - 1),
+               c.rbuf.substr(int(hs.valStart), int(hs.valStart + hs.valLen) - 1))
+      return true
+
+iterator items*(h: RequestHeaders): (string, string) =
+  ## Yields (name, value) pairs (`for (n, v) in req.headers`). HTTP/2 and /3
+  ## names are lowercase on the wire; pseudo-headers are skipped. The loop may
+  ## answer the request, or `await`.
+  var at = 0
+  var field: (string, string)
+  while h.req.nextField(false, at, field): yield field
 
 proc h1NameMatches(c: ptr Connection, hs: HeaderSlice,
                    name: string): bool {.inline.} =
@@ -672,23 +686,9 @@ proc contains*(h: RequestHeaders, name: string): bool =
 iterator items*(h: RequestTrailers): (string, string) =
   ## Yields (name, value) trailer pairs (`for (n, v) in req.trailers`). Names are
   ## lowercase on h2/h3; empty until the request body has fully arrived.
-  let req = h.req
-  withCarrier(req, c, h3c):
-    for (n, v) in snap.trailers: yield (n, v)
-  do:
-    let st = h3StreamPtr(h3c, uint64(req.stream))
-    if st != nil:
-      for (n, v) in st.trailers: yield (n, v)
-  do:
-    let st = h2Stream(c, req.stream)
-    if st != nil:
-      for (n, v) in st.trailers: yield (n, v)
-  do:
-    for hs in c.parser.trailers:
-      yield (c.rbuf.substr(int(hs.nameStart),
-                           int(hs.nameStart + hs.nameLen) - 1),
-             c.rbuf.substr(int(hs.valStart),
-                           int(hs.valStart + hs.valLen) - 1))
+  var at = 0
+  var field: (string, string)
+  while h.req.nextField(true, at, field): yield field
 
 proc trailers*(req: Request): RequestTrailers {.inline.} =
   ## A read-only, case-insensitive view of the request *trailers* (the header

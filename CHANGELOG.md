@@ -377,6 +377,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client. A message or chunk that its window had no room for was left out, nearly all
   of it: a client that read nothing escaped `maxWsSendBacklog`, `onDrain` was called
   and `res.write` said to go on although it had not taken what was sent. (#517)
+- A loop over `req.headers` or `req.trailers` may answer the request, or `await`. Over
+  HTTP/2 and HTTP/3 it went on with the memory of a stream that was gone by then, or
+  had been moved as the client opened others. The handler then failed with an
+  `AssertionDefect`, read the fields of another request of that connection, or read
+  freed memory. (#524)
 - Small pipelined HTTP/1.1 requests cost about what they did in 0.5.0 again. At most
   16 of one connection were answered per pass of the event loop, each go with a
   `send()` of its own, which cost more than the requests. Now their output and the
