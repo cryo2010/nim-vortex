@@ -375,6 +375,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS and the BSDs: a client that closed its sending side after a pipeline of
   requests, and then reset the connection just while its last request was in line,
   went unnoticed. The connection stayed open until that request was answered. (#519)
+- With `-d:wsDeflate`, a WebSocket handshake with thousands of parameters in its
+  `Sec-WebSocket-Extensions` took time that grew with the square of their number, so
+  40 bytes over HTTP/2, which can refer to a field it sent before, held an event loop
+  for 10 ms. An offer is now left at its first bad parameter, and only the first 16
+  extensions of a handshake are looked at. (#521)
 - What an event loop keeps of requests that are over, for async handlers that go on
   (#492), is bounded. Clients that opened requests on a slow route and left, again and
   again, made a server hold the header fields of all of them, 15 KB for a few bytes

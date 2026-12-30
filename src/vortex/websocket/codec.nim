@@ -200,23 +200,36 @@ when defined(wsDeflate):
       if val == $n: return n
     -1
 
+  const pmdOffers = 16
+    ## Extensions of a handshake that are looked at. A browser sends one offer, a
+    ## careful client two or three.
+
   proc negotiatePmd(offer: string): PmdNegotiation =
     ## Parse the client's Sec-WebSocket-Extensions offer (RFC 7692 7.1) and,
     ## if it includes an acceptable permessage-deflate offer, produce the
     ## agreed parameters and the response header value. Our inflate always
     ## uses the max window, so client_max_window_bits is accepted but not
     ## echoed (omitting it is a valid response and simplest to reason about).
+    ##
+    ## An offer is left at its first bad parameter, so `seen` holds four names at the
+    ## most. It held every one of thousands, each compared with all before it (#521).
     result.serverWindow = 15
+    var offers = 0
     for ext in offer.split(','):
-      let parts = ext.split(';')
-      if parts.len == 0 or parts[0].strip.toLowerAscii != "permessage-deflate":
-        continue
+      inc offers
+      if offers > pmdOffers: return
       var srvNoCtx, cliNoCtx = false
       var srvWin = 15
       var ok = true
+      var named = false                  # the extension's name comes first
       var seen: seq[string]
-      for i in 1 ..< parts.len:
-        let p = parts[i].strip
+      for part in ext.split(';'):
+        if not ok: break
+        let p = part.strip
+        if not named:
+          named = true
+          ok = p.toLowerAscii == "permessage-deflate"
+          continue
         if p.len == 0: continue
         let eq = p.find('=')
         let name = (if eq >= 0: p[0 ..< eq] else: p).strip.toLowerAscii
