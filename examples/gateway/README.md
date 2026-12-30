@@ -207,8 +207,6 @@ the latest after `shutdown.grace` seconds.
 - A body that turns out longer or shorter than its `Content-Length` over HTTP/2 or HTTP/3
   is noticed when it does. The origin may have the beginning of that request by then, and
   sees it broken off.
-- Over HTTP/3, nghttp3 removes a malformed field (a line break in a value, say) from a request
-  instead of refusing the request, which then goes on without it.
 
 ## Tests
 
