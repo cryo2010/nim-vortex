@@ -357,6 +357,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `maxWsSendBacklog` also bounds what an HTTP/3 client leaves unacknowledged. One that
+  acknowledged all but a single packet had the server keep everything it sent after
+  that, 200 MB in ten seconds. Now twice the setting, or the setting and 16 MiB if that
+  is more, drops the client. (#528)
 - An HTTP/3 connection that the server cannot go on with, for want of memory or of
   random bytes, is closed with an error. It was dropped without a word, and the client
   waited until its idle timeout. (#527)

@@ -1587,6 +1587,12 @@ proc h3Free*(conn: H3Conn) =
     conn.vq = nil
 
 # --- WebSocket over HTTP/3 (RFC 9220 Extended CONNECT) ----------------------
+const inFlightRoom = 16 * 1024 * 1024
+  ## What a WebSocket may have on its way to the client beyond maxWsSendBacklog,
+  ## if that is less. All that follows a lost packet has to be kept until the client
+  ## has it, and one that acknowledges everything but that packet had the server keep
+  ## all it sent it, none of which counts as unsent (#528).
+
 proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gcsafe.} =
   ## WsConn.flush for HTTP/3: push produced frames as DATA (nghttp3 serves them),
   ## then finalize on close or fire onDrain when the backlog empties.
@@ -1614,6 +1620,11 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   var chunk: string
   while left < wsTransportMax and w.takeWaiting(chunk): push chunk
   let backlog = left
+  let limit = core.config.maxWsSendBacklog
+  if limit > 0 and not shut and
+      int(vqStreamUnacked(conn.vq, int64(sid))) > satAdd(limit, max(limit, inFlightRoom)):
+    w.overflow = true
+    wsQueueDue(core, w)
   w.h2Pending = backlog
   if backlog > 0: w.backedUp = true
   wsNoteBacklog(core, nil, w)

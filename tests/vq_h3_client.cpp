@@ -50,6 +50,8 @@ struct Client {
   bool deaf = false;         // drop what arrives, as a lossy network would
   long long dropped = 0;     // datagrams lost that way
   uint64_t closeCode = 0;
+  int64_t holeId = -1;       // the packets with byte `holeAt` of this stream are
+  uint64_t holeAt = 0;       // never taken, nor acknowledged
 
   ~Client() {
     if (conn) ngtcp2_conn_del(conn);
@@ -64,6 +66,52 @@ uint64_t now() {
   return static_cast<uint64_t>(
       std::chrono::steady_clock::now().time_since_epoch() /
       std::chrono::nanoseconds(1));
+}
+
+thread_local Client *reading = nullptr;   // the one whose packets are decrypted
+
+// A QUIC variable-length integer; past the end it leaves p > e.
+uint64_t varint(const uint8_t *&p, const uint8_t *e) {
+  if (p >= e) { p = e + 1; return 0; }
+  int more = (1 << (*p >> 6)) - 1;
+  uint64_t v = *p++ & 63;
+  while (more-- && p < e) v = v << 8 | *p++;
+  return v;
+}
+
+// Does a packet with these frames carry byte `at` of stream `id`?
+bool carries(const uint8_t *p, size_t n, int64_t id, uint64_t at) {
+  const uint8_t *e = p + n;
+  while (p < e) {
+    uint64_t t = varint(p, e);
+    if (t >= 0x08 && t <= 0x0f) {                          // STREAM
+      int64_t sid = static_cast<int64_t>(varint(p, e));
+      uint64_t off = t & 4 ? varint(p, e) : 0;
+      uint64_t len = t & 2 ? varint(p, e) : p < e ? e - p : 0;
+      if (sid == id && off <= at && at < off + len) return true;
+      if (len > static_cast<uint64_t>(e - p)) return false;
+      p += len;
+    } else if (t == 2 || t == 3) {                         // ACK
+      varint(p, e); varint(p, e);
+      uint64_t ranges = varint(p, e);
+      varint(p, e);
+      for (; ranges && p < e; ranges--) { varint(p, e); varint(p, e); }
+      if (t == 3) { varint(p, e); varint(p, e); varint(p, e); }
+    } else if (t == 0x10) varint(p, e);                    // MAX_DATA
+    else if (t == 0x11) { varint(p, e); varint(p, e); }    // MAX_STREAM_DATA
+    else if (t > 1) return false;                          // but PADDING and PING
+  }
+  return false;
+}
+
+int decrypt(uint8_t *dest, const ngtcp2_crypto_aead *aead,
+            const ngtcp2_crypto_aead_ctx *ctx, const uint8_t *src, size_t n,
+            const uint8_t *nonce, size_t noncelen, const uint8_t *ad, size_t adlen) {
+  int rv = ngtcp2_crypto_decrypt_cb(dest, aead, ctx, src, n, nonce, noncelen, ad, adlen);
+  Client *c = reading;
+  return rv == 0 && c && c->holeId >= 0 && n > 16 &&
+                 carries(dest, n - 16, c->holeId, c->holeAt)
+             ? NGTCP2_ERR_DECRYPT : rv;
 }
 
 Client *self(void *u) { return static_cast<Client *>(u); }
@@ -194,6 +242,7 @@ int h3c_poll(void *p, int ms) {
     if (n <= 0) break;
     if (c->deaf) { c->dropped++; continue; }
     ngtcp2_pkt_info pi{};
+    reading = c;
     int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf,
                                   static_cast<size_t>(n), now());
     if (rv != 0) {
@@ -278,7 +327,7 @@ void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   cb.client_initial = ngtcp2_crypto_client_initial_cb;
   cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
   cb.encrypt = ngtcp2_crypto_encrypt_cb;
-  cb.decrypt = ngtcp2_crypto_decrypt_cb;
+  cb.decrypt = decrypt;
   cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
   cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
   cb.update_key = ngtcp2_crypto_update_key_cb;
@@ -298,7 +347,7 @@ void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   st.initial_ts = now();
   ngtcp2_transport_params tp;
   ngtcp2_transport_params_default(&tp);
-  tp.initial_max_data = 16 << 20;
+  tp.initial_max_data = window > 16 << 20 ? window : 16 << 20;
   tp.initial_max_stream_data_bidi_local = window ? window : 4 << 20;
   tp.initial_max_stream_data_uni = uniWindow;
   tp.initial_max_streams_uni = 100;
@@ -376,6 +425,12 @@ long long h3c_reset(void *p, long long id) {
   return s.reset ? static_cast<long long>(s.resetCode) : -1;
 }
 // The code the server closed the connection with, -1 while it is open.
+void h3c_hole(void *p, long long id, unsigned long long at) {
+  auto *c = static_cast<Client *>(p);
+  c->holeId = id;
+  c->holeAt = at;
+}
+
 long long h3c_closed(void *p) {
   auto *c = static_cast<Client *>(p);
   return c->closed ? static_cast<long long>(c->closeCode) : -1;

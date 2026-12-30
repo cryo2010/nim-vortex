@@ -385,7 +385,7 @@ proc wsOutputMoved*(c: ptr Connection, w: WsConn, n: int) =
       w.pongHeld = false
       if not w.isOver: queuePong(c, w, w.pong)
 
-proc wsQueueDue(core: ptr LoopCore, w: WsConn) =
+proc wsQueueDue*(core: ptr LoopCore, w: WsConn) =
   ## Have the loop look at this WebSocket (driveWsDue) once no code of the
   ## application's is on the stack: closing it or dispatching its messages from
   ## inside a `send` or a `resumeReading` would call back into that code.

@@ -1,7 +1,8 @@
 ## What an HTTP/3 connection does over its life, driven by a client that chooses
 ## its own window, moves to another port and loses packets (tests/h3client.nim).
 
-import std/[unittest, httpcore, os, strutils, sequtils, monotimes, times]
+import std/[unittest, httpcore, os, strutils, sequtils, monotimes, times,
+            atomics]
 import vortex
 import ./helper
 
@@ -45,6 +46,17 @@ when not defined(plainHttp):
       res.finish()))
   app.get("/push/state", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, $drained & " " & $pushing.bufferedAmount))
+
+  var fed, feedEnd: Atomic[int]
+  app.addRoute(HttpConnect, "/feed", proc (req: Request, res: Response) {.gcsafe.} =
+    ## Sends 256 KiB for each message, unless some of the last are unsent.
+    let ws = req.acceptWebSocket()
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      if ws.bufferedAmount == 0:
+        ws.send(repeat('f', 256 * 1024))
+        discard fed.fetchAdd(256 * 1024)
+    ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      feedEnd.store(int(code)))
 
   type RandMethod {.importc: "RAND_METHOD", header: "<openssl/rand.h>".} = object
     bytes: proc (buf: ptr uint8, n: cint): cint {.cdecl, gcsafe.}
@@ -220,6 +232,40 @@ when not defined(plainHttp):
         check c.finish(c.start(headers(request("POST", "/")) &
                                data(repeat('y', 200_000)))).body == "ok"
       check c.get("/late/forget").body == "ok"
+      c.close()
+      srv.close()
+
+  suite "HTTP/3 WebSocket whose client does not acknowledge everything (#528)":
+    const limit = 1024 * 1024
+    let cfg = initVortexConfig(numThreads = 1, certFile = certs.cert,
+      keyFile = certs.key, maxWsSendBacklog = limit)
+
+    proc feed(c: H3Raw, id: int64, enough: proc (): bool): bool =
+      ## Asks for more all the time.
+      c.waitFor(60, (c.send(id, data("\x81\x81\0\0\0\0x")); enough()))
+
+    test "is dropped once the server holds too much for it":
+      fed.store(0)
+      feedEnd.store(0)
+      var srv = app.start(0, config = cfg)
+      let c = h3Connect(int(srv.port), window = 1 shl 28)
+      let id = c.start(headers(connectWs("/feed")), fin = false)
+      c.neverTake(id, 100_000)
+      check c.feed(id, proc (): bool = feedEnd.load != 0 or fed.load > 60 * limit)
+      check feedEnd.load == 1006
+      check fed.load in 17 * limit .. 18 * limit
+      check c.get("/").body == "ok"
+      c.close()
+      srv.close()
+
+    test "and one that does may have as much as it likes":
+      fed.store(0)
+      feedEnd.store(0)
+      var srv = app.start(0, config = cfg)
+      let c = h3Connect(int(srv.port))
+      let id = c.start(headers(connectWs("/feed")), fin = false)
+      check c.feed(id, proc (): bool = feedEnd.load != 0 or fed.load > 40 * limit)
+      check feedEnd.load == 0
       c.close()
       srv.close()
 
