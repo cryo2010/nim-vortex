@@ -251,6 +251,10 @@ type
                                  # drain buffer for the above, swapped in so a
                                  # re-queue from inside the drain lands on the
                                  # next pass instead of extending this one
+    pipeReady, pipeScratch: seq[(int32, uint32)]
+                                 # connections whose pipelined requests may go on
+                                 # (holdPipeline), and its drain buffer as above.
+                                 # While non-empty the selector does not wait
     bodyPausedConns: int         # HTTP/1 streaming connections whose socket read
                                  # is paused at the read-ahead high-water (the recv
                                  # loop stops pulling; the fd stays armed). While
@@ -667,14 +671,15 @@ proc checkBodyPause(loop: Loop) =
       "bodyPausedConns drift: " & $loop.bodyPausedConns & " vs " & $paused
 
 proc recvHeld(loop: Loop, c: ptr Connection): bool {.inline.} =
-  ## Something keeps the recv loop from reading on: a worker's pin, a body or a
-  ## WebSocket's messages the application is behind with.
+  ## Something keeps the recv loop from reading on: a worker's pin, an answer the
+  ## client has to wait for or to read first (readsHeld), a body or a WebSocket's
+  ## messages the application is behind with.
   c.readsHeld or loop.bodyBehind(c) or wsReadHeld(c)
 
 proc checkParked(loop: Loop) =
   ## Debug-only audit, once a second: a connection whose reads are parked must
-  ## have something left to unpark it, a worker pin, an unpaid body debt or a
-  ## paused WebSocket.
+  ## have something left to unpark it, a worker pin, an unfinished response, an
+  ## unpaid body debt or a paused WebSocket.
   ## Nothing else would: no readable event is reported and no deadline runs.
   when not defined(release):
     for c in loop.core.conns.slots:
@@ -1072,10 +1077,44 @@ const h2MaxRefillRounds = 16
   ## ~1 MiB per loop iteration instead of the 64 KiB an arm/wait/disarm round
   ## trip per chunk used to allow.
 
+const
+  pipelineBatch = 16
+    ## Most pipelined requests of one HTTP/1 connection answered in one go. The
+    ## loop's other connections get their turn before the next ones.
+  pipelineEnding = 64
+    ## Most answered requests whose `onComplete` report waits for the socket: each
+    ## holds a copy of its header fields, many times the size of a short response.
+
+func outputFull(c: ptr Connection): bool {.inline.} =
+  ## HTTP/1: too much output waits for the client to take another request. Measured
+  ## by the whole buffer, the part already written included, as that is what it
+  ## costs: it is given back only once all of it has left.
+  c.wbuf.len >= respHighWater or c.ending.len >= pipelineEnding
+
+proc queuePipeline(loop: Loop, c: ptr Connection) =
+  if c.pipeQueued: return
+  c.pipeQueued = true
+  loop.pipeReady.add (c.fd, c.gen)
+
+proc holdPipeline(loop: Loop, c: ptr Connection) =
+  ## Leave the next pipelined request of an HTTP/1 connection in the receive buffer
+  ## for now: others have to get their turn, or too much output waits already. A
+  ## client that pipelines sends some 40 bytes for a response of any size, so
+  ## without this its requests alone filled the server's memory, however fast it
+  ## read (#453). drivePipelines goes on with it: on the next pass or, if the
+  ## socket does not take all of the output, once it has. Meanwhile the client's
+  ## further requests wait in the kernel (readsHeld), and writeTimeout ends one
+  ## that does not read.
+  c.pipeHeld = true
+  c.deadline = 0
+  c.dlKind = dkNone
+  loop.queuePipeline(c)
+
 proc noteSocketTook(loop: Loop, c: ptr Connection, n: int) {.inline.} =
   ## `n` bytes of wbuf left for the socket.
   if c.stall.noteTaken(n): inc c.outMoves
   if c.ending.len > 0: releaseEnding(addr loop.core, c)
+  if c.pipeHeld and c.pendingOut == 0: loop.queuePipeline(c)
 
 proc flushOut(loop: Loop, c: ptr Connection) =
   ## Write as much pending output as the socket accepts; arm write
@@ -1246,6 +1285,7 @@ proc respondError(loop: Loop, c: ptr Connection, code: HttpCode) =
   if not isHead: c.rs.noteSent(msg.len)
   fireGone(addr loop.core, c.rs)     # whatever a pending handler sends is lost
   endH1(addr loop.core, c)
+  loop.clearBodyPause(c)     # its input may have waited for this response
   c.closeAfterFlush = true
   c.lingerClose = true       # drain the peer so the error is delivered, no RST
   c.state = csClosing
@@ -1571,7 +1611,7 @@ proc processInput(loop: Loop, c: ptr Connection) =
         (c.pendingOut > 0 or c.closeAfterFlush):
       loop.flushOut(c)
     return
-  if c.awaitingResponse or c.state in {csClosing, csDraining}:
+  if c.awaitingResponse or c.pipeHeld or c.state in {csClosing, csDraining}:
     return                       # closing: buffered bytes are never parsed (a
                                  # worker's unpin can arrive in this state)
   if not c.parser.started and c.rlen > 0 and c.rbuf[0] == 'P' and
@@ -1589,7 +1629,12 @@ proc processInput(loop: Loop, c: ptr Connection) =
       loop.initH2(c)
       loop.h2Input(c)
       return
+  var answered = 0               # requests, in this call
   while true:
+    if c.rlen > 0 and not c.parser.started and
+        (answered == pipelineBatch or c.outputFull):
+      loop.holdPipeline(c)
+      return
     if c.rs.life == nil and not c.rs.responded and c.rlen > c.parser.reqStart:
       beginLife(addr loop.core, c.rs, HttpProtocol.Http11, c.remoteAddr)
     let res = c.parser.parse(c.rbuf, c.rlen, loop.limits, c.chunkBody)
@@ -1658,6 +1703,7 @@ proc processInput(loop: Loop, c: ptr Connection) =
       c.deadline = 0
       c.dlKind = dkNone
       inc c.requestCount
+      inc answered
       # Bound keep-alive request count: the last allowed request is answered
       # with Connection: close (respond reads keepAlive).
       if loop.settings.maxRequestsPerSocket > 0 and
@@ -1753,7 +1799,8 @@ proc endHalfClosed(loop: Loop, c: ptr Connection, wrote: bool) =
   ## been taken as far as it can be now: close once the last response is written.
   ## The peer may still be reading, and may take as long as it likes. `wrote`: some
   ## of a response went out just now.
-  if c.awaitingResponse:
+  if c.pipeHeld: discard         # there are more requests, see nextRequests
+  elif c.awaitingResponse:
     # The response is still owed (a deferred or worker one) or mid-stream (a
     # sendFile between two chunks, an SSE stream). keepAlive = false makes its own
     # end close the connection. Not closeAfterFlush, which means "the response is
@@ -1783,10 +1830,32 @@ proc nextRequests(loop: Loop, c: ptr Connection) =
   if c.state == csFree: return
   if c.pendingOut > 0 or c.closeAfterFlush:
     loop.flushOut(c)
-  if c.state == csActive and c.ws == nil and not c.awaitingResponse:
+  if c.state == csActive and c.ws == nil and not c.awaitingResponse and
+      not c.pipeHeld:
     if c.rlen == 0: c.setDeadline(loop, dkIdle)
     if c.peerHalfClosed: loop.endHalfClosed(c, wrote = true)
   if c.state != csFree: loop.sslResumeCheck(c)   # a read pause may be over
+
+proc drivePipelines(loop: Loop) =
+  ## Go on with the connections holdPipeline held back.
+  if loop.pipeReady.len == 0: return
+  swap(loop.pipeReady, loop.pipeScratch)
+  for (fd, gen) in loop.pipeScratch:
+    let c = conn(addr loop.core, fd, gen)   # nil once closed or recycled
+    if c == nil: continue
+    c.pipeQueued = false
+    if not c.pipeHeld or c.state != csActive: continue
+    try:
+      if c.pendingOut > 0: loop.flushOut(c)
+      if c.state != csActive or c.pendingOut > 0: continue   # noteSocketTook
+      c.pipeHeld = false
+      loop.nextRequests(c)
+    except Exception as e:
+      # A per-connection bug must never take down the loop thread (as in run()).
+      loop.reportCaught(c, e)
+      if c.gen == gen and c.state != csFree:
+        loop.closeConn(c, RequestOutcome.Aborted)
+  loop.pipeScratch.setLen(0)
 
 proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
   ## Flush a response that was produced outside the dispatch call
@@ -1813,6 +1882,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     if loop.finishEarly(c): loop.flushOut(c)
   elif c.closeAfterFlush:
     c.state = csClosing
+    loop.clearBodyPause(c)       # its input may have waited for this response
     loop.flushOut(c)
   elif c.rs.respStreaming:
     # The response was left mid-stream: a handler (or its async future) failed
@@ -1825,6 +1895,7 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     endH1(addr loop.core, c, RequestOutcome.Aborted)
     c.state = csClosing
     c.closeAfterFlush = true
+    loop.clearBodyPause(c)
     loop.flushOut(c)
   else:
     # A response produced outside the dispatch call (worker outbox, async
@@ -2086,6 +2157,9 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     loop.processInput(c)
     if c.state != csActive: returnAfterStateChange()
     if c.rlen < c.rbuf.len: continue
+    if c.readsHeld:              # it came to a request that has to be answered first
+      pinnedFull = true
+      break
   template halfClosed() =
     ## The peer sends nothing more. For HTTP/1 it may have closed only its write
     ## side, after a complete request, and now be waiting for the response (a
@@ -2098,7 +2172,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     c.peerHalfClosed = true
     fireGone(addr loop.core, c.rs)   # all that HTTP/1 shows of a client leaving
   let taken = c.stall.taken
-  var pinnedFull = false       # a worker pin stopped the recv loop, see parkReads
+  var pinnedFull = false       # readsHeld stopped the recv loop, see parkReads
   while true:
     if loop.bodyBehind(c):
       # A manualAck streaming body (an async await-req.read consumer) has fallen
@@ -2147,16 +2221,17 @@ proc handleRead(loop: Loop, c: ptr Connection) =
         # single request head plus body. parseFrame rejects an oversized
         # frame from its length header before this cap is reached, so for
         # a WebSocket this is only a backstop.
-        if c.totalPins > 0:
-          # A blocking: worker holds a Request into this connection and may be
-          # reading req.body/req.header, which are slices of c.rbuf. Growing it
-          # reallocates the buffer and moves those bytes, a use-after-free on the
-          # worker thread. Stop reading instead: the bytes stay in the kernel
-          # (backpressure) and are consumed once the worker unpins. The current
-          # request is already fully buffered; only the next pipelined one waits.
+        if c.readsHeld:
+          # Nothing of it can be parsed before the last request is answered, or its
+          # response read. And a blocking: worker may hold a Request into this
+          # connection, whose fields are slices of c.rbuf: growing that moves the
+          # bytes, a use-after-free on the worker thread. Stop reading instead: the
+          # rest stays in the kernel (backpressure) and is consumed after that. The
+          # current request is already fully buffered; only the next one waits.
           # Under TLS that next request may already be decrypted inside OpenSSL
-          # with the socket drained, so the unpin re-drives the connection rather
-          # than waiting for a readable event (noteSslPending / releasePin, #366).
+          # with the socket drained, so the unpin, or the response, re-drives the
+          # connection rather than waiting for a readable event (noteSslPending /
+          # sslResumeCheck, #366).
           pinnedFull = true
           break
         if c.rs.reqStreaming and c.rs.onBodyCb != nil and
@@ -2259,7 +2334,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # OpenSSL, with the socket already drained. Settle that debt here, on the live
   # pause/pin state after this read (#366).
   loop.noteSslPending(c)
-  # A pinned connection has room again if its body was streamed out of rbuf just
+  # A held connection has room again if its body was streamed out of rbuf just
   # now: then the selector has to go on reporting what waits.
   if c.state == csActive and (nowPaused or c.wsReadHeld or
       (pinnedFull and c.readsHeld and c.rlen == c.rbuf.len)):
@@ -3974,6 +4049,7 @@ proc run*(loop: Loop) =
       # this a body that paused and then resumed stalls until some unrelated
       # event happens to wake the loop (#366).
       timeoutMs = 0
+    if loop.pipeReady.len > 0: timeoutMs = 0      # see drivePipelines
     if loop.core.wsDue.len > 0: timeoutMs = 0     # see driveWsDue
     if loop.pumpOwed:
       # The last pump's held flushes ran after it computed pumpCap, and one of
@@ -4080,6 +4156,7 @@ proc run*(loop: Loop) =
     # same pass (#366). Anything queued after this point (an ack from the async
     # pump, a worker unpinning) rides the next pass, which does not wait.
     loop.driveSslReady()
+    loop.drivePipelines()
     loop.driveWsDue()
     # Fire the res.onDrain registrations that are already drained (#403). Ahead
     # of h3Drive, so what a resumed h3 producer writes goes out this pass, and of

@@ -418,6 +418,9 @@ type
                               ## reads are quiet until eventloop.unparkReads
     peerHalfClosed*: bool     ## peer sent FIN (half-close): no more requests,
                               ## but a buffered one still gets its response
+    pipeHeld*: bool           ## HTTP/1: the next pipelined request waits, see
+                              ## eventloop.holdPipeline (#453)
+    pipeQueued*: bool         ## it is in Loop.pipeReady
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
     respFraming*: RespFraming ## how the open streaming body is delimited
     respBackedUp*: bool       ## write() reported backpressure; onDrain pending
@@ -1301,8 +1304,11 @@ func inputPausePins*(c: Connection): int32 =
 func inputPausePins*(c: ptr Connection): int32 {.inline.} = inputPausePins(c[])
 
 func readsHeld*(c: ptr Connection): bool {.inline.} =
-  ## A full receive buffer cannot be drained now, because of a worker.
-  if c.h2 != nil: c.inputPausePins > 0 else: c.totalPins > 0
+  ## A full receive buffer cannot be drained now: because of a worker, or, on
+  ## HTTP/1, as the request in it is not answered yet or the next ones have to
+  ## wait. What the client goes on sending stays in the kernel.
+  if c.h2 != nil: c.inputPausePins > 0
+  else: c.totalPins > 0 or (c.ws == nil and (c.awaitingResponse or c.pipeHeld))
 
 proc hold*(h: var HeldWork, stream: uint32, bytes: int) =
   ## An empty body too: `drop` takes one entry per task, and must not take that of
@@ -1890,6 +1896,8 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.flushHold = 0            # a hold never outlives its loop turn; scrub anyway
   c.closeRequested = false
   c.drainQueued = false
+  c.pipeHeld = false
+  c.pipeQueued = false
   c.closeAfterFlush = false
   c.cutShort = false
   c.lingerClose = false

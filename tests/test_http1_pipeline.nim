@@ -1,0 +1,354 @@
+## HTTP/1.1 pipelining against what it can cost the server (#453). A pipelined
+## request is some 40 bytes, its response may be megabytes, and the server used to
+## answer all it had received before it looked at whether the client reads: 76 KB of
+## requests took it down. Now a connection's next request waits while its output
+## does, its further input stays in the kernel, and it takes turns with the other
+## connections. None of that may lose a request, or the turn of one.
+
+import std/[unittest, net, nativesockets, posix, httpcore, strutils, os, atomics,
+            monotimes]
+from std/times import inMilliseconds
+import vortex
+from vortex/connection import slots, ConnState, pendingOut
+import ./helper
+import ./tlsclient
+import ./wsclient except parseFrames
+
+const
+  bigLen = 256 * 1024
+  depth = 400                  ## times bigLen: 100 MB
+let bigBody = block:
+  var s = newString(bigLen)
+  for i in 0 ..< bigLen: s[i] = char(ord('a') + i mod 23)
+  s
+let (cert, key) = makeCertPair("vortex_pipe_")
+let filePath = cert.parentDir / "big.bin"
+writeFile(filePath, bigBody)
+
+var
+  calls: Atomic[int]           ## requests that reached one of the handlers below
+  reports: Atomic[int]         ## onComplete calls
+
+type Later = ref object
+  req: Request
+  res: Response
+var later {.threadvar.}: Later ## a request answered from another one's handler
+
+let app = newVortex()
+template counted(path: string, body: untyped) =
+  app.get(path, proc (req {.inject.}: Request, res {.inject.}: Response) {.gcsafe.} =
+    calls.atomicInc
+    {.gcsafe.}: body)
+
+counted("/", res.send(Http200, "ok"))
+counted("/none", res.send(Http204, ""))
+counted("/big", res.send(Http200, bigBody))
+counted("/file", res.sendFile(filePath))
+counted("/slow"):
+  sleep(10)
+  res.send(Http200, "slow")
+counted("/chunks"):
+  res.sendHead(Http200, "text/plain")
+  res.write(bigBody)
+  res.finish()
+counted("/worker"):
+  req.blocking:
+    {.gcsafe.}: res.send(Http200, bigBody)
+counted("/later"):
+  later = Later(req: req, res: res)
+counted("/ws"):
+  let ws = req.acceptWebSocket()
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    ws.send("echo " & data)
+app.get("/answer", proc (req: Request, res: Response) {.gcsafe.} =
+  later.res.send(Http200, "later")
+  res.send(Http200, "ok"))
+app.get("/accept", proc (req: Request, res: Response) {.gcsafe.} =
+  let ws = later.req.acceptWebSocket()
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    ws.send("echo " & data)
+  res.send(Http200, "ok"))
+app.post("/early", proc (req: Request, res: Response) {.gcsafe.} =
+  res.send(Http403, "no"), streaming = true)
+app.get("/held", proc (req: Request, res: Response) {.gcsafe.} =
+  ## What the server holds in memory for the largest other connection: the bytes of
+  ## its responses, of its requests, and the reports it still owes.
+  var output, input, reports, conns = 0
+  for c in req.core.conns.slots:
+    if c.state == csFree or c.fd == req.fd: continue
+    inc conns
+    output = max(output, c.wbuf.len)
+    input = max(input, c.rbuf.len)
+    reports = max(reports, c.ending.len)
+  res.send(Http200, $output & " " & $input & " " & $reports & " " & $conns))
+
+proc get(path: string, extra = ""): string =
+  "GET " & path & " HTTP/1.1\r\nHost: x\r\n" & extra & "\r\n"
+const upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
+  "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+
+proc serve(tls = false, writeTimeout = 30, hook = false, grace = 1): Vortex =
+  var cfg = initVortexConfig(numThreads = 1, workerThreads = 2,
+                             writeTimeout = writeTimeout, shutdownGrace = grace)
+  if tls:
+    cfg.certFile = cert
+    cfg.keyFile = key
+  if hook:
+    cfg.onComplete = proc (info: RequestInfo) {.gcsafe.} = reports.atomicInc
+  calls.store(0)
+  reports.store(0)
+  app.start(0, config = cfg)
+
+proc ask(port: Port, path: string, tls = false): string =
+  if tls:
+    let c = connectTls(port)
+    c.send(get(path, "Connection: close\r\n"))
+    result = c.recvUntilClose()
+    c.close()
+    result = result[result.find("\r\n\r\n") + 4 .. ^1]
+  else:
+    let s = connectTimeout(port, 20_000)
+    s.send(get(path))
+    result = s.readHttpResponse(20_000).body
+    s.close()
+
+type Held = tuple[output, input, reports, conns: int]
+proc held(port: Port, tls = false): Held =
+  let f = ask(port, "/held", tls).splitWhitespace
+  (parseInt(f[0]), parseInt(f[1]), parseInt(f[2]), parseInt(f[3]))
+
+proc settled(port: Port, tls = false): Held =
+  ## Once no more requests are taken.
+  var last = -1
+  for _ in 0 ..< 200:
+    result = held(port, tls)
+    if last == calls.load and last > 0: return
+    last = calls.load
+    sleep(100)
+
+proc smallWindow(port: Port): Socket =
+  result = newSocket(buffered = false)
+  var size = cint(64 * 1024)
+  discard setsockopt(result.getFd, SOL_SOCKET, SO_RCVBUF, addr size,
+                     SockLen(sizeof(size)))
+  result.connect("127.0.0.1", port)
+  result.setRecvTimeout(20_000)
+
+proc flood(s: Socket, piece: string, most: int): int =
+  ## Send `piece` again and again until the server takes no more for a while, or
+  ## `most` bytes are out; the bytes sent.
+  s.getFd.setBlocking(false)
+  var idle = 0
+  while result < most and idle < 100:
+    let at = result mod piece.len
+    let n = posix.send(s.getFd, unsafeAddr piece[at], piece.len - at, cint(0))
+    if n > 0:
+      result += n
+      idle = 0
+    else:
+      doAssert errno == EAGAIN or errno == EWOULDBLOCK
+      sleep(10)
+      inc idle
+  s.getFd.setBlocking(true)
+
+template checkAnswers(readSome: untyped) =
+  ## `depth` big responses, whole and in order.
+  var bodies, chunk = 0
+  var buf = ""
+  let t0 = getMonoTime()
+  while bodies < depth and (getMonoTime() - t0).inMilliseconds < 120_000:
+    chunk = 0
+    let more: string = readSome
+    if more.len == 0: break
+    buf.add more
+    while true:
+      let at = buf.find(bigBody)
+      if at < 0: break
+      check buf.startsWith("HTTP/1.1 200") or buf.startsWith("0\r\n\r\nHTTP/1.1 200") or
+            buf.startsWith("\r\n0\r\n\r\nHTTP/1.1 200")
+      check at < 1000
+      buf = buf[at + bigLen .. ^1]
+      inc bodies
+  check bodies == depth
+
+suite "a client that pipelines and does not read costs one response (#453)":
+  for path in ["/big", "/chunks", "/file", "/worker"]:
+    test path & " over HTTP":
+      var srv = serve()
+      let s = smallWindow(srv.port)
+      s.send(get(path).repeat(depth))
+      let h = settled(srv.port)
+      checkpoint($h & ", requests taken: " & $calls.load)
+      check h.output < 3 * bigLen
+      check calls.load < depth div 4       # some fit into the kernels' buffers
+      checkAnswers(s.recvAvailable(20_000))
+      check calls.load == depth
+      s.close()
+      srv.close()
+
+    test path & " over TLS":
+      var srv = serve(tls = true)
+      let c = connectTls(srv.port)
+      c.send(get(path).repeat(depth))
+      let h = settled(srv.port, tls = true)
+      checkpoint($h & ", requests taken: " & $calls.load)
+      check h.output < 3 * bigLen
+      check calls.load < depth div 4
+      checkAnswers(c.recvSome())
+      check calls.load == depth
+      c.close()
+      srv.close()
+
+  test "short responses, requests without end, a report due for each":
+    var srv = serve(hook = true)
+    let s = smallWindow(srv.port)
+    let req = get("/none")
+    let sent = s.flood(req.repeat(1000), 64 * 1024 * 1024)
+    check sent < 64 * 1024 * 1024          # the server stopped reading
+    let h = settled(srv.port)
+    checkpoint($h & ", requests taken: " & $calls.load)
+    check h.output < 128 * 1024
+    check h.input <= 16 * 1024
+    check h.reports <= 64
+    # And all of it is answered once the client reads.
+    let whole = sent div req.len
+    var n = 0
+    var tail = ""
+    while n < whole:
+      let more = s.recvAvailable(20_000)
+      if more.len == 0: break
+      tail.add more
+      n += tail.count("HTTP/1.1 204")
+      tail = tail[max(tail.rfind("HTTP/1.1 204") + 12, tail.len - 11) .. ^1]
+    check n == whole
+    s.close()
+    srv.close()
+
+  test "requests without end behind one that is not answered yet":
+    var srv = serve()
+    let s = smallWindow(srv.port)
+    s.send(get("/later"))
+    while calls.load == 0: sleep(5)
+    let sent = s.flood(get("/").repeat(1000), 64 * 1024 * 1024)
+    check sent < 64 * 1024 * 1024
+    check held(srv.port).input <= 16 * 1024
+    check ask(srv.port, "/answer") == "ok"
+    check "later" in s.recvAvailable(20_000) & s.recvAvailable(500)
+    while calls.load < 1000: sleep(5)      # and the ones behind it have their turn
+    s.close()
+    srv.close()
+
+  test "writeTimeout ends it":
+    var srv = serve(writeTimeout = 3)
+    let s = smallWindow(srv.port)
+    discard s.flood(get("/big").repeat(100), 1024 * 1024)
+    check held(srv.port).conns == 1
+    var gone = false
+    for _ in 0 ..< 200:
+      gone = held(srv.port).conns == 0
+      if gone: break
+      sleep(100)
+    check gone
+    s.close()
+    srv.close()
+
+suite "pipelined requests that had to wait (#453)":
+  test "other connections get their turn":
+    var srv = serve()
+    let s = connectTimeout(srv.port, 20_000)
+    s.send(get("/slow").repeat(300))
+    while calls.load == 0: sleep(1)
+    check ask(srv.port, "/") == "ok"
+    check calls.load < 150
+    s.close()
+    srv.close()
+
+  test "all are answered, though no more input comes, and before a half-close":
+    var srv = serve()
+    for half in [false, true]:
+      let s = connectTimeout(srv.port, 20_000)
+      s.send(get("/").repeat(200) & get("/none", "Connection: close\r\n"))
+      if half: discard shutdown(s.getFd, SHUT_WR)
+      let got = s.recvUntilClose(20_000)
+      check got.count("HTTP/1.1 200") == 200
+      check got.count("HTTP/1.1 204") == 1
+      s.close()
+    srv.close()
+
+  test "a half-closed client gets the last one too":
+    var srv = serve()
+    let s = connectTimeout(srv.port, 20_000)
+    s.send(get("/").repeat(100) & get("/big").repeat(3) & get("/").repeat(100))
+    discard shutdown(s.getFd, SHUT_WR)
+    check s.recvUntilClose(20_000).count("HTTP/1.1 200") == 203
+    s.close()
+    srv.close()
+
+  test "a WebSocket upgrade, with a frame right behind it":
+    var srv = serve()
+    let s = connectTimeout(srv.port, 20_000)
+    s.send(get("/").repeat(50) & get("/ws", upgrade) & buildFrame(0x1, "hi"))
+    var got = ""
+    while "echo hi" notin got:
+      let more = s.recvAvailable(20_000)
+      if more.len == 0: break
+      got.add more
+    check got.count("HTTP/1.1 200") == 50
+    check "101 Switching" in got
+    check got.endsWith("echo hi")
+    s.close()
+    srv.close()
+
+  test "a WebSocket accepted later, with more behind it than the buffer takes":
+    var srv = serve()
+    let s = connectTimeout(srv.port, 20_000)
+    s.send(get("/later", upgrade) & buildFrame(0x1, "a".repeat(100)).repeat(1000))
+    while calls.load == 0: sleep(5)
+    sleep(200)
+    check ask(srv.port, "/accept") == "ok"
+    var n = 0
+    var got = ""
+    while n < 1000:
+      let more = s.recvAvailable(20_000)
+      if more.len == 0: break
+      got.add more
+      n = got.count("echo aaa")
+    check n == 1000
+    s.close()
+    srv.close()
+
+  test "one answered before its body arrived":
+    var srv = serve()
+    let s = connectTimeout(srv.port, 20_000)
+    s.send(get("/").repeat(50) & "POST /early HTTP/1.1\r\nHost: x\r\n" &
+           "Content-Length: 1000\r\n\r\n" & get("/"))
+    let got = s.recvAvailable(20_000) & s.recvUntilClose(1000)
+    check got.endsWith("no")               # the rest is that body, not a request
+    check calls.load == 50
+    s.close()
+    srv.close()
+
+  test "a graceful shutdown answers one more, and says that it is the last":
+    var srv = serve(grace = 20)
+    let s = smallWindow(srv.port)
+    s.send(get("/big").repeat(depth))
+    discard settled(srv.port)
+    let taken = calls.load
+    var reader: Thread[tuple[s: Socket, got: ptr string]]
+    var got = ""
+    proc readAll(a: tuple[s: Socket, got: ptr string]) {.thread.} =
+      sleep(500)                           # the shutdown finds it waiting
+      a.got[] = a.s.recvUntilClose(20_000)
+    createThread(reader, readAll, (s, addr got))
+    let t0 = getMonoTime()
+    srv.close()
+    check (getMonoTime() - t0).inMilliseconds < 15_000
+    joinThread(reader)
+    check calls.load == taken + 1
+    check got.count("HTTP/1.1 200") == taken + 1
+    check got.count("Connection: close") == 1
+    check got.endsWith(bigBody)
+    s.close()
+
+removeDir(cert.parentDir)
+echo "pipelining ok"

@@ -171,14 +171,18 @@ proc endWithParkedDrain(abortIt: bool): RequestHandler =
       r.onDrain(proc (r2: Response) {.gcsafe.} = endLateFires.atomicInc))
     if abortIt: res.abort() else: res.finish()
 
-const answeredBigLen = 16 * 1024 * 1024  ## queued ahead of the answered request
+const answeredBigLen = 8 * 1024
+  ## Of each response queued ahead of the answered request, see fillUnread.
 
+var ansServed, ansBacklog: Atomic[int]   ## see fillUnread
 var ansFires, ansEnded, ansWrote, ansLateFires, ansBuffered: Atomic[int]
   ## What a drain registered before the head sees when a buffered send answers
   ## the request (#408): fired, the response ended, a write that reported
   ## writable, fires of a re-registration, and the backlog at registration.
 
 proc answeredBig(req: Request, res: Response) {.gcsafe.} =
+  ansBacklog.store(res.bufferedAmount)
+  ansServed.atomicInc
   res.send(Http200, repeat('A', answeredBigLen))
 
 proc answeredWithParkedDrain(fromWorker: bool): RequestHandler =
@@ -379,8 +383,9 @@ withServer(rt.toHandler, initVortexConfig(numThreads = 1), srv):
                            SockLen(sizeof(rcvbuf)))
         s.connect("127.0.0.1", port)
         let path = if fromWorker: "/answered-worker" else: "/answered"
-        s.send("GET /answered-big HTTP/1.1\r\nHost: x\r\n\r\n" &
-               "GET " & path & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        let ahead = s.fillUnread("GET /answered-big HTTP/1.1\r\nHost: x\r\n\r\n",
+                                 ansServed, ansBacklog)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         # Fired by the send itself, while the client still reads nothing.
         check eventually(ansFires.load == 1, 1500)
         check ansBuffered.load > 0       # registered behind the queued response
@@ -392,17 +397,8 @@ withServer(rt.toHandler, initVortexConfig(numThreads = 1), srv):
         check ansLateFires.load == 0     # re-registration rejected
         let tail = "\r\n\r\nanswered"
         check resp.endsWith(tail)        # the answer, and nothing after it
-        let first = resp.find("\r\n\r\n")
-        check first > 0
-        if first > 0:
-          let bodyEnd = resp.find("HTTP/1.1 ", first + 4)   # body is all A
-          check bodyEnd - (first + 4) == answeredBigLen
-          var intact = bodyEnd - (first + 4) == answeredBigLen
-          if intact:
-            for i in first + 4 ..< bodyEnd:
-              if resp[i] != 'A':
-                intact = false
-                break
-          check intact                   # not `check body == ...`: no 16 MiB dump
+        check resp.count("HTTP/1.1 200") == ahead + 1
+        # Not `check body == ...`: no dump of them all.
+        check resp.count("\r\n\r\n" & repeat('A', answeredBigLen) & "HTTP/1.1") == ahead
 
 echo "server shut down cleanly"

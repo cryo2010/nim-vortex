@@ -314,15 +314,18 @@ template checkResumedOnEnd() =
 # went straight to the keep-alive reset, which dropped the drain callback with
 # the rest of the request state, so the wait stayed parked for good.
 
-const preBigLen = 16 * 1024 * 1024       ## the queued response ahead of /pre
+const preBigLen = 8 * 1024               ## of each response ahead of /pre-parked
 
 proc preBigByte(i: int): char = char(byte((i * 7 + 3) mod 251))
 
+var preServed, preBacklog: Atomic[int]   ## see fillUnread
 var preBuffered, preResolved, preResolveMs, preEnded, preWrite: Atomic[int]
 
 proc hPreBig(req: Request, res: Response) {.async.} =
   var body = newString(preBigLen)
   for i in 0 ..< body.len: body[i] = preBigByte(i)
+  preBacklog.store(res.bufferedAmount)
+  preServed.atomicInc
   res.send(Http200, body)
 
 proc hPreParked(req: Request, res: Response) {.async.} =
@@ -4248,10 +4251,11 @@ withServer(appRouter.toHandler,
       discard setsockopt(s.getFd, SOL_SOCKET, SO_RCVBUF, addr rcv,
                          SockLen(sizeof(rcv)))
       s.connect("127.0.0.1", srv.port)
-      s.send("GET /pre-big HTTP/1.1\r\nHost: x\r\n\r\n" &
-             "GET /pre-parked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      let ahead = s.fillUnread("GET /pre-big HTTP/1.1\r\nHost: x\r\n\r\n",
+                               preServed, preBacklog)
+      s.send("GET /pre-parked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
       # Read nothing until the wait has resumed (or clearly will not). The answer
-      # lands 50 ms in, but a sanitizer build takes 2 s to make the body before it.
+      # lands 50 ms in.
       for _ in 0 ..< 1000:
         if preResolved.load() == 1: break
         sleep(10)
@@ -4263,19 +4267,19 @@ withServer(appRouter.toHandler,
       check preWrite.load() == 0         # write refused on the answered request
       let raw = s.recvUntilClose(5000)
       let parts = splitPipelined(raw)
-      check parts.len == 2
-      if parts.len == 2:
-        check parts[0].head.startsWith("HTTP/1.1 200")
-        check parts[0].body.len == preBigLen
-        var intact = parts[0].body.len == preBigLen
-        if intact:
-          for i in 0 ..< preBigLen:
-            if parts[0].body[i] != preBigByte(i):
-              intact = false
-              break
-        check intact                     # not `check body == ...`: no 16 MiB dump
-        check parts[1].head.startsWith("HTTP/1.1 200")
-        check parts[1].body == "pre"     # nothing from the late write
+      check parts.len == ahead + 1
+      if parts.len == ahead + 1:
+        for part in parts[0 ..< ahead]:
+          var intact = part.head.startsWith("HTTP/1.1 200") and
+                       part.body.len == preBigLen
+          if intact:
+            for i in 0 ..< preBigLen:
+              if part.body[i] != preBigByte(i):
+                intact = false
+                break
+          if not intact: check intact    # not `check body == ...`: no 8 KiB dump
+        check parts[ahead].head.startsWith("HTTP/1.1 200")
+        check parts[ahead].body == "pre" # nothing from the late write
 
     test "h1: a producer ignoring write's verdict after an abort yields to the loop (#408)":
       for a in [addr runawayIter, addr runawayEnded, addr runawayWrite,

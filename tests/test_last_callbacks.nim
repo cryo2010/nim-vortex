@@ -456,6 +456,16 @@ suite "last callbacks that end other requests":
     gate.store true
     check waitFor(calls, n + 1)
     check "gone" in g.recvAvailable(15_000)
+    # A finished response is a large one. The request behind it has its turn once
+    # the client has read it (#453).
+    for i, s in clients:
+      if i mod 3 != 2: continue            # clients: send, sink, finish, send, ..
+      var tail = ""
+      while "after" notin tail:
+        let more = s.recvAvailable(15_000)
+        if more.len == 0: break
+        tail = tail[max(0, tail.len - 5) .. ^1] & more
+      check "after" in tail
     let log = ask("/lines").splitLines
     for i in 0 ..< n:
       let how = kinds[i mod kinds.len]

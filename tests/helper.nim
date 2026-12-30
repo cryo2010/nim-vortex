@@ -5,7 +5,7 @@
 ## and misreports EOF when data+FIN are already buffered before the first
 ## read, which made responses "vanish" in earlier test versions.
 
-import std/[net, posix, os, osproc, strutils, times]
+import std/[net, posix, os, osproc, strutils, times, atomics]
 
 proc setRecvTimeout*(s: Socket, ms: int) =
   var tv: Timeval
@@ -250,3 +250,19 @@ template withServer*(handler, srvVar, body: untyped) =
   ## withServer with the default config.
   mixin initVortexConfig
   withServer(handler, initVortexConfig(), srvVar, body)
+
+proc fillUnread*(s: Socket, request: string, served, backlog: var Atomic[int]): int =
+  ## Repeat a request, one at a time and without reading the answers, until the
+  ## kernels are full and an answer stays behind in the server; how many it took.
+  ## Its handler puts `res.bufferedAmount` into `backlog`, then counts in `served`.
+  ## The answers have to be small: a pipelined request waits once 64 KiB of output
+  ## do (#453).
+  served.store(0)
+  backlog.store(0)
+  while backlog.load == 0 and result < 5000:
+    s.send(request)
+    inc result
+    for _ in 0 ..< 10_000:
+      if served.load == result: break
+      sleep(1)
+    doAssert served.load == result
