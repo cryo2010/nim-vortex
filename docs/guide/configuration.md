@@ -50,7 +50,10 @@ initVortexConfig(proxyProtocol = ProxyProtocol.Require,   # or ProxyProtocol.Opt
 
 `ProxyProtocol.Require` drops a connection without a valid header from a trusted peer;
 `ProxyProtocol.Optional` uses the header when present and otherwise treats the peer as a
-direct client. A header from an untrusted peer is never believed. Behind an L7
+direct client. A header from an untrusted peer is never believed. The setting is for the TCP listener:
+HTTP/3 has no such header, is served without one under `Require` too, and `req.remoteAddress` is the
+sender of the QUIC packets there. If every request has to come through the balancer, do not let the UDP
+port be reached, or turn HTTP/3 off with `http3 = false`. Behind an L7
 proxy that sets `X-Forwarded-For`, recover the origin client from
 `req.forwardedFor` under a trust policy you control (see [Requests](/guide/requests)).
 

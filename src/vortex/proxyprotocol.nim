@@ -23,7 +23,8 @@ type
 
   ProxyResult* = object
     kind*: ProxyParse
-    consumed*: int    ## header length in bytes, to remove from the socket
+    consumed*: int    ## header length in bytes, to remove from the socket. Of a
+                      ## v2 header, the end may not have arrived yet
     src*: string      ## origin client IP (ppProxy only)
 
 const
@@ -31,6 +32,10 @@ const
   v1prefix = "PROXY "
   v1max = 107        ## spec cap for a v1 line including CRLF
   v2hdr = 16         ## 12 sig + ver/cmd + fam/proto + 2-byte length
+  proxyPeek* = v2hdr + 216
+    ## Bytes parseProxyHeader decides on at most: a v2 header up to its longest
+    ## address block (AF_UNIX), which is longer than a whole v1 line. What follows
+    ## in a v2 header are its TLVs (a client certificate, say), up to 64 KiB.
 
 proc r(kind: ProxyParse, consumed = 0, src = ""): ProxyResult =
   ProxyResult(kind: kind, consumed: consumed, src: src)
@@ -42,6 +47,9 @@ proc prefixState(buf: openArray[char], want: string): tuple[matches, complete: b
   for i in 0 ..< n:
     if buf[i] != want[i]: return (false, false)
   (true, buf.len >= want.len)
+
+func isPort(s: string): bool =
+  s.len in 1 .. 5 and s.allCharsInSet(Digits) and parseInt(s) <= 65535
 
 proc parseV1(buf: openArray[char]): ProxyResult =
   # Find CRLF within the line-length cap.
@@ -63,9 +71,19 @@ proc parseV1(buf: openArray[char]): ProxyResult =
     r(ppLocal, consumed)                 # ignore addresses up to the CRLF
   of "TCP4", "TCP6":
     if parts.len != 6: return r(ppError)
-    try: discard parseIpAddress(parts[2])
+    # All of it has to make sense, not just the source: a line whose other fields
+    # are wrong did not come from a proxy that knows its client (#499).
+    let family = if parts[1] == "TCP4": IpAddressFamily.IPv4
+                 else: IpAddressFamily.IPv6
+    var src, dst: IpAddress
+    try:
+      src = parseIpAddress(parts[2])
+      dst = parseIpAddress(parts[3])
     except ValueError: return r(ppError)
-    r(ppProxy, consumed, parts[2])
+    if src.family != family or dst.family != family or
+        not (isPort(parts[4]) and isPort(parts[5])):
+      return r(ppError)
+    r(ppProxy, consumed, $src)
   else:
     r(ppError)
 
@@ -77,7 +95,8 @@ proc parseV2(buf: openArray[char]): ProxyResult =
   let fam = uint8(buf[13]) shr 4              # 1 = INET, 2 = INET6, 3 = UNIX
   let addrLen = (int(uint8(buf[14])) shl 8) or int(uint8(buf[15]))
   let total = v2hdr + addrLen
-  if buf.len < total: return r(ppNeedMore)
+  # The addresses are all that is read; the TLVs behind them need not be here.
+  if buf.len < min(total, proxyPeek): return r(ppNeedMore)
   if cmd == 0: return r(ppLocal, total)        # LOCAL (health check)
   if cmd != 1: return r(ppError)               # not PROXY
   case fam

@@ -471,6 +471,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
+- PROXY protocol: a v2 header may be as long as the format allows. Over 520 bytes,
+  which a client certificate from HAProxy easily is, the connection was dropped. A v1
+  line is refused if its addresses are not of the family it names or a port is not
+  one. A header that arrives in part no longer keeps an event loop busy until the rest
+  is there. The documentation says that HTTP/3 has no such header, under
+  `ProxyProtocol.Require` either. (#499)
 - A `res.send`, `res.sendFile` or a worker's answer while a streamed response is open
   (`res.sendHead` without `res.finish`, `res.sse`) cuts that response, and `onError`
   is told why. The answer was dropped without a word, and the client waited for the

@@ -2626,51 +2626,55 @@ proc beginAfterProxy(loop: Loop, c: ptr Connection) =
 proc handleProxyHeader(loop: Loop, c: ptr Connection) =
   ## Peek the PROXY-protocol header (MSG_PEEK leaves the bytes in the kernel so
   ## the untouched TLS ClientHello / HTTP request that follows is read normally),
-  ## and on a trusted peer consume exactly the header and override remoteAddr.
-  var buf: array[536, char]
-  let n = recv(SocketHandle(c.fd), addr buf[0], buf.len, cint(MSG_PEEK))
-  if n == 0:
-    loop.closeConn(c); return
-  if n < 0:
-    let err = cint(osLastError())
-    if err == EAGAIN or err == EWOULDBLOCK or err == EINTR: return
-    loop.closeConn(c); return
-
-  let directPeer = c.remoteAddr    # the accept peer, before any override
-  let trusted = isTrustedProxy(directPeer, loop.settings.trustedProxies)
-  let require = loop.settings.proxyProtocol == ProxyProtocol.Require
-  let res = parseProxyHeader(toOpenArray(buf, 0, n - 1))
-
-  case res.kind
-  of ppNeedMore:
-    if n >= buf.len: loop.closeConn(c)   # over-long header: give up
-    return
-  of ppError:
-    loop.closeConn(c); return
-  of ppNotPresent:
-    # No PROXY header. Mandatory under ProxyProtocol.Require; otherwise a direct client.
-    if require: loop.closeConn(c)
-    else: loop.beginAfterProxy(c)
-    return
-  of ppLocal, ppProxy:
-    if not trusted:
-      # A header from an untrusted source: never believe it. Require -> drop;
-      # optional -> ignore it and treat the peer as a direct client (do NOT
-      # consume, the bytes are the client's own data).
+  ## and consume exactly the header and override remoteAddr. headerTimeout covers it.
+  if c.proxySkip == 0:
+    let require = loop.settings.proxyProtocol == ProxyProtocol.Require
+    if not isTrustedProxy(c.remoteAddr, loop.settings.trustedProxies):
+      # Whatever it sends, a header from an untrusted source is never believed.
+      # Require -> drop; optional -> the bytes are the client's own data.
       if require: loop.closeConn(c)
       else: loop.beginAfterProxy(c)
       return
-    # Trusted: consume exactly the header off the socket, then override.
-    var scratch: array[536, char]
-    var got = 0
-    while got < res.consumed:
-      let m = recv(SocketHandle(c.fd), addr scratch[0],
-                   min(res.consumed - got, scratch.len), cint(0))
-      if m <= 0: loop.closeConn(c); return
-      got += m
-    if res.kind == ppProxy and res.src.len > 0:
-      c.remoteAddr = res.src           # the real client IP for req.remoteAddress
-    loop.beginAfterProxy(c)
+    var buf: array[proxyPeek, char]
+    let n = recv(SocketHandle(c.fd), addr buf[0], buf.len, cint(MSG_PEEK))
+    if n == 0:
+      loop.closeConn(c); return
+    if n < 0:
+      let err = cint(osLastError())
+      if err == EAGAIN or err == EWOULDBLOCK or err == EINTR: return
+      loop.closeConn(c); return
+    let res = parseProxyHeader(toOpenArray(buf, 0, n - 1))
+    case res.kind
+    of ppNeedMore:
+      # The peeked bytes stay in the socket, which would report itself readable
+      # without end: ask to be woken by more of them only. Woken with no more, the
+      # peer has shut down its side.
+      if n == int(c.proxySeen): loop.closeConn(c); return
+      c.proxySeen = int32(n)
+      setSockOptInt(SocketHandle(c.fd), SOL_SOCKET, SO_RCVLOWAT, n + 1)
+      return
+    of ppError:
+      loop.closeConn(c); return
+    of ppNotPresent:
+      # No PROXY header. Mandatory under ProxyProtocol.Require; otherwise a direct client.
+      if require: loop.closeConn(c); return
+    of ppLocal, ppProxy:
+      c.proxySkip = int32(res.consumed)
+      if res.kind == ppProxy:
+        c.remoteAddr = res.src         # the real client IP for req.remoteAddress
+    if c.proxySeen != 0: setSockOptInt(SocketHandle(c.fd), SOL_SOCKET, SO_RCVLOWAT, 1)
+  # Take exactly the header off the socket, as it comes: it can be longer than what
+  # the socket buffers (#499).
+  var scratch: array[4096, char]
+  while c.proxySkip > 0:
+    let m = recv(SocketHandle(c.fd), addr scratch[0],
+                 min(int(c.proxySkip), scratch.len), cint(0))
+    if m < 0:
+      let err = cint(osLastError())
+      if err == EAGAIN or err == EWOULDBLOCK or err == EINTR: return
+    if m <= 0: loop.closeConn(c); return
+    c.proxySkip -= int32(m)
+  loop.beginAfterProxy(c)
 
 when not defined(plainHttp):
   proc h3FreeSlot(loop: Loop, idx: int) =

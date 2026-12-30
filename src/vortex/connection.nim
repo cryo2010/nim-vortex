@@ -340,6 +340,8 @@ type
     ssl*: pointer             ## SSL* for TLS connections, nil for plaintext
     handshaking*: bool        ## TLS handshake still in progress
     awaitingProxy*: bool      ## reading a PROXY-protocol header before TLS/HTTP
+    proxySeen*: int32         ## bytes of an incomplete PROXY header at the last look
+    proxySkip*: int32         ## bytes of an accepted PROXY header still to be read
     alpn*: string             ## negotiated protocol ("" until known)
     h2*: RootRef              ## http2.codec.H2Conn; nil = HTTP/1 (loop-only)
     ws*: RootRef              ## websocket.codec.WsConn; nil = not upgraded
@@ -1935,6 +1937,8 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.ssl = nil                # owner (closeConn) frees before recycling
   c.handshaking = false
   c.awaitingProxy = false
+  c.proxySeen = 0
+  c.proxySkip = 0
   c.alpn = ""
   c.h2 = nil
   c.h2Held = default(HeldWork)

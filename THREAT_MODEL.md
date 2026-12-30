@@ -42,7 +42,7 @@ names the test/fuzz/conformance coverage (see the Verification section).
 
 | Threat | Defense | Verified by |
 |--------|---------|-------------|
-| Forged client IP behind a proxy | Real client IP recovered from a PROXY header only from a `trustedProxies` peer (`proxyProtocol`) | `test_proxy_protocol` |
+| Forged client IP behind a proxy | Real client IP recovered from a PROXY header only from a `trustedProxies` peer (`proxyProtocol`), and from no header whose fields contradict each other. HTTP/3 carries no PROXY header: there the address is the sender's, under `Require` too | `test_proxy_protocol` |
 | Spoofed `X-Forwarded-*` / RFC 7239 `Forwarded` headers | Believed only from a peer in `trustedProxies`; ignored entirely when none is configured (fail-safe). `req.clientIp` walks the chain and returns the first non-trusted hop, peeling only trusted proxies, so a forged prefix can't move the result | `test_forwarded` |
 | Cross-site WebSocket hijacking (CSWSH) | `req.originAllowed(allowed)` gates the upgrade on an Origin allowlist; a cross-site page sends its own Origin, which is not in the list | `test_ws_origin` |
 | Host-header confusion (HTTP/1.1) | A request with no `Host`, or more than one, is rejected with 400 (RFC 9112 3.2) | `test_http1_parser` |

@@ -36,6 +36,8 @@ type
     ## HAProxy PROXY protocol on the listener, for recovering the real client
     ## address behind an L4 / TLS-passthrough load balancer (feeds
     ## req.remoteAddress). Only honored from a trusted peer (trustedProxies).
+    ## For HTTP/1.1 and HTTP/2: HTTP/3 has no such header, and is served without
+    ## one under Require too.
     Disabled,  ## never read a PROXY header (default)
     Optional,  ## from a trusted peer, consume a PROXY header if present;
                ## otherwise treat the bytes as normal traffic
