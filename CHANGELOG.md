@@ -364,8 +364,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (CVE-2025-8671). Such a request counts once, and only if its handler had started.
 - HTTP/3: what the server ends for its own reasons no longer counts towards
   `maxResetStreams`: `res.abort`, a response finished at another length than it
-  declared, `ws.abort`, and a WebSocket whose client is too far behind. Enough of them
-  closed the connection, and its other requests with it. (#537)
+  declared, `ws.abort`, a WebSocket whose client is too far behind, an upload for which
+  the connection has no memory left, and a request that comes after the final GOAWAY of
+  a shutdown. Enough of them closed the connection, and its other requests with it.
+  Nor does an upload over its limit count while a file, the whole answer to it, is
+  being sent. (#537)
+- A `blocking:` block that answered with the handler's own `res`, passed to it as in
+  `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
+  it until `shutdownHardTimeout`, 15 seconds by default.
 - An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
   request that was answered from its `req.onBody` callback, or refused in the middle of
   its body, was stopped while ngtcp2 delivered parts of it that had arrived out of
