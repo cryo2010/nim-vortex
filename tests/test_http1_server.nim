@@ -36,6 +36,7 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
       res.send(Http200, "second")
   of "/boom":
     raise newException(ValueError, "handler exploded")
+  of "/never": discard
   of "/streamhead":
     # Streamed route with no declared length (chunked on a GET). A HEAD to it
     # must still get its head (#410); write is a no-op and finish harmless.
@@ -45,7 +46,7 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   else:
     res.send(Http404, "not found")
 
-var srv = newVortex(RequestHandler(handler), initVortexConfig(numThreads = 2, headerTimeout = 2, keepAliveTimeout = 2, maxBodySize = 64 * 1024)).start(0)
+var srv = newVortex(RequestHandler(handler), initVortexConfig(numThreads = 2, headerTimeout = 2, keepAliveTimeout = 2, responseTimeout = 2, maxBodySize = 64 * 1024)).start(0)
 
 let port = srv.port
 let base = "http://127.0.0.1:" & $port
@@ -105,6 +106,19 @@ suite "http/1.1 integration":
     check "200" in resp
     check "Content-Length: 13" in resp
     check not resp.endsWith("Hello, World!")
+
+  test "a HEAD that the loop answers with an error has no body (#463)":
+    for (target, fields, status) in [("/boom", "", "500"), ("/never", "", "503"),
+                                     ("/", "Content-Length: 99999999\r\n", "413")]:
+      let resp = rawExchange(port, "HEAD " & target & " HTTP/1.1\r\nHost: x\r\n" &
+                             fields & "\r\n", timeoutMs = 10_000)
+      check resp.startsWith("HTTP/1.1 " & status)
+      check "Content-Length: " in resp
+      check resp.endsWith("\r\n\r\n")
+    # A broken request right behind a HEAD is not one itself.
+    let resp = rawExchange(port, "HEAD / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTQ\r\n\r\n",
+                           timeoutMs = 10_000)
+    check resp.endsWith("\r\n\r\n400 Bad Request")
 
   test "HEAD on a streamed route without contentLength gets its head (#410)":
     # sendHead with no length used to mark the request answered before its

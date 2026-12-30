@@ -1232,13 +1232,15 @@ proc respondError(loop: Loop, c: ptr Connection, code: HttpCode) =
   if c.state == csFree or c.closeRequested: return   # the handler's own write
                                                      # found the client gone
   let msg = $code
+  # The parser has the method once it has the target; before, it is the last one's.
+  let isHead = c.parser.pathLen > 0 and c.parser.httpMethod == HttpHead
   appendResponse(c.wbuf, code, loop.core.dateStr, loop.core.serverHeader,
-                 "text/plain", msg, [], keepAlive = false, skipBody = false)
+                 "text/plain", msg, [], keepAlive = false, skipBody = isHead)
   if c.leftOpen:                     # by the handler, as far as it knows (#433)
     noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
   c.rs.responded = true
   c.rs.noteStatus(int(code))
-  c.rs.noteSent(msg.len)
+  if not isHead: c.rs.noteSent(msg.len)
   fireGone(addr loop.core, c.rs)     # whatever a pending handler sends is lost
   endH1(addr loop.core, c)
   c.closeAfterFlush = true
