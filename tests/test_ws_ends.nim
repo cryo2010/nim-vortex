@@ -720,6 +720,7 @@ for kind in Kind:
           for (n, v) in connect("/"):
             result.add (n, if n == ":protocol": protocol
                            elif n == ":method": verb else: v)
+        start()
         let before = opens.load
         check status(asking("connect-udp")) == 501
         check status(asking("xwebsocket")) == 501
@@ -727,6 +728,9 @@ for kind in Kind:
         check opens.load == before
         check status(asking("websocket", "GET")) == 0    # malformed: a reset
         check status(asking("websocket")) == 200
+        # The client may have its answer before the handler goes on to count the
+        # WebSocket, whose end would then be counted in the next test.
+        check closedOnce()
 
   suite "a callback acts on its own socket, " & $kind:
     for where in ["onMessage", "onDrain", "onClose"]:
