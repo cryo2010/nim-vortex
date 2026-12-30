@@ -1003,6 +1003,12 @@ is a plain proc, you can wrap one directly without a router:
 `newVortex(logging(requireAuth(handler))).serve(8080)`. An `{.async.}`
 handler needs wrapping first: `logging(requireAuth(toHandler(handler)))`.
 
+The request stays readable for as long as its handler runs, also after the response
+was sent, in an `{.async.}` handler as in middleware behind `next`. Only `req.body`
+reads empty after an `await` during which the client left before it was answered.
+Around an async handler, `next` returns at its first `await` that has to wait: to log
+what became of a request use [`onComplete`](#every-request-oncomplete).
+
 To contribute a header to whatever response the handler eventually sends, set
 `res.headers` before calling `next` (a `Response` is otherwise write-once via
 `send`'s `headers` argument):

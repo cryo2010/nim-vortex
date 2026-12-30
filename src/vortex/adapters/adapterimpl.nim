@@ -116,10 +116,13 @@ proc watch(req: Request, fut: Future[void]) =
     return
   let watched = fut
   let target = req
+  let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+  req.core.handlerWaits key          # the request stays readable (#492)
   onCompleted(watched):
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)
+    target.core.handlerDone key
     complete(target, watched.failed)
 
 template doAsync*(req: Request, body: untyped) =

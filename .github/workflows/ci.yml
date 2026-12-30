@@ -316,7 +316,8 @@ jobs:
         # The raw `nim c` resolves chronos from the global nimble package path.
         run: |
           nimble install -y "chronos@>= 4.0.0"
-          for t in test_adapter test_adapter_loops test_adapter_ws; do
+          for t in test_adapter test_adapter_loops test_adapter_ws \
+                   test_request_after_send; do
             nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src \
               -o:tests/${t}_chronos tests/$t.nim
           done

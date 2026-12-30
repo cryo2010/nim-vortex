@@ -261,6 +261,7 @@ type
     cachedQuery*: Table[string, string]
     cachedJson*: JsonNode
     pathParams*: PathParams   ## written by the router at match time
+    route*: string            ## the matched pattern, noted if a request hook is set
     respStreaming*: bool      ## a streamed response is open (res.sendHead)
     respComp*: RootRef        ## streaming compressor (Gzip/BrotliStream upcast);
                               ## nil = identity. Its =destroy frees the codec
@@ -747,6 +748,12 @@ type
       ## teardown, so an ordinary request never touches it. An entry pushed out
       ## reads as answered: reported too often rather than not at all.
     clientLeftOrder*: Deque[ReqKey]
+    running: seq[ReqKey]
+      ## The requests whose handler, or body sink, is on the stack.
+    awaited: Table[ReqKey, int]
+      ## Those whose async handler is suspended, with the number of such futures.
+    kept*: Table[ReqKey, RootRef]
+      ## What is left of a request that ended before its handler did: see `keep`.
     events*: seq[RequestLife]
       ## Requests that are over (or whose client is, for `onDisconnect`), for the
       ## loop to report at the end of its pass
@@ -1521,6 +1528,65 @@ proc reportError*(core: ptr LoopCore, info: RequestInfo, e: ref Exception,
   except Exception as raised:
     opLog(printable("onError raised " & $raised.name & ": " & raised.msg))
 
+# --- the request of a handler that still runs (#492) -------------------------
+#
+# An HTTP/2 stream is dropped as its response completes, an HTTP/3 stream once that
+# was acknowledged, and an HTTP/1 connection moves on to its next request. Handlers
+# may go on after that: middleware logs the request, an async handler awaits
+# something more, either may raise. So what they can ask of the request is set
+# aside where it ends, if its handler still runs, until that is done.
+
+var keepRequest*: proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
+                                                           raises: [].}
+  ## Internal: puts the request in `core.kept`. Set by request.nim, which knows
+  ## what there is to keep, as the program starts.
+
+proc handlersRun*(core: ptr LoopCore): bool {.inline.} =
+  ## Internal, for `keep`: is there a handler that is not done yet?
+  core.running.len > 0 or core.awaited.len > 0
+
+proc keepIfHandled*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
+  ## Internal, for `keep`.
+  if (key in core.running or key in core.awaited) and key notin core.kept:
+    {.cast(gcsafe).}: keepRequest(core, key)
+
+template keep*(core: ptr LoopCore, key: ReqKey) =
+  ## The request `key` is about to go. Make this call while it can still be read.
+  if core.handlersRun: core.keepIfHandled(key)
+
+proc release(core: ptr LoopCore, key: ReqKey) =
+  if core.kept.len > 0 and key notin core.running and key notin core.awaited:
+    core.kept.del key
+
+proc startRunning*(core: ptr LoopCore, key: ReqKey) {.inline.} =
+  ## Internal, for `handling`.
+  core.running.add key
+
+proc doneRunning*(core: ptr LoopCore, key: ReqKey) {.inline.} =
+  ## Internal, for `handling`.
+  if core.running.len > 0: core.running.setLen(core.running.len - 1)
+  core.release key
+
+template handling*(core: ptr LoopCore, key: ReqKey, call: untyped) =
+  ## Make `call`, into the application, for the request `key`.
+  let handled = key
+  core.startRunning handled
+  try: call
+  finally: core.doneRunning handled
+
+proc handlerWaits*(core: ptr LoopCore, key: ReqKey) =
+  ## A future of the request's handler is not finished yet: `handlerDone` follows.
+  inc core.awaited.mgetOrPut(key, 0)
+
+proc handlerDone*(core: ptr LoopCore, key: ReqKey) =
+  var last = false
+  core.awaited.withValue(key, n):
+    dec n[]
+    last = n[] == 0
+  if last:
+    core.awaited.del key
+    core.release key
+
 const maxCallDepth* = 16
   ## How deep the callbacks that streams, responses and connections get at their end,
   ## or once they have drained, are made inside each other. An application may end
@@ -1711,6 +1777,7 @@ proc endLife*(core: ptr LoopCore, rs: var RequestState,
   ## The request is over, now. (HTTP/1 goes through endH1.)
   if rs.life == nil: return
   if outcome == RequestOutcome.Completed: dropGone(core, rs)
+  rs.life.info.route = rs.route
   let life = move rs.life
   if core.config.onComplete.prc != nil: life.conclude(outcome)
   if life.over or life.onGone.len > 0: core.events.add life
@@ -1723,6 +1790,7 @@ proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
     endLife(core, rs, RequestOutcome.Completed)
   else:
     dropGone(core, rs)
+    rs.life.info.route = rs.route
     rs.life.endPos = c.stall.taken + c.pendingOut
     c.ending.add move rs.life
 
@@ -1850,6 +1918,7 @@ proc dropRequestEntries*(core: ptr LoopCore, c: ptr Connection) =
   ## the serial, such an entry can no longer leak into the next request, but it
   ## would otherwise sit in the table until the connection closes, one per
   ## request on a long keep-alive connection. Two O(1) len checks when unused.
+  core.keep reqKey(c.fd, c.gen, 0, c.reqSerial)
   endH1(core, c)              # every response path did; a no-op then (#430)
   if core.respHeaders.len > 0:
     core.respHeaders.del reqKey(c.fd, c.gen, 0, c.reqSerial)
@@ -1870,6 +1939,7 @@ proc resetRequest*(rs: var RequestState) =
   rs.jsonCached = false
   rs.cachedJson = nil
   rs.pathParams.setLen(0)
+  rs.route = ""
   rs.respStreaming = false
   rs.respComp = nil           # frees the streaming codec state (=destroy)
   rs.respEnc = ""

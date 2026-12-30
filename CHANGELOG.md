@@ -358,6 +358,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loop unable to hear of new connections (macOS and the BSDs), until the socket's
   number was used again: the flush that had called the callback went on with the
   closed socket (#504)
+- A request stays readable for as long as its handler runs, whatever became of it
+  meanwhile. On HTTP/2 it read as empty (`GET`, no path, no headers) once the response
+  was sent, so middleware that logs after `next(req, res)` logged nonsense and
+  `onError` got an exception raised behind the answer without its request. On every
+  protocol the same went for an async handler after an `await`, and `info.route` was
+  missing. (#492)
 - A download that `compress` packed can be resumed. The compressed `200` had the
   strong `ETag` of the plain bytes, so a client that asked for the rest of its copy
   was given plain bytes to append. A compressed response now has a weak `ETag`

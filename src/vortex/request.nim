@@ -247,16 +247,29 @@ template reqState(req: Request): ptr RequestState =
 template reqState(res: Response): ptr RequestState =
   reqStateOf(res.core, res.fd, res.gen, res.stream, res.serial)
 
+type KeptRequest = ref object of RootObj
+  ## An entry of LoopCore.kept.
+  snap: ReqSnapshot
+
+proc snapOf(req: Request): ptr ReqSnapshot {.inline.} =
+  ## The copy to read the request from, nil if it is live: a `blocking:` body's, or
+  ## what was kept of a request that ended before its handler did (#492).
+  if req.snap != nil: return req.snap
+  if currentThreadId() == req.core.threadId and req.core.kept.len > 0:
+    let kept = req.core.kept.getOrDefault(
+      reqKey(req.fd, req.gen, req.stream, req.serial))
+    if kept != nil: return addr KeptRequest(kept).snap
+
 proc noteRoute*(req: Request, pattern: string) =
   ## Internal, for the router: the route `req` matched, for the request hooks
   ## (#430). The pattern is copied, and only when a hook will read it.
   if not req.core.config.tracksRequests: return
   let rs = reqState(req)
-  if rs != nil and rs.life != nil: rs.life.info.route = pattern
+  if rs != nil: rs.route = pattern
 
 proc knownRoute(req: Request): string =
   let rs = reqState(req)
-  if rs != nil and rs.life != nil: result = rs.life.info.route
+  if rs != nil: result = rs.route
 
 var endingSink {.threadvar.}: bool          ## endSink is running, for the request
 var endingSinkKey {.threadvar.}: ReqKey     ## this names
@@ -307,7 +320,10 @@ proc bodyComplete*(req: Request): bool {.raises: [].} =
     if rs != nil: return rs.bodyEnded and not rs.bodySplit
     if req.bodyWhole: return true
     let hook = req.core.hooks.bodyCompleteHook
-    hook != nil and hook(reqKey(req.fd, req.gen, req.stream, req.serial))
+    if hook != nil and hook(reqKey(req.fd, req.gen, req.stream, req.serial)):
+      return true
+    let snap = snapOf(req)
+    snap != nil and snap.bodyComplete
   except Exception:
     false
 
@@ -420,13 +436,13 @@ template withConn(req: Request, c, body: untyped) =
 
 template withCarrier(req: Request; c, h3c, onSnap, onH3, onH2, onH1: untyped) =
   ## Discriminate the request carrier exactly once, the way ~20 read-accessors
-  ## each did inline: a worker-thread snapshot (req.snap), else an HTTP/3 slot
+  ## each did inline: a copy (snapOf), else an HTTP/3 slot
   ## (fd < 0), else an HTTP/2 stream (stream != 0), else the HTTP/1 connection.
   ## Compile-time Template Method: every branch inlines (no per-call indirection
   ## on this hot path; NOT a runtime dispatch object). `c` / `h3c` are
   ## caller-supplied identifiers (like withConn's `c`): onH2/onH1 see the resolved
-  ## non-nil Connection `c`, onH3 the resolved non-nil H3Conn `h3c`, onSnap uses
-  ## req.snap. The h3 branch is compiled out under -d:plainHttp.
+  ## non-nil Connection `c`, onH3 the resolved non-nil H3Conn `h3c`, onSnap the
+  ## copy as `snap`. The h3 branch is compiled out under -d:plainHttp.
   ##
   ## Off the loop thread with no snapshot (a kept handle answered from a worker
   ## task it does not belong to, or any handle on a thread the application
@@ -441,7 +457,8 @@ template withCarrier(req: Request; c, h3c, onSnap, onH3, onH2, onH1: untyped) =
   ## `conn()` keeps its assertion as the backstop for every other caller. The
   ## accessors that read loop state outside this template apply the same rule
   ## through `offLoopNoSnap` (#420).
-  if req.snap != nil:
+  let snap {.inject.} = snapOf(req)
+  if snap != nil:
     onSnap
   elif currentThreadId() != req.core.threadId:
     discard
@@ -478,8 +495,8 @@ proc headers*(res: Response): var ResponseHeaders =
   ## Response headers to send with the eventual `res.send`. Set them from
   ## middleware or a handler, e.g. `res.headers["X-Request-Id"] = id` or
   ## `res.headers.add("Set-Cookie", c)`; the `send` call's own `headers`
-  ## argument overrides these per name. Buffered `send` only (not `sendHead`
-  ## streaming). Loop-thread only: do not touch from inside `req.blocking`
+  ## argument overrides these per name, and `sendHead` takes them too.
+  ## Loop-thread only: do not touch from inside `req.blocking`
   ## (pass headers to `send` there instead). Off the loop thread it fails
   ## closed (#420): it hands back a thread-local scratch table, cleared on
   ## every call, so what is written there is discarded and never reaches the
@@ -546,7 +563,7 @@ proc `method`*(req: Request): HttpMethod =
   ## this declaration (and UFCS/standalone uses) needs backticks.
   result = HttpGet
   withCarrier(req, c, h3c):
-    result = req.snap.httpMethod
+    result = snap.httpMethod
   do:
     result = parseMethodStr(h3FieldIn(h3c, req.stream, ":method"))
   do:
@@ -556,7 +573,7 @@ proc `method`*(req: Request): HttpMethod =
 
 proc path*(req: Request): string =
   withCarrier(req, c, h3c):
-    result = req.snap.target
+    result = snap.target
   do:
     result = h3FieldIn(h3c, req.stream, ":path")
   do:
@@ -570,7 +587,7 @@ iterator items*(h: RequestHeaders): (string, string) =
   ## names are lowercase on the wire; pseudo-headers are skipped.
   let req = h.req
   withCarrier(req, c, h3c):
-    for (n, v) in req.snap.headers:
+    for (n, v) in snap.headers:
       if n.len > 0 and n[0] != ':': yield (n, v)
   do:
     let st = h3StreamPtr(h3c, uint64(req.stream))
@@ -605,7 +622,7 @@ proc header*(req: Request, name: string): string =
   ## Case-insensitive single-header lookup; "" when absent.
   withCarrier(req, c, h3c):
     let want = name.toLowerAscii
-    for (n, v) in req.snap.headers:
+    for (n, v) in snap.headers:
       if n.toLowerAscii == want: return v
   do:
     result = h3FieldIn(h3c, req.stream, name.toLowerAscii)
@@ -639,7 +656,7 @@ proc contains*(h: RequestHeaders, name: string): bool =
         found = true; break
     found
   withCarrier(req, c, h3c):
-    return scanSeq(req.snap.headers)
+    return scanSeq(snap.headers)
   do:
     let st = h3StreamPtr(h3c, uint64(req.stream))
     if st != nil: return scanSeq(st.headers)
@@ -657,7 +674,7 @@ iterator items*(h: RequestTrailers): (string, string) =
   ## lowercase on h2/h3; empty until the request body has fully arrived.
   let req = h.req
   withCarrier(req, c, h3c):
-    for (n, v) in req.snap.trailers: yield (n, v)
+    for (n, v) in snap.trailers: yield (n, v)
   do:
     let st = h3StreamPtr(h3c, uint64(req.stream))
     if st != nil:
@@ -705,7 +722,7 @@ proc h1RawBody(c: ptr Connection): string =
 
 proc body*(req: Request): string =
   withCarrier(req, c, h3c):
-    result = req.snap.body
+    result = snap.body
   do:
     let st = h3StreamPtr(h3c, uint64(req.stream))
     if st != nil: result = st.body
@@ -727,7 +744,7 @@ proc remoteAddress*(req: Request): string =
   ## trusted proxy, this is already the real client IP from the PROXY header.
   ## Empty for a stale handle.
   withCarrier(req, c, h3c):
-    result = req.snap.remoteAddr
+    result = snap.remoteAddr
   do:
     result = h3c.remoteAddr
   do:
@@ -760,7 +777,8 @@ proc clientCertSubject*(req: Request): string =
   ## two different subjects can read the same, and a valid certificate may have no
   ## subject at all. To decide who the client is, use `clientCert`.
   when not defined(plainHttp):
-    if req.snap != nil: tlscodec.certSubject(req.snap.clientCertDer)
+    let snap = snapOf(req)
+    if snap != nil: tlscodec.certSubject(snap.clientCertDer)
     else: tlscodec.peerCertSubject(req.clientSsl)
 
 proc clientCert*(req: Request): ClientCert =
@@ -775,7 +793,8 @@ proc clientCert*(req: Request): ClientCert =
   ##
   ## Parsed at each call: keep the result rather than calling it per field.
   when not defined(plainHttp):
-    if req.snap != nil: tlscodec.certIdentity(req.snap.clientCertDer)
+    let snap = snapOf(req)
+    if snap != nil: tlscodec.certIdentity(snap.clientCertDer)
     else: tlscodec.peerCertIdentity(req.clientSsl)
 
 proc forwardedFor*(req: Request): seq[string] =
@@ -894,7 +913,8 @@ proc isSecure*(req: Request): bool =
   ## (#420), like the other accessors.
   let fp = req.forwardedProto
   if fp.len > 0: return fp == "https"
-  if req.snap != nil: return req.snap.secure
+  let snap = snapOf(req)
+  if snap != nil: return snap.secure
   if req.offLoopNoSnap: return false
   if req.fd < 0: return true            # HTTP/3 over QUIC is always TLS
   let c = liveConn(req)
@@ -970,7 +990,7 @@ proc host*(req: Request): string =
 
 proc contentLength*(req: Request): int =
   withCarrier(req, c, h3c):
-    result = req.snap.body.len
+    result = snap.body.len
   do:
     let st = h3StreamPtr(h3c, uint64(req.stream))
     if st != nil: result = st.body.len
@@ -998,7 +1018,8 @@ template lazyQuery(store: untyped, rawQuery: string):
 proc url*(req: Request): Uri =
   ## The request target parsed as a Uri (so `req.url.path` excludes the
   ## query string). Parsed lazily on first access, cached per request.
-  if req.snap != nil: return parseUri(req.snap.target)  # no live cache to reuse
+  let snap = snapOf(req)
+  if snap != nil: return parseUri(snap.target)  # no live cache to reuse
   if req.offLoopNoSnap: return        # fail closed off the loop (#420)
   let rs = reqState(req)
   if rs == nil: return
@@ -1008,8 +1029,9 @@ proc query*(req: Request): Table[string, string] =
   ## Decoded query parameters, built lazily on first access and cached
   ## per request. Duplicate keys keep the last value; use
   ## `decodeQuery(req.url.query)` directly if you need every occurrence.
-  if req.snap != nil:
-    for (k, v) in decodeQuery(parseUri(req.snap.target).query): result[k] = v
+  let snap = snapOf(req)
+  if snap != nil:
+    for (k, v) in decodeQuery(parseUri(snap.target).query): result[k] = v
     return
   if req.offLoopNoSnap: return        # fail closed off the loop (#420)
   let rs = reqState(req)
@@ -1029,8 +1051,9 @@ proc json*(req: Request): JsonNode =
   ## to answer 400; a future middleware can do this globally). Call it on the
   ## loop thread, not inside `blocking:`. Off the loop thread with no request
   ## snapshot the body reads "" (#413), so this is `{}` (#420).
-  if req.snap != nil:
-    return (if req.snap.body.len == 0: newJObject() else: parseJson(req.snap.body))
+  let snap = snapOf(req)
+  if snap != nil:
+    return (if snap.body.len == 0: newJObject() else: parseJson(snap.body))
   if req.offLoopNoSnap: return newJObject()
   let raw = req.body
   let rs = reqState(req)
@@ -1193,14 +1216,16 @@ proc params*(req: Request): PathParams =
   ## Route parameters captured by the router ("/users/:id" etc.); empty
   ## when no router matched. Valid from any thread holding the handle,
   ## same as req.body (so empty off the loop thread without a snapshot, #420).
-  if req.snap != nil: return req.snap.params
+  let snap = snapOf(req)
+  if snap != nil: return snap.params
   if req.offLoopNoSnap: return
   let rs = reqState(req)
   if rs != nil: result = rs.pathParams
 
 proc param*(req: Request, name: string): string =
   ## Single path-parameter lookup; "" when absent.
-  if req.snap != nil: return req.snap.params.param(name)
+  let snap = snapOf(req)
+  if snap != nil: return snap.params.param(name)
   if req.offLoopNoSnap: return
   let rs = reqState(req)
   if rs != nil: result = rs.pathParams.param(name)
@@ -1246,10 +1271,11 @@ proc reportError*(req: Request, e: ref Exception) {.raises: [].} =
       info.httpMethod = $req.method
       info.setTarget(target)
       info.remoteAddress = req.remoteAddress
-    if req.snap != nil:
-      info.route = req.snap.route
-      info.protocol = req.snap.protocol
-      info.headers = req.snap.headers
+    let snap = snapOf(req)
+    if snap != nil:
+      info.route = snap.route
+      info.protocol = snap.protocol
+      info.headers = snap.headers
     elif currentThreadId() == req.core.threadId:
       info.route = req.knownRoute
       info.protocol = req.protocol
@@ -2303,11 +2329,12 @@ proc attachSink*(req: Request, cb: BodySink, manualAck, prompt: bool) {.gcsafe.}
   let cb: BodyCb = proc (chunk: openArray[char], last: bool) {.gcsafe.} =
     if failed: return
     forgetReported()
-    try: sink(chunk, last)
-    except Exception as e:           # contained here: the callers are codecs, which
-      failed = true                  # could only give up the connection (#455)
-      req.reportError(e)
-      req.failRequest()
+    req.core.handling(reqKey(req.fd, req.gen, req.stream, req.serial)):
+      try: sink(chunk, last)
+      except Exception as e:         # contained here: the callers are codecs, which
+        failed = true                # could only give up the connection (#455)
+        req.reportError(e)
+        req.failRequest()
   var replaced: BodyCb              # freed last: a destructor of what it captured
                                     # may answer a request, this one included
   var rs = reqState(req)
@@ -3619,29 +3646,64 @@ type
     ## cross threads under ORC. Request data is read through `req`, which
     ## stays valid (the connection is pinned) until the body sends.
 
-proc snapshotRequest(req: Request): ReqSnapshot =
+proc snapshotRequest(req: Request, copy = true, body = true): ReqSnapshot =
   ## Capture everything a handler reads, on the loop thread, so a blocking:
   ## worker reads this value copy instead of live loop memory (IMP2 / C3). Uses
   ## the live accessors (safe here -- called on the loop thread, req.snap == nil).
+  ## Without `copy` it leaves out what `keepRequest` moves, and without `body` that.
   result.present = true
   result.httpMethod = req.method
   result.target = req.path
-  result.body = req.body
-  result.params = req.params
   result.remoteAddr = req.remoteAddress
   result.secure = req.isSecure
   when not defined(plainHttp):
     result.clientCertDer = tlscodec.peerCertDer(req.clientSsl)
   result.bodyComplete = req.bodyComplete
+  if req.core.config.tracksRequests:
+    result.route = req.knownRoute
+    result.protocol = req.protocol
+  if not copy: return
+  if body: result.body = req.body
+  result.params = req.params
   result.headers = req.allHeaders
   if req.core.respHeaders.len > 0:
     result.respHeaders = req.core.respHeaders.getOrDefault(
       reqKey(req.fd, req.gen, req.stream, req.serial)).s
-  if req.core.config.tracksRequests:
-    result.route = req.knownRoute
-    result.protocol = req.protocol
   # Trailers, if any arrived before dispatch (buffered requests have them all).
   for (n, v) in req.trailers: result.trailers.add (n, v)
+
+proc takeHead(req: Request, snap: var ReqSnapshot, whole: bool) =
+  ## Move what an ending HTTP/2 or HTTP/3 stream holds, rather than copy it.
+  template take(st: untyped) =
+    snap.headers = move st.headers
+    snap.trailers = move st.trailers
+    snap.params = move st.rs.pathParams
+    if whole: snap.body = move st.body
+  if req.fd < 0:
+    when not defined(plainHttp):
+      withH3(req, st): take st
+  else:
+    withConn(req, c):
+      let st = h2Stream(c, req.stream)
+      if st != nil: take st
+
+keepRequest = proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
+                                                       raises: [].} =
+  ## The body goes along if the request was answered. One that a client gives up on
+  ## is not kept for it, or a peer could pile up bodies by leaving again and again.
+  let req = Request(core: core, fd: key[0], gen: key[1], stream: key[2],
+                    serial: key[3])
+  let kept = KeptRequest()
+  try:
+    let rs = reqState(req)
+    if rs == nil: return
+    let whole = rs.responded
+    if key[2] == 0 and key[0] >= 0: kept.snap = snapshotRequest(req, body = whole)
+    else:
+      kept.snap = snapshotRequest(req, copy = false)
+      req.takeHead(kept.snap, whole)
+    core.kept[key] = kept
+  except Exception: discard
 
 type PoolSaturatedError* = object of CatchableError
   ## Raised by an awaitable `req.blocking(...)` when the worker pool is saturated

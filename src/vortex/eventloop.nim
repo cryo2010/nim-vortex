@@ -305,12 +305,13 @@ proc callHandler(loop: Loop, req: Request, res: Response) {.inline.} =
     # for streaming routes (their body isn't buffered here).
     if not decodeRequestBody(req, res): return
   forgetReported()
-  try:
-    cast[proc (req: Request, res: Response, env: pointer) {.nimcall, gcsafe.}](
-      loop.handlerRaw.prc)(req, res, loop.handlerRaw.env)
-  except Exception as e:
-    req.handlerRaised(e)             # while the request is still there; the
-    raise                            # caller answers or cuts
+  loop.core.addr.handling(reqKey(req.fd, req.gen, req.stream, req.serial)):
+    try:
+      cast[proc (req: Request, res: Response, env: pointer) {.nimcall, gcsafe.}](
+        loop.handlerRaw.prc)(req, res, loop.handlerRaw.env)
+    except Exception as e:
+      req.handlerRaised(e)           # while the request is still there; the
+      raise                          # caller answers or cuts
 
 proc reportCaught(loop: Loop, c: ptr Connection, e: ref Exception) =
   ## A raise that reached the loop. A handler, body sink or drain callback has
@@ -822,6 +823,7 @@ proc closeConn(loop: Loop, c: ptr Connection,
   # any such dispatch becomes a graceful no-op (the caller reclaims its buffer /
   # sends nowhere) instead of re-pinning a dead slot.
   c.closeRequested = true
+  if c.h2 == nil: loop.core.addr.keep reqKey(c.fd, c.gen, 0, c.reqSerial)
   if c.ws == nil and c.leftOpen:
     # Gone before the response was complete (h2 notes it per stream) (#433).
     noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
