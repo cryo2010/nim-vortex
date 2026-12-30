@@ -375,13 +375,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An HTTP/3 connection that the server cannot go on with, for want of memory or of
   random bytes, is closed with an error. It was dropped without a word, and the client
   waited until its idle timeout. (#527)
-- Streamed responses over HTTP/3 are as fast again as they were: a producer that waited
-  for `res.onDrain` or `res.drained()` was resumed only once nothing was left to send,
-  so that the connection ran dry before each write, at up to half the speed. It is now
-  resumed below the backpressure mark of 64 KiB, as over HTTP/2. (#517)
-- A small HTTP/2 request that is answered from inside its handler takes about 12%
-  fewer instructions, one on HTTP/1.1 about 4%. What is kept of it for the rest of the
-  handler is no longer copied, or looked up, more than once. (#478)
 - The `onDrain` callbacks of one HTTP/2 connection no longer hold the loop until all
   of its streams have had theirs: with 100 streams and callbacks of 5 ms, the other
   connections waited for half a second. (#478)
@@ -419,12 +412,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   had been moved as the client opened others. The handler then failed with an
   `AssertionDefect`, read the fields of another request of that connection, or read
   freed memory. (#524)
-- Small pipelined HTTP/1.1 requests cost about what they did in 0.5.0 again. At most
-  16 of one connection were answered per pass of the event loop, each go with a
-  `send()` of its own, which cost more than the requests. Now their output and the
-  time they take set the limit. While requests, WebSocket messages or HTTP/2 frames
-  are quick, only every eighth reads the clock, and an HTTP/2 or HTTP/3 request that
-  is answered from inside its handler is set aside for it with one lookup. (#478)
 - A WebSocket producer that sends until `ws.bufferedAmount` passes a mark and goes on
   from `ws.onDrain` no longer holds its loop thread when the client reads fast. No
   backlog ever built up then, so it sent all it had, and one with an endless source
@@ -488,14 +475,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepted, or while it was paused, were lost if the client's end arrived just after
   the accept or `ws.resumeReading`, before the event loop had got to them: it was
   sent a close frame in place of the answers. (#508)
-- An HTTP/2 client that half-closed its connection (a TCP FIN, or a `close_notify`)
-  lost the last frames it was owed if nothing else was on its way: a WebSocket ended
-  without a close frame, and a request cut short without its `RST_STREAM`. (#481)
-- An HTTP/2 client that closed its connection could crash the server, if a callback
-  that ended one of its streams (`onClose` of a WebSocket, the last call of a body
-  sink) wrote to another stream of that connection, as a chat room does. The write
-  found the client gone and closed the connection, and the code that was going
-  through its streams went on with it. (#481)
 - Over HTTP/2 and HTTP/3 a client that ended its side of a WebSocket, and waited for
   the answer of a `ws.blocking:` body that ran for longer than `wsPingInterval` +
   `wsPongTimeout`, was pinged and closed with 1011 in place of the answer: it can
@@ -702,8 +681,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `router.toHandler` and `router.streamPredicate` return the same closure each time
   instead of a new one, unless middleware was added in between. A middleware is called
   once to wrap the handler, not once per call of `toHandler` or `start`. (#489)
-- A handler may still call `toHandler` or `streamPredicate` of a router that it captured,
-  for the first time and on several event loops at once. (#489)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a
