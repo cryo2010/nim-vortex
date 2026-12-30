@@ -34,7 +34,7 @@ proc use(c: Canary): int {.inline.} = ord(c.alive != nil)
 
 # Under a sanitizer everything takes some ten times as long.
 const
-  loops = 8
+  loops = when defined(gcArc) and not defined(gcAtomicArc): 1 else: 8  # arc: see sharedrefs.nim
   rounds = when defined(useMalloc): 2_000 else: 200_000
     ## closures per request
   requests = 3
