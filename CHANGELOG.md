@@ -575,7 +575,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Not covered, and now described in "What handlers share" in the guide, with what to do:
   a plain `ref object` that handlers copy (`-d:gcAtomicArc`), and closures and refs
   that handlers store in shared state while the server runs (one state per loop, or
-  `--mm:atomicArc`). `--mm:arc`, where nothing can be done, gives a warning. (#489)
+  `--mm:atomicArc`). `--mm:arc`, where nothing can be done, gives a warning, and
+  `--mm:orc` on a 32 bit target is an error: use `--mm:atomicArc`. (#489)
 - `router.toHandler` and `router.streamPredicate` return the same closure each time
   instead of a new one, unless middleware was added in between. A middleware is called
   once to wrap the handler, not once per call of `toHandler` or `start`. (#489)

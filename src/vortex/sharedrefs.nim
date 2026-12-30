@@ -52,6 +52,10 @@ when defined(gcArc) and not defined(gcAtomicArc):
              "that run on several event loops can corrupt memory. Use --mm:orc, " &
              "or --mm:atomicArc.".}
 
+when defined(gcOrc) and sizeof(int) < 8:
+  {.error: "vortex: with --mm:orc the event loops need 64 bit reference counts. Use " &
+           "--mm:atomicArc on this 32 bit target.".}
+
 when defined(gcOrc):
   import system {.all.}
   import std/[importutils, locks, macros, sets, tables]

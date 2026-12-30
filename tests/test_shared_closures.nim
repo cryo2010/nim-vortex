@@ -5,7 +5,7 @@
 ##
 ## `Canary` tells of its end, so a test need not wait for a crash.
 
-import std/[unittest, net, atomics, httpcore, locks, strutils, tables]
+import std/[unittest, net, atomics, httpcore, locks, os, osproc, strutils, tables]
 import vortex
 import ./helper
 
@@ -393,6 +393,29 @@ when defined(gcOrc):
         check entered(rawEnv(f)) == 0
         when N > 0: many[N - 1]()
       many[40]()
+
+    test "a router that a handler captures is shared as well (#489)":
+      proc index(r: Router): RequestHandler =
+        result = proc (req: Request, res: Response) {.gcsafe.} =
+          let count = proc (): string = $r.hasStreamRoutes     # copies `r`
+          res.send(Http200, count())
+      let app = newVortex()
+      app.get("/", index(app))
+      let srv = app.start(0, "127.0.0.1", initVortexConfig(numThreads = 2))
+      let s = connectTimeout(srv.port, 5000)
+      s.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      check s.readHttpResponse(5000).body == "false"
+      s.close()
+      srv.close()
+      check head(cast[pointer](app)).rc shr rcShift > 1 shl 56
+
+    test "a 32 bit target is refused, whose counts are too small (#489)":
+      const file = currentSourcePath.parentDir.parentDir / "src/vortex/sharedrefs.nim"
+      proc build(mm: string): string =
+        execCmdEx("nim check --cpu:i386 --threads:on --hints:off --mm:" & mm & " " &
+                  quoteShell(file))[0]
+      check "Use --mm:atomicArc on this 32 bit target" in build("orc")
+      check "Error" notin build("atomicArc")
 
     test "a collection that finds another thread's mark frees nothing in use":
       var make = factory(canary(alive))
