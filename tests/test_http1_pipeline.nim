@@ -44,6 +44,12 @@ counted("/", res.send(Http200, "ok"))
 counted("/none", res.send(Http204, ""))
 counted("/none-worker"):
   req.blocking: res.send(Http204, "")
+app.get("/narrow", proc (req: Request, res: Response) {.gcsafe.} =
+  ## Have the kernel take little of what this connection is sent from now on.
+  var size = cint(16 * 1024)
+  doAssert setsockopt(SocketHandle(req.fd), SOL_SOCKET, SO_SNDBUF, addr size,
+                      SockLen(sizeof(size))) == 0
+  res.send(Http200, "ok"))
 counted("/nap"):
   sleep(300)
   res.send(Http200, "nap")
@@ -237,7 +243,14 @@ suite "a client that pipelines and does not read costs one response (#453)":
     # Each has a pass of the loop to itself, so no batch ends.
     var srv = serve(hook = true)
     let s = smallWindow(srv.port)
+    # Few requests fill it then. With many, Linux waits for seconds before it sends
+    # more to a server that was slow, and nothing is due in the meantime.
+    s.send(get("/narrow"))
+    check s.readHttpResponse(20_000).body == "ok"
     discard s.flood(get("/none-worker").repeat(1000), 64 * 1024 * 1024)
+    for _ in 0 ..< 200:                    # the worker may be slow
+      if held(srv.port).reports > 0: break
+      sleep(100)
     let h = settled(srv.port)
     checkpoint($h & ", requests taken: " & $calls.load)
     check h.reports in 1 .. 64
