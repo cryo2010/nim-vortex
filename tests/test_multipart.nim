@@ -36,6 +36,19 @@ suite "multipart parser (pure)":
     check parseMultipart("", bnd).files.len == 0
     check parseMultipart(body, "OTHER").fields.len == 0
 
+  test "parts behind a bare LF":
+    let m = parseMultipart(body.replace("\r\n--", "\n--"), bnd)
+    check m.fields == @[("title", "Hello World\n")]
+    check m.files.len == 1
+
+  test "many of them take linear time (#521)":
+    # The rest of the body was read again for each part: this took hours.
+    const parts = 200_000
+    let m = parseMultipart(repeat(
+      "--b\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\n", parts) & "--b--", "b")
+    check m.fields.len == parts
+    check m.fields[^1] == ("n", "v\n")
+
 suite "FormFields / UploadedFiles accessors (req.headers-shaped)":
   test "form: [] is first-or-empty, `in`, iterate":
     let f = FormFields(s: @[("a", "1"), ("a", "2"), ("b", "3")])

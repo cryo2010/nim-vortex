@@ -126,6 +126,7 @@ proc parseMultipart*(body, boundary: string): MultipartForm =
   var idx = body.find(delim)
   if idx < 0: return
   idx += delim.len
+  var crlf = true          # a delimiter behind CRLF is still ahead, for all we know
   while idx <= body.len:
     if idx + 1 < body.len and body[idx] == '-' and body[idx+1] == '-':
       break                                    # closing delimiter "--boundary--"
@@ -133,7 +134,10 @@ proc parseMultipart*(body, boundary: string): MultipartForm =
       idx += 2
     elif idx < body.len and body[idx] == '\n':
       idx += 1
-    let nextRaw = body.find("\r\n" & delim, idx)
+    # Not looked for again once there is none: that reads the rest of the body, and
+    # one of LF-only parts took most of a minute for a megabyte (#521).
+    let nextRaw = if crlf: body.find("\r\n" & delim, idx) else: -1
+    crlf = nextRaw >= 0
     var partEnd, afterDelim: int
     if nextRaw >= 0:
       partEnd = nextRaw

@@ -375,6 +375,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS and the BSDs: a client that closed its sending side after a pipeline of
   requests, and then reset the connection just while its last request was in line,
   went unnoticed. The connection stayed open until that request was answered. (#519)
+- `req.form` and `req.files` read the rest of a multipart body again for each part whose
+  delimiter follows a bare LF, so that a body of 1 MB made for it held an event loop for
+  most of a minute, and one of 8 MB for an hour. Parts now take time in proportion to
+  their size. (#521)
 - With `-d:wsDeflate`, a WebSocket handshake with thousands of parameters in its
   `Sec-WebSocket-Extensions` took time that grew with the square of their number, so
   40 bytes over HTTP/2, which can refer to a field it sent before, held an event loop
