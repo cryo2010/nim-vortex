@@ -6,7 +6,7 @@
 ## ngtcp2 + nghttp3 (see transport/ossl_link).
 
 import std/[tables, strutils, json, options, os, monotimes, atomics]
-from std/httpcore import Http413, `$`
+from std/httpcore import HttpCode, Http413, Http503, `$`
 import ../../connection
 import ../../lifecycle
 import ../../fieldrules   # pseudo-header machine shared with the h2 codec
@@ -388,7 +388,7 @@ proc toStr(p: cstring, n: csize_t): string =
 proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
                 contentType: string, extraHeaders: openArray[(string, string)],
                 body: openArray[char],
-                secHeaders: openArray[(string, string)] = [])
+                secHeaders: openArray[(string, string)] = []) {.gcsafe.}
 
 proc noteIfClientLeft(h3c: H3Conn, sid: uint64, st: H3Stream) =
   ## h3 twin of the h2 codec's (#433): the stream ends before its response (or
@@ -442,6 +442,19 @@ proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64) =
   releaseSink(h3c, usid)
   h3c.fireEndedDrain(usid, drainCb)
 
+proc answerOver(h3c: H3Conn, usid: uint64, code: HttpCode) =
+  ## h3 twin of the h2 codec's.
+  template st: H3Stream = h3c.streams[usid]
+  if h3c.core.respHeaders.len > 0:
+    h3c.core.respHeaders.del reqKey(h3SlotFd(h3c.slot),
+      h3c.core.h3slots[h3c.slot].gen, uint32(usid), 0)
+  # Its handler, if it runs, did not end the request itself (#431, #433).
+  noteIfClientLeft(h3c, usid, st)
+  fireGone(h3c.core, st.rs)
+  h3Respond(h3c.core, h3c, usid, int(code), "text/plain", [], $code,
+            h3c.core.secHeaders)
+  if usid in h3c.streams: releaseSink(h3c, usid)
+
 proc refuseBody(h3c: H3Conn, usid: uint64) =
   ## The request body is over its limit: h3 twin of the h2 codec's refuseBody.
   template st: H3Stream = h3c.streams[usid]
@@ -452,15 +465,19 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)
   st.bufferedCounted = 0
   st.body.setLen(0)
-  if h3c.core.respHeaders.len > 0:
-    h3c.core.respHeaders.del reqKey(h3SlotFd(h3c.slot),
-      h3c.core.h3slots[h3c.slot].gen, uint32(usid), 0)
-  # Its handler, if it runs, did not end the request itself (#431, #433).
-  noteIfClientLeft(h3c, usid, st)
-  fireGone(h3c.core, st.rs)
-  h3Respond(h3c.core, h3c, usid, 413, "text/plain", [], $Http413,
-            h3c.core.secHeaders)
-  if usid in h3c.streams: releaseSink(h3c, usid)
+  h3c.answerOver(usid, Http413)
+
+proc h3SweepUnanswered*(h3c: H3Conn, held: HeldWork, now, limit: int64): bool =
+  ## h3 twin of h2SweepUnanswered.
+  for (sid, _) in held.bodies:
+    h3c.streams.withValue(uint64(sid), st): st.rs.waitSince = now
+  var late: seq[uint64]
+  for usid, st in h3c.streams.mpairs:
+    if st.dispatched and st.ws == nil and st.rs.unanswered(now, limit): late.add usid
+  for usid in late:
+    if usid in h3c.streams and not h3c.streams[usid].rs.responded:
+      h3c.answerOver(usid, Http503)
+  late.len > 0
 
 proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome)
 
@@ -900,7 +917,9 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
 
 proc h3CreditUploads*(conn: H3Conn, gap: int64) =
   ## The loop did not run for `gap` seconds, see creditStall in the event loop.
-  for st in conn.streams.mvalues: st.bodyAt += gap
+  for st in conn.streams.mvalues:
+    st.bodyAt += gap
+    if st.rs.waitSince != 0: st.rs.waitSince += gap
   if conn.vq != nil: vqConnCreditHeads(conn.vq, gap)
 
 proc h3CreditStall*(conn: H3Conn, gap: int64) =

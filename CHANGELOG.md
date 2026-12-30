@@ -385,6 +385,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `PRIORITY_UPDATE` for an HTTP/3 request that is open or finished, as browsers
   send when a page changes what it needs first, no longer closes the connection.
   (#464)
+- `responseTimeout` works over HTTP/2 and HTTP/3 too: an unanswered request gets its
+  `503`, and the others of the connection go on. It did nothing there. Over HTTP/1.1
+  it no longer cuts a streamed response that began in time, after an `await` or from a
+  task, nor a request whose awaited `req.blocking` was running when the time was up;
+  on every protocol the time starts over when that is done. (#457)
 - Any number of coroutines may wait for one response to drain, with
   `await res.write`, `await res.drained()` or `await s.drained()`, beside a
   `res.onDrain`. Only the last to wait went on; the others stayed suspended for good,

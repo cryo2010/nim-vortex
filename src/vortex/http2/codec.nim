@@ -4,7 +4,7 @@
 ## (workers respond through the protocol-neutral outbox).
 
 import std/[tables, strutils, json, deques, options, sets]
-from std/httpcore import Http413, `$`
+from std/httpcore import HttpCode, Http413, Http503, `$`
 import ./frames, ./hpack
 import ../connection
 import ../lifecycle
@@ -1599,7 +1599,10 @@ proc h2SweepStall*(c: ptr Connection, now, limit: int64): StallSweep =
 
 proc h2CreditStall*(c: ptr Connection, gap: int64) =
   ## The loop thread did not run for `gap` seconds (see the loop's creditStall).
-  if c.stall.since == 0 or c.h2 == nil or c.inputPausePins > 0: return
+  if c.h2 == nil: return
+  for st in h2Conn(c).streams.mvalues:
+    if st.rs.waitSince != 0: st.rs.waitSince += gap
+  if c.stall.since == 0 or c.inputPausePins > 0: return
   for st in h2Conn(c).streams.mvalues:
     if st.hadBacklog: st.owedAt += gap
 
@@ -1866,6 +1869,20 @@ proc overLimit(h2: H2Conn, st: H2Stream, more: int): bool =
   let have = if st.rs.reqStreaming: st.bodyReceived else: int64(st.body.len)
   int64(more) > int64(st.rs.bodyCap(h2.maxBody)) - have
 
+proc answerOver(h2: H2Conn, c: ptr Connection, sid: uint32, code: HttpCode) =
+  ## Answer a request over its handler's head.
+  template st: H2Stream = h2.streams[sid]
+  if h2.core.respHeaders.len > 0:
+    h2.core.respHeaders.del reqKey(c.fd, c.gen, sid, 0)
+  # Its handler, if it runs, did not end the request itself (#431, #433).
+  noteIfClientLeft(h2, c, sid, st)
+  fireGone(h2.core, st.rs)
+  h2Respond(c, int(code), sid, h2.core.dateStr, h2.core.serverHeader, "text/plain",
+            [], $code, h2.core.altSvc, h2.core.secHeaders)
+  # Usually the response is out and the stream with it, sink included. Not if
+  # the client's window is shut: the handler must not wait for that.
+  if sid in h2.streams: h2.core.endSink(st.rs.onBodyCb)
+
 proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## The request body is over its limit: answer 413, unless the handler has
   ## answered already, and take no more of it. A response that is still being
@@ -1879,16 +1896,22 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
     h2.bufferedBytes -= st.bufferedCounted
     st.bufferedCounted = 0
   st.body.setLen(0)
-  if h2.core.respHeaders.len > 0:
-    h2.core.respHeaders.del reqKey(c.fd, c.gen, sid, 0)
-  # Its handler, if it runs, did not end the request itself (#431, #433).
-  noteIfClientLeft(h2, c, sid, st)
-  fireGone(h2.core, st.rs)
-  h2Respond(c, 413, sid, h2.core.dateStr, h2.core.serverHeader, "text/plain", [],
-            $Http413, h2.core.altSvc, h2.core.secHeaders)
-  # Usually the response is out and the stream with it, sink included. Not if
-  # the client's window is shut: the handler must not wait for that.
-  if sid in h2.streams: h2.core.endSink(st.rs.onBodyCb)
+  h2.answerOver(c, sid, Http413)
+
+proc h2SweepUnanswered*(c: ptr Connection, now, limit: int64): bool =
+  ## responseTimeout: answer 503 on each stream whose handler has not answered in
+  ## time. The time starts over while a worker has a task of the request (h2Held), as
+  ## that cannot be stopped. True if there was one.
+  let h2 = h2Conn(c)
+  for (sid, _) in c.h2Held.bodies:
+    h2.streams.withValue(sid, st): st.rs.waitSince = now
+  var late: seq[uint32]
+  for sid, st in h2.streams.mpairs:
+    if st.dispatched and st.ws == nil and st.rs.unanswered(now, limit): late.add sid
+  for sid in late:
+    if sid in h2.streams and not h2.streams[sid].rs.responded:  # by a callback of
+      h2.answerOver(c, sid, Http503)                            # the one before
+  late.len > 0
 
 proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
   ## The request was answered 413 by the codec: its handler must not start.

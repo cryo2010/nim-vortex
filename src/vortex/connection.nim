@@ -264,6 +264,8 @@ type
                               ## nil = identity. Its =destroy frees the codec
                               ## state when the carrier is reset/deleted.
     respEnc*: string          ## "gzip"/"br" for respComp (empty = none)
+    waitSince*: int64         ## HTTP/2 and 3: nowSec of the sweep from which
+                              ## responseTimeout counts (unanswered); 0 = the next
     onRespDrain*: RespDrain   ## who waits for the response to drain; nil = nobody
     drainKickQueued*: bool    ## this carrier's key is already on
                               ## LoopCore.drainKicks, so a burst of onDrain
@@ -1724,6 +1726,15 @@ proc bodyCap*(rs: RequestState, serverMax: int): int {.inline.} =
   ## The largest body this request may have.
   if rs.bodyLimit.isSome: rs.bodyLimit.get else: serverMax
 
+proc unanswered*(rs: var RequestState, now, limit: int64): bool =
+  ## responseTimeout for a stream (#457), asked once a second: has this request,
+  ## which has arrived in full, been without a response for `limit` seconds? Counted
+  ## from a sweep, and with `>`, as the seconds are whole: never early, and up to two
+  ## seconds late.
+  if rs.responded or not rs.bodyEnded: return false
+  if rs.waitSince == 0: rs.waitSince = now
+  now - rs.waitSince > limit
+
 proc clearRespHeaders*(core: ptr LoopCore, fd: int32, gen: uint32) =
   ## Drop any pending `res.headers` for a connection/slot being torn down (a
   ## request that set headers but never sent). No-op when unused; the table is
@@ -1759,6 +1770,7 @@ proc resetRequest*(rs: var RequestState) =
   ## released between keep-alive requests.
   rs.responded = false
   rs.fileAnswer = false
+  rs.waitSince = 0
   rs.urlCached = false
   rs.queryCached = false
   rs.jsonCached = false

@@ -2372,6 +2372,53 @@ when defined(ssl) and not defined(plainHttp):
         check o == $(3 * writerChunks * writerChunk)
         check until(proc(): bool = writersDone.load == 3, 8000)
 
+# --- responseTimeout and awaited blocking work (#457) ------------------------
+
+proc hWorkThenHang(req: Request, res: Response) {.async.} =
+  req.blocking: sleep(4500)              # longer than the time there is to answer
+  await newFuture[void]("never")
+
+proc hWorkThenSend(req: Request, res: Response) {.async.} =
+  req.blocking: sleep(4500)
+  await sleepMs(1500)
+  res.send(Http200, "worked")
+
+block:
+  let timeRouter = newRouter()
+  timeRouter.get("/hang", hWorkThenHang)
+  timeRouter.get("/send", hWorkThenSend)
+
+  suite suiteName & " (responseTimeout, #457)":
+    test "the time to answer in starts over when a worker is done":
+      var srv = newVortex(timeRouter.toHandler, initVortexConfig(numThreads = 1,
+        workerThreads = 4, responseTimeout = 3)).start(0)
+      defer: srv.close()
+      let t0 = getMonoTime()
+      template ms(): int64 = (getMonoTime() - t0).inMilliseconds
+      let hang = connectTimeout(srv.port, 15_000)
+      let send = connectTimeout(srv.port, 15_000)
+      hang.send("GET /hang HTTP/1.1\r\nHost: x\r\n\r\n")
+      send.send("GET /send HTTP/1.1\r\nHost: x\r\n\r\n")
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      for (sid, path) in [(1'u32, "/hang"), (3'u32, "/send")]:
+        f.addRequest(sid, [(":method", "GET"), (":scheme", "http"),
+                           (":path", path), (":authority", "x")])
+      c.sendAll(f)
+      check send.readHttpResponse(15_000).body == "worked"
+      check hang.readHttpResponse(15_000).head.startsWith("HTTP/1.1 503")
+      check ms >= 6500                     # 4500, and at least 2 whole seconds more
+      let fs = c.readFrames(15_000, until = proc (fs: seq[Frame]): bool =
+        fs.hasResponse(1) and fs.hasResponse(3))
+      check ms >= 7500                     # over HTTP/2 the whole time
+      var status = ""
+      for sid in [1'u32, 3]:
+        for (n, v) in decodeHeaders(fs.headerPayload(sid)):
+          if n == ":status": status.add v & " "
+      check status == "503 200 "
+      for s in [hang, send]: s.close()
+      c.close()
+
 # --- a Defect past an await (#423) -------------------------------------------
 #
 # chronos's async transform does not catch a Defect (not even under

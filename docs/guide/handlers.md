@@ -43,6 +43,7 @@ endpoint cannot back up the whole server. Keep `blocking:` bodies bounded and
 give them their own timeouts: Nim cannot cancel a running thread, so a body
 that never returns holds its worker until shutdown, where `shutdownHardTimeout`
 (default `shutdownGrace + 5` seconds) detaches it rather than hanging `close`.
+`responseTimeout` does not run while a body of the request is queued or running.
 The pool keeps taking work while the server drains, so a request in flight at a
 stop request can finish, blocking calls included, within `shutdownGrace`.
 

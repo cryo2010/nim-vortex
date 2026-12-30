@@ -85,4 +85,5 @@ let config = initVortexConfig(
 - An error the application catches itself is not reported, and neither is a
   `RequestGoneError` because the client left.
 - chronos never hands a Defect raised after an `await` to the future that awaits
-  it. That one is only logged, without its request.
+  it. That one is only logged, without its request, whose client gets an answer only
+  if `responseTimeout` is set.

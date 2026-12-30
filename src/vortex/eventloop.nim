@@ -1706,10 +1706,9 @@ proc processInput(loop: Loop, c: ptr Connection) =
         # Deferred response (worker pool / adapter); pause until respond.
         c.awaitingResponse = true
         # Backstop a stuck/never-arriving deferred response with responseTimeout
-        # (opt-in, 0 = off), but not while pinned: a blocking: worker may take
-        # arbitrarily long and always responds (blockingTrampoline guarantees
-        # it), so timing it out would kill legitimate long jobs.
-        if c.totalPins == 0 and loop.settings.responseTimeout > 0:
+        # (opt-in, 0 = off). It does not run while a worker has the request, see
+        # sweepTimeouts.
+        if loop.settings.responseTimeout > 0:
           c.setDeadline(loop, dkResponse)
         return
       if c.rs.respStreaming:
@@ -3240,8 +3239,8 @@ proc unsentInKernel(fd: int32): int =
 
 when not defined(plainHttp):
   proc sweepH3Stalls(loop: Loop) =
-    ## headerTimeout and bodyTimeout over HTTP/3: requests that stand still, and the
-    ## HTTP/3 side of h2SweepStall. QUIC's idle timeout does not end such a
+    ## headerTimeout, responseTimeout and bodyTimeout over HTTP/3: requests that stand
+    ## still, and the HTTP/3 side of h2SweepStall. QUIC's idle timeout does not end such a
     ## connection: our own keep-alive PINGs, which the client's stack answers by
     ## itself, hold it open.
     let limit = loop.settings.bodyTimeout
@@ -3260,6 +3259,10 @@ when not defined(plainHttp):
           if slot.totalPins == 0:              # else its tasks' streams are over
             loop.h3FreeSlot(i)
             continue
+      if loop.settings.responseTimeout > 0 and
+          h3SweepUnanswered(H3Conn(slot.conn), slot.held, loop.core.nowSec,
+                            loop.settings.responseTimeout):
+        acted = true
       if limit <= 0: continue
       # Pinned or not: it ends single streams, as a client's reset does, and what
       # the workers do for other requests must not suspend it.
@@ -3309,6 +3312,10 @@ proc sweepTimeouts(loop: Loop) =
       elif loop.core.nowSec - h2Conn(c).headAt >= loop.settings.headerTimeout:
         loop.closeWithGoaway(c, errNoError)
         continue
+    if c.h2 != nil and c.state == csActive and loop.settings.responseTimeout > 0 and
+        h2SweepUnanswered(c, loop.core.nowSec, loop.settings.responseTimeout):
+      loop.flushOut(c)
+      if c.state != csActive: continue
     if c.h2 != nil and c.state == csActive and loop.settings.bodyTimeout > 0:
       if c.inputPausePins > 0:
         c.stall.since = 0          # a WINDOW_UPDATE may sit unread: start over
@@ -3347,11 +3354,17 @@ proc sweepTimeouts(loop: Loop) =
       # first), or never will, so the client is not late with it: bodyTimeout
       # starts at the 100.
       c.setDeadline(loop, dkBody)
+    if c.dlKind == dkResponse:
+      # Over once a response has begun: it may be streamed for as long as it moves
+      # (writeTimeout). While a worker has the request the time starts over, as that
+      # cannot be stopped and may well take long (#457).
+      if c.rs.responded: c.deadline = 0
+      elif c.totalPins > 0: c.setDeadline(loop, dkResponse)
     if c.deadline == 0 or c.deadline > loop.core.nowSec:
       continue
     if c.dlKind == dkWsPing:
       loop.sweepWsPing(c)          # idle: ping, then wait for the pong
-    elif c.dlKind == dkResponse and not c.rs.responded and c.totalPins == 0:
+    elif c.dlKind == dkResponse:
       # A deferred/async response never arrived within responseTimeout: answer
       # 503 and close instead of hanging. A late response arriving afterward is
       # dropped by the generation check on the (by then torn-down) connection.
