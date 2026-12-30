@@ -3511,6 +3511,44 @@ proc noteWriteDrain(loop: Loop, c: ptr Connection) =
     c.writeDeadline = deadlineIn(loop.settings.writeTimeout)
   c.writeQueued = queued + 1
 
+proc sweepH2(loop: Loop, c: ptr Connection): bool =
+  ## The timeouts of an HTTP/2 connection that `c.deadline` does not hold. False if
+  ## one of them ended the connection.
+  let now = loop.core.nowSec
+  let h2 = h2Conn(c)
+  if loop.settings.headerTimeout > 0 and h2.headAt != 0:
+    if c.inputPausePins > 0:
+      h2.headAt = now + 1          # the rest of it may be here, unread
+    elif now - h2.headAt > loop.settings.headerTimeout:
+      loop.closeWithGoaway(c, errNoError)
+      return false
+  if loop.settings.responseTimeout > 0 and
+      h2SweepUnanswered(c, now, loop.settings.responseTimeout):
+    loop.flushOut(c)
+    if c.state != csActive: return false
+  if h2SendHeld(c):
+    loop.flushOut(c)
+    if c.state != csActive: return false
+  if loop.settings.bodyTimeout > 0:
+    if c.inputPausePins > 0:
+      c.stall.since = 0            # a WINDOW_UPDATE may sit unread: start over
+      return true
+    # Does the client keep its window shut on a response (#236)? Asked from the
+    # sweep, as the stall can begin outside the input path: a streamed sendFile
+    # parks its bytes from the outbox.
+    if h2BlockedOnPeerWindow(c):
+      let queued = unsentInKernel(c.fd)
+      if queued >= 0: c.stall.noteDelivered(queued)
+    case h2SweepStall(c, now, loop.settings.bodyTimeout)
+    of ssNone: discard
+    of ssReset:
+      loop.flushOut(c)
+      if c.state != csActive: return false
+    of ssClose:
+      loop.closeWithGoaway(c, errNoError)
+      return false
+  true
+
 proc sweepTimeouts(loop: Loop) =
   for c in loop.core.conns.slots:
     if c.state == csFree: continue
@@ -3521,38 +3559,7 @@ proc sweepTimeouts(loop: Loop) =
       # 0 for a mid-stream or active-h2 connection).
       loop.closeConn(c, RequestOutcome.Aborted)
       continue
-    if c.h2 != nil and c.state == csActive and loop.settings.headerTimeout > 0 and
-        h2Conn(c).headAt != 0:
-      if c.inputPausePins > 0:
-        h2Conn(c).headAt = loop.core.nowSec + 1    # the rest of it may be here, unread
-      elif loop.core.nowSec - h2Conn(c).headAt > loop.settings.headerTimeout:
-        loop.closeWithGoaway(c, errNoError)
-        continue
-    if c.h2 != nil and c.state == csActive and loop.settings.responseTimeout > 0 and
-        h2SweepUnanswered(c, loop.core.nowSec, loop.settings.responseTimeout):
-      loop.flushOut(c)
-      if c.state != csActive: continue
-    if c.h2 != nil and c.state == csActive and h2SendHeld(c):
-      loop.flushOut(c)
-      if c.state != csActive: continue
-    if c.h2 != nil and c.state == csActive and loop.settings.bodyTimeout > 0:
-      if c.inputPausePins > 0:
-        c.stall.since = 0          # a WINDOW_UPDATE may sit unread: start over
-      else:
-        # Does the client keep its window shut on a response (#236)? Asked from
-        # the sweep, as the stall can begin outside the input path: a streamed
-        # sendFile parks its bytes from the outbox.
-        if h2BlockedOnPeerWindow(c):
-          let queued = unsentInKernel(c.fd)
-          if queued >= 0: c.stall.noteDelivered(queued)
-        case h2SweepStall(c, loop.core.nowSec, loop.settings.bodyTimeout)
-        of ssNone: discard
-        of ssReset:
-          loop.flushOut(c)
-          if c.state != csActive: continue
-        of ssClose:
-          loop.closeWithGoaway(c, errNoError)
-          continue
+    if c.h2 != nil and c.state == csActive and not loop.sweepH2(c): continue
     if (c.deadline == 0 or c.dlKind == dkBody) and c.state == csActive and
         c.h2 != nil and c.inputPausePins == 0:
       # Re-derive the policy where the last inbound event may have left it stale.
