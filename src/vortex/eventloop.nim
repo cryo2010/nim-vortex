@@ -598,6 +598,7 @@ proc setDeadline(c: ptr Connection, loop: Loop, kind: DeadlineKind) =
   c.dlKind = kind
   let secs = loop.timeoutOf(kind)
   c.deadline = if secs > 0: deadlineIn(secs) else: 0
+  if kind == dkIdle and c.h2 != nil: h2IdleArmed(c)
 
 const
   streamBodyHighWater = 1024 * 1024
@@ -1230,7 +1231,8 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       # watches writability (#372). Always false on a plaintext connection. A
       # parked connection reads nothing, so there the retry waits for unparkReads.
       loop.disarmWrite(c)
-    if progress and c.dlKind == dkIdle and c.deadline != 0:
+    if progress and c.dlKind == dkIdle and c.deadline != 0 and
+        (c.h2 == nil or not h2StillIdle(c)):
       # The last response has only now left: the time between requests starts here.
       c.setDeadline(loop, dkIdle)
     if c.closeAfterFlush:
@@ -1326,12 +1328,10 @@ proc closeWithGoaway(loop: Loop, c: ptr Connection, err: uint32) =
 
 proc h2Deadline(c: ptr Connection): DeadlineKind =
   ## Classify an active h2 connection's timeout policy for this pass:
-  ##  - dkIdle: no streams open -- (re)arm keep-alive. This must refresh on every
-  ##    pass that leaves zero active streams, not just the first: a fully
-  ##    synchronous request opens and closes its stream within one processInput,
-  ##    so activeStreams is 0 at both ends; freezing it at first-arm would let
-  ##    sweepTimeouts close a busy connection keepAliveTimeout after it opened
-  ##    (e.g. a client streaming SSE batches, one stream at a time).
+  ##  - dkIdle: no streams open -- arm keep-alive, and again on every pass that
+  ##    had a request (h2StillIdle), not just the first: a fully synchronous one
+  ##    opens and closes its stream within one processInput, so activeStreams is 0
+  ##    at both ends (e.g. a client streaming SSE batches, one stream at a time).
   ##  - dkBody: a stream still awaits the client's request head/body (a slowloris
   ##    hold-open, bounded by bodyTimeout). A stream the client finished while the server
   ##    streams a long response back (endStreamSeen) is excluded by
@@ -1403,6 +1403,8 @@ proc h2Input(loop: Loop, c: ptr Connection) =
       # frames of a WebSocket on the same connection: its deadline stands (#436).
       # sweepTimeouts asks h2BodyStillMoving before it acts on it.
       h2Conn(c).peerHeard = true
+    elif dk == dkIdle and c.dlKind == dkIdle and c.deadline != 0 and h2StillIdle(c):
+      discard                          # its time goes on
     else:
       c.setDeadline(loop, dk)
       h2BodyDeadlineArmed(c)
@@ -3504,6 +3506,9 @@ proc sweepTimeouts(loop: Loop) =
       # client. writeTimeout ends one that takes nothing, and flushOut starts the
       # idle time once it is through.
       continue
+    if c.dlKind == dkIdle and c.h2 != nil and h2Conn(c).headAt != 0 and
+        loop.settings.headerTimeout > 0:
+      continue                       # a request is arriving: headerTimeout has it
     if c.dlKind == dkWsPing:
       loop.sweepWsPing(c)          # idle: ping, then wait for the pong
     elif c.dlKind == dkResponse:

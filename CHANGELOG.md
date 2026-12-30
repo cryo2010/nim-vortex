@@ -384,6 +384,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 1.5 MB over HTTP/2 and HTTP/3: 1000 such streams, four connections' worth, were
   enough to use up the memory of a small host. There, files and ranges over
   128 KiB are streamed; it was 512 KiB. (#477)
+- HTTP/2: `keepAliveTimeout` closes a connection without requests also if the client
+  sends PINGs, SETTINGS or window updates. Each of them started the time over, so a
+  connection could be kept for good that way. (#482)
 - HTTP/2: an ordinary client that downloads a file and uses a WebSocket with small
   messages on the same connection is no longer closed with `GOAWAY(ENHANCE_YOUR_CALM)`.
   The server filled every few bytes of returned window with a frame of that size, until

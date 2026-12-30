@@ -111,6 +111,9 @@ type
                               ## (RFC 9113 3.4: it MUST be a SETTINGS frame)
     contStream*: uint32              ## awaiting CONTINUATION for this stream
     contEndStream*: bool
+    idleStream: uint32               ## lastStreamId and
+    idleMoves: uint64                ## Connection.outMoves when the keep-alive time
+                                     ## began, see h2StillIdle
     headAt*: int64                   ## nowSec since which a header block (or the
                                      ## preface) has been arriving; 0 = none is.
                                      ## See h2NoteHead
@@ -1595,6 +1598,20 @@ proc h2NotifyClosed*(c: ptr Connection) =
     if drainCbs.len == 0: break
     var due = move drainCbs
     for (sid, cb) in due.mitems: h2.core.endDrain(cb, c.fd, c.gen, sid)
+
+proc h2IdleArmed*(c: ptr Connection) =
+  ## The keep-alive time begins now.
+  let h2 = h2Conn(c)
+  h2.idleStream = h2.lastStreamId
+  h2.idleMoves = c.outMoves
+
+proc h2StillIdle*(c: ptr Connection): bool =
+  ## Has nothing happened since then that starts it over? That takes a request, or
+  ## response DATA on its way out. What concerns the connection alone, a PING above
+  ## all, does not: a client could keep a connection for ever with one now and then
+  ## (#482).
+  let h2 = h2Conn(c)
+  h2.idleStream == h2.lastStreamId and h2.idleMoves == c.outMoves
 
 proc h2BlockedOnPeerWindow*(c: ptr Connection): bool =
   ## True if any open stream owes response bytes (queued in pendingBody) it
