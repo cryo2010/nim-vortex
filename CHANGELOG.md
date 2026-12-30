@@ -354,6 +354,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/3 connection survives a client that changes its address several times
+  within seconds, taking a new connection id each time as RFC 9000 asks. The server
+  kept two ids, and from the second move on it dropped everything the client sent.
+  (#474)
 - A `sendFile` download whose client stops reading holds up to 128 KiB instead of up
   to 1.5 MB over HTTP/2 and HTTP/3: 1000 such streams, four connections' worth, were
   enough to use up the memory of a small host. There, files and ranges over

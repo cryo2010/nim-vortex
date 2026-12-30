@@ -38,4 +38,20 @@ when not defined(plainHttp):
       c.close()
       srv.close()
 
+  suite "HTTP/3 client that moves":
+    test "five times in a row, each time with a new connection id (#474)":
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+      let c = h3Connect(int(srv.port))
+      check c.get("/").body == "ok"
+      for i in 1 .. 5:
+        var moved = false
+        check c.waitFor(5, (moved = moved or c.migrate(); moved))
+        let answer = c.get("/")
+        checkpoint "move " & $i
+        check answer.body == "ok"
+        check c.closed == -1
+      c.close()
+      srv.close()
+
   removeFile(bigFile)

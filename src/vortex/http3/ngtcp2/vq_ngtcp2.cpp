@@ -1263,6 +1263,12 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
                                     ? e->cfg.max_concurrent_streams : 100;
   c->maxStreams = tp.initial_max_streams_bidi;
   tp.initial_max_streams_uni = 3;
+  // The connection ids of the client we keep. A client takes a new one each time it
+  // changes its address (RFC 9000 9.5), and the one before is kept until the new
+  // path is validated and for 3 PTO after. ngtcp2's default of 2 therefore left
+  // none for a client that moved twice within that time, and its connection hung
+  // (#474). 8 is what ngtcp2 has room for in every connection anyway.
+  tp.active_connection_id_limit = 8;
   // What we advertise as the biggest datagram we can take. ngtcp2's default is
   // the same number, but set it explicitly from the constant the receive buffer
   // is sized from: the two must agree or a conforming client on a jumbo-frame
