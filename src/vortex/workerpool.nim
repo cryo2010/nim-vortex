@@ -184,14 +184,19 @@ proc enqueue*(pool: ptr WorkerPool, task: WorkerTask) =
   signal pool.cond
   release pool.lock
 
-proc tryEnqueue*(pool: ptr WorkerPool, task: sink WorkerTask): bool =
+proc tryEnqueue*(pool: ptr WorkerPool, task: sink WorkerTask,
+                 newWork = true): bool =
   ## Enqueue unless the pool is closing or its backlog of not-yet-started tasks
   ## is at the configured cap (load shedding): when every worker is busy and the
   ## queue has backed up to maxQueue, reject so the caller can fail fast (503)
   ## instead of queuing unboundedly behind slow/stuck work. Returns false when
   ## rejected. maxQueue = 0 never rejects (unbounded, the default).
+  ##
+  ## The cap is for `newWork`. A task that goes on with a response whose head is out
+  ## has no 503 to fall back on, so it is queued regardless (#461).
   acquire pool.lock
-  if pool.stopping or (pool.maxQueue > 0 and pool.tasks.len >= pool.maxQueue):
+  if pool.stopping or
+      (newWork and pool.maxQueue > 0 and pool.tasks.len >= pool.maxQueue):
     if not pool.stopping: discard pool.shared.shed.fetchAdd(1, moRelaxed)
     release pool.lock
     return false

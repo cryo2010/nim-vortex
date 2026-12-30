@@ -87,6 +87,7 @@ type
                               ## with 503 once this many tasks are queued waiting
                               ## for a free worker (0 = unbounded). Bounds a slow/
                               ## stuck blocking endpoint from queuing without limit.
+                              ## Never cuts a `sendFile` that has begun
     onWorkerStart*: WorkerHook ## run by each worker before its first
                               ## `blocking:` body, on the worker's own thread, to
                               ## open what the bodies use: `start` returns only

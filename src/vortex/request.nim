@@ -4018,8 +4018,10 @@ proc dispatchNextRead(res: Response, file: sink FileSource) =
   ## while the read is in flight, so a streamed sendFile response never starves
   ## its own WINDOW_UPDATEs. The INITIAL read (sendFile -> serveResolved) is
   ## dispatched separately and reads req headers, so it is pkBlocking and
-  ## correctly pauses input. One acquisition, one kind: a saturated-pool refusal
-  ## (undoPin) releases the same pkFileChunk, so the counters stay balanced.
+  ## correctly pauses input. One acquisition, one kind: a refusal by a pool that
+  ## is stopping (undoPin) releases the same pkFileChunk, so the counters stay
+  ## balanced. A saturated pool does not refuse it (#461): the head is out, and
+  ## one read per response at a time bounds these by themselves.
   ##
   ## Nothing is dispatched for a response that has ended (#408): an HTTP/2
   ## stream the peer reset (RST_STREAM) while the connection stays up, an
@@ -4037,9 +4039,10 @@ proc dispatchNextRead(res: Response, file: sink FileSource) =
       if tryEnqueue(cast[ptr WorkerPool](res.core.pool),
           WorkerTask(fn: fileChunkTrampoline, user: buf,
                      core: cast[pointer](res.core), fd: res.fd, gen: res.gen,
-                     stream: res.stream, serial: res.serial, file: file)):
+                     stream: res.stream, serial: res.serial, file: file),
+          newWork = false):
         return
-      # Saturated pool: no worker will hand the buffer back, so reclaim it here.
+      # The pool is stopping: no worker will hand the buffer back, so reclaim it.
       # A 503 is out of the question, the head being out already.
       res.core.chunkPool.chunkReturn(buf)
       undoPin(req, pkFileChunk)

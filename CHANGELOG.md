@@ -385,6 +385,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `PRIORITY_UPDATE` for an HTTP/3 request that is open or finished, as browsers
   send when a page changes what it needs first, no longer closes the connection.
   (#464)
+- A `res.sendFile` under way is no longer cut in the middle when `maxBlockingQueue` is
+  reached: the limit refuses new work, not the next read of a file whose head is out.
+  (#461)
 - `responseTimeout` works over HTTP/2 and HTTP/3 too: an unanswered request gets its
   `503`, and the others of the connection go on. It did nothing there. Over HTTP/1.1
   it no longer cuts a streamed response that began in time, after an `await` or from a
