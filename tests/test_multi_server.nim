@@ -10,10 +10,10 @@ import vortex/[settings, request, server]
 proc handler(req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok")
 
-proc get(port: Port): string =
+proc get(port: Port, host = "127.0.0.1"): string =
   var c = newHttpClient()
   defer: c.close()
-  try: c.getContent("http://127.0.0.1:" & $port & "/")
+  try: c.getContent("http://" & host & ":" & $port & "/")
   except CatchableError: "ERR"
 
 suite "multiple servers are independent":
@@ -80,6 +80,23 @@ suite "two servers on one port (#501)":
       check get(a.port) == "ok"
       b.close()
     a.close()
+
+  test "a specific address beside the wildcard gets all of its connections (#501)":
+    for wild in ["", "0.0.0.0"]:
+      for wildFirst in [true, false]:
+        let first = newVortex(RequestHandler(if wildFirst: handler else: other),
+                              config(if wildFirst: wild else: "127.0.0.1")).start(0)
+        let second = newVortex(RequestHandler(if wildFirst: other else: handler),
+                               config(if wildFirst: "127.0.0.1" else: wild))
+                       .start(int(first.port))
+        for _ in 0 ..< 20: check get(first.port) == "other"
+        if wild == "":
+          # The other addresses remain the wildcard's; "ERR": a host without IPv6.
+          for _ in 0 ..< 5: check get(first.port, "[::1]") in ["ok", "ERR"]
+        second.close()
+        # Nothing was taken from the first by the second coming and going.
+        check get(first.port) == (if wildFirst: "ok" else: "other")
+        first.close()
 
   test "another process may share the port, for a restart without a gap":
     let a = newVortex(RequestHandler(handler), config()).start(0)

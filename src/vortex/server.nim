@@ -124,6 +124,10 @@ proc claimAddress(rec: ptr ShutdownRecord, fd: SocketHandle) =
   ## split between two applications at random. A server that has been asked to stop
   ## no longer counts, so its successor can take over; nor does another process,
   ## which is how a restart overlaps.
+  ##
+  ## Nor does a specific address beside the wildcard (#501). There nothing is random:
+  ## the kernel gives the more specific socket all that is sent to its address, in
+  ## whatever order the two were bound, TCP and UDP alike.
   let want = boundAddr(fd)
   withLock claimLock:
     for i in 0 ..< maxRegisteredServers:

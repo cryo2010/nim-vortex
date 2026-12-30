@@ -491,10 +491,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
-- Starting a second server on a port that the same process already serves fails with
-  an `OSError` that says so. It succeeded, and the two applications each got a part of
-  the connections. A successor can still start once the first server was asked to
-  stop, and a restart by another process still overlaps. (#501)
+- Starting a second server on an address and port that the same process already serves
+  fails with an `OSError` that says so. It succeeded, and the two applications each got
+  a part of the connections. A successor can still start once the first server was
+  asked to stop, and a restart by another process still overlaps. One server on
+  `127.0.0.1` and another on all interfaces may share a port as before: the system
+  gives the first every connection to its address. (#501)
 - HTTP/3: when the shutdown grace is over, the requests of a connection that a
   `blocking:` body holds are reported to `onComplete` and `onDisconnect` at once, and
   the client is told with a `CONNECTION_CLOSE`. With a body that outlasted the hard
