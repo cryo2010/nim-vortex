@@ -25,7 +25,7 @@ when not defined(plainHttp):
   const limit = 64 * 1024
 
   var kept {.threadvar.}: seq[(Request, Response)]    # the loop's
-  var parked, gone, handled, bodyEnds: Atomic[int]
+  var parked, gone, freed, handled, bodyEnds: Atomic[int]
   var release: Atomic[bool]
 
   let app = newVortex()
@@ -53,7 +53,12 @@ when not defined(plainHttp):
   app.addRoute(HttpConnect, "/ws", proc (req: Request, res: Response) {.gcsafe.} =
     handled.atomicInc
     let ws = req.acceptWebSocket()
-    discard ws.isAlive)
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.blocking(data):
+        for _ in 1 .. 5: ws.send(repeat('x', 100_000))    # more than its window
+        parked.atomicInc
+        while ws.bufferedAmount > 0: sleep 5
+        freed.atomicInc)
   app.get("/use", proc (req: Request, res: Response) {.gcsafe.} =
     ## All that an application may still do with a request whose client is gone.
     var report = ""
@@ -94,7 +99,7 @@ when not defined(plainHttp):
     cond
 
   proc start(): auto =
-    for v in [addr parked, addr gone, addr handled, addr bodyEnds]:
+    for v in [addr parked, addr gone, addr freed, addr handled, addr bodyEnds]:
       v[].store 0
     release.store false
     app.start(0, config = initVortexConfig(numThreads = 1, workerThreads = 4,
@@ -140,6 +145,22 @@ when not defined(plainHttp):
       release.store true
       c.close()
       d.close()
+      srv.close()
+
+    test "nor does a ws.blocking body wait for what will not be sent (#515)":
+      var srv = start()
+      let c = h3Connect(int(srv.port), window = 20_000)
+      discard c.start(headers(request("GET", "/block")))
+      let ws = c.start(headers(connectWs("/ws")), fin = false)
+      check c.waitFor(10, c.answer(ws).status == 200)
+      c.send(ws, data("\x82\x81\0\0\0\0x"))
+      check c.waitFor(10, parked.load == 1)
+      c.settle 200
+      check freed.load == 0
+      c.leave()
+      check eventually(freed.load == 1)
+      release.store true
+      c.close()
       srv.close()
 
   suite "an HTTP/3 connection that fails inside a callback (#512)":

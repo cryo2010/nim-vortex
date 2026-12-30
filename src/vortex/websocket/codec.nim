@@ -955,6 +955,13 @@ proc wsEnded(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.raises: [].} =
   when defined(wsDeflate):
     wsClosePmd(w)
 
+proc wsDropBacklog*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
+  ## What waits to be sent never will be, as the connection is gone: let go of it,
+  ## and of a worker that waits for it (#515).
+  dropOutput(w)
+  w.h2Pending = 0
+  wsNoteBacklog(core, c, w)
+
 proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection,
                      w: WsConn) {.raises: [].} =
   ## Tear down one WebSocket's WsConn: deliver an abnormal onClose (1006) if

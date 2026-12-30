@@ -1031,6 +1031,11 @@ proc cbConnClose(user, connUd: pointer) {.cdecl.} =
     h3c.ssl = nil
     if h3c.slot >= 0 and h3c.slot < h3c.core.h3slots.len:
       h3c.core.h3slots[h3c.slot].closeReq = true
+    # Nothing more leaves. A worker may be waiting for just that
+    # (`ws.bufferedAmount`), and h3Free may be long in coming: a pin defers it, or
+    # for good if the pin is of that worker's own request (#515).
+    for st in h3c.streams.values:
+      if st.ws != nil: wsDropBacklog(h3c.core, nil, WsConn(st.ws))
 
 proc sendtoUdp(fd: cint, data: pointer, len: csize_t, flags: cint, peer: pointer,
                peerLen: cuint): int {.importc: "sendto", header: "<sys/socket.h>".}
@@ -1599,7 +1604,7 @@ proc wsFlushH3ng(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.nimcall, gc
   let conn = H3Conn(w.h3conn)
   let sid = uint64(w.stream)
   if not conn.live(sid):
-    w.outBuf.setLen 0
+    wsDropBacklog(core, c, w)
     return
   let credit = wsTakeCredit(w)
   if credit > 0: vqStreamExtend(conn.vq, int64(sid), csize_t(credit))
