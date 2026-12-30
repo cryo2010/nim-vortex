@@ -2585,34 +2585,33 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
   except Exception:
     discard
 
-proc write*(res: Response, data: openArray[char]): bool {.discardable,
-            raises: [].} =
-  ## Append a body chunk to a streaming response and flush. Returns false once
-  ## the unsent backlog reaches `respHighWater`; the producer should then stop
-  ## and wait for `onDrain`. Safe no-op (returns false) on a dead connection.
-  ## Loop-thread only (the handler, an async continuation, an `onDrain`
-  ## callback): a call from a worker or a thread of your own is also a no-op
-  ## returning false, so false is not exclusively backpressure. Use
-  ## `req.isAlive` to tell a dead connection from a full backlog, and don't
-  ## stream from off the loop thread at all. On an ended response (`res.ended`:
-  ## finished, aborted, a peer-reset stream, an HTTP/2 or HTTP/3 HEAD) it is a
-  ## no-op returning false on every protocol (#408; HTTP/2 and HTTP/3 used to
-  ## report such a stream writable).
-  ##
-  ## A single chunk LARGER than `respHighWater` is accepted whole: `write` never
-  ## writes a partial chunk and never refuses one, so the backlog can exceed the
-  ## mark by up to one chunk. The verdict is taken on what is LEFT when the call
-  ## returns, not on what the chunk added: false only if the stream's backlog or
-  ## the connection write buffer is still at or above the mark at that point
-  ## (#399). A fast peer can absorb a whole 1 MiB chunk inside the call -- on
-  ## HTTP/2 with a wide peer window that is the usual outcome -- and the call
-  ## returns true. When it does return false, `onDrain` fires once BOTH the
-  ## stream backlog and the connection write buffer are back under the mark.
-  ## Chunk size is therefore purely a memory / callback trade-off: bigger chunks
-  ## retain more per stream and yield fewer drain callbacks, smaller chunks the
-  ## reverse, and neither can stall the stream.
-  ## `{.raises: [].}` (the body is contained) so it composes in strict-effect
-  ## async bodies -- a producer's `if not res.write(chunk): await res.drained()`.
+proc turnSpent*(res: Response): bool {.raises: [].} =
+  ## Internal, also for the adapters: has this response written its share of this
+  ## pass of the loop (#502)? A client that reads fast never lets a backlog build
+  ## up, so a producer that stops only for that would write all it has in one go.
+  ## Time ends the share, as in turnOver, but not before the response has written a
+  ## fair amount itself: a broadcast that takes long because of its many clients
+  ## must not make each of them look slow.
+  try:
+    let rs = reqState(res)
+    rs != nil and rs.writePass == res.core.pass and
+      rs.writeCost >= respHighWater and res.core.turnOver
+  except Exception: false
+
+proc noteWrite(res: Response, n: int) {.raises: [].} =
+  const perWrite = 4096          # so that sixteen small ones are enough, too
+  try:
+    let rs = reqState(res)
+    if rs == nil: return
+    if rs.writePass != res.core.pass:
+      rs.writePass = res.core.pass
+      rs.writeCost = 0
+    rs.writeCost += n + perWrite
+  except Exception: discard
+
+proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
+  ## `write` without a share of the loop's time, for sendFile, which writes one
+  ## chunk for each that a worker has read.
   try:
     if currentThreadId() != res.core.threadId: return false
     if res.fd < 0:
@@ -2691,6 +2690,42 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
     return true
   except Exception:
     return false
+
+proc write*(res: Response, data: openArray[char]): bool {.discardable,
+            raises: [].} =
+  ## Append a body chunk to a streaming response and flush. Returns false once
+  ## the unsent backlog reaches `respHighWater`, or once this response has kept the
+  ## event loop busy for its share of the time (2 ms or so), however fast the client
+  ## reads: the producer should then stop and wait for `onDrain`, and other
+  ## connections get their turn meanwhile (#502). Safe no-op (returns false) on a
+  ## dead connection.
+  ## Loop-thread only (the handler, an async continuation, an `onDrain`
+  ## callback): a call from a worker or a thread of your own is also a no-op
+  ## returning false, so false is not exclusively backpressure. Use
+  ## `req.isAlive` to tell a dead connection from a full backlog, and don't
+  ## stream from off the loop thread at all. On an ended response (`res.ended`:
+  ## finished, aborted, a peer-reset stream, an HTTP/2 or HTTP/3 HEAD) it is a
+  ## no-op returning false on every protocol (#408; HTTP/2 and HTTP/3 used to
+  ## report such a stream writable).
+  ##
+  ## A single chunk LARGER than `respHighWater` is accepted whole: `write` never
+  ## writes a partial chunk and never refuses one, so the backlog can exceed the
+  ## mark by up to one chunk. The backlog is judged by what is LEFT when the call
+  ## returns, not by what the chunk added: by whether the stream's backlog or the
+  ## connection write buffer is still at or above the mark at that point (#399). A
+  ## fast peer can absorb a whole 1 MiB chunk inside the call -- on HTTP/2 with a
+  ## wide peer window that is the usual outcome -- and the call returns true. When it does return false, `onDrain` fires once BOTH the
+  ## stream backlog and the connection write buffer are back under the mark, on a
+  ## later pass of the loop if they are already.
+  ## Chunk size is therefore purely a memory / callback trade-off: bigger chunks
+  ## retain more per stream and yield fewer drain callbacks, smaller chunks the
+  ## reverse, and neither can stall the stream.
+  ## `{.raises: [].}` (the body is contained) so it composes in strict-effect
+  ## async bodies -- a producer's `if not res.write(chunk): await res.drained()`.
+  if currentThreadId() != res.core.threadId: return false
+  result = writeChunk(res, data)
+  noteWrite(res, data.len)
+  if result and res.turnSpent: result = false
 
 proc endedByApp(res: Response) =
   ## `finish` or `abort` of a response under way: no onDisconnect after it.
@@ -2898,7 +2933,7 @@ proc addDrainWaiter*(res: Response, waiter: DrainWaiter) =
 
 proc abort*(res: Response) {.raises: [], gcsafe.}
 
-proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
+proc runDrainKicks*(core: ptr LoopCore): int {.discardable, raises: [].} =
   ## The loop pass each `res.onDrain` registration is owed (LoopCore.drainKicks,
   ## #403): fire the callback if the response is ALREADY fully drained, and
   ## otherwise leave it to the drain event that is still coming (the
@@ -2909,10 +2944,19 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
   ## teardown) clears the callback before invoking it, and a kick that finds it
   ## already gone -- fired, replaced, fired by finish/abort, or its stream or
   ## connection closed and recycled -- does nothing.
-  if core.drainKicks.len == 0: return
+  ##
+  ## A resumed producer gets a turn (beginTurn), and those the phase has no time for
+  ## keep their place. Returns how many were resumed.
+  if core.drainKicks.len == 0: return 0
   var kicks: seq[ReqKey]
   swap(kicks, core.drainKicks)        # a re-registration lands on the next pass
-  for (fd, gen, stream, serial) in kicks:
+  let fires = core.drainFires
+  core.beginPhase()
+  for i, (fd, gen, stream, serial) in kicks:
+    if i > 0 and core.phaseOver:
+      core.drainKicks = kicks[i .. ^1] & core.drainKicks
+      break
+    core.beginTurn()
     template cut() =
       # A producer that raised must not stop the rest, and will not go on with its
       # response: cut that, or the client waits for the end of it.
@@ -2965,6 +3009,7 @@ proc runDrainKicks*(core: ptr LoopCore) {.raises: [].} =
       c.respBackedUp = false
       if not core.callDrain(c.rs.onRespDrain, fd, gen, 0): cut()
     except Exception: cut()
+  int(core.drainFires - fires)
 
 proc bufferedAmount*(res: Response): int =
   ## Bytes queued for the streaming response but not yet written to the
@@ -4171,7 +4216,7 @@ proc applyFileChunk*(res: Response, buf: pointer, n: int, file: FileSource) =
   let last = file.isNil
   let deferred = not last and not pullNext(res, file)
   let writable =
-    res.write(toOpenArray(cast[ptr UncheckedArray[char]](buf), 0, n - 1))
+    res.writeChunk(toOpenArray(cast[ptr UncheckedArray[char]](buf), 0, n - 1))
   if deferred: pullAfterWrite(res, file, writable)
   if last: res.finish()
 
@@ -4187,7 +4232,7 @@ proc applyFileStart*(res: Response, status: int, contentType: string,
   rs.fileAnswer = true                      # not set yet if a worker sent this
   res.sendHead(HttpCode(status), contentType, headers,
                contentLength = int(totalLen))
-  let writable = res.write(firstChunk)
+  let writable = res.writeChunk(firstChunk)
   if file.isNil: res.finish()
   else: pullAfterWrite(res, file, writable)
 

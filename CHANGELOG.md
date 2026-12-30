@@ -384,6 +384,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 1.5 MB over HTTP/2 and HTTP/3: 1000 such streams, four connections' worth, were
   enough to use up the memory of a small host. There, files and ranges over
   128 KiB are streamed; it was 512 KiB. (#477)
+- A streaming handler whose client reads fast no longer holds its loop thread for the
+  whole response. A backlog never built up, so `res.write` returned true, and
+  `await res.write` completed at once, until all was written: a 1 GB download made other
+  connections wait for up to two seconds. `res.write` now also returns false once the
+  response has kept the loop busy for its share of the time (about 2 ms), and `onDrain`
+  or the `await` goes on in the next pass. Code that takes `false` for a slow client
+  should look at `res.bufferedAmount` instead. (#502)
 - `await res.write` and `await res.drained()` (`s.drained()` of an event stream) fail with
   `RequestGoneError` once the client has left. That ends the producer, runs its `finally`
   blocks, and is not logged or reported to `onError`. They completed at once, so the loop

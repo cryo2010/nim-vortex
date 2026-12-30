@@ -2863,6 +2863,65 @@ block:
           check lastingGone.load == 1
           check lastingErrors.load == 0
 
+# --- a producer whose client keeps up (#502) ---------------------------------
+#
+# Nothing is ever left to drain then, so no await suspended, and the whole
+# response was written in one go while the other connections waited.
+
+const keepsUpWrites = 400                  # of 1 ms each
+var keepsUpDone: Atomic[int]
+
+proc keepsUp(res: Response, how: string) {.async.} =
+  for i in 1 .. keepsUpWrites:
+    sleep(1)                               # a source that holds the thread
+    keepsUpDone.atomicInc
+    if how == "write": await res.write("tick")
+    elif not res.write("tick".toOpenArray(0, 3)): await res.drained()
+
+proc hKeepsUp(req: Request, res: Response) {.async.} =
+  res.sendHead(Http200, "text/plain")
+  if req.param("when") == "later": await sleepMs(1)     # from the pump, then
+  await keepsUp(res, req.param("how"))
+  res.finish()
+
+block:
+  let keepsUpRouter = newRouter()
+  keepsUpRouter.get("/ticks/:how/:when", hKeepsUp)
+  keepsUpRouter.get("/", proc (req: Request, res: Response) {.async.} =
+    res.send(Http200, $keepsUpDone.load))
+
+  suite suiteName & " (a producer whose client keeps up, #502)":
+    for path in ["/ticks/write/now", "/ticks/write/later", "/ticks/drained/now",
+                 "/ticks/drained/later"]:
+      test "other connections get their turn: " & path:
+        var srv = newVortex(keepsUpRouter.toHandler,
+                            initVortexConfig(numThreads = 1)).start(0)
+        defer: srv.close()
+        template probe() =
+          check until(proc(): bool = keepsUpDone.load > 0, 5000)
+          let other = connectTimeout(srv.port, 5000)
+          other.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+          let r = other.readHttpResponse(5000)
+          check r.ok and parseInt(r.body) in 1 .. keepsUpWrites div 2
+          other.close()
+        keepsUpDone.store(0)
+        let s = connectTimeout(srv.port, 10_000)
+        s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        probe()
+        check s.recvUntilClose(20_000).count("tick") == keepsUpWrites
+        s.close()
+        keepsUpDone.store(0)
+        var c = newH2TestConn(srv.port)
+        var f = ""
+        f.addRequest(1, [(":method", "GET"), (":scheme", "http"),
+                         (":path", path), (":authority", "x")])
+        c.sendAll(f)
+        probe()
+        check c.streamData(1, (proc (acc: string): bool =
+          acc.count("tick") == keepsUpWrites), tries = 2 * keepsUpWrites
+          ).count("tick") == keepsUpWrites
+        c.close()
+
 # --- an awaitable blocking call on a gone request (#433) ---------------------
 #
 # The dispatch refused a dead connection without completing the future, so the

@@ -267,6 +267,8 @@ type
     respEnc*: string          ## "gzip"/"br" for respComp (empty = none)
     waitSince*: int64         ## HTTP/2 and 3: nowSec of the sweep from which
                               ## responseTimeout counts (unanswered); 0 = the next
+    writePass*: uint32        ## the pass (LoopCore.pass) that `writeCost` is of
+    writeCost*: int           ## what res.write took in it, see turnSpent
     onRespDrain*: RespDrain   ## who waits for the response to drain; nil = nobody
     drainKickQueued*: bool    ## this carrier's key is already on
                               ## LoopCore.drainKicks, so a burst of onDrain
@@ -690,6 +692,8 @@ type
                               ## handled. A timeout that starts now: deadlineIn
     turnEnds*: int64          ## getMonoTime ticks until which the connection the
                               ## loop is busy with may go on, see turnOver
+    phaseEnds*: int64         ## see beginTurn
+    pass*: uint32             ## counts the passes of the event loop
     wsDue*: seq[RootRef]      ## WebSockets the loop has to look at once no user
                               ## code is on the stack: see wsQueueDue
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
@@ -1247,6 +1251,29 @@ when defined(linux):
 else:
   proc monoSec*(): int64 {.inline.} =
     getMonoTime().ticks div 1_000_000_000
+
+const
+  turnNs = 2_000_000
+    ## How long one connection may keep the loop thread busy before the others get
+    ## their turn: enough for a few megabytes of a plain upload, so that taking
+    ## turns costs a busy connection next to nothing.
+  phaseNs = 10_000_000
+    ## How long the connections of one phase of a pass (those the selector
+    ## reported, those that wait in `turns`, ...) may take such turns.
+  lateTurnNs = 250_000
+    ## The turn of the rest of them, so that very many busy ones add up to little.
+
+proc beginPhase*(core: ptr LoopCore) =
+  core.phaseEnds = getMonoTime().ticks + phaseNs
+
+proc beginTurn*(core: ptr LoopCore) =
+  ## The loop turns to the next connection: from now on `turnOver` tells when that
+  ## has had its share.
+  let now = getMonoTime().ticks
+  core.turnEnds = now + (if now < core.phaseEnds: turnNs else: lateTurnNs)
+
+proc phaseOver*(core: ptr LoopCore): bool =
+  getMonoTime().ticks >= core.phaseEnds
 
 proc turnOver*(core: ptr LoopCore): bool {.inline.} =
   ## Has the connection the loop is busy with had its share of this pass? Asked
@@ -1844,6 +1871,7 @@ proc resetRequest*(rs: var RequestState) =
   rs.respComp = nil           # frees the streaming codec state (=destroy)
   rs.respEnc = ""
   rs.onRespDrain = nil
+  rs.writeCost = 0
   rs.drainKickQueued = false  # a kick still queued for the old request finds
                               # no callback; a new registration queues afresh
   rs.reqStreaming = false

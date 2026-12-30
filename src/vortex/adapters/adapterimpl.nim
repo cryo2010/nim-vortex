@@ -197,7 +197,8 @@ proc drained*(res: Response): Future[void] =
   ## Safe to await at any other time too, after a write that returned true or
   ## from a timer: it first writes what is queued (an HTTP/1.1 or HTTP/2
   ## write made from an async continuation is otherwise held to the end of the
-  ## loop's async pass), then with nothing left it completes at once, and with
+  ## loop's async pass), then with nothing left it completes at once (or on
+  ## the next pass, if this response has had its share of this one, #502), and with
   ## a backlog left it completes once that drains (#403: on HTTP/2 a wait
   ## registered without a preceding false used to park forever). On HTTP/2
   ## "drained" is the under-the-mark rule, so it can complete with
@@ -245,7 +246,7 @@ proc drained*(res: Response): Future[void] =
     if res.ended:
       completeSoon(result)
       return
-  if res.bufferedAmount == 0:
+  if res.bufferedAmount == 0 and not res.turnSpent:
     complete(result)
     return
   let fut = result

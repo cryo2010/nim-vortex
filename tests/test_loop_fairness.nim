@@ -46,6 +46,26 @@ proc produce(res: Response) {.gcsafe.} =
 app.get("/endless", proc (req: Request, res: Response) {.gcsafe.} =
   res.sendHead(Http200, "text/plain")
   produce(res))
+const ticks = 400              # of 1 ms each and 100 bytes
+proc tick(res: Response, sent = 0) {.gcsafe.} =
+  ## The pattern of the README, with a source that takes its time, so that the
+  ## client keeps up however slow the machine is.
+  for i in sent + 1 .. ticks:
+    sleep(1)
+    calls.atomicInc
+    if not res.write("t".repeat(100)) and i < ticks:
+      res.onDrain proc (res: Response) {.gcsafe.} = tick(res, i)
+      return
+  res.finish()
+app.get("/ticks", proc (req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http200, "text/plain")
+  tick(res))
+app.get("/one", proc (req: Request, res: Response) {.gcsafe.} =
+  ## The first write of a response that comes late in a turn.
+  sleep(20)
+  res.sendHead(Http200, "text/plain")
+  if not res.write("event"): res.write(" refused")
+  res.finish())
 proc accept(req: Request, res: Response) {.gcsafe.} =
   let ws = req.acceptWebSocket()
   ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
@@ -272,3 +292,58 @@ suite "one client's work is spread over turns, and none of it is lost (#478)":
       checkEchoes(c.answer(id).body)
       c.close()
       srv.close()
+
+suite "a producer whose client keeps up lets the others have a turn (#502)":
+  test "HTTP/1.1":
+    var srv = serve()
+    let s = connectTimeout(srv.port, 10_000)
+    s.send("GET /ticks HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    while calls.load == 0: sleep(1)
+    check ask(srv.port) in 1 .. ticks div 2
+    check s.recvUntilClose(20_000).count('t') >= 100 * ticks
+    check calls.load == ticks
+    s.close()
+    srv.close()
+
+  test "HTTP/2":
+    var srv = serve()
+    var c = newH2TestConn(srv.port)
+    var batch = ""
+    batch.addWindowUpdate(0, 1 shl 20)
+    for i in 0 ..< 3: batch.addRequest(uint32(2 * i + 1), h2Request("GET", "/ticks"))
+    c.sendAll(batch)
+    while calls.load == 0: sleep(1)
+    check ask(srv.port) in 1 .. ticks div 2
+    var got = 0
+    for f in c.readFrames(20_000, until = (proc (f: seq[Frame]): bool =
+        var ended = 0
+        for x in f:
+          if x.typ == uint8(ftData) and (x.flags and flagEndStream) != 0: inc ended
+        ended == 3)):
+      if f.typ == uint8(ftData): got += f.payload.len
+    check got == 3 * 100 * ticks
+    c.close()
+    srv.close()
+
+  when not defined(plainHttp):
+    test "HTTP/3":
+      var srv = serve(tls = true)
+      let c = h3Connect(int(srv.port))
+      let other = h3Connect(int(srv.port))
+      let id = c.start(headers(request("GET", "/ticks")))
+      check c.waitFor(10, calls.load > 0)
+      let probe = other.get("/")
+      check probe.status == 200
+      check parseInt(probe.body) in 1 .. ticks div 2
+      check c.finish(id, 20).body.len == 100 * ticks
+      c.close()
+      other.close()
+      srv.close()
+
+  test "one write is not refused because the turn is over":
+    var srv = serve()
+    let s = connectTimeout(srv.port, 10_000)
+    s.send(get("/one"))
+    check "refused" notin s.readHttpResponse(10_000).body
+    s.close()
+    srv.close()

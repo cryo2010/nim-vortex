@@ -71,7 +71,7 @@ proc app(): Router =
   r.get("/most", proc (req: Request, res: Response) {.gcsafe.} =
     # Written in steps, so that it can end: more than the socket takes.
     res.sendHead(Http200, "text/plain")
-    while res.write(repeat('b', 10_000)): discard
+    while res.bufferedAmount < 64 * 1024: res.write(repeat('b', 10_000))
     res.finish())
   r.post("/up", proc (req: Request, res: Response) {.gcsafe.} =
     req.stream(chunk, last):

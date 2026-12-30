@@ -251,7 +251,6 @@ type
                                  # slot is skipped instead of read under its new
                                  # occupant. While non-empty the selector does not
                                  # wait at all.
-    phaseEnds: int64             # see beginTurn
     bodyPausedConns: int         # HTTP/1 streaming connections whose socket read
                                  # is paused at the read-ahead high-water (the recv
                                  # loop stops pulling; the fd stays armed). While
@@ -687,28 +686,9 @@ proc checkParked(loop: Loop) =
           "reads parked with nothing to unpark them (unacked " &
           $c.bodyUnacked & ")"
 
-const
-  turnNs = 2_000_000
-    ## How long one connection may keep the loop thread busy before the others get
-    ## their turn: enough for a few megabytes of a plain upload, so that taking
-    ## turns costs a busy connection next to nothing.
-  phaseNs = 10_000_000
-    ## How long the connections of one phase of a pass (those the selector
-    ## reported, those that wait in `turns`, ...) may take such turns.
-  lateTurnNs = 250_000
-    ## The turn of the rest of them, so that very many busy ones add up to little.
-
-proc beginPhase(loop: Loop) =
-  loop.phaseEnds = getMonoTime().ticks + phaseNs
-
-proc beginTurn(loop: Loop) =
-  ## The loop turns to the next connection: from now on `turnOver` tells when that
-  ## has had its share.
-  let now = getMonoTime().ticks
-  loop.core.turnEnds = now + (if now < loop.phaseEnds: turnNs else: lateTurnNs)
-
-proc phaseOver(loop: Loop): bool =
-  getMonoTime().ticks >= loop.phaseEnds
+proc beginPhase(loop: Loop) = loop.core.addr.beginPhase()
+proc beginTurn(loop: Loop) = loop.core.addr.beginTurn()
+proc phaseOver(loop: Loop): bool = loop.core.addr.phaseOver
 
 proc queueTurn(loop: Loop, c: ptr Connection) =
   ## Have driveTurns go on with this connection, on this pass or the next.
@@ -1282,7 +1262,8 @@ proc flushOut(loop: Loop, c: ptr Connection) =
           loop.beginLingerClose(c)
         return
       inc refills
-      if refills >= h2MaxRefillRounds:
+      if refills >= h2MaxRefillRounds or
+          (c.h2 != nil and loop.core.addr.turnOver):
         # Yield: arm write so the fresh frames go out on the next writable and
         # the rest of the loop gets a turn.
         loop.armWrite(c, progress)
@@ -4162,6 +4143,7 @@ proc run*(loop: Loop) =
     except IOSelectorsException, OSError:
       continue                 # interrupted by a signal
     var quicWork = false
+    inc loop.core.pass
     loop.beginPhase()
     for i in 0 ..< n:
       let key = keys[i]
@@ -4244,7 +4226,7 @@ proc run*(loop: Loop) =
     # Fire the res.onDrain registrations that are already drained (#403). Ahead
     # of h3Drive, so what a resumed h3 producer writes goes out this pass, and of
     # the pump, so a res.drained() it completes resumes its handler this pass.
-    runDrainKicks(addr loop.core)
+    let resumed = runDrainKicks(addr loop.core)
     when not defined(plainHttp):
       # Drive QUIC on datagrams, timer expiry, and every wakeup: the stack owns
       # its own retransmission/idle timers.
@@ -4262,6 +4244,10 @@ proc run*(loop: Loop) =
       # connection for everything it produced (pumpHold).
       loop.inPump = true
       loop.pumpOwed = false
+      # A lone producer may write for a turn. Several, which run one after the other
+      # in the pump, get the same small share each (request.turnSpent).
+      loop.beginTurn()
+      if resumed > 1: loop.core.turnEnds = 0
       try:
         loop.pumpCap = loop.core.hooks.pumpHook()
       finally:

@@ -847,7 +847,7 @@ through a dead connection is a safe no-op.
 | `res.stream(code = Http200, contentType, headers = []): body` | `template` | block form of a streamed response |
 | `res.onDrain(cb)` | `void` | fire `cb` once (one-shot) when the streamed-response write backlog has drained (rule per protocol under [Download](#download)). Register after a `false` write or at any other time, before or after `sendHead`; it never fires inside the registration call, but can fire inside a later `res.write` on the same response. Re-registering from `cb` without writing fires it again on every loop pass while drained (a setImmediate). On an HTTP/2 `HEAD` response a registration after `sendHead` is dropped |
 | `res.bufferedAmount` | `int` | bytes queued but not yet written to the socket; loop-thread only (0 from another thread) |
-| `res.drained()` | `Future[void]` | awaitable drain (async adapter); safe after any write, not only one that returned `false`. Completes at once when nothing is queued; on HTTP/2 it can complete with `bufferedAmount > 0` (under the mark) |
+| `res.drained()` | `Future[void]` | awaitable drain (async adapter); safe after any write, not only one that returned `false`. Completes at once when nothing is queued, or on the next loop pass if the response has had its share of this one; on HTTP/2 it can complete with `bufferedAmount > 0` (under the mark) |
 | `res.setPriority(urgency, incremental = false)` | `void` | RFC 9218 scheduling override for this response over HTTP/2: lower `urgency` (0..7, default 3) is served first; `incremental = true` interleaves with same-urgency streams, `false` delivers it sequentially. Beats the client's `Priority` header / `PRIORITY_UPDATE`. No-op over h1 and h3; loop-thread only |
 | `res.sse(headers = [], retry = 0)` | `SseStream` | begin a Server-Sent Events stream (see [SSE](#server-sent-events)) |
 | `res.withSse(s, headers = [], retry = 0): body` | `macro` | block form of an SSE stream; `headers`/`retry` forward to `res.sse` (pass them by name) |
@@ -1378,25 +1378,28 @@ The same block works synchronously (`discard res.write(...)` inside it).
 `text/*` type to keep compression on).
 
 **Backpressure.** `res.write` returns `false` once the unsent backlog reaches
-`respHighWater` (64 KiB). `await res.write` awaits the drain for you; a sync
+`respHighWater` (64 KiB), or once the response has kept the event loop busy for its
+share of the time, about 2 ms: a client that reads fast never lets a backlog build up,
+and other connections of the thread have to get their turn. `await res.write` awaits the drain for you; a sync
 producer that outruns a slow client should instead pause and resume from
 `res.onDrain` (`res.bufferedAmount` reports the current backlog).
 
 A single chunk larger than the high-water mark is accepted whole: `write` never
 takes part of a chunk and never refuses one, so the backlog can overshoot the
-mark by up to one chunk. The verdict is then taken on what is left when the
-call returns, not on what the chunk added: `write` returns `false` only if the
-stream's backlog or the connection's write buffer is *still* at or above the
-mark at that point. A fast peer can absorb a whole 1 MiB chunk inside the call
+mark by up to one chunk. The backlog is then judged by what is left when the
+call returns, not by what the chunk added: by whether the stream's backlog or the
+connection's write buffer is *still* at or above the mark at that point. A fast peer can absorb a whole 1 MiB chunk inside the call
 and get `true` back, which is the common case on HTTP/2 with a wide peer
 window. When it does return `false`, `onDrain` fires once both the stream
-backlog and the connection write buffer are under the mark again. A drain wait
+backlog and the connection write buffer are under the mark again, which may be on
+the next pass of the loop. A drain wait
 registered without a preceding `false` -- `await res.drained()` after every
 write, or a `res.onDrain` from a timer -- is fine too. On HTTP/2 it fires when
 a socket drain or `WINDOW_UPDATE` leaves both caps under the mark, as after a
 `false`, or on the next loop pass if nothing is queued at all; on HTTP/1.1 once
 the write buffer is empty, and on HTTP/3 once the stream's unsent backlog is
-empty. `drained()` completes at once when nothing is queued. So a
+empty. `drained()` completes at once when nothing is queued, except that after such a
+share of the loop's time it completes on the next pass. So a
 flush-before-finish loop (`while res.bufferedAmount > 0: await res.drained()`)
 can take several turns on HTTP/2, one per drain event, and simply parks while
 the peer reads nothing. Chunk size is
