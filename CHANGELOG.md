@@ -357,6 +357,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `res.abort`, and dropping a WebSocket whose client is too far behind, free over HTTP/3
+  too what the client did not take, at once. It stayed until the client had
+  acknowledged the reset and ended the request, which it may never do. (#530)
 - Many small WebSocket messages, or small `res.write` chunks, to one HTTP/3 client no
   longer cost more for each one that it has not acknowledged yet. (#529)
 - `maxWsSendBacklog` also bounds what an HTTP/3 client leaves unacknowledged. One that

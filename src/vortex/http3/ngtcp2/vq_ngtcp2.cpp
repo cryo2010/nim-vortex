@@ -2948,24 +2948,25 @@ int vq_stream_write_shut(VqConn *conn, int64_t stream_id) {
 
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
-  if (Stream *s = c->stream(stream_id)) s->writeShut = s->dropped = true;
   if (c->conn) ngtcp2_conn_shutdown_stream(c->conn, 0, stream_id, app_error);
-}
-
-void vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error) {
-  auto *c = reinterpret_cast<Conn *>(conn);
-  vq_stream_reset(conn, stream_id, app_error);
   if (c->h3) nghttp3_conn_shutdown_stream_write(c->h3, stream_id);
-  // The Stream stays until the client has acknowledged the reset, which it may
-  // never do, so the body goes now. Nothing reads it again: nghttp3 schedules
-  // the stream no more, and ngtcp2 does not retransmit data of a reset stream.
+  // The Stream stays until the client has acknowledged the reset and ended its own
+  // side, which it may never do, so the body goes now (#530). Nothing reads it
+  // again: nghttp3 schedules the stream no more, and ngtcp2 does not retransmit data
+  // of a reset stream.
   if (Stream *s = c->stream(stream_id)) {
-    s->cut = !s->peerReset;
+    s->writeShut = s->dropped = true;
     s->body.q.clear();
     s->body.base = s->body.handed = s->body.end;
     s->body.handedIdx = s->body.sentIdx = s->body.sentIn = 0;
     s->body.fin = true;
   }
+}
+
+void vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error) {
+  auto *c = reinterpret_cast<Conn *>(conn);
+  vq_stream_reset(conn, stream_id, app_error);
+  if (Stream *s = c->stream(stream_id)) s->cut = !s->peerReset;
 }
 
 int vq_stream_stop_sending(VqConn *conn, int64_t stream_id) {

@@ -2,7 +2,7 @@
 ## its own window, moves to another port and loses packets (tests/h3client.nim).
 
 import std/[unittest, httpcore, os, strutils, sequtils, monotimes, times,
-            atomics]
+            atomics, posix]
 import vortex
 import ./helper
 
@@ -69,6 +69,21 @@ when not defined(plainHttp):
   app.get("/no-ids", proc (req: Request, res: Response) {.gcsafe.} =
     noIds = true
     res.send(Http200, "ok"))
+
+  var heaped {.threadvar.}: Response                         # the loop's
+  app.post("/heap", proc (req: Request, res: Response) {.gcsafe.} =
+    res.sendHead(Http200, "text/plain")
+    # An allocation too large to be kept for later once it is freed.
+    discard res.write(repeat('h', 64 shl 20))
+    heaped = res, streaming = true)
+  app.get("/heap/abort", proc (req: Request, res: Response) {.gcsafe.} =
+    heaped.abort()
+    res.send(Http200, "ok"))
+  when defined(linux):
+    proc resident(): int =
+      ## Bytes of memory this process has.
+      parseInt(readFile("/proc/self/statm").splitWhitespace[1]) *
+        sysconf(SC_PAGESIZE).int
 
   app.get("/generation", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, $req.gen))
@@ -148,6 +163,22 @@ when not defined(plainHttp):
       check parseInt(c.get("/push/state").body[2 .. ^1]) in 30_000 .. 30_100
       c.close()
       srv.close()
+
+    when defined(linux):                     # where a program can see its memory
+      test "res.abort frees what the client did not take (#530)":
+        var srv = app.start(0, config = initVortexConfig(
+          numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+        let c = h3Connect(int(srv.port), window = 16 * 1024)
+        # Neither will it end the request, so the stream stays.
+        let sid = c.start(headers(request("POST", "/heap")), fin = false)
+        check c.waitFor(5, c.answer(sid).status == 200)
+        let before = resident()
+        check c.get("/heap/abort").body == "ok"
+        check c.waitFor(5, c.answer(sid).reset == 0x102)
+        # AddressSanitizer keeps for a while what is freed.
+        check before - resident() > 40 shl 20 or getEnv("NIM_SANITIZE") != ""
+        c.close()
+        srv.close()
 
   suite "HTTP/3 client that moves":
     test "five times in a row, each time with a new connection id (#474)":
