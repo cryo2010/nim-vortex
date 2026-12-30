@@ -357,6 +357,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/3 connection that the server cannot go on with, for want of memory or of
+  random bytes, is closed with an error. It was dropped without a word, and the client
+  waited until its idle timeout. (#527)
 - Streamed responses over HTTP/3 are as fast again as they were: a producer that waited
   for `res.onDrain` or `res.drained()` was resumed only once nothing was left to send,
   so that the connection ran dry before each write, at up to half the speed. It is now

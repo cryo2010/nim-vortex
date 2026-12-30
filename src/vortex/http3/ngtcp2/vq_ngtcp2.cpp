@@ -1711,7 +1711,11 @@ void writeConn(Conn *c, uint64_t now_ns) {
       case NGTCP2_ERR_DRAINING:
         c->draining = true; return;
       default:
-        c->closed = true; return;
+        // Out of memory or of random bytes, say. The client is told, else it would
+        // go on until its own idle timeout (#527).
+        ngtcp2_ccerr_set_liberr(&c->ccerr, static_cast<int>(nw), nullptr, 0);
+        sendConnClose(c, now_ns);
+        return;
       }
     }
     if (ndatalen >= 0 && c->h3 && sid >= 0) {

@@ -46,6 +46,18 @@ when not defined(plainHttp):
   app.get("/push/state", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, $drained & " " & $pushing.bufferedAmount))
 
+  type RandMethod {.importc: "RAND_METHOD", header: "<openssl/rand.h>".} = object
+    bytes: proc (buf: ptr uint8, n: cint): cint {.cdecl, gcsafe.}
+  proc RAND_get_rand_method(): ptr RandMethod
+    {.importc, header: "<openssl/rand.h>".}
+  proc RAND_set_rand_method(m: ptr RandMethod): cint
+    {.importc, header: "<openssl/rand.h>".}
+  var realBytes: proc (buf: ptr uint8, n: cint): cint {.cdecl, gcsafe.}
+  var noIds {.threadvar.}: bool                              # the loop's
+  app.get("/no-ids", proc (req: Request, res: Response) {.gcsafe.} =
+    noIds = true
+    res.send(Http200, "ok"))
+
   app.get("/generation", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, $req.gen))
 
@@ -333,6 +345,27 @@ when not defined(plainHttp):
       check c.closed == 0x100                            # H3_NO_ERROR
       c.close()
       srv.close()
+
+    test "tells the client when the server cannot go on (#527)":
+      # Out of random bytes for a new connection id, as an example of an error that
+      # ngtcp2 reports for a packet it was to build.
+      let real = RAND_get_rand_method()
+      var failing = real[]
+      realBytes = real.bytes
+      failing.bytes = proc (buf: ptr uint8, n: cint): cint {.cdecl.} =
+        if noIds and n == 18: 0 else: realBytes(buf, n)
+      discard RAND_set_rand_method(addr failing)
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+      let c = h3Connect(int(srv.port))
+      check c.get("/no-ids").body == "ok"
+      var moved = false
+      check c.waitFor(5, (moved = moved or c.migrate(); moved))   # asks for one
+      check c.waitFor(5, c.closed != -1)
+      check c.closed == 1                                # INTERNAL_ERROR
+      c.close()
+      srv.close()
+      discard RAND_set_rand_method(real)
 
   suite "HTTP/3 graceful shutdown":
     test "a request past the last GOAWAY is rejected, the connection goes on":
