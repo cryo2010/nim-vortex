@@ -179,8 +179,8 @@ proc decodeHeaderBlock*(d: var HpackDecoder, buf: openArray[char],
       else:
         name = d.lookup(nameIdx)[0]
       decodeString(buf, pos, endPos, value)
+      d.addEntry(name, value)      # first, so that `keep` need not copy (#478)
       keep(name, value)
-      d.addEntry(name, value)
       seenHeader = true
     elif (b and 0xe0) == 0x20:
       # Dynamic table size update; must precede header fields.

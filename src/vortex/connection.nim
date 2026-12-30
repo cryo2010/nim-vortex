@@ -16,7 +16,7 @@ type
   PathParams* = seq[(string, string)]
     ## Route parameters captured by the router; exposed as req.params.
 
-  KeptEntry* = ref object of RootObj
+  KeptEntry* {.acyclic.} = ref object of RootObj
     ## What was kept of a request, see `keep`; request.nim adds what that is.
     left*: bool               ## its client went away before the response was complete
     counted: int              ## what it counts for in keptAnswered or keptLeft, in
@@ -1324,17 +1324,22 @@ const
   lateTurnNs = 250_000
     ## The turn of the rest of them, so that very many busy ones add up to little.
 
-proc beginPhase*(core: ptr LoopCore) =
-  core.phaseEnds = getMonoTime().ticks + phaseNs
-
-proc beginTurn*(core: ptr LoopCore) =
-  ## The loop turns to the next connection: from now on `turnOver` tells when that
-  ## has had its share.
-  let now = getMonoTime().ticks
+proc startTurn(core: ptr LoopCore, now: int64) {.inline.} =
   core.turnEnds = now + (if now < core.phaseEnds: turnNs else: lateTurnNs)
   core.turnAsked = now
   core.turnStep = 1
   core.turnSkip = 0
+
+proc beginPhase*(core: ptr LoopCore) =
+  ## The first turn begins with it.
+  let now = getMonoTime().ticks
+  core.phaseEnds = now + phaseNs
+  core.startTurn(now)
+
+proc beginTurn*(core: ptr LoopCore) =
+  ## The loop turns to the next connection: from now on `turnOver` tells when that
+  ## has had its share.
+  core.startTurn(getMonoTime().ticks)
 
 proc phaseOver*(core: ptr LoopCore): bool =
   getMonoTime().ticks >= core.phaseEnds
@@ -1691,7 +1696,13 @@ proc keptOf*(core: ptr LoopCore, key: ReqKey): KeptEntry =
 
 proc keepIfHandled*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
   ## Internal, for `keep`.
-  if (core.isRunning(key) or key in core.awaited) and core.keptOf(key) == nil:
+  if core.kept.len > 0 and key in core.kept: return
+  for r in core.running:
+    if r.key == key:
+      # By far the most common: answered from inside its handler (#478).
+      if r.kept == nil: {.cast(gcsafe).}: keepRequest(core, key)
+      return
+  if core.awaited.len > 0 and key in core.awaited:
     {.cast(gcsafe).}: keepRequest(core, key)
 
 template keep*(core: ptr LoopCore, key: ReqKey) =
@@ -1719,8 +1730,9 @@ proc doneRunning*(core: ptr LoopCore, key: ReqKey) =
     core.release key
     return
   dec core.runningKept
-  if core.isRunning(key): core.putKept(key, entry)         # further out as well
-  elif key in core.awaited: core.putAwaited(key, entry)
+  if core.running.len > 0 and core.isRunning(key):
+    core.putKept(key, entry)                               # further out as well
+  elif core.awaited.len > 0 and key in core.awaited: core.putAwaited(key, entry)
 
 template handling*(core: ptr LoopCore, key: ReqKey, call: untyped) =
   ## Make `call`, into the application, for the request `key`.

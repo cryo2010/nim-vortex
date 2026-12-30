@@ -1414,9 +1414,10 @@ proc h2Input(loop: Loop, c: ptr Connection) =
     # Rapid Reset: a stream can be RST in the same read batch after it was
     # queued as ready. Skip it so the handler (and any blocking: worker
     # task) never runs for an already-cancelled request.
-    if not h2StreamAlive(c, sid) or h2BodyRefused(c, sid): continue
+    var whole = false
+    if not h2Dispatchable(c, sid, whole): continue
     let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
-                      stream: sid, bodyWhole: h2BodyWhole(c, sid))
+                      stream: sid, bodyWhole: whole)
     try:
       {.gcsafe.}:
         loop.callHandler(req, response(req))
@@ -4269,7 +4270,7 @@ proc run*(loop: Loop) =
     loop.beginPhase()
     for i in 0 ..< n:
       let key = keys[i]
-      loop.beginTurn()
+      if i > 0: loop.beginTurn()
       loop.core.nowSec = monoSec()   # the wait, or the handler before, took time
       if key.fd == loop.wakeFd:
         # A worker's push or a stop request (#418) wrote the outbox's wakeup

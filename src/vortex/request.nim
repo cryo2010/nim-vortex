@@ -248,9 +248,22 @@ template reqState(req: Request): ptr RequestState =
 template reqState(res: Response): ptr RequestState =
   reqStateOf(res.core, res.fd, res.gen, res.stream, res.serial)
 
-type KeptRequest = ref object of KeptEntry
+type KeptRequest {.acyclic.} = ref object of KeptEntry
   ## See `keep`.
   snap: ReqSnapshot
+  headDue: bool             ## snap.httpMethod and .target are yet to be taken from
+                            ## its headers. Most handlers answer and return, and
+                            ## nobody ever asks (#478).
+
+proc parseMethodStr(s: string): HttpMethod {.gcsafe, raises: [].}
+
+proc takeHead(kept: KeptRequest) {.raises: [].} =
+  kept.headDue = false
+  kept.snap.httpMethod = HttpGet
+  for (n, v) in kept.snap.headers:
+    if n == ":method": kept.snap.httpMethod = parseMethodStr(v)
+    elif n == ":path": kept.snap.target = v
+    elif n.len == 0 or n[0] != ':': break        # the pseudo-headers come first
 
 proc snapOf(req: Request): ptr ReqSnapshot {.inline.} =
   ## The copy to read the request from, nil if it is live: a `blocking:` body's, or
@@ -258,7 +271,9 @@ proc snapOf(req: Request): ptr ReqSnapshot {.inline.} =
   if req.snap != nil: return req.snap
   if currentThreadId() == req.core.threadId and req.core.anyKept:
     let kept = req.core.keptOf(reqKey(req.fd, req.gen, req.stream, req.serial))
-    if kept != nil: return addr KeptRequest(kept).snap
+    if kept != nil:
+      if KeptRequest(kept).headDue: KeptRequest(kept).takeHead()
+      return addr KeptRequest(kept).snap
 
 proc noteRoute*(req: Request, pattern: string) =
   ## Internal, for the router: the route `req` matched, for the request hooks
@@ -1415,9 +1430,10 @@ proc fireAnsweredDrain(core: ptr LoopCore, c: ptr Connection) {.raises: [].} =
 proc applyResponse*(core: ptr LoopCore, c: ptr Connection, stream: uint32,
                     code: int, contentType: string,
                     headers: openArray[(string, string)],
-                    body: openArray[char]) =
+                    body: openArray[char]): bool {.discardable.} =
   ## Serialize a response into the connection's write buffer using the
-  ## connection's protocol. Loop thread only. On HTTP/1.1 a drain callback
+  ## connection's protocol. False if the request had one already, so that this did
+  ## nothing. Loop thread only. On HTTP/1.1 a drain callback
   ## registered before any head and still parked fires once afterwards
   ## (fireAnsweredDrain, #408); h2 tears the stream down, which fires it.
   # The OWASP baseline (empty unless securityHeaders is on) is injected during
@@ -1425,10 +1441,11 @@ proc applyResponse*(core: ptr LoopCore, c: ptr Connection, stream: uint32,
   # emitter skips any baseline name the handler already set (app wins).
   template emit(ct: string, h: openArray[(string, string)]) =
     if stream != 0:
-      h2Respond(c, code, stream, core.dateStr, core.serverHeader,
-                ct, h, body, core.altSvc, core.secHeaders)
+      result = h2Respond(c, code, stream, core.dateStr, core.serverHeader,
+                         ct, h, body, core.altSvc, core.secHeaders)
     else:
-      if c.rs.responded: return
+      if c.rs.responded: return false
+      result = true
       c.rs.responded = true
       # Answered before the body arrived: the connection closes after this
       # response (Connection.endedEarly), and says so.
@@ -1551,12 +1568,13 @@ proc cutStreamed*(res: Response, tell = true): bool {.raises: [], gcsafe.} =
   true
 
 proc applyOnLoop(res: Response, code: int, contentType: string,
-                 headers: openArray[(string, string)], body: openArray[char]) =
+                 headers: openArray[(string, string)],
+                 body: openArray[char]): bool {.discardable.} =
   ## Apply a buffered response on the loop thread and put it on its way: the
   ## shared tail of sendRaw's loop-thread path and of any other loop-thread
   ## answer made outside the outbox (emitPoolSaturated's 503). The worker outbox
   ## and an h2 read batch's 500 apply through applyResponse directly, each with
-  ## its own resume or flush.
+  ## its own resume or flush. Not on HTTP/3: false if the request had a response.
   if res.fd < 0:
     h3Apply(res.core, res.fd, res.gen, res.stream, code, contentType,
             headers, body)
@@ -1568,17 +1586,18 @@ proc applyOnLoop(res: Response, code: int, contentType: string,
     # hook only flags the loop to drive egress again before it sleeps, which
     # is safe inside an nghttp3 callback and free when nothing is pending.
     flushConn(res)
-    return
+    return true
   let c = liveConn(res)
-  if c == nil: return
+  if c == nil: return true
   # Whether this call is what answers a deferred HTTP/1.1 request: the dispatch
   # returned without a response (awaitingResponse) and none has landed since.
   let answersDeferred = res.stream == 0 and c.awaitingResponse and
                         not c.rs.responded
   let answersEarly = res.stream == 0 and not c.rs.responded and
                      not c.rs.bodyEnded
-  applyResponse(res.core, c, res.stream, code, contentType,
-                headers, body)
+  result = applyResponse(res.core, c, res.stream, code, contentType,
+                         headers, body)
+  if not result: return
   if res.stream != 0:
     # h2: the frames are in the connection's write buffer, and a send from a
     # task detached from the handler lands after the adapter's completion kick
@@ -1646,10 +1665,13 @@ proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
       answer: answer, release: res.relKind))
     res.markWorkerAnswered()
     return
-  if not res.cutStreamed():
-    if answer == akCompressed:
-      res.core.dropRanges(reqKey(res.fd, res.gen, res.stream, res.serial))
-    applyOnLoop(res, int(code), contentType, headers, body)
+  # On HTTP/1.1 and HTTP/2 the request is looked up once: whether there is a response
+  # to cut need only be asked if this one was not taken (#478).
+  if res.fd < 0 and res.cutStreamed(): return
+  if answer == akCompressed:
+    res.core.dropRanges(reqKey(res.fd, res.gen, res.stream, res.serial))
+  if not applyOnLoop(res, int(code), contentType, headers, body):
+    discard res.cutStreamed()
 
 proc failTask(res: Response) =
   ## The 500 of a worker task whose body raised or did not answer. The error has
@@ -3657,42 +3679,31 @@ proc snapshotRequest(req: Request, body = true): ReqSnapshot =
   # Trailers, if any arrived before dispatch (buffered requests have them all).
   for (n, v) in req.trailers: result.trailers.add (n, v)
 
-proc snapshotStream(req: Request, whole: bool): ReqSnapshot =
-  ## The same of an HTTP/2 or HTTP/3 stream that ends, for `keepRequest`: what it
-  ## holds is moved rather than copied. Every request answered from inside its
+template takeStream(kept: KeptRequest, req: Request, carrier, st: untyped) =
+  ## snapshotRequest of an HTTP/2 or HTTP/3 stream that ends, for `keepRequest`: what
+  ## it holds is moved rather than copied. Every request answered from inside its
   ## handler comes through here, so its stream is looked up once and not for each
-  ## field (#478). The body only if the response is `whole`.
-  template take(carrier, st: untyped) =
-    result.present = true
-    result.remoteAddr = carrier.remoteAddr
-    result.bodyComplete = req.bodyComplete
-    # Before the header fields go, which the proxy's are among.
-    result.secure = if req.core.config.trustedProxies.len > 0: req.isSecure
-                    else: req.fd < 0 or carrier.ssl != nil
-    when not defined(plainHttp):
-      result.clientCertDer = tlscodec.peerCertDer(carrier.ssl)
-    if req.core.config.tracksRequests:
-      result.route = st.rs.route
-      result.protocol = req.protocol
-    result.httpMethod = HttpGet
-    for (n, v) in st.headers:
-      if n == ":method": result.httpMethod = parseMethodStr(v)
-      elif n == ":path": result.target = v
-      elif n.len == 0 or n[0] != ':': break        # the pseudo-headers come first
-    result.headers = move st.headers
-    result.trailers = move st.trailers
-    result.params = move st.rs.pathParams
-    if whole: result.body = move st.body
-  if req.fd < 0:
-    when not defined(plainHttp):
-      let h3c = h3ConnOf(req.core, req.fd, req.gen)
-      if h3c != nil:
-        let st = h3StreamPtr(h3c, uint64(req.stream))
-        if st != nil: take(h3c, st)
-  else:
-    withConn(req, c):
-      let st = h2Stream(c, req.stream)
-      if st != nil: take(c, st)
+  ## field (#478). The body only if the response is whole.
+  kept.snap.present = true
+  kept.snap.remoteAddr = carrier.remoteAddr
+  # As req.bodyComplete, which would look the stream up again.
+  kept.snap.bodyComplete = st.rs.bodyEnded and not st.rs.bodySplit and
+    not (endingSink and
+         endingSinkKey == reqKey(req.fd, req.gen, req.stream, req.serial))
+  # Before the header fields go, which the proxy's are among.
+  kept.snap.secure = if req.core.config.trustedProxies.len > 0: req.isSecure
+                     else: req.fd < 0 or carrier.ssl != nil
+  when not defined(plainHttp):
+    if carrier.ssl != nil:
+      kept.snap.clientCertDer = tlscodec.peerCertDer(carrier.ssl)
+  if req.core.config.tracksRequests:
+    kept.snap.route = st.rs.route
+    kept.snap.protocol = req.protocol
+  kept.headDue = true
+  kept.snap.headers = move st.headers
+  kept.snap.trailers = move st.trailers
+  kept.snap.params = move st.rs.pathParams
+  if not kept.left: kept.snap.body = move st.body
 
 proc bytesHeld(s: string): int {.inline.} =
   if s.capacity > 0: s.capacity + 32 else: 0      # and the allocator's part
@@ -3709,6 +3720,8 @@ proc bytesHeld(snap: ReqSnapshot): int =
     snap.clientCertDer.bytesHeld + snap.route.bytesHeld
 
 keptCost = proc (entry: KeptEntry): int {.nimcall, gcsafe, raises: [].} =
+  # With the target, if that is yet to be copied out of the header fields.
+  if KeptRequest(entry).headDue: KeptRequest(entry).takeHead()
   KeptRequest(entry).snap.bytesHeld
 
 keepRequest = proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
@@ -3718,15 +3731,28 @@ keepRequest = proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
   ## pile up bodies by leaving again and again. How much is kept at all: `putKept`.
   let req = Request(core: core, fd: key[0], gen: key[1], stream: key[2],
                     serial: key[3])
+  template left(answered: bool): bool =
+    not answered or (core.clientLefts.len > 0 and key in core.clientLefts)
   let kept = KeptRequest()
   try:
-    let rs = reqState(req)
-    if rs == nil: return
-    let whole = req.answered(rs) and
-      (core.clientLefts.len == 0 or key notin core.clientLefts)
-    if key[2] == 0 and key[0] >= 0: kept.snap = snapshotRequest(req, body = whole)
-    else: kept.snap = req.snapshotStream(whole)
-    kept.left = not whole
+    if req.fd < 0:
+      when not defined(plainHttp):
+        let h3c = h3ConnOf(core, req.fd, req.gen)
+        let st = if h3c != nil: h3StreamPtr(h3c, uint64(req.stream)) else: nil
+        if st == nil: return
+        kept.left = left(st.rs.responded and not st.rs.respStreaming)
+        kept.takeStream(req, h3c, st)
+    else:
+      let c = liveConn(req)
+      if c == nil: return
+      if req.stream != 0:
+        let st = h2Stream(c, req.stream)
+        if st == nil: return
+        kept.left = left(st.rs.responded and st.respPhase != rpStreaming)
+        kept.takeStream(req, c, st)
+      else:
+        kept.left = left(c.rs.responded and not c.rs.respStreaming)
+        kept.snap = snapshotRequest(req, body = not kept.left)
     core.putKept(key, kept)
   except Exception: discard
 

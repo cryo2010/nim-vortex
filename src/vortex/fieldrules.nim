@@ -36,7 +36,10 @@ func isLowerAscii*(s: string): bool =
     if c in 'A'..'Z': return false
   true
 
-const badValueBytes = {'\x00' .. '\x08', '\x0a' .. '\x1f', '\x7f'}
+const
+  badValueBytes = {'\x00' .. '\x08', '\x0a' .. '\x1f', '\x7f'}
+  ones = 0x0101010101010101'u64
+  tops = 0x8080808080808080'u64
 
 func validFieldValue*(val: string): bool =
   ## RFC 9110 5.5: no field (pseudo or regular) may carry a control byte other
@@ -44,8 +47,20 @@ func validFieldValue*(val: string): bool =
   ## vector if reflected or proxied to h1, whose parser rejects them all too.
   ## Bytes from 0x80 are fine (UTF-8, obs-text). A value that starts or ends with
   ## SP or HTAB is also malformed (RFC 9113 8.2.1 / RFC 9114 4.1.2).
-  for ch in val:
-    if ch in badValueBytes: return false
+  # Eight bytes at a time: is one of them below 0x20, or 0x7f? Only then is there one
+  # to look for. A HTAB counts too, and a good byte next to a bad one may (#478).
+  var i = 0
+  while i + 8 <= val.len:
+    var w {.noinit.}: uint64
+    copyMem(addr w, unsafeAddr val[i], 8)
+    let del = w xor (0x7f'u64 * ones)
+    if ((((w - 0x20'u64 * ones) and not w) or ((del - ones) and not del)) and
+        tops) != 0:
+      for k in i ..< i + 8:
+        if val[k] in badValueBytes: return false
+    i += 8
+  for k in i ..< val.len:
+    if val[k] in badValueBytes: return false
   val.len == 0 or
     (val[0] notin {' ', '\t'} and val[^1] notin {' ', '\t'})     # (#240.7)
 

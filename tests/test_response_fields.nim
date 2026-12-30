@@ -144,6 +144,24 @@ suite "header fields from the application":
 
   var srv = app.start(0, config = cfg())
 
+  test "a value is judged by each of its bytes, wherever that is (#478)":
+    proc slow(val: string): bool =
+      for ch in val:
+        if ch < ' ' and ch != '\t' or ch == '\x7f': return false
+      val.len == 0 or (val[0] notin {' ', '\t'} and val[^1] notin {' ', '\t'})
+    var wrong = 0
+    for len in 0 .. 26:
+      for filler in ['a', '\xff', '\t', ' ', '\x80', '~', '!']:
+        for at in 0 ..< max(1, len):
+          for b in 0 .. 255:
+            var val = repeat(filler, len)
+            if len > 0: val[at] = char(b)
+            if len > 2 and filler in {' ', '\t'}:       # or its edges decide
+              if at != 0: val[0] = 'x'
+              if at != len - 1: val[^1] = 'x'
+            if validFieldValue(val) != slow(val): inc wrong
+    check wrong == 0
+
   test "over HTTP/1.1":
     proc pairs(text: string): Pairs =
       for line in text.split("\r\n"):

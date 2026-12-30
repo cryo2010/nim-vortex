@@ -1779,11 +1779,13 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
                 dateStr, serverHeader, contentType: string,
                 extraHeaders: openArray[(string, string)],
                 body: openArray[char], altSvc = "",
-                secHeaders: openArray[(string, string)] = []) =
+                secHeaders: openArray[(string, string)] = []): bool {.discardable.} =
+  ## False if the stream is gone or has its response, so that this did nothing.
   let h2 = h2Conn(c)
   if h2 == nil: return
   let st = h2.findStream(sid)
   if st == nil or st.rs.responded: return
+  result = true
   st.rs.responded = true
   st.rs.noteStatus(code)
   let skipBody = st.isHead
@@ -1934,14 +1936,6 @@ proc h2DeliverBody(h2: H2Conn, c: ptr Connection, sid: uint32, last: bool) =
       h2.creditStream(c, sid, buf.len)
       h2.creditConn(c, buf.len)
 
-proc h2BodyWhole*(c: ptr Connection, sid: uint32): bool =
-  ## Whether `sid` is dispatched with nothing more of its body to come: a
-  ## buffered request, or a WebSocket handshake (Request.bodyWhole, #434).
-  let h2 = h2Conn(c)
-  if h2 == nil: return false
-  h2.streams.withValue(sid, st):
-    result = st.rs.bodyEnded and not st.rs.reqStreaming
-
 proc unackedBody(h2: H2Conn, sid: uint32): int =
   ## Body bytes `sid`'s manualAck sink was given and has not acked.
   template st: H2Stream = h2.streams[sid]
@@ -2040,11 +2034,17 @@ proc h2SweepUnanswered*(c: ptr Connection, now, limit: int64): bool =
       h2.answerOver(c, sid, Http503)                            # the one before
   late.len > 0
 
-proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
-  ## The request was answered 413 by the codec: its handler must not start.
+proc h2Dispatchable*(c: ptr Connection, sid: uint32, whole: var bool): bool =
+  ## Is the handler of `sid` to be called, whose turn has come? Not if the client has
+  ## reset the stream meanwhile, or the codec has answered it 413. `whole`: nothing
+  ## more of its body is to come, as it is a buffered request or a WebSocket
+  ## handshake (Request.bodyWhole, #434).
   let h2 = h2Conn(c)
   if h2 == nil: return false
-  h2.streams.withValue(sid, st): result = st.bodyRefused
+  let st = h2.findStream(sid)
+  if st == nil or st.bodyRefused: return false
+  whole = st.rs.bodyEnded and not st.rs.reqStreaming
+  true
 
 # --- request validation / dispatch -----------------------------------------
 
