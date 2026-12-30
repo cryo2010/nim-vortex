@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `compress`, `HEAD` of a static file of up to 512 KiB announces what the `GET`
+  sends. It always claimed a compressed body of unknown length, also for a file too
+  small to compress and an empty one. (#476)
 - `keepAliveTimeout` closes idle HTTP/3 connections, with a GOAWAY and `H3_NO_ERROR`.
   They stayed open for as long as the client answered the server's own PINGs, so idle
   clients could use up `maxConnections`. (#473)

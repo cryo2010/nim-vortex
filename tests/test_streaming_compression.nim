@@ -55,6 +55,8 @@ let smallText = chunkText.repeat(100)              # ~4.5 KiB: buffered on the w
 let largeText = chunkText.repeat(16 * 1024)        # ~720 KiB: above the stream threshold
 writeFile(assetDir / "small.txt", smallText)
 writeFile(assetDir / "large.txt", largeText)
+writeFile(assetDir / "empty.txt", "")
+writeFile(assetDir / "tiny.txt", "tiny")               # too small to compress
 
 let r = newRouter()
 r.get("/assets/*", staticHandler(assetDir))
@@ -140,6 +142,26 @@ when defined(httpGzip):
         s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
         let r = s.readHttpResponse()
         check r.ok and r.body == expected
+
+  suite "HEAD of a file has the headers of the GET (#476)":
+    proc headOf(h2: bool, args, path: string): seq[string] =
+      ## The response's header fields, without the time.
+      let (outp, rc) = execCmdEx(curlBin & " -s " &
+        (if h2: "--http2-prior-knowledge " else: "") & args & " -o " &
+        (tmp / "body.bin") & " -D - " & base & path)
+      check rc == 0
+      for line in outp.splitLines:
+        if line.len > 0 and not line.toLowerAscii.startsWith("date:"): result.add line
+
+    for h2 in [false, true]:
+      for file in ["empty.txt", "tiny.txt", "small.txt", "large.txt"]:
+        test (if h2: "HTTP/2 " else: "HTTP/1.1 ") & file:
+          for accept in ["", "-H 'Accept-Encoding: gzip' "]:
+            for range in ["", "-H 'Range: bytes=1-3000' "]:
+              let get = headOf(h2, accept & range, "/assets/" & file)
+              checkpoint accept & range & $get
+              check get.len > 4
+              check headOf(h2, "-I " & accept & range, "/assets/" & file) == get
 
 srv.close()
 removeDir(tmp)

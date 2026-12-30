@@ -260,13 +260,6 @@ proc serveResolved(req: Request, res: Response, data: string)
   if partial:
     hdrs.add ("Content-Range", "bytes " & $s & "-" & $e & "/" & $size)
 
-  # HEAD: report the headers (with the Content-Length a GET would return) and no
-  # body -- never read the file. The response codec drops the body for HEAD, so
-  # this streams zero bytes and just carries the right Content-Length/-Range.
-  if req.method == HttpHead:
-    emitFileStart(res, status, mime, hdrs, respLen, "", FileSource())
-    return
-
   # Stream any large window -- full file OR a large range -- so the whole thing
   # never sits in memory at once (a partial range is NOT inherently small: e.g.
   # `Range: bytes=1-` on a multi-GB file). Only small responses are buffered.
@@ -274,6 +267,12 @@ proc serveResolved(req: Request, res: Response, data: string)
   # (#477).
   let chunk = fileChunkLen(res.fd, res.stream)
   let streamed = respLen > 2 * chunk
+  if streamed and req.method == HttpHead:
+    # The headers of the GET, and no need to read the file. A smaller one is read
+    # like for the GET: whether that is compressed, and to what length, depends on
+    # the content (#476). The body is dropped further on.
+    emitFileStart(res, status, mime, hdrs, respLen, "", FileSource())
+    return
   file.window(startOff, respLen)
   var body: string
   if not file.readWindow(if streamed: chunk else: int(respLen), body):
