@@ -258,6 +258,67 @@ suite "HTTP/1 half-close: every response is whole":
 
   srv2.close()
 
+suite "HTTP/2 half-close (#481)":
+  var srvH2 = start(60)
+  let portH2 = srvH2.port
+
+  proc open(paths: openArray[string]): H2TestConn =
+    ## One request for each path, on streams 1, 3, ..., and windows for them all.
+    result = newH2TestConn(portH2)
+    var f = ""
+    f.addSettingFrame(setInitialWindowSize, 0x7fffffff'u32)
+    f.addWindowUpdate(0, 0x7fffffff - 65535)
+    for i, path in paths:
+      f.addRequest(uint32(2 * i + 1), {":method": "GET", ":scheme": "http",
+                                       ":authority": "x", ":path": path})
+    result.sendRaw(f)
+
+  proc rest(c: var H2TestConn): seq[Frame] =
+    ## What comes until the server closes.
+    while true:
+      let fs = c.readFrames(20_000)
+      if fs.len == 0: break
+      result.add fs
+
+  proc bodyLen(frames: seq[Frame], sid: uint32): int =
+    for f in frames:
+      if f.typ == uint8(ftData) and f.streamId == sid: result += f.payload.len
+
+  test "requests still running are answered, then the connection is closed":
+    gate.store(false)
+    held.store(0)
+    var c = open(["/defer", "/file", "/slow", "/"])
+    c.sock.fin()
+    check until(proc(): bool = held.load == 1)
+    checkIdle()                        # nothing is read in the meantime either
+    gate.store(true)
+    let got = c.rest()
+    for sid in [1'u32, 3, 5]: check got.bodyLen(sid) == medLen
+    check got.bodyLen(7) == 2
+    check got.goawayError() == int(errNoError)
+    c.close()
+    check until(proc(): bool = heldConns(portH2) == 0, 3000)
+
+  test "a connection without requests is closed at once":
+    for paths in [@[], @["/"]]:
+      var c = open(paths)
+      discard c.readFrames(500)
+      let t0 = getMonoTime()
+      c.sock.fin()
+      discard c.rest()
+      check (getMonoTime() - t0).inMilliseconds < 2000
+      check heldConns(portH2) == 0
+      c.close()
+
+  test "a client that has gone altogether is noticed":
+    let n = begun.load
+    var c = open(["/sse"])
+    check until(proc(): bool = begun.load > n)
+    c.close()
+    check until(proc(): bool = heldConns(portH2) == 0, 3000)
+
+  srvH2.close()
+
 suite "HTTP/1 half-close: no spinning, and a client that left is noticed":
   var srv3 = start(60)
   let port3 = srv3.port

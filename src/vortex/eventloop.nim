@@ -1277,7 +1277,10 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       # HTTP/2: the socket drained c.wbuf; run the write scheduler to refill it
       # and resume producers parked on the cap (no-op for non-h2 connections).
       drainResume()
-      if c.pendingOut == 0: return          # nothing more to send: done
+      if c.pendingOut == 0:                 # nothing more to send: done
+        if c.peerHalfClosed and c.h2 != nil and h2AllDone(c):
+          loop.beginLingerClose(c)
+        return
       inc refills
       if refills >= h2MaxRefillRounds:
         # Yield: arm write so the fresh frames go out on the next writable and
@@ -1825,11 +1828,19 @@ proc endHalfClosed(loop: Loop, c: ptr Connection, wrote: bool) =
   ## can be now: close once the last response is written. The peer may still be
   ## reading, and may take as long as it likes. `wrote`: some of a response went out
   ## just now.
-  if c.h2 != nil or c.ws != nil:
+  if c.inputLeft and (c.h2 != nil or c.ws != nil):
     # What came with the end is still owed: the last messages and the close frame of
     # a WebSocket, whose sender may close right behind them, or the last frames of
     # an HTTP/2 upload (#432).
-    if not c.inputLeft: loop.closeConn(c)
+    discard
+  elif c.ws != nil: loop.closeConn(c)
+  elif c.h2 != nil:
+    if c.inputPausePins > 0: return    # there may be more requests, see releasePin
+    let owed = wrote or c.pendingOut > 0
+    h2PeerDone(c)
+    if h2AllDone(c) and not owed:
+      loop.closeConn(c)                # as for an idle HTTP/1 connection below
+    else: loop.flushOut(c)             # which closes it after the last response
   elif c.pipeHeld: discard         # there are more requests, see nextRequests
   elif c.awaitingResponse:
     # The response is still owed (a deferred or worker one) or mid-stream (a
@@ -1968,6 +1979,9 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
     if c.state == csClosing and c.closeAfterFlush and c.pendingOut == 0:
       loop.flushOut(c)           # ended with nothing left to write: no message
                                  # handler would flush, so start the close here
+    if c.state == csFree: return false
+  if c.h2 != nil and c.peerHalfClosed and c.state == csActive:
+    loop.endHalfClosed(c, wrote = true)
     if c.state == csFree: return false
   loop.sslResumeCheck(c)   # TLS: the pin that stopped the recv loop is gone, and
                            # a pipelined request may be decrypted inside OpenSSL
@@ -2173,8 +2187,9 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     ## The peer sends nothing more. For HTTP/1 it may have closed only its write
     ## side, after a complete request, and now be waiting for the response (a
     ## legitimate client pattern), so process what is buffered and close after
-    ## replying rather than dropping the request. h2/ws treat it as the
-    ## connection going away, once what came before it is handled.
+    ## replying rather than dropping the request. HTTP/2 does the same for its
+    ## open streams (h2PeerDone). For a WebSocket it is the end of the
+    ## connection, once what came before it is handled.
     c.peerHalfClosed = true
     if c.h2 == nil and c.ws == nil:
       fireGone(addr loop.core, c.rs) # all that HTTP/1 shows of a client leaving

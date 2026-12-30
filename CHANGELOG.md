@@ -384,6 +384,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 1.5 MB over HTTP/2 and HTTP/3: 1000 such streams, four connections' worth, were
   enough to use up the memory of a small host. There, files and ranges over
   128 KiB are streamed; it was 512 KiB. (#477)
+- HTTP/2: a client that closes its sending side (a FIN, or a TLS `close_notify`) gets
+  the answers to the requests that are still running, a worker's, an async handler's or
+  a file, and then the connection is closed. They were dropped. One that has gone
+  altogether is still noticed, and a request it had not finished sending ends at once.
+  (#481)
 - HTTP/2: `keepAliveTimeout` closes a connection without requests also if the client
   sends PINGs, SETTINGS or window updates. Each of them started the time over, so a
   connection could be kept for good that way. (#482)

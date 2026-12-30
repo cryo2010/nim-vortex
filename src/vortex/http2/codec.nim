@@ -111,6 +111,7 @@ type
                               ## (RFC 9113 3.4: it MUST be a SETTINGS frame)
     contStream*: uint32              ## awaiting CONTINUATION for this stream
     contEndStream*: bool
+    peerDone: bool                   ## see h2PeerDone
     idleStream: uint32               ## lastStreamId and
     idleMoves: uint64                ## Connection.outMoves when the keep-alive time
                                      ## began, see h2StillIdle
@@ -2861,6 +2862,32 @@ proc h2NoteHead*(c: ptr Connection, now: int64) =
 
 proc h2ActiveStreams*(c: ptr Connection): int =
   if c.h2 == nil: 0 else: h2Conn(c).activeStreams
+
+proc h2PeerDone*(c: ptr Connection) =
+  ## The client sends nothing more, and what it had sent has been handled. End the
+  ## streams that wait for it, and let those that only owe a response finish
+  ## (#481). The GOAWAY is for a client that has left altogether: its host answers
+  ## with a reset, which a plain silence would not bring out.
+  let h2 = h2Conn(c)
+  if h2.peerDone: return
+  h2.peerDone = true
+  var cut: seq[uint32]
+  for sid, st in h2.streams:
+    if not st.endStreamSeen: cut.add sid
+  for sid in cut:
+    let st = h2.findStream(sid)          # a callback may have ended it meanwhile
+    if st == nil: continue
+    if st.ws != nil:
+      h2.noteEndStream(st[])
+      wsPeerClosed(h2.core, c, WsConn(st.ws))
+    else:
+      c.wbuf.addRstStream(sid, errCancel)
+      h2.teardownStream(c, sid, RequestOutcome.ClientGone)
+  if h2.activeStreams > 0: h2Goaway(c)
+
+proc h2AllDone*(c: ptr Connection): bool =
+  ## After h2PeerDone: is there nothing left to answer?
+  h2Conn(c).peerDone and h2Conn(c).activeStreams == 0
 
 proc h2AwaitingClient*(c: ptr Connection): bool =
   ## True if any open stream is still expecting bytes from the client (its
