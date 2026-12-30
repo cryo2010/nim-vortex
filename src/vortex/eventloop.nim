@@ -2191,7 +2191,8 @@ proc handleRead(loop: Loop, c: ptr Connection) =
       # tail records it (noteSslPending) so the resume re-drives the connection
       # instead of waiting for an event that never comes (#366).
       break
-    if c.wsReadHeld: break               # paused: the rest waits in the kernel
+    if c.wsReadHeld: break               # paused: the rest waits in the kernel.
+                                         # Or over: nobody is to have it
     if c.rlen == c.rbuf.len and c.ws != nil and c.inputPausePins == 0 and
         c.rbuf.len >= min(wsCompactAt, satAdd(loop.settings.maxWsMessageSize, 1024)):
       # Dispatch what is complete before asking for room: many small messages, as
@@ -2343,7 +2344,8 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   loop.noteSslPending(c)
   # A held connection has room again if its body was streamed out of rbuf just
   # now: then the selector has to go on reporting what waits.
-  if c.state == csActive and (nowPaused or c.wsReadHeld or
+  if c.state == csActive and (nowPaused or
+      (c.wsReadHeld and not c.closeAfterFlush) or
       (pinnedFull and c.readsHeld and c.rlen == c.rbuf.len)):
     loop.parkReads(c)
     return

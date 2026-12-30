@@ -1280,6 +1280,9 @@ proc wsFlushH2(core: ptr LoopCore, c: ptr Connection,
   h2.creditStream(c, sid, wsTakeCredit(w))
   h2.h2Enqueue(sid)
   h2.h2Schedule(c)
+  # Not only behind a shut window: also behind the connection's own output, which a
+  # client that does not read the socket never takes.
+  if w.h2Pending > 0: w.backedUp = true
   wsNoteBacklog(core, c, w)              # nothing went out: a shut window
 
 proc h2SetPriority*(c: ptr Connection, sid: uint32, urgency: uint8,

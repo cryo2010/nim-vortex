@@ -1,0 +1,325 @@
+## How a WebSocket ends, and what a client can make one hold, the same over HTTP/1.1,
+## HTTP/2 and HTTP/3: the client that never reads (#483). The conforming paths are in
+## test_websocket_*.nim and test_http2_websocket.nim.
+
+import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
+            posix]
+import vortex
+import vortex/http2/frames
+import ./helper
+import ./drainhelper
+import ./h2client
+import ./wsclient
+when not defined(plainHttp):
+  import ./h3client except frame, data, request
+
+type Kind = enum h1, h2, h3
+
+const
+  message = 64 * 1024            ## maxWsMessageSize
+  limit = 16 * 1024 * 1024       ## maxWsSendBacklog
+  opText = 0x1
+  opClose = 0x8
+  opPing = 0x9
+  opPong = 0xA
+  kinds = when defined(plainHttp): {h1, h2} else: {h1, h2, h3}
+
+var
+  opens, closes, handled, code: Atomic[int]
+  live: Atomic[int]              ## accepted, onClose not delivered
+  release: Atomic[bool]          ## lets the "hold" bodies go
+  errors: Atomic[int]
+
+proc act(ws: WebSocket, what: string) {.gcsafe.} =
+  ## What the application does to its own socket from a callback.
+  case what
+  of "close": ws.close(4001, "bye")
+  of "abort": ws.abort()
+  of "close, abort":
+    ws.close(4001)
+    ws.abort()
+  of "send": ws.send("from the callback")
+  of "raise": raise newException(ValueError, "the callback raised")
+  else: discard
+  if what in ["close", "abort", "close, abort"]:
+    ws.send("after the end")
+    ws.close(4002)
+
+var
+  late {.threadvar.}: seq[Request]    ## "/late" requests, not accepted yet
+  waiting: Atomic[int]                ## how many
+
+proc serve(req: Request) {.gcsafe.}
+
+proc handler(req: Request, res: Response) {.gcsafe.} =
+  if req.path == "/late":
+    late.add req
+    waiting.atomicInc
+    return
+  if req.path == "/accept":
+    for r in late: serve(r)
+    late.setLen 0
+    waiting.store(0)
+  if not req.isWebSocketUpgrade:
+    res.send(if req.isWebSocketIntent: Http426 else: Http200, "no websocket")
+    return
+  serve(req)
+
+proc serve(req: Request) =
+  let parts = req.path.strip(chars = {'/'}).split('/')     # /onDrain/abort
+  let where = parts[0]
+  let what = if parts.len > 1: parts[1].replace("+", " ") else: ""
+  let ws = req.acceptWebSocket()
+  opens.atomicInc
+  live.atomicInc
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    handled.atomicInc
+    if data == "big": ws.send(repeat('b', 200_000))
+    elif data == "hold":
+      ws.blocking(data):
+        while not release.load: sleep 2
+        ws.send("held")
+    elif where == "onMessage": act(ws, what)
+    elif where == "onDrain":
+      ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
+        ws.onDrain = nil
+        act(ws, what)
+      # More than its window takes, or on HTTP/1.1 the socket buffers.
+      ws.send(repeat('d', if req.httpVersion == 1: 8_000_000 else: 300_000))
+    elif data.startsWith("number "):
+      for i in 0 ..< parseInt(data[7 .. ^1]):
+        ws.send($i & " " & repeat('n', if i mod 7 == 0: 5000 else: i mod 200))
+    elif not data.startsWith("quiet"): ws.send(data, kind)
+  ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
+    code.store(int(c))
+    closes.atomicInc
+    live.atomicDec
+    if where == "onClose": act(ws, what)
+
+let certs = when defined(plainHttp): (cert: "", key: "")
+            else: makeCertPair("vortex_ws_ends_")
+
+proc config(tls: bool): VortexConfig =
+  result = initVortexConfig(numThreads = 1, workerThreads = 4,
+    maxWsMessageSize = message, maxWsSendBacklog = limit,
+    certFile = if tls: certs.cert else: "", keyFile = if tls: certs.key else: "")
+  result.onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
+    errors.atomicInc
+
+# HTTP/1.1 and HTTP/2 in the clear, HTTP/3 beside TLS.
+var plain = newVortex(RequestHandler(handler), config(false)).start(0)
+when not defined(plainHttp):
+  var secure = newVortex(RequestHandler(handler), config(true)).start(0)
+
+# --- one client for the three protocols -------------------------------------
+
+type Peer = object
+  kind: Kind
+  s: Socket
+  c: H2TestConn
+  room, connRoom: int             ## what h2 may send, on the stream and in all
+  granted: int                    ## stream credit the server returned
+  owed: int                       ## h2 output taken without a new window for it
+  buf: string                     ## WebSocket bytes received
+  ended: bool                     ## a clean end of the stream, or the FIN
+  reset: int                      ## the code of a reset, -1 without
+  when not defined(plainHttp):
+    q: H3Raw
+    id: int64
+
+const connectFields = {":method": "CONNECT", ":protocol": "websocket",
+  ":scheme": "https", ":path": "", ":authority": "localhost",
+  "sec-websocket-version": "13"}
+
+proc connect(path: string): seq[(string, string)] =
+  for (n, v) in connectFields: result.add (n, if n == ":path": path else: v)
+
+proc take(p: var Peer, ms: int, grant = false) =
+  ## Read what arrives for `ms`, all of it. An HTTP/2 client grants no more window
+  ## than the 64 KiB it starts with, unless told to.
+  let until = getMonoTime() + initDuration(milliseconds = ms)
+  template left: int = int((until - getMonoTime()).inMilliseconds)
+  while not p.ended and p.reset < 0 and left > 0:
+    if grant and p.owed > 0:
+      var w = ""
+      w.addWindowUpdate(0, p.owed)
+      w.addWindowUpdate(1, p.owed)
+      p.owed = 0
+      discard p.c.rawSend(w)
+    case p.kind
+    of h1:
+      var pfd = TPollfd(fd: p.s.getFd.cint, events: POLLIN)
+      if poll(addr pfd, 1, cint(left)) <= 0: return
+      var b: array[65536, char]
+      let n = recv(p.s.getFd, addr b[0], b.len, cint(0))
+      if n > 0:
+        let at = p.buf.len
+        p.buf.setLen at + n
+        copyMem(addr p.buf[at], addr b[0], n)
+      elif n == 0: p.ended = true
+      else: p.reset = int(osLastError())
+    of h2:
+      let fr = p.c.readFrames(left, until = proc (f: seq[Frame]): bool = f.len > 0)
+      if fr.len == 0: return
+      for f in fr:
+        if f.typ == uint8(ftWindowUpdate):
+          let n = int(get32(f.payload, 0))
+          if f.streamId == 0: p.connRoom += n
+          else:
+            p.room += n
+            p.granted += n
+        elif f.typ == uint8(ftSettings) and (f.flags and 1) == 0:
+          for i in countup(0, f.payload.len - 6, 6):
+            if f.payload[i + 1] == '\4': p.room += int(get32(f.payload, i + 2)) - 65535
+        elif f.typ == uint8(ftGoaway): p.reset = 1000 + int(get32(f.payload, 4))
+        elif f.streamId == 1:
+          if f.typ == uint8(ftRstStream): p.reset = int(get32(f.payload, 0))
+          elif f.typ == uint8(ftData):
+            p.buf.add f.payload
+            p.owed += f.payload.len
+          if (f.flags and flagEndStream) != 0 and
+              f.typ in {uint8(ftData), uint8(ftHeaders)}: p.ended = true
+    of h3:
+      when not defined(plainHttp):
+        p.q.poll(min(left, 20))
+        let a = p.q.answer(p.id)
+        p.buf = a.body
+        p.ended = a.ended
+        p.reset = if p.q.closed != -1: 1000 + int(p.q.closed) else: int(a.reset)
+
+template sees(p: var Peer, cond: untyped, within = 15): bool =
+  let until = getMonoTime() + initDuration(seconds = within)
+  while not (cond) and not p.ended and p.reset < 0 and getMonoTime() < until:
+    p.take(20, grant = true)
+  cond
+
+proc frames(p: Peer): seq[WsFrame] = parseFrames(p.buf)[0]
+proc texts(p: Peer): seq[string] =
+  for f in p.frames:
+    if f.op == opText: result.add f.payload
+proc closeCode(p: Peer): int =
+  ## Of the close frame, which has to be the last one. 0 without.
+  let f = p.frames
+  if f.len == 0 or f[^1].op != opClose: return 0
+  if f[^1].payload.len < 2: 1005
+  else: ord(f[^1].payload[0]) * 256 + ord(f[^1].payload[1])
+
+proc send(p: var Peer, bytes: string, fin = false) =
+  ## As much as the server lets in; it fails the test if that is not all in 15 s.
+  case p.kind
+  of h1:
+    if bytes.len > 0:
+      check posix.send(p.s.getFd, unsafeAddr bytes[0], bytes.len, 0) == bytes.len
+    if fin: check shutdown(p.s.getFd, SHUT_WR) == 0
+  of h2:
+    var at = 0
+    let until = getMonoTime() + initDuration(seconds = 15)
+    while at < bytes.len and p.reset < 0 and not p.ended:
+      var f = ""
+      while at < bytes.len and f.len < 256 * 1024:
+        let n = min(min(bytes.len - at, 16384), min(p.room, p.connRoom))
+        if n <= 0: break
+        f.addData(1, bytes[at ..< at + n], endStream = fin and at + n == bytes.len)
+        at += n
+        p.room -= n
+        p.connRoom -= n
+      if f.len > 0:
+        if not p.c.rawSend(f, 15): break
+      else: p.take(20)
+      if getMonoTime() > until: break
+    if fin and bytes.len == 0:
+      var f = ""
+      f.addData(1, "", endStream = true)
+      p.c.sendRaw(f)
+  of h3:
+    when not defined(plainHttp):
+      p.q.send(p.id, (if bytes.len > 0: h3client.data(bytes) else: ""), fin)
+      p.q.poll(0)
+
+proc open(kind: Kind, path = "/"): Peer =
+  result = Peer(kind: kind, reset: -1, room: 65535, connRoom: 65535)
+  let before = opens.load
+  let isLate = path == "/late"
+  case kind
+  of h1:
+    if isLate:
+      result.s = connectTimeout(plain.port, 15_000)
+      result.s.send("GET /late HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+        "Connection: Upgrade\r\nSec-WebSocket-Key: " & wsTestKey &
+        "\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    else:
+      result.s = openWs(plain.port, path.replace(" ", "+"), timeoutMs = 15_000).sock
+  of h2:
+    result.c = newH2TestConn(plain.port)
+    var f = ""
+    f.addExtendedConnect(1, connect(path.replace(" ", "+")))
+    result.c.sendRaw(f)
+  of h3:
+    when not defined(plainHttp):
+      result.q = h3Connect(int(secure.port))
+      result.id = result.q.start(headers(connect(path.replace(" ", "+"))), fin = false)
+  let p = addr result
+  check p[].sees(if isLate: waiting.load == 1 else: opens.load > before)
+  p[].take(100)                    # h2: the server's SETTINGS and its window
+
+proc close(p: var Peer) =
+  case p.kind
+  of h1: p.s.close()
+  of h2: p.c.close()
+  of h3:
+    when not defined(plainHttp):
+      if not p.ended and p.reset < 0:     # it goes without a word otherwise
+        p.q.send(p.id, "", fin = true)
+        discard p.sees(p.ended)
+      p.q.close()
+
+proc text(s: string): string = buildFrame(opText, s)
+
+proc start() =
+  check until(proc (): bool = live.load == 0)     # what the last test left open
+  release.store(false)
+  for a in [addr closes, addr handled, addr code, addr errors]: a[].store(0)
+
+proc closedOnce(): bool =
+  ## onClose ran, once.
+  if not until(proc (): bool = closes.load == 1): return false
+  sleep 100
+  closes.load == 1
+
+for kind in Kind:
+  if kind notin kinds: continue
+  suite "a client that does not read, " & $kind:
+    test "past maxWsSendBacklog it is gone, and nothing it sends counts (#483)":
+      start()
+      var p = open(kind)
+      p.send text("big")                       # more than its window takes, if any
+      if kind == h2: check p.sees(handled.load == 1)
+      # In one piece: the server finds the limit passed with most of it still to be
+      # looked at, more than it buffers for one message.
+      var burst = ""
+      for i in 0 ..< 400: burst.add text("big")
+      for i in 0 ..< 300: burst.add text(repeat('x', 1000))
+      if kind == h1:
+        discard posix.send(p.s.getFd, addr burst[0], burst.len, 0)
+      else: p.send burst
+      check closedOnce()
+      check code.load == 1006
+      let n = handled.load
+      check n < 700
+      if kind != h1:
+        # Without a reset it could go on sending, to a socket nobody has.
+        check p.sees(p.reset >= 0)
+        check p.reset == (if kind == h2: int(errCancel) else: 0x010c)
+        let granted = p.granted
+        if kind == h2:
+          p.reset = -1
+          for i in 0 ..< 30: p.c.sendData(1, repeat('x', 16000))
+          p.take(500)
+          check p.granted == granted
+          check p.reset < 1000                 # the connection is still there
+      check handled.load == n
+      check closes.load == 1
+      p.close()
+
+when not defined(plainHttp): secure.close()
+plain.close()

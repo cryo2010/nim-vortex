@@ -427,6 +427,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has a turn of about 2 ms on every protocol, and what is left waits for its next one.
   An HTTP/2 `WINDOW_UPDATE` no longer searches all streams for a response that may go on.
   (#478)
+- A WebSocket client that went on sending after it had passed `maxWsSendBacklog`
+  could be left connected over HTTP/2 and HTTP/3 although `onClose` had run, with
+  all it sent buffered until the server ran out of memory. Once a WebSocket is over,
+  on any protocol, nothing of it is read, kept or answered. (#483)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a
