@@ -354,6 +354,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A QUIC client that offers no ALPN protocol is refused with
+  `no_application_protocol`, as RFC 9001 requires. It was let in. (#475)
 - An HTTP/3 connection survives a client that changes its address several times
   within seconds, taking a new connection id each time as RFC 9000 asks. The server
   kept two ids, and from the second move on it dropped everything the client sent.

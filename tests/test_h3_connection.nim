@@ -54,4 +54,14 @@ when not defined(plainHttp):
       c.close()
       srv.close()
 
+  suite "HTTP/3 handshake":
+    test "a client that offers no ALPN protocol is refused (#475)":
+      var srv = app.start(0, config = initVortexConfig(
+        numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+      check connectWithoutAlpn(int(srv.port)) == 0x100 + 120
+      let c = h3Connect(int(srv.port))
+      check c.get("/").body == "ok"
+      c.close()
+      srv.close()
+
   removeFile(bigFile)

@@ -1524,6 +1524,19 @@ static int alpnSelect(SSL *, const unsigned char **out, unsigned char *outlen,
   return SSL_TLSEXT_ERR_OK;
 }
 
+// Refuses a client that offers no ALPN protocol at all, for which OpenSSL does not
+// call alpnSelect: a QUIC server must (RFC 9001 8.1, #475). The alert reaches it in
+// the CONNECTION_CLOSE, see NGTCP2_ERR_CRYPTO in vq_engine_recv.
+static int requireAlpn(SSL *ssl, int *alert, void *) {
+  const unsigned char *ext;
+  size_t len;
+  if (SSL_client_hello_get0_ext(
+          ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext, &len))
+    return SSL_CLIENT_HELLO_SUCCESS;
+  *alert = SSL_AD_NO_APPLICATION_PROTOCOL;
+  return SSL_CLIENT_HELLO_ERROR;
+}
+
 // Passphrase callback for encrypted PEM keys. `u` is the NUL-terminated
 // passphrase (or null). Passing this explicitly to every PEM_read_bio_PrivateKey
 // keeps OpenSSL from falling back to its built-in callback, which prompts on the
@@ -2021,6 +2034,7 @@ static SslCtxPtr makeCtx(const VqConfig *cfg, std::string *err = nullptr) {
   // from a host context cannot silently drop the policy.
   // The ossl backend has no CTX-level configure; per-connection setup happens in
   // ngtcp2_crypto_ossl_configure_server_session(ssl) at accept time.
+  SSL_CTX_set_client_hello_cb(ctx.get(), requireAlpn, nullptr);
   SSL_CTX_set_alpn_select_cb(ctx.get(), alpnSelect, nullptr);
   // Session resumption. Tickets are issued by default (SSL_OP_NO_TICKET is
   // never set, and the ngtcp2 ossl backend does not change that: it only

@@ -234,7 +234,9 @@ cheaper thing) and QUIC is TLS 1.3 only.
 The TLS listener offers ALPN `h2` and `http/1.1`. A client that advertises an
 ALPN list overlapping neither is refused with a fatal `no_application_protocol`
 alert (RFC 7301 3.2) rather than being handed a no-ALPN connection that it would
-misframe; a client that advertises no ALPN at all still gets HTTP/1.1.
+misframe; a client that advertises no ALPN at all still gets HTTP/1.1. Over QUIC a
+client has to offer `h3`, and one that offers no ALPN is refused the same way
+(RFC 9001 8.1).
 
 Session resumption works across loop threads on every protocol. The TCP
 listener shares one `SSL_CTX` between loops, so its session cache and ticket key
