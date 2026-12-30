@@ -954,7 +954,9 @@ proc wsPeerClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## back came first, and so does what a ws.blocking body answers: then it waits for
   ## them (wsFeed, #487).
   if w.isOver: return
-  if w.pinnedByWorker or ((w.readPaused or w.cut) and w.inBuf.len > 0):
+  if w.pinnedByWorker or
+      ((w.readPaused or w.cut or w.resumeDue) and w.inBuf.len > 0):
+    # `resumeDue`: the loop has yet to come to frames it was handed (#508).
     w.peerFin = true
     return
   concludePeer(c, w)

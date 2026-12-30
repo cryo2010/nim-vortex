@@ -403,6 +403,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer reaches the WebSocket that a later request opened on the same connection. The
   raise closed it with code 1011, and `req.acceptWebSocket`, which refuses then,
   returned a handle that wrote to it. (#518)
+- Over HTTP/2 and HTTP/3 the messages a client had sent before its WebSocket was
+  accepted, or while it was paused, were lost if the client's end arrived just after
+  the accept or `ws.resumeReading`, before the event loop had got to them: it was
+  sent a close frame in place of the answers. (#508)
 - An HTTP/2 client that half-closed its connection (a TCP FIN, or a `close_notify`)
   lost the last frames it was owed if nothing else was on its way: a WebSocket ended
   without a close frame, and a request cut short without its `RST_STREAM`. (#481)

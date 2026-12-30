@@ -17,6 +17,7 @@ import ./h2client
 import ./wsclient
 when not defined(plainHttp):
   import ./h3client except frame, data, request
+  import ./tlsclient
 
 type Kind = enum h1, h2, h3
 
@@ -53,6 +54,7 @@ proc act(ws: WebSocket, what: string) {.gcsafe.} =
 var
   late {.threadvar.}: seq[Request]    ## "/late" requests, not accepted yet
   waiting: Atomic[int]                ## how many
+  paused {.threadvar.}: seq[WebSocket]
 
 proc serve(req: Request) {.gcsafe.}
 
@@ -61,10 +63,11 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     late.add req
     waiting.atomicInc
     return
-  if req.path == "/accept":
+  if req.path in ["/accept", "/accept/busy"]:
     for r in late: serve(r)
     late.setLen 0
     waiting.store(0)
+    if req.path == "/accept/busy": sleep 600     # the loop goes on after that
   if not req.isWebSocketUpgrade:
     res.send(if req.isWebSocketIntent: Http426 else: Http200, "no websocket")
     return
@@ -80,6 +83,12 @@ proc serve(req: Request) =
   ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
     handled.atomicInc
     if data == "big": ws.send(repeat('b', 200_000))
+    elif data == "pause":
+      ws.pauseReading()
+      paused.add ws
+    elif data == "resume":
+      for p in paused: p.resumeReading()
+      paused.setLen 0
     elif data == "hold":
       ws.blocking(data):
         while not release.load: sleep 2
@@ -446,6 +455,35 @@ for kind in Kind:
           check closedOnce()
         p.close()
 
+    test "its end may come before the loop has got to that (#508)":
+      start()
+      var p = open(kind, "/late")
+      p.send text("one") & text("two")
+      p.take(300)
+      let before = opens.load
+      if kind == h3:
+        when not defined(plainHttp):
+          let q = h3Connect(int(secure.port))
+          let id = q.start(headers({":method": "GET", ":scheme": "https",
+            ":authority": "localhost", ":path": "/accept/busy"}))
+          check h3client.waitFor(q, 10, opens.load > before)
+          p.send("", fin = true)             # the handler is not back yet
+          check h3client.waitFor(q, 10, q.answer(id).status == 200)
+          q.close()
+      else:
+        let s = connectTimeout(plain.port, 15_000)
+        s.send("GET /accept/busy HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        check until(proc (): bool = opens.load > before)
+        p.send("", fin = true)
+        check s.recvUntilClose(15_000).startsWith("HTTP/1.1 200")
+        s.close()
+      check p.sees(p.ended)
+      if kind == h1: p.buf = p.buf[p.buf.find("\r\n\r\n") + 4 .. ^1]
+      check p.texts == @["one", "two"]
+      check p.closeCode == 1000
+      check closedOnce()
+      p.close()
+
     test "it is bounded, and the client held up (#493)":
       start()
       var p = open(kind, "/late")
@@ -537,6 +575,37 @@ for kind in Kind:
           check p.closeCode == 1000
           check closedOnce()
           p.close()
+
+    when not defined(plainHttp):
+      if kind == h2:
+        test "a close_notify behind a message that resumes another one (#508)":
+          # All in one read: the end is there before the loop gets to the frames
+          # that were held back.
+          start()
+          let before = opens.load
+          let s = connectTls(secure.port, h2 = true, timeoutMs = 15_000)
+          var f = connectionPreface
+          f.addSettingsFrame()
+          for sid in [1'u32, 3]: f.addExtendedConnect(sid, connect("/"))
+          s.send(f)
+          check until(proc (): bool = opens.load == before + 2)
+          f = ""
+          f.addData(1, text("pause") & text("one") & text("two"))
+          f.addData(3, text("resume"))
+          s.send(f)
+          s.closeNotify()
+          let raw = s.recvUntilClose()
+          s.close()
+          var p = Peer(kind: h2)
+          var at = 0
+          while at + frameHeaderLen <= raw.len:
+            let h = parseFrameHeader(raw, at)
+            at += frameHeaderLen
+            if h.typ == uint8(ftData) and h.streamId == 1:
+              p.buf.add raw[at ..< at + h.length]
+            at += h.length
+          check p.texts == @["one", "two"]
+          check p.closeCode == 1000
 
     if kind != h1:
       test "trailers are an error (#470)":
