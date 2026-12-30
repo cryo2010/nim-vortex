@@ -73,8 +73,13 @@ for (file, path) in {"blob": dir / "blob", "bigblob": dir / "bigblob"}:
       res.abort()
       res.send(Http200, "too late"))
     aborting.get("/posted/" & file, proc (req: Request, res: Response) {.gcsafe.} =
+      proc abortSoon() =
+        res.loop.post(res, proc (res: Response) {.nimcall, gcsafe.} = res.abort())
+      # A worker reads a small file whole, and may be done before the handler goes
+      # on: posted after that, the abort would find the response complete.
+      if file == "blob": abortSoon()
       res.sendFile(path)
-      res.loop.post(res, proc (res: Response) {.nimcall, gcsafe.} = res.abort())
+      if file != "blob": abortSoon()
       sleep 20)                             # so the head is on its way
 aborting.get("/ok", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok"))
