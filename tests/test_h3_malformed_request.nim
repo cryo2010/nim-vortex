@@ -71,6 +71,7 @@ when not defined(plainHttp):
     "a plain CONNECT": @[(":method", "CONNECT"), (":authority", "a:1")],
     "an empty path": changed(":path", ""),
     "a path with a space": changed(":path", "/a b"),
+    "a path with a tab": changed(":path", "/a\tb"),
     "a path without its slash": changed(":path", "a"),
     "an empty authority": changed(":authority", ""),
     "userinfo in the authority": changed(":authority", "u@localhost"),
@@ -213,7 +214,7 @@ when not defined(plainHttp):
       let values = ["GET", "POST", "CONNECT", "OPTIONS", "HEAD", "https", "http",
                     "ftp", "localhost", "a:1", "/", "/x?y=z", "*", "websocket",
                     "trailers", "0", "3", "", " ", "\x7f", "\x80\xff", "\"", "@",
-                    "u=1", "u=9,,", "[::1]", "a\\b", "#", "/\xc3\xa9", "007"]
+                    "u=1", "u=9,,", "[::1]", "a\\b", "#", "/\xc3\xa9", "007", "/a\tb", "\t"]
       var answered = 0
       let c = h3Connect(uncountedPort)
       for round in 1 .. 1500:
@@ -238,6 +239,42 @@ when not defined(plainHttp):
           check c.closed == -1
           break
       check answered > 50           # so both kinds were tried
+      c.close()
+
+    test "no byte anywhere costs the connection (#513)":
+      # Ours and nghttp3's idea of what each field may hold, compared over all bytes:
+      # what we let pass and it does not ends the connection.
+      let socket = connectWs("/")
+      let heads = {
+        ":method": (good, "GET"), ":scheme": (good, "https"),
+        ":authority": (good, "localhost"), ":path": (good, "/ab"),
+        ":protocol": (socket, "websocket"), "host": (good, "localhost"),
+        "te": (good, "trailers"), "priority": (good, "u=1"),
+        "content-length": (good, "0"), "cookie": (good, "a=b"), "x": (good, "y")}
+      let c = h3Connect(port)
+      var refused, passed = 0
+      proc alone(what: string, bytes: string) =
+        let got = c.finish(c.start(bytes))
+        if got.reset == -1: inc passed else: inc refused
+        if c.closed != -1: checkpoint what
+        require c.closed == -1
+      for b in char.low .. char.high:
+        for (name, usual) in heads:
+          let (head, value) = usual
+          for changed in [$b, b & value, value & b, value[0] & b & value[1 .. ^1]]:
+            let f = head.filterIt(it[0] != name)
+            let field = (name, changed)
+            alone(name & " " & changed.escape,
+                  headers(if name[0] == ':': field & f else: f & field))
+        for name in [$b, "a" & b, b & "a", "a" & b & "c"]:
+          alone("name " & name.escape, headers(good & (name, "v")))
+          alone("trailer " & name.escape,
+                headers(request("POST", "/echo")) & data("a") & headers({name: "v"}))
+        for value in [$b, "a" & b, b & "a"]:
+          alone("trailer value " & value.escape,
+                headers(request("POST", "/echo")) & data("a") & headers({"x": value}))
+      check passed > 1000
+      check refused > 1000
       c.close()
 
   srv.close()

@@ -188,9 +188,10 @@ func validScheme(s: string): bool =
 
 func validPath(path, meth: string): bool =
   ## RFC 9113 8.3.1 / RFC 9114 4.3.1: the path starts with `/`, or is `*` for
-  ## OPTIONS. Control bytes are caught by validFieldValue.
+  ## OPTIONS. Control bytes are caught by validFieldValue, but for the tab, which a
+  ## field value may have.
   if path == "*": return meth == "OPTIONS"
-  path.len > 0 and path[0] == '/' and ' ' notin path
+  path.len > 0 and path[0] == '/' and ' ' notin path and '\t' notin path
 
 type RequestHeadClass* = enum
   rhInvalid    ## malformed: reject the request / reset the stream

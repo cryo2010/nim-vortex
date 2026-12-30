@@ -149,7 +149,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_h3_handover.nim` | The bounded inboxes through which event loops pass each other QUIC datagrams (#472): content and order, the wakeup, what is dropped, and several threads at once |
 | `test_h3_gone.nim` | An HTTP/3 connection that is gone while a `blocking:` body still holds it: every call an application may still make, requests that waited for their turn (#511). One that fails inside a callback of nghttp3 (#512), under an allocator that unmaps what is freed |
 | `test_h3_connection.nim` | The life of an HTTP/3 connection, with a raw client that does not read, moves or loses packets: what a stalled `sendFile` holds (#477), moving to another port several times in a row (#474) and to one of another event loop (#472, which only Linux can show), `keepAliveTimeout` on an idle connection and on ones with a slow handler, a quiet stream, an upload or a WebSocket (#473), a lost CONNECTION_CLOSE that is repeated, ever less often, after an error and at a shutdown (#485), and a handshake without ALPN (#475) |
-| `test_h3_malformed_request.nim` | A malformed HTTP/3 request is reset alone (#465): heads, trailers, body length, a stream with no request, in pieces and at random; what is an error of the connection still ends it |
+| `test_h3_malformed_request.nim` | A malformed HTTP/3 request is reset alone (#465): heads, trailers, body length, a stream with no request, in pieces, at random, and with every byte in every field (#513); what is an error of the connection still ends it |
 | `test_header_section_size.nim` | Headers and trailers over `maxHeaderSize` are refused alone on HTTP/2 and HTTP/3 (#466), a small section that names a large table entry many times included |
 
 ### WebSockets
