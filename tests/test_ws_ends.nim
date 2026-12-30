@@ -434,6 +434,30 @@ for kind in Kind:
       check closes.load == 0
       p.close()
 
+    if kind == h2:
+      test "and the client may send no more than its window meanwhile (#469)":
+        # wsHoldsCredit, which HTTP/3 has in common.
+        start()
+        var p = open(kind)
+        p.send text("hold")
+        check p.sees(handled.load == 1)
+        let window = p.room
+        let one = text(repeat('w', 4000))
+        var count, idle = 0
+        while idle < 25 and count * one.len < 32 * 1024 * 1024:
+          if min(p.room, p.connRoom) >= one.len:
+            p.send one
+            inc count
+            idle = 0
+          else:
+            p.take(20)
+            inc idle
+        check count * one.len <= window + 2 * message
+        check closes.load == 0
+        release.store(true)
+        check p.sees(p.texts.len == count + 1, 30)
+        p.close()
+
     test "one that is too big gets a 1009 (#486)":
       for how in ["one frame", "fragments", "the limit"]:
         checkpoint how
