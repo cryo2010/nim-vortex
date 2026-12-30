@@ -1,7 +1,7 @@
 ## How a WebSocket ends, and what a client can make one hold, the same over HTTP/1.1,
 ## HTTP/2 and HTTP/3: the client that never reads (#483, #484), that is still
 ## sending when the server closes (#468), that sends more than the application keeps
-## up with (#469), that ends its side while its messages wait (#487), or
+## up with (#469), that ends its side in ways it may or may not (#470, #487), or
 ## whose message is too big (#486). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
@@ -436,5 +436,33 @@ for kind in Kind:
         check code.load == (if how == "end only": 1006 else: 1000)
         p.close()
 
+    if kind != h1:
+      test "trailers are an error (#470)":
+        # Of the stream over HTTP/2 (RFC 9113 8.5), of the connection over HTTP/3
+        # (RFC 9114 4.4), where nghttp3 sees to it.
+        for accepted in [true, false]:
+          if kind == h3 and not accepted: continue
+          start()
+          var p = open(kind)
+          if not accepted:                  # it was, and has closed since
+            p.send buildFrame(opClose, "\x03\xe8")
+            check closedOnce()
+            p.take(200)
+          if kind == h2:
+            var f = ""
+            f.addRequest(1, {"x-t": "1"})
+            p.c.sendRaw(f)
+          else:
+            when not defined(plainHttp):
+              p.q.send(p.id, headers({"x-t": "1"}), true)
+          if accepted:
+            check p.sees(p.reset >= 0, 5)
+            check p.reset == (if kind == h2: int(errProtocol) else: 1000 + 0x0105)
+            check closedOnce()
+            check code.load == 1006
+          else:
+            p.take(300)
+            check p.reset < 1000              # the connection goes on
+          p.close()
 when not defined(plainHttp): secure.close()
 plain.close()

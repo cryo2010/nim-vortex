@@ -445,6 +445,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Over HTTP/2 and HTTP/3, small messages that waited behind a `ws.blocking:` body
   were taken for one that was too big, and the WebSocket was closed with 1009. The
   client is now held up by flow control, as over HTTP/1.1. (#469)
+- HTTP/2 trailers on a WebSocket stream were ignored, and with them the end of the
+  stream. They reset it. (#470)
 - A WebSocket message over `maxWsMessageSize` in a single frame was closed with 1002
   and not 1009, and a compressed one within the limit was refused if compression had
   made it a little larger. (#486)

@@ -2037,8 +2037,10 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     # Trailers: allowed only with END_STREAM. Capture the fields for
     # req.trailers; a pseudo-header in the trailer section is malformed
     # (RFC 9113 8.1), so reject it rather than expose it.
-    if not endStream:
-      # A malformed request is a STREAM error (RFC 9113 8.1, as Go's http2
+    if not endStream or st.isWsConnect:
+      # RFC 9113 8.5: a CONNECT stream carries DATA and nothing else; left alone, a
+      # WebSocket whose peer had ended it so stayed until the keepalive (#470).
+      # Otherwise a malformed request is a STREAM error (RFC 9113 8.1, as Go's http2
       # does), not a connection teardown that would abort every concurrent
       # request on the connection (#239).
       h2.streamError(c, sid, errProtocol)
