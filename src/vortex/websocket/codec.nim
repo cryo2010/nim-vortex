@@ -998,8 +998,9 @@ proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     if core.nowSec - w.closeAt > int64(max(1, core.config.wsPongTimeout)):
       return wsCloseStalled
     return wsKeep
-  if w.readPaused or w.uncredited > 0:
-    # An answer would lie unread, or the peer has no window left to send it.
+  if w.readPaused or w.uncredited > 0 or w.peerFin:
+    # An answer would lie unread, or the peer has no window left to send it, or it
+    # has ended its side and waits for what is left to be handled (#507).
     wsRestartIdle(core, w)
     return wsKeep
   if core.config.wsPingInterval <= 0: return wsKeep  # keepalive disabled

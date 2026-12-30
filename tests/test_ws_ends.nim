@@ -4,7 +4,7 @@
 ## up with (#469), that ends its side in ways it may or may not (#470, #487), or
 ## whose message is too big (#486); the handshakes that are refused (#488); and what
 ## a callback may do to its own socket; and what arrives before the handler accepts
-## (#493). The conforming paths are in
+## (#493); and the keepalive of a client that cannot answer (#507). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
@@ -104,17 +104,23 @@ proc serve(req: Request) =
 let certs = when defined(plainHttp): (cert: "", key: "")
             else: makeCertPair("vortex_ws_ends_")
 
-proc config(tls: bool): VortexConfig =
+proc config(tls: bool, ping = 30, pong = 10): VortexConfig =
   result = initVortexConfig(numThreads = 1, workerThreads = 4,
     maxWsMessageSize = message, maxWsSendBacklog = limit,
+    # So that no other timeout can stand in for the keepalive.
+    wsPingInterval = ping, wsPongTimeout = pong, writeTimeout = 0,
     certFile = if tls: certs.cert else: "", keyFile = if tls: certs.key else: "")
   result.onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
     errors.atomicInc
 
-# HTTP/1.1 and HTTP/2 in the clear, HTTP/3 beside TLS.
+# HTTP/1.1 and HTTP/2 in the clear, HTTP/3 beside TLS; and with a short keepalive.
+const ping = 1
+const pong = 3
 var plain = newVortex(RequestHandler(handler), config(false)).start(0)
+var plainQuick = newVortex(RequestHandler(handler), config(false, ping, pong)).start(0)
 when not defined(plainHttp):
   var secure = newVortex(RequestHandler(handler), config(true)).start(0)
+  var secureQuick = newVortex(RequestHandler(handler), config(true, ping, pong)).start(0)
 
 # --- one client for the three protocols -------------------------------------
 
@@ -241,27 +247,31 @@ proc send(p: var Peer, bytes: string, fin = false) =
       p.q.send(p.id, (if bytes.len > 0: h3client.data(bytes) else: ""), fin)
       p.q.poll(0)
 
-proc open(kind: Kind, path = "/"): Peer =
+proc open(kind: Kind, path = "/", quick = false): Peer =
+  let port = if kind != h3: (if quick: plainQuick.port else: plain.port)
+             else:
+               when defined(plainHttp): Port(0)
+               else: (if quick: secureQuick.port else: secure.port)
   result = Peer(kind: kind, reset: -1, room: 65535, connRoom: 65535)
   let before = opens.load
   let isLate = path == "/late"
   case kind
   of h1:
     if isLate:
-      result.s = connectTimeout(plain.port, 15_000)
+      result.s = connectTimeout(port, 15_000)
       result.s.send("GET /late HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
         "Connection: Upgrade\r\nSec-WebSocket-Key: " & wsTestKey &
         "\r\nSec-WebSocket-Version: 13\r\n\r\n")
     else:
-      result.s = openWs(plain.port, path.replace(" ", "+"), timeoutMs = 15_000).sock
+      result.s = openWs(port, path.replace(" ", "+"), timeoutMs = 15_000).sock
   of h2:
-    result.c = newH2TestConn(plain.port)
+    result.c = newH2TestConn(port)
     var f = ""
     f.addExtendedConnect(1, connect(path.replace(" ", "+")))
     result.c.sendRaw(f)
   of h3:
     when not defined(plainHttp):
-      result.q = h3Connect(int(secure.port))
+      result.q = h3Connect(int(port))
       result.id = result.q.start(headers(connect(path.replace(" ", "+"))), fin = false)
   let p = addr result
   check p[].sees(if isLate: waiting.load == 1 else: opens.load > before)
@@ -499,6 +509,20 @@ for kind in Kind:
         check code.load == (if how == "end only": 1006 else: 1000)
         p.close()
 
+    test "a client that has ended its side is not pinged while it waits (#507)":
+      start()
+      var p = open(kind, quick = true)
+      p.send(text("hold") & text("one"), fin = true)
+      p.take((ping + pong + 4) * 1000)
+      check closes.load == 0
+      check p.frames.len == 0
+      release.store(true)
+      check p.sees(p.ended)
+      check p.texts == @["held", "one"]
+      check p.closeCode == 1000
+      check closedOnce()
+      p.close()
+
     if kind != h1:
       test "trailers are an error (#470)":
         # Of the stream over HTTP/2 (RFC 9113 8.5), of the connection over HTTP/3
@@ -653,5 +677,8 @@ when not defined(plainHttp):
       p.close()
       q.close()
 
-when not defined(plainHttp): secure.close()
+when not defined(plainHttp):
+  secure.close()
+  secureQuick.close()
 plain.close()
+plainQuick.close()

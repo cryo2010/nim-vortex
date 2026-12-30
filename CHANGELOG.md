@@ -403,6 +403,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer reaches the WebSocket that a later request opened on the same connection. The
   raise closed it with code 1011, and `req.acceptWebSocket`, which refuses then,
   returned a handle that wrote to it. (#518)
+- Over HTTP/2 and HTTP/3 a client that ended its side of a WebSocket, and waited for
+  the answer of a `ws.blocking:` body that ran for longer than `wsPingInterval` +
+  `wsPongTimeout`, was pinged and closed with 1011 in place of the answer: it can
+  send no pong any more. The keepalive leaves it alone now, as over HTTP/1.1. (#507)
 - A client that left while an `onDrain` callback was sending could leave its event
   loop unable to hear of new connections (macOS and the BSDs), until the socket's
   number was used again: the flush that had called the callback went on with the
