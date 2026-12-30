@@ -375,12 +375,12 @@ for kind in Kind:
       var pongs: seq[int]
       for f in p.frames:
         if f.op == opPong: pongs.add parseInt(f.payload.strip)
-      check pongs.len > 0
       for i in 1 ..< pongs.len: check pongs[i] > pongs[i - 1]
       if kind == h2: check pongs.len < 1000  # its window was shut all the while
       elif kind == h1: check pongs.len < pings div 2
       # The latest is answered in any case (RFC 6455 5.5.3).
-      check pongs[^1] == pings or p.sees(
+      # It may come after "done", and then even be the only one.
+      check (pongs.len > 0 and pongs[^1] == pings) or p.sees(
         p.frames[^1].op == opPong and p.frames[^1].payload.strip == $pings)
       p.close()
 
