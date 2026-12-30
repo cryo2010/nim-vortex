@@ -2947,6 +2947,12 @@ int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held) {
   return result;
 }
 
+int vq_conn_head_pending(VqConn *conn) {
+  for (auto &[id, s] : reinterpret_cast<Conn *>(conn)->streams)
+    if (!s->headDone) return 1;
+  return 0;
+}
+
 void vq_conn_credit_heads(VqConn *conn, int64_t gap) {
   auto *c = reinterpret_cast<Conn *>(conn);
   for (auto &[id, s] : c->streams)

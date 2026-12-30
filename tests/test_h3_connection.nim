@@ -1,7 +1,7 @@
 ## What an HTTP/3 connection does over its life, driven by a client that chooses
 ## its own window, moves to another port and loses packets (tests/h3client.nim).
 
-import std/[unittest, httpcore, os, strutils]
+import std/[unittest, httpcore, os, strutils, monotimes, times]
 import vortex
 import ./helper
 
@@ -16,6 +16,16 @@ when not defined(plainHttp):
   let app = newVortex()
   app.get("/", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, "ok"))
+  app.post("/", proc (req: Request, res: Response) {.gcsafe.} =
+    res.send(Http200, "ok"))
+  app.get("/slow", proc (req: Request, res: Response) {.gcsafe.} =
+    req.blocking:
+      sleep 9000
+      res.send(Http200, "slow"))
+  app.get("/quiet", proc (req: Request, res: Response) {.gcsafe.} =
+    res.sendHead(Http200, "text/event-stream"))
+  app.addRoute(HttpConnect, "/ws", proc (req: Request, res: Response) {.gcsafe.} =
+    discard req.acceptWebSocket())
   app.get("/file", proc (req: Request, res: Response) {.gcsafe.} =
     res.sendFile(getTempDir() / "vortex_h3_big_" & $getCurrentProcessId()))
   app.get("/unsent/:sid", proc (req: Request, res: Response) {.gcsafe.} =
@@ -73,6 +83,74 @@ when not defined(plainHttp):
         let big = c.finish(c.start(headers(request("GET", "/file"))))
         check big.body.len == 4 shl 20
         c.close()
+      srv.close()
+
+  suite "HTTP/3 keepAliveTimeout (#473)":
+    const idle = 3
+    let cfg = initVortexConfig(numThreads = 1, certFile = certs.cert,
+      keyFile = certs.key, keepAliveTimeout = idle, wsPingInterval = 0)
+
+    proc seconds(since: MonoTime): float =
+      (getMonoTime() - since).inMilliseconds.float / 1000
+
+    proc closesInTime(c: H3Raw, since: MonoTime): bool =
+      ## Is it closed, without an error, once idle for that time and not before?
+      discard c.waitFor(4 * idle, c.closed != -1)
+      let took = seconds(since)
+      checkpoint "closed with " & $c.closed & " after " & $took & " s"
+      c.closed == 0x100 and took >= idle.float and took < 3 * idle.float
+
+    test "ends an idle connection, with or without a request before":
+      var srv = app.start(0, config = cfg)
+      var since = getMonoTime()
+      let silent = h3Connect(int(srv.port))
+      check silent.closesInTime(since)
+      silent.close()
+      let c = h3Connect(int(srv.port))
+      for pause in [0, 2500, 2500]:            # requests start it again
+        c.settle pause
+        since = getMonoTime()
+        check c.get("/").body == "ok"
+      check c.closesInTime(since)
+      c.close()
+      srv.close()
+
+    test "leaves a connection with work under way alone":
+      var srv = app.start(0, config = cfg)
+      let slow = h3Connect(int(srv.port))      # its handler works
+      let quiet = h3Connect(int(srv.port))     # a stream with nothing to say
+      let upload = h3Connect(int(srv.port))    # sends its body bit by bit
+      let ws = h3Connect(int(srv.port))
+      let answer = slow.start(headers(request("GET", "/slow")))
+      let events = quiet.start(headers(request("GET", "/quiet")))
+      let up = upload.start(headers(request("POST", "/")), fin = false)
+      let sock = ws.start(headers(@[(":method", "CONNECT"), (":protocol", "websocket"),
+        (":scheme", "https"), (":authority", "localhost"), (":path", "/ws"),
+        ("sec-websocket-version", "13")]), fin = false)
+      let began = getMonoTime()
+      while seconds(began) < 8:                # /slow takes 9
+        upload.send(up, data("x"))
+        for c in [slow, quiet, upload, ws]: c.settle 20
+      for c in [slow, quiet, upload, ws]: check c.closed == -1
+      check quiet.answer(events).status == 200
+      check ws.answer(sock).status == 200
+      upload.send(up, "", fin = true)
+      check upload.finish(up).body == "ok"
+      let since = getMonoTime()
+      check slow.finish(answer).body == "slow"
+      check slow.closesInTime(since)
+      for c in [slow, quiet, upload, ws]: c.close()
+      srv.close()
+
+    test "0 turns it off":
+      var off = cfg
+      off.keepAliveTimeout = 0
+      var srv = app.start(0, config = off)
+      let c = h3Connect(int(srv.port))
+      check c.get("/").body == "ok"
+      c.settle 5000
+      check c.closed == -1
+      c.close()
       srv.close()
 
   suite "HTTP/3 close":

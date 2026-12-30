@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `keepAliveTimeout` closes idle HTTP/3 connections, with a GOAWAY and `H3_NO_ERROR`.
+  They stayed open for as long as the client answered the server's own PINGs, so idle
+  clients could use up `maxConnections`. (#473)
 - HTTP/3 connections that end without an error are closed with `H3_NO_ERROR`, as RFC
   9114 asks. The code was 0, which HTTP/3 does not define. (#485)
 - An HTTP/3 client learns that the server closed its connection even if the packet

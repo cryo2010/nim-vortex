@@ -366,6 +366,9 @@ void vq_conn_hold(VqConn *conn, int on);
 #define VQ_HEADS_CUT 1
 #define VQ_HEADS_PENDING 2
 int vq_conn_sweep_heads(VqConn *conn, int64_t now, int64_t limit, int held);
+/* Nonzero with a request stream whose header section is not complete. */
+int vq_conn_head_pending(VqConn *conn);
+
 /* Credit those streams `gap` seconds in which the server did not run. */
 void vq_conn_credit_heads(VqConn *conn, int64_t gap);
 

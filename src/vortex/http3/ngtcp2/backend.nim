@@ -153,6 +153,7 @@ template vqConnConsume(conn: ptr VqConn, n: csize_t) =
   vqStreamConsume(conn, -1, n)
 proc vqConnGoaway(conn: ptr VqConn) {.importc: "vq_conn_goaway".}
 proc vqConnShutdown(conn: ptr VqConn) {.importc: "vq_conn_shutdown".}
+proc vqConnHeadPending(conn: ptr VqConn): cint {.importc: "vq_conn_head_pending".}
 proc vqConnClose(conn: ptr VqConn, appErr: uint64) {.importc: "vq_conn_close".}
 proc vqConnHold(conn: ptr VqConn, on: cint) {.importc: "vq_conn_hold".}
 proc vqConnSweepHeads(conn: ptr VqConn, now, limit: int64, held: cint): cint {.importc: "vq_conn_sweep_heads".}
@@ -233,6 +234,8 @@ type
     goneAway: bool          ## initial GOAWAY notice sent
     stall*: StallClock      ## output the client does not take, see h3SweepStall
     ackedBody, ackedWs: uint64   ## vq_conn_acked when h3SweepStall last looked
+    idleSince: int64        ## nowSec from which keepAliveTimeout counts
+    opened, openedSeen: int ## request streams so far, and at the last h3SweepIdle
     finalGoaway: bool       ## final GOAWAY (nghttp3_conn_shutdown) sent
 
 # One engine + core + UDP fd per loop thread.
@@ -356,6 +359,8 @@ const h3NoError = 0x0100'u64                   # RFC 9114 8.1
 
 proc h3GracefulClose*(conn: H3Conn, code = h3NoError) {.gcsafe.}
 proc h3StreamAbort*(conn: H3Conn, sid: uint64) {.gcsafe.}
+proc h3Goaway*(conn: H3Conn) {.gcsafe.}
+proc h3Shutdown*(conn: H3Conn) {.gcsafe.}
 
 proc h3Fail*(conn: H3Conn) =
   ## Something raised past the handling of what the application lets escape, which
@@ -385,7 +390,7 @@ proc cbAccept(user: pointer, conn: ptr VqConn, peerIp: cstring): pointer {.cdecl
   if idx < 0:
     core.h3slots.add H3SlotEntry()
     idx = core.h3slots.len - 1
-  let h3c = H3Conn(core: core, vq: conn, slot: idx,
+  let h3c = H3Conn(core: core, vq: conn, slot: idx, idleSince: monoSec(),
                    ssl: vqConnSsl(conn),
                    remoteAddr: (if peerIp != nil: $peerIp else: ""))
   core.h3slots[idx].conn = h3c
@@ -496,6 +501,7 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome)
 
 proc openStream(h3c: H3Conn, usid: uint64) =
   if usid notin h3c.streams:
+    inc h3c.opened
     h3c.streams[usid] = H3Stream(id: usid, contentLength: -1,
                                  respDeclaredLen: -1)
     beginLife(h3c.core, h3c.streams[usid].rs, HttpProtocol.Http3, h3c.remoteAddr)
@@ -928,8 +934,37 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
     dropStream(conn, sid, RequestOutcome.Aborted)
     result = true
 
+proc inUse(conn: H3Conn): bool =
+  ## Is a request or a WebSocket under way on this connection? Not one that is
+  ## answered, with the answer received, whatever the client leaves open.
+  if vqConnHeadPending(conn.vq) != 0: return true
+  for sid, st in conn.streams.mpairs:
+    if st.ws != nil: return true
+    if st.wsFinished or st.rejected: continue
+    if not st.rs.responded or st.rs.respStreaming: return true
+    if vqStreamUnacked(conn.vq, int64(sid)) > 0 and
+        vqStreamWriteShut(conn.vq, int64(sid)) == 0: return true
+
+proc h3SweepIdle*(conn: H3Conn, now, limit: int64, pinned: bool): bool =
+  ## keepAliveTimeout: close a connection on which nothing has been under way for
+  ## `limit` seconds, a client's PINGs or not. QUIC's own idle timeout does not, as
+  ## the PINGs that keep a quiet request alive (acceptConn in the shim) are
+  ## answered on an idle connection as well (#473). True if it was closed.
+  if conn.vq == nil or conn.closing: return false
+  if pinned or conn.inUse:
+    conn.idleSince = now + 1               # it may end any time before the next look
+  elif conn.opened != conn.openedSeen:
+    conn.idleSince = now                   # requests came and went since the last
+  conn.openedSeen = conn.opened
+  if now - conn.idleSince <= limit: return false
+  h3Goaway(conn)
+  h3Shutdown(conn)
+  h3GracefulClose(conn)
+  true
+
 proc h3CreditUploads*(conn: H3Conn, gap: int64) =
   ## The loop did not run for `gap` seconds, see creditStall in the event loop.
+  conn.idleSince = min(conn.idleSince + gap, monoSec())
   for st in conn.streams.mvalues:
     st.bodyAt += gap
     if st.rs.waitSince != 0: st.rs.waitSince += gap

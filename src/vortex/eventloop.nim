@@ -3327,8 +3327,9 @@ proc unsentInKernel(fd: int32): int =
 
 when not defined(plainHttp):
   proc sweepH3Stalls(loop: Loop) =
-    ## headerTimeout, responseTimeout and bodyTimeout over HTTP/3: requests that stand
-    ## still, and the HTTP/3 side of h2SweepStall. QUIC's idle timeout does not end such a
+    ## headerTimeout, responseTimeout, bodyTimeout and keepAliveTimeout over HTTP/3:
+    ## requests that stand still, connections without any, and the HTTP/3 side of
+    ## h2SweepStall. QUIC's idle timeout does not end such a
     ## connection: our own keep-alive PINGs, which the client's stack answers by
     ## itself, hold it open.
     let limit = loop.settings.bodyTimeout
@@ -3351,6 +3352,11 @@ when not defined(plainHttp):
           h3SweepUnanswered(H3Conn(slot.conn), slot.held, loop.core.nowSec,
                             loop.settings.responseTimeout):
         acted = true
+      if loop.settings.keepAliveTimeout > 0 and
+          h3SweepIdle(H3Conn(slot.conn), loop.core.nowSec,
+                      loop.settings.keepAliveTimeout, slot.totalPins > 0):
+        acted = true
+        continue
       if limit <= 0: continue
       # Pinned or not: it ends single streams, as a client's reset does, and what
       # the workers do for other requests must not suspend it.
