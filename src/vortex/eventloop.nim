@@ -740,6 +740,14 @@ proc later(loop: Loop, c: ptr Connection,
     try: {.gcsafe.}: step(loop, c)
     except Exception as e: loop.reportCaught(nil, e))
 
+proc endWs(loop: Loop, c: ptr Connection) =
+  ## The HTTP/1.1 WebSocket on `c` is over: deliver onClose (1006 if the peer sent no
+  ## close frame) and free what it held.
+  if not WsConn(c.ws).appClosed:
+    # Gone before the application was done with it (h2 notes it per stream) (#433).
+    noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
+  wsClosed(addr loop.core, c)
+
 proc closeConn(loop: Loop, c: ptr Connection,
                outcome = RequestOutcome.ClientGone) =
   ## `outcome` is what the requests still open on `c` end as (#430): a caller
@@ -782,8 +790,7 @@ proc closeConn(loop: Loop, c: ptr Connection,
   # any such dispatch becomes a graceful no-op (the caller reclaims its buffer /
   # sends nowhere) instead of re-pinning a dead slot.
   c.closeRequested = true
-  if (if c.ws != nil: not WsConn(c.ws).appClosed
-      else: c.leftOpen):
+  if c.ws == nil and c.leftOpen:
     # Gone before the response was complete (h2 notes it per stream) (#433).
     noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
   if c.rs.onBodyCb != nil:
@@ -816,8 +823,7 @@ proc closeConn(loop: Loop, c: ptr Connection,
     loop.core.addr.letGo c.rs.onRespDrain
     c.rs.drainKickQueued = false
     c.respBackedUp = false
-  if c.ws != nil:
-    wsClosed(addr loop.core, c)   # deliver onClose (1006 if no peer close)
+  if c.ws != nil: loop.endWs(c)
   if c.h2 != nil:
     h2NotifyClosed(c)             # the same, for every stream
   when not defined(plainHttp):
@@ -1014,10 +1020,10 @@ proc disarmWrite(loop: Loop, c: ptr Connection) =
   loop.dropWriteInterest(c)
 
 proc beginLingerClose(loop: Loop, c: ptr Connection) =
-  ## Half-close after flushing an error response, then drain the peer's
-  ## remaining bytes so close() sends a clean FIN instead of a RST that
-  ## would truncate the error the client hasn't read yet. Bounded by the
-  ## drain deadline and the connection cap.
+  ## Half-close after flushing an error response, or the close frame of a
+  ## WebSocket (#468), then drain the peer's remaining bytes so close() sends a
+  ## clean FIN instead of a RST that would truncate what the client hasn't read
+  ## yet. Bounded by the drain deadline and the connection cap.
   ##
   ## TLS takes the same path, with close_notify queued ahead of the FIN.
   ## close_notify is a TLS-layer record: it does nothing to stop the kernel
@@ -1038,6 +1044,9 @@ proc beginLingerClose(loop: Loop, c: ptr Connection) =
   if not c.registered or c.writeArmed or c.readQuiet:
     loop.setInterest(c, {Event.Read})
   c.setDeadline(loop, dkDrain)
+  # Its close frame is on the way: nothing is left for a WebSocket but to drain. Its
+  # onClose does not wait for the peer's FIN, nor its memory.
+  if c.ws != nil: loop.endWs(c)
 
 const
   drainPassReads = 32          # reads per loop pass: a fast sender must not keep
@@ -1132,7 +1141,10 @@ proc flushOut(loop: Loop, c: ptr Connection) =
   ## running user code (a handler, a body sink), whose own writes can find the
   ## client gone and close the connection; flushing then would shut down and
   ## register a closed fd number.
-  if c.state == csFree or c.closeRequested: return
+  ##
+  ## Nor on one in its linger close, which has written everything and half-closed:
+  ## that may have begun inside the callback whose batch is flushed now.
+  if c.state in {csFree, csDraining} or c.closeRequested: return
   template drainResume() =
     ## Refill from the write scheduler and resume producers parked on the buffer
     ## cap, with the flush held (#334): a resumed producer's res.write would
@@ -1231,8 +1243,10 @@ proc flushOut(loop: Loop, c: ptr Connection) =
       # This covers every close-after-response path (Connection: close, streaming
       # finish, drain shutdown, peer-half-close), not just error responses, and TLS
       # as well as plaintext: close_notify is a TLS record and does not stop the
-      # RST (#373). h2/ws keep the direct close unless lingerClose is set.
-      if c.lingerClose or (c.h2 == nil and c.ws == nil):
+      # RST (#373). So does a WebSocket's close frame, whose peer may be sending at
+      # that moment: closed directly, it lost our last messages and the frame to the
+      # RST (#468). h2 keeps the direct close unless lingerClose is set.
+      if c.lingerClose or c.h2 == nil:
         loop.beginLingerClose(c)
       else:
         loop.closeConn(c)
@@ -1934,9 +1948,10 @@ proc goingAway(loop: Loop, c: ptr Connection, ws: WebSocket) =
   ## Graceful shutdown: send this WebSocket its 1001 close, unless it is closing
   ## already. `c` is its connection, nil for h3.
   ##
-  ## The peer may be sending right now. Closing the socket with its bytes unread
-  ## makes the kernel send RST and drop our send queue, the close frame in it, so
-  ## the connection half-closes and drains instead (at most drainTimeoutSec).
+  ## The peer may be sending right now. Closing an h2 connection's socket with its
+  ## bytes unread makes the kernel send RST and drop our send queue, the close frame
+  ## in it, so the connection half-closes and drains instead (at most
+  ## drainTimeoutSec), as an HTTP/1.1 WebSocket's always does.
   if c != nil: c.lingerClose = true
   wscodec.close(ws, 1001, "going away")
 
@@ -2167,8 +2182,8 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     # which kqueue's edge-triggered filter allows, or a reset.
     if peerReset(c): loop.closeConn(c)
     return
-  if c.state == csClosing and c.h2 == nil and c.ws == nil and
-      not c.closeRequested:
+  if c.h2 == nil and not c.closeRequested and
+      (if c.ws == nil: c.state == csClosing else: WsConn(c.ws).isClosing):
     loop.discardInput(c)         # nothing more is parsed: keep the peer moving
     return
   template compactThenRetry() =

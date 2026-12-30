@@ -516,8 +516,6 @@ proc wsFail*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## A callback of this WebSocket raised: it will not go on with what it was doing,
   ## so the WebSocket is closed (1011), and nothing else on its connection (#455).
   if w.ended: return                     # by the callback: `c` may be gone
-  if c != nil and w.flush == wsFlushH1:
-    c.lingerClose = true                 # the peer may be sending (see goingAway)
   failClose(core, c, w, 1011)
 
 proc validUtf8(s: openArray[char]): bool =
@@ -1061,13 +1059,6 @@ proc wsConnForH3*(core: ptr LoopCore, fd: int32, gen: uint32,
     return WsConn(core.hooks.wsH3Lookup(cast[pointer](core), fd, gen, stream))
   nil
 
-proc lingerIfUnread(c: ptr Connection, w: WsConn) =
-  ## The application closes an HTTP/1.1 WebSocket whose reading is paused. Closing
-  ## a socket that holds unread bytes makes the kernel reset the connection, which
-  ## can destroy our close frame: half-close, and discard them, instead.
-  if c != nil and w.flush == wsFlushH1 and (w.readPaused or c.readParked):
-    c.lingerClose = true
-
 proc wsFlushRaw*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                  data: string, close: bool) =
   ## Enqueue an already-serialized frame from an off-loop sender and flush it
@@ -1079,7 +1070,6 @@ proc wsFlushRaw*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     return
   put(c, w, dst): dst.add data
   if close:
-    lingerIfUnread(c, w)
     w.closeSent = true
     w.appClosed = true
     w.wantClose = true
@@ -1181,7 +1171,6 @@ proc close*(ws: WebSocket, code: uint16 = 1000, reason = "") {.gcsafe, raises: [
       if w.isOver: return
       w.closeSent = true
       w.appClosed = true
-      lingerIfUnread(c, w)
       put(c, w, dst): dst.appendClose(code, reason)
       w.wantClose = true
       w.flush(ws.core, c, w)

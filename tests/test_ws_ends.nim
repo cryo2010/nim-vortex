@@ -1,5 +1,6 @@
 ## How a WebSocket ends, and what a client can make one hold, the same over HTTP/1.1,
-## HTTP/2 and HTTP/3: the client that never reads (#483, #484), that sends more than the application keeps
+## HTTP/2 and HTTP/3: the client that never reads (#483, #484), that is still
+## sending when the server closes (#468), that sends more than the application keeps
 ## up with (#469), that ends its side while its messages wait (#487). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
@@ -379,6 +380,20 @@ for kind in Kind:
       p.close()
 
   suite "the end, " & $kind:
+    test "a client that is still sending gets the close frame (#468)":
+      for i in 0 ..< 5:
+        start()
+        var p = open(kind, "/onMessage/close")
+        # The first message closes it, the rest is on its way.
+        p.send text("x")
+        for i in 0 ..< 60: p.send text(repeat('y', 60_000))
+        check p.sees(p.ended or p.reset >= 0)
+        check p.closeCode == 4001
+        if kind != h2: check p.reset < 0
+        check closedOnce()
+        check handled.load == 1
+        p.close()
+
     test "what came before the client's end is handled first (#487)":
       for how in ["close frame", "end only", "close frame alone"]:
         checkpoint how

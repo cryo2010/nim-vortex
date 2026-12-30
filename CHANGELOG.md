@@ -439,6 +439,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers, which `maxWsSendBacklog` did not count. One that is behind has a single
   pong waiting, for its latest ping. A full send backlog also takes about what it
   holds and no longer several times that. (#484)
+- An HTTP/1.1 client still sending when the server closed its WebSocket could lose
+  the last messages and the close frame to a connection reset. The server now ends
+  its side and reads on for up to 5 seconds, as after an error response. (#468)
 - Over HTTP/2 and HTTP/3, small messages that waited behind a `ws.blocking:` body
   were taken for one that was too big, and the WebSocket was closed with 1009. The
   client is now held up by flow control, as over HTTP/1.1. (#469)
