@@ -246,6 +246,22 @@ suite "HTTP/1 half-close: every response is whole":
         check got.endsWith("\r\n\r\nok")
         check got.len > medLen
 
+  test "the last of them says that the connection ends":
+    gate.store(false)
+    let before = held.load
+    let s = connectTimeout(port2, 20_000)
+    s.send("GET /defer HTTP/1.1\r\nHost: x\r\n\r\n" &
+           "GET / HTTP/1.1\r\nHost: x\r\n\r\n".repeat(2))
+    check until(proc(): bool = held.load > before)
+    s.fin()
+    sleep(100)
+    gate.store(true)
+    let got = s.recvUntilClose(20_000).toLowerAscii
+    s.close()
+    check got.count("http/1.1 200") == 3
+    check got.count("connection: close") == 1
+    check got.find("connection: close") > got.rfind("http/1.1 200")
+
   test "a WebSocket accepted for a half-closed client is closed, not kept":
     let s = request(port2, "/ws", extra = "Upgrade: websocket\r\n" &
       "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &

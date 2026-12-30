@@ -40,6 +40,12 @@ proc upload(req: Request, res: Response) {.gcsafe.} =
       lastBody.store(req.bodyComplete)
       res.send(Http200, "done")
 app.post("/up", upload, streaming = true)
+proc slowUpload(req: Request, res: Response) {.gcsafe.} =
+  req.onBody proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+    sleep(5)
+    calls.atomicInc
+    if last: res.send(Http200, "done")
+app.post("/slowup", slowUpload, streaming = true)
 proc produce(res: Response) {.gcsafe.} =
   while res.write("x".repeat(65536)): discard
   res.onDrain produce
@@ -298,6 +304,24 @@ suite "one client's work is spread over turns, and none of it is lost (#478)":
     let frames = c.readFrames(10_000, until = proc (f: seq[Frame]): bool =
       f.count(ftHeaders) == 100)
     check frames.count(ftHeaders) == 100
+    c.close()
+    srv.close()
+
+  test "a body sink that takes its time over each DATA frame":
+    var srv = serve()
+    var c = newH2TestConn(srv.port)
+    var batch = ""
+    batch.addRequest(1, h2Request("POST", "/slowup"), endStream = false)
+    c.sendAll(batch)
+    sleep(200)                 # the sink is there, so each frame is a call
+    batch = ""
+    for i in 1 .. n: batch.addData(1, "x", endStream = i == n)
+    c.sendAll(batch)
+    while calls.load == 0: sleep(1)
+    check ask(srv.port) in 1 .. n div 2
+    check c.readFrames(10_000, until = proc (f: seq[Frame]): bool =
+      f.hasResponse(1)).hasResponse(1)
+    check calls.load == n
     c.close()
     srv.close()
 
