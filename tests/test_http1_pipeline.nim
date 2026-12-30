@@ -42,6 +42,11 @@ template counted(path: string, body: untyped) =
 
 counted("/", res.send(Http200, "ok"))
 counted("/none", res.send(Http204, ""))
+counted("/none-worker"):
+  req.blocking: res.send(Http204, "")
+counted("/nap"):
+  sleep(300)
+  res.send(Http200, "nap")
 counted("/big", res.send(Http200, bigBody))
 counted("/file", res.sendFile(filePath))
 counted("/slow"):
@@ -222,6 +227,34 @@ suite "a client that pipelines and does not read costs one response (#453)":
       tail = tail[max(tail.rfind("HTTP/1.1 204") + 12, tail.len - 11) .. ^1]
     check n == whole
     s.close()
+    srv.close()
+
+  test "a report due for each, when a worker answers them one by one":
+    # Each has a pass of the loop to itself, so no batch ends.
+    var srv = serve(hook = true)
+    let s = smallWindow(srv.port)
+    discard s.flood(get("/none-worker").repeat(1000), 64 * 1024 * 1024)
+    let h = settled(srv.port)
+    checkpoint($h & ", requests taken: " & $calls.load)
+    check h.reports in 1 .. 64
+    s.close()
+    srv.close()
+
+  test "one that is not answered yet, in one piece with more than the buffer takes":
+    # It is found when the buffer is full, which may not grow then: a worker could be
+    # reading the request in it.
+    var srv = serve()
+    let other = connectTimeout(srv.port, 20_000)
+    other.send(get("/nap"))
+    while calls.load == 0: sleep(1)
+    let s = connectTimeout(srv.port, 20_000)
+    s.send(get("/later") & get("/").repeat(1500))      # all there when the nap ends
+    while calls.load < 2: sleep(5)
+    check held(srv.port).input <= 16 * 1024
+    check ask(srv.port, "/answer") == "ok"
+    while calls.load < 1502: sleep(5)
+    s.close()
+    other.close()
     srv.close()
 
   test "requests without end behind one that is not answered yet":
