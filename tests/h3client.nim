@@ -159,6 +159,9 @@ proc answer*(c: H3Raw, id: int64): Answer =
         result.status = parseInt(got[0][1])
     pos += int(size)
 
+proc serverControl*(c: H3Raw): int = int(cInLen(c.p, 3))
+  ## Bytes received on the server's control stream, its first: SETTINGS, GOAWAY.
+
 template waitFor*(c: H3Raw, limit: int, cond: untyped): bool =
   ## Drive the connection until `cond` holds; false if it does not in `limit`
   ## seconds.

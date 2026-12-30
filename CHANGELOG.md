@@ -471,6 +471,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
   offers with a duplicate or invalid parameter. An Extended CONNECT for another
   `:protocol` is answered 501 and not reset. (#488)
+- HTTP/3: when the shutdown grace is over, the requests of a connection that a
+  `blocking:` body holds are reported to `onComplete` and `onDisconnect` at once, and
+  the client is told with a `CONNECTION_CLOSE`. With a body that outlasted the hard
+  timeout none of it happened. Such a connection also gets its GOAWAY when the
+  shutdown begins. (#491)
 - A `req.onBody` sink on a route that is not streamed, such as one a middleware sets,
   leaves `req.body` as it is for the handler over HTTP/2 and HTTP/3 too. It was empty
   there. (#500)

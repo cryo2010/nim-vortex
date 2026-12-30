@@ -2680,7 +2680,13 @@ when not defined(plainHttp):
   proc h3FreeSlot(loop: Loop, idx: int) =
     let slot = addr loop.core.h3slots[idx]
     if slot.totalPins > 0:
-      slot.closeReq = true
+      # Only the freeing waits for the worker, which may never return: the client
+      # and the application hear now that it is over, as from closeConn (#491).
+      # (The worker has no part in the H3Conn: it reads its task's snapshot.)
+      if slot.conn != nil and not slot.closeReq:
+        slot.closeReq = true
+        h3EndAll(H3Conn(slot.conn), RequestOutcome.Aborted)
+        h3GracefulClose(H3Conn(slot.conn))
       return
     slot.closeReq = true         # before h3Free's teardown callbacks: a handler
                                  # they resume must not pin this slot again (as
@@ -3760,10 +3766,8 @@ proc beginDrain(loop: Loop) =
   when not defined(plainHttp):
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
-      # Skip a slot pinned by an h3 blocking: worker (see markDrain): touching
-      # H3Conn(slot.conn) here would race the worker's non-atomic ORC refcount.
-      if slot.totalPins == 0 and slot.conn != nil:
-        h3Goaway(H3Conn(slot.conn))   # RFC 9114 GOAWAY
+      # Also to one that a worker holds, as over HTTP/2 (see markDrain).
+      if slot.conn != nil: h3Goaway(H3Conn(slot.conn))   # RFC 9114 GOAWAY
   let grace = max(0, loop.settings.shutdownGrace)
   loop.drainDeadline = if grace > 0: deadlineIn(grace) else: loop.core.nowSec
 
@@ -3817,10 +3821,7 @@ proc drainSweep(loop: Loop) =
   when not defined(plainHttp):
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
-      # Skip a slot pinned by an h3 blocking: worker: h3FreeSlot would defer
-      # anyway, and this avoids materializing H3Conn(slot.conn) here while the
-      # worker holds the same ref (non-atomic ORC refcount race).
-      if slot.totalPins > 0: continue
+      if slot.totalPins > 0: continue        # not finished, as above
       if slot.conn != nil:
         let h3c = H3Conn(slot.conn)
         # Final GOAWAY (once), after beginDrain's notice went out on a prior
