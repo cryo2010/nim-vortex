@@ -2779,6 +2779,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- What may need a look when upgrading, each described under Fixed:
+  - `res.write` returns false also to give other connections a turn, and `onDrain`
+    follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
+    (#502, #505)
+  - `await res.write` and `drained()` raise `RequestGoneError` once the client has left.
+    (#479)
+  - `setCookie` raises `ValueError` for a `;` or a control character. (#496)
+  - A WebSocket callback that raises closes its WebSocket with 1011. (#455)
+  - Compressed responses have a weak `ETag` and no `Accept-Ranges`. (#490)
+  - Timeouts never fire early, and may be up to 2 s late. (#458)
+  - `responseTimeout` and `keepAliveTimeout` now work over HTTP/2 and HTTP/3 as well.
+    (#457, #473, #482)
+  - Requests and WebSocket handshakes that break their RFC are refused more strictly.
+    (#465, #488)
+  - A second server on a port that the process already serves is refused. (#501)
+  - `--mm:refc`, and `--mm:orc` on 32 bit targets, no longer compile. (#489, #523)
+  - The new checks cost some CPU for each request: about 11 to 16% more instructions
+    for the smallest ones.
 - Small HTTP/2 responses cost much less CPU: a server that `res.send`s a few bytes
   per request answers 40% (Linux) to 80% (macOS) more of them. That undoes the
   slowdown that came with the write scheduler of 0.5.0, and more. Such a response is
@@ -2831,9 +2849,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An async handler's loop-thread `res.send` that answers a request after the
   handler has suspended now ends the request at the `send`, not when the
-  handler returns: the connection moves on to the next request at once, the
-  handler's later reads of `req` come back empty and its later calls on `res`
-  are no-ops. Read what you need from `req` before answering. (#412)
+  handler returns: the connection moves on to the next request at once, and the
+  handler's later calls on `res` are no-ops. (#412)
 - WebSocket: frames sent from an `onMessage` handler, or by a worker's burst
   through the outbox, are written to the socket once per batch instead of once
   per message (`Connection.flushHold`), and HTTP/1 frames are serialized
@@ -2850,9 +2867,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy reads maintained counters instead of scanning the stream table on every
   input event. (#332, #334, #339)
 - `sendFile` over HTTP/2 dispatches the next disk read before writing the chunk
-  that arrived, so the read overlaps the write instead of idling the socket;
-  the read-ahead budget is one chunk (256 KiB) measured before the write, which
-  keeps the same per-stream ceiling. (#340)
+  that arrived, so the read overlaps the write instead of idling the socket. (#340)
 - `writeTimeout` now defaults to 30 s (was 0, off), matching `bodyTimeout`, so a
   slow-reading client that stops draining a response is reaped out of the box.
   It is idle-style (re-armed on every partial write), so a response that keeps
