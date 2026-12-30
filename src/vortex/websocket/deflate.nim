@@ -69,9 +69,12 @@ proc close*(inf: var Inflator) =
 proc compress*(d: var Deflator, data: openArray[char]): string =
   ## Deflate one message: sync-flush, then strip the 4-byte tail. Empty input
   ## returns "" (callers send empty messages uncompressed anyway) rather than
-  ## dereferencing data[0] out of bounds. A deflate error raises, so a truncated
-  ## frame is never emitted onto the (stateful) pmd stream (R13).
+  ## dereferencing data[0] out of bounds. A deflate error, or a Deflator that could
+  ## not be made, raises, so a truncated frame is never emitted onto the (stateful)
+  ## pmd stream (R13).
   if data.len == 0: return ""
+  if not d.inited:
+    raise newException(ValueError, "permessage-deflate: no deflate state")
   d.strm.nextIn = cast[ptr uint8](unsafeAddr data[0])
   d.strm.availIn = cuint(data.len)
   var outbuf = newString(max(64, data.len div 2 + 16))

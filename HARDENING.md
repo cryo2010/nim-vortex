@@ -140,6 +140,14 @@ blasting (`tests/test_h3_udp_flood.nim` asserts it, with a 5 s bound).
   provoked it, so the amplification factor is below 1 and this is not a
   reflection vector, but it is work an off-path sender can make the server do.
 
+A build with `-d:wsDeflate` adds 270 to 340 KB for each WebSocket that negotiated
+permessage-deflate, most of it for sending: zlib's window and tables, which last as
+long as the socket so that a message can refer to earlier ones. Each direction is
+allocated with the first compressed message that goes that way, so a silent socket
+costs nothing, but a client can bring both about with one small message to a handler
+that answers. For many sockets with little to compress, leave the flag out or set
+`wsCompression = false`.
+
 ### Timeouts
 
 In seconds, on a clock that counts whole ones: a timeout is never early, and up to

@@ -121,8 +121,13 @@ type
                              ## then the connection dying), and `pmd` stays
                              ## true, so this is what makes the free idempotent
       msgCompressed: bool    ## the in-progress message's first frame had RSV1
-      deflate: Deflator      ## compresses outbound messages
-      inflate: Inflator      ## decompresses inbound messages
+      pmdWindow: int         ## what was negotiated for `deflate`,
+      serverNoCtx: bool
+      clientNoCtx: bool      ## and for `inflate`
+      deflate: Deflator      ## compresses outbound messages. Both are made for the
+      inflate: Inflator      ## first message that needs them, `inflate` decompresses
+                             ## inbound ones: together they take some 300 KB, and
+                             ## most sockets of a push server never receive any
 
 const
   wsMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -460,13 +465,11 @@ proc wsSetup*(core: ptr LoopCore, fd: int32, gen: uint32, maxMessage: int,
     if core.config.wsCompression and extensionsOffer.len > 0:
       let neg = negotiatePmd(extensionsOffer)
       if neg.accept:
-        w.deflate = initDeflator(neg.serverWindow, neg.serverNoCtx)
-        w.inflate = initInflator(neg.clientNoCtx)
-        if w.deflate.inited and w.inflate.inited:
-          w.pmd = true
-          result.extensions = neg.respHeader
-        else:
-          w.deflate.close(); w.inflate.close()
+        w.pmd = true
+        w.pmdWindow = neg.serverWindow
+        w.serverNoCtx = neg.serverNoCtx
+        w.clientNoCtx = neg.clientNoCtx
+        result.extensions = neg.respHeader
 
 proc wsAccept*(core: ptr LoopCore, c: ptr Connection, clientKey: string,
                maxMessage: int, extensionsOffer = "", protocolsOffer = "",
@@ -629,6 +632,10 @@ proc dispatchMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   ## which zlib allocates anyway.
   when defined(wsDeflate):
     if compressed:
+      if not w.inflate.inited: w.inflate = initInflator(w.clientNoCtx)
+      if not w.inflate.inited:
+        failClose(core, c, w, 1011)      # no memory for it
+        return false
       let r = w.inflate.decompress(data, w.maxMessage)
       case r.status
       of dsTooBig: failClose(core, c, w, 1009); return false   # bomb / too big
@@ -1163,6 +1170,8 @@ proc sendFrame(ws: WebSocket, op: WsOpcode,
         if w.pmd and (op == opText or op == opBinary) and data.len > 0:
           var comp: string
           try:
+            if not w.deflate.inited:
+              w.deflate = initDeflator(w.pmdWindow, w.serverNoCtx)
             comp = w.deflate.compress(data)
           except CatchableError:
             # A deflate failure corrupts the stateful pmd stream (context
