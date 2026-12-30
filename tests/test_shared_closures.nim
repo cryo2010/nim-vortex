@@ -452,6 +452,41 @@ when defined(gcOrc):
       srv.close()
       check head(cast[pointer](app)).rc shr rcShift > 1 shl 56
 
+    test "which refs behind others are found, as the guide has it (#489)":
+      type
+        Store = ref object of RootObj
+          name: string
+        Node = ref object
+          next: Node
+        Entry = object
+          store: Store
+          node: Node
+        State = ref object                   # not part of a cycle itself
+          title: string
+          byName: Table[string, Store]
+          entries: seq[Entry]
+        Nodes = ref object
+          byName: Table[string, Node]
+      proc found[T](x: ref T): bool = isSharedRef(cast[pointer](x))
+      proc run() =
+        let direct = Node(next: Node())
+        let state = State(title: "s", entries: @[Entry(store: Store(name: "e"))])
+        state.byName["a"] = Store(name: "a")
+        var stores: Table[string, Store]
+        stores["b"] = Store(name: "b")
+        let entries = @[Entry(store: Store(name: "c"))]
+        let nodes = Nodes()
+        nodes.byName["n"] = Node()
+        var use = proc () =
+          echo direct.isNil, state.title, stores.len, entries.len, nodes.byName.len
+        share([slot use])
+        check found(direct) and found(direct.next)
+        check found(stores["b"]) and found(entries[0].store)
+        check found(state) and found(state.byName["a"]) and found(state.entries[0].store)
+        # Not found. If that changes with a new Nim, the guide can say so.
+        check not found(nodes.byName["n"])
+      run()
+
     test "a 32 bit target is refused, whose counts are too small (#489)":
       const file = currentSourcePath.parentDir.parentDir / "src/vortex/sharedrefs.nim"
       proc build(mm: string): string =

@@ -26,13 +26,21 @@ proc greet(name: string): RequestHandler =       # one `name` for all loops
 - Reading *through* a captured `ref` is safe. **Copying** it (`let s = store`, or
   passing it to an `{.async.}` proc, which keeps its arguments) changes its reference
   count, which Nim does not do atomically. vortex takes care of the refs that Nim's
-  cycle collector can find: closures, and types that can be part of a cycle. For any
-  other type, a plain `ref object` of strings, say, build with `--mm:atomicArc`, which
-  makes every count atomic. If you need the cycle collector, `-d:gcAtomicArc` with
-  `--mm:orc` does it for exactly those refs, except for an inheritable type that is
-  marked `{.acyclic.}`: leave the mark out. The define must come **after** `--mm:orc`
-  on the command line. Nim 2.4 silently drops one that comes before, or that is in a
-  `.nims` file while `--mm:orc` is on the command line.
+  cycle collector can find: closures, and **inheritable** types, which a type of your
+  own becomes with `ref object of RootObj`. It finds those wherever they are, in
+  tables and in other objects too.
+- Any other `ref` that handlers copy needs `--mm:atomicArc`, which makes every count
+  atomic: a plain `ref object`, a `JsonNode`, a node of a tree or a linked list. (vortex
+  does find a type that refers to itself when a closure captures it directly, but not
+  in a `Table` or behind a plain `ref object`.) If you need the cycle collector,
+  `-d:gcAtomicArc` with `--mm:orc` makes the counts atomic of types that cannot be part
+  of a cycle, a `JsonNode` or an object of strings, say, but **not** those of a type that
+  refers to itself, nor of an inheritable one marked `{.acyclic.}`: leave the mark out.
+  The define must come **after** `--mm:orc` on the command line. Nim 2.4 silently drops
+  one that comes before, or that is in a `.nims` file while `--mm:orc` is on the command
+  line.
+- A **global** is not captured, so vortex does not see it. To share a `ref`, hand it to
+  a proc that makes the handler, as above.
 - **vortex can only take care of what is there when the first server that uses it
   starts.** A closure or `ref` that is put into shared state later (a list of
   subscribers, a cache of objects) has an ordinary count. Two loops that copy it can

@@ -39,6 +39,12 @@
 ##   `ref object` of strings, say). The walk cannot find those. Reading through one is
 ##   fine; a handler that copies one needs `--mm:atomicArc`, or `-d:gcAtomicArc` after
 ##   `--mm:orc`, which makes the count of exactly those refs atomic.
+## - What is behind such a ref, or in a seq or table whose elements cannot be part of a
+##   cycle *of their own*, though its type can: a `Node = ref object` with a `next: Node`
+##   in a `Table[string, Node]`. ORC has no need to go there, and `-d:gcAtomicArc` does
+##   not make those counts atomic. Only an inheritable type and a closure are traced
+##   wherever they are, since anything may derive from the one and be in the other. (#489)
+## - Globals, which no closure captures.
 ## - A collection on a thread that never called `guardThread`, one of the application's
 ##   own that copies closures it got from a handler.
 ##
