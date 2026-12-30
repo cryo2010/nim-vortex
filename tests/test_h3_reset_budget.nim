@@ -38,8 +38,6 @@ when not defined(plainHttp):
   writeFile(bigFile, repeat('f', 4 shl 20))
   app.post("/file", proc (req: Request, res: Response) {.gcsafe.} =
     {.gcsafe.}: res.sendFile(bigFile), streaming = true, maxBodySize = 10)
-  app.post("/buffered", proc (req: Request, res: Response) {.gcsafe.} =
-    res.send(Http200, "ok"))
   proc aborts(req: Request, res: Response) {.gcsafe.} =
     res.sendHead(Http200, "text/plain")
     discard res.write("part")
