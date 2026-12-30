@@ -1376,6 +1376,13 @@ proc mergedWith*(h: ResponseHeaders,
     if not overridden: result.add (pn, pv)
   for pair in sendArg: result.add pair
 
+proc dropRanges*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
+  ## Internal: the pending `res.headers` of `key` meet a body that vortex has
+  ## compressed. `codedHeaders` leaves Accept-Ranges out, and merging these would
+  ## put it back (#490). Loop thread only.
+  if core.respHeaders.len > 0:
+    core.respHeaders.withValue(key, pending): pending[].del "accept-ranges"
+
 proc headersHaveCt(h: openArray[(string, string)]): bool =
   for (n, _) in h:
     if cmpIgnoreCase(n, "content-type") == 0: return true
@@ -1620,7 +1627,8 @@ proc finalCode(code: HttpCode): HttpCode =
   Http500
 
 proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
-             contentType: string, headers: openArray[(string, string)]) =
+             contentType: string, headers: openArray[(string, string)],
+             answer = akPlain) =
   let code = finalCode(code)
   if currentThreadId() != res.core.threadId:
     # Off-loop (a worker or an app-owned thread): pack protocol-neutrally; the
@@ -1640,10 +1648,12 @@ proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
     push(res.core.outbox, OutMsg(
       fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
       code: int32(code), data: packResponse(contentType, headers, body),
-      release: res.relKind))
+      answer: answer, release: res.relKind))
     res.markWorkerAnswered()
     return
   if not res.cutStreamed():
+    if answer == akCompressed:
+      res.core.dropRanges(reqKey(res.fd, res.gen, res.stream, res.serial))
     applyOnLoop(res, int(code), contentType, headers, body)
 
 proc failTask(res: Response) =
@@ -1655,7 +1665,7 @@ proc failTask(res: Response) =
   elif not workerTaskAnswered:
     push(res.core.outbox, OutMsg(
       fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
-      code: 500, data: packResponse("text/plain", [], msg), n64: 1,
+      code: 500, data: packResponse("text/plain", [], msg), answer: akFailed,
       release: res.relKind))
     res.markWorkerAnswered()
 
@@ -1800,7 +1810,7 @@ proc sendBody(res: Response, code: HttpCode, body: openArray[char],
       if packed.len > 0 and packed.len < body.len:
         # A Content-Type set in res.headers wins over `writeCt`, as ever.
         sendRaw(res, code, packed, if allCt.len > 0: "" else: writeCt,
-                codedHeaders(all, enc))
+                codedHeaders(all, enc), akCompressed)
         return
   sendRaw(res, code, body, writeCt, headers)
 

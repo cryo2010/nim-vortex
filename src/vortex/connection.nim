@@ -96,6 +96,11 @@ type
   TaskRun* = proc (box: pointer, run: bool) {.nimcall, gcsafe.}
     ## Run a posted task, or with `run = false` only free it.
 
+  AnswerKind* = enum
+    akPlain                   ## what the application sent, as it is
+    akCompressed              ## compressed by vortex, see dropRanges
+    akFailed                  ## the 500 of a body that raised, see failTask
+
   OutMsg* = object
     ## A message produced off-loop (worker thread), routed back to the
     ## owning event loop. HTTP responses arrive in protocol-neutral packed
@@ -121,8 +126,8 @@ type
     user*: pointer            ## omBlockingDone: the boxed result.
                               ## omSendFile: a BlockingDataProc
     buf*: pointer             ## omFileChunk: the pooled read buffer (code = bytes read)
-    n64*: int64               ## total Content-Length (omFileStart). omHttp: 1
-                              ## for the 500 of a body that raised, see failTask
+    n64*: int64               ## total Content-Length (omFileStart)
+    answer*: AnswerKind       ## omHttp
     release*: PinRelease      ## the pin this message releases when applied
                               ## (prNone = none). Exactly one message per pin
                               ## acquisition carries a non-prNone release: a

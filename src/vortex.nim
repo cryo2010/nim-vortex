@@ -41,7 +41,7 @@ export request except closeDue, dispatchBlockingData, dispatchBlockingResult,
                       promptBody, BodySink, noteRoute, reportError,
                       handlerRaised, setBodyLimit,
                       withPending, codingFor, codedHeaders,
-                      cutStreamed, ownsConnection
+                      cutStreamed, ownsConnection, dropRanges
 export server
 export routing
 export cors

@@ -396,6 +396,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now keeps up to 16 MiB of answered requests and 4 MiB of requests whose client left;
   one past that reads as empty. A body was also kept for a client that left in the
   middle of a response, and is not any more. (#492)
+- `Accept-Ranges` set in `res.headers` is left out of a response that `res.send`
+  compresses, as it is when set anywhere else: there are no ranges of the compressed
+  copy to be had. (#490)
 - Over HTTP/1.1 a handler that raises, or accepts, after its request was answered no
   longer reaches the WebSocket that a later request opened on the same connection. The
   raise closed it with code 1011, and `req.acceptWebSocket`, which refuses then,

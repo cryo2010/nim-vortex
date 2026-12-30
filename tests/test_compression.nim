@@ -83,14 +83,17 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
     res.finish()
   of "/pending":
     # Set ahead of the send, as a middleware does.
+    res.headers["Accept-Ranges"] = "bytes"
     res.headers["ETag"] = "\"mw\""
     res.headers["Vary"] = "Origin"
     res.send(Http200, bigText)
   of "/pending-worker":
+    res.headers["Accept-Ranges"] = "bytes"
     res.headers["ETag"] = "\"mw\""
     res.headers["Vary"] = "Origin"
     req.blocking: res.send(Http200, bigText)
   of "/pending-stream":
+    res.headers["Accept-Ranges"] = "bytes"
     res.headers["ETag"] = "\"mw\""
     res.headers["Vary"] = "Origin"
     res.sendHead(Http200, "text/plain")
@@ -391,7 +394,10 @@ proc rangeSuite(proto, exe, origin: string) =
         check head.field("content-encoding") == "gzip"
         check head.field("vary") == "Origin, accept-encoding"
         check head.field("etag") == "W/\"mw\""
+        check head.field("accept-ranges") == ""        # #490
         check gunzipBytes(body) == bigText
+        let (plain, _) = get(path)
+        check plain.field("accept-ranges") == "bytes"
       for path in ["/pending-encoded", "/pending-encoded-worker"]:
         let (head, body) = get(path, "Accept-Encoding: gzip")
         check head.field("content-encoding") == "x-own"

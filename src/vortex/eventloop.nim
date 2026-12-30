@@ -2848,7 +2848,7 @@ proc answersOpen(loop: Loop, m: OutMsg): bool =
   ## A worker's whole response for a request whose streamed one is open: that is cut
   ## instead (#498).
   Response(core: addr loop.core, fd: m.fd, gen: m.gen, stream: m.stream,
-           serial: m.serial).cutStreamed(tell = m.n64 == 0)
+           serial: m.serial).cutStreamed(tell = m.answer != akFailed)
 
 proc applySendFile(loop: Loop, m: OutMsg) =
   ## A `sendFile` from another thread (#424): dispatch it, now that this is the
@@ -2978,6 +2978,8 @@ when not defined(plainHttp):
     if loop.unpinH3ThenSkip(slot, idx, m.release, m.stream): return
     h3Touched = true
     if loop.answersOpen(m): return
+    if m.answer == akCompressed:
+      loop.core.addr.dropRanges(reqKey(m.fd, m.gen, m.stream, m.serial))
     let bodyStart = unpackResponseInto(m.data, loop.unpackCt, loop.unpackHeaders)
     h3Apply(addr loop.core, m.fd, m.gen, m.stream, int(m.code),
             loop.unpackCt, loop.unpackHeaders,
@@ -3093,6 +3095,8 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
     return
   if staleReq: return
   if not loop.answersOpen(m):
+    if m.answer == akCompressed:
+      loop.core.addr.dropRanges(reqKey(m.fd, m.gen, m.stream, m.serial))
     let bodyStart = unpackResponseInto(m.data, loop.unpackCt, loop.unpackHeaders)
     applyResponse(addr loop.core, c, m.stream, int(m.code), loop.unpackCt,
                   loop.unpackHeaders,
