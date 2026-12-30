@@ -1868,9 +1868,14 @@ proc endHalfClosed(loop: Loop, c: ptr Connection, wrote: bool) =
     let owed = wrote or c.pendingOut > 0
     h2PeerDone(c)
     if c.h2 == nil or c.closeRequested: return    # its callbacks closed it (#481)
-    if h2AllDone(c) and not owed:
-      loop.closeConn(c)                # as for an idle HTTP/1 connection below
-    else: loop.flushOut(c)             # which closes it after the last response
+    # What that wrote has to go out too: the close frame of a WebSocket, or the
+    # reset of a request that was cut short (#481).
+    if c.pendingOut > 0 or owed or not h2AllDone(c):
+      loop.flushOut(c)                 # which closes it after the last response
+    if c.h2 != nil and not owed and h2AllDone(c) and c.pendingOut == 0:
+      # As for an idle HTTP/1 connection below: no response needs a linger-close,
+      # which over TLS would wait for a FIN that need not come.
+      loop.closeConn(c)
   elif c.pipeHeld: discard         # there are more requests, see nextRequests
   elif c.awaitingResponse:
     # The response is still owed (a deferred or worker one) or mid-stream (a

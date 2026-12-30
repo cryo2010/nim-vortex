@@ -523,6 +523,21 @@ for kind in Kind:
       check closedOnce()
       p.close()
 
+    if kind == h2:
+      test "a TCP half-close gets the answers and a close frame (#481)":
+        for late in [false, true]:
+          checkpoint(if late: "after the answers" else: "behind the messages")
+          start()
+          var p = open(kind)
+          p.send text("one") & text("two")
+          if late: check p.sees(p.texts.len == 2)
+          check shutdown(p.c.sock.getFd, SHUT_WR) == 0
+          check p.sees(p.ended)
+          check p.texts == @["one", "two"]
+          check p.closeCode == 1000
+          check closedOnce()
+          p.close()
+
     if kind != h1:
       test "trailers are an error (#470)":
         # Of the stream over HTTP/2 (RFC 9113 8.5), of the connection over HTTP/3

@@ -403,6 +403,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer reaches the WebSocket that a later request opened on the same connection. The
   raise closed it with code 1011, and `req.acceptWebSocket`, which refuses then,
   returned a handle that wrote to it. (#518)
+- An HTTP/2 client that half-closed its connection (a TCP FIN, or a `close_notify`)
+  lost the last frames it was owed if nothing else was on its way: a WebSocket ended
+  without a close frame, and a request cut short without its `RST_STREAM`. (#481)
 - An HTTP/2 client that closed its connection could crash the server, if a callback
   that ended one of its streams (`onClose` of a WebSocket, the last call of a body
   sink) wrote to another stream of that connection, as a chat room does. The write

@@ -348,6 +348,19 @@ suite "HTTP/2 half-close (#481)":
     c.close()
     check until(proc(): bool = heldConns(portH2) == 0, 3000)
 
+  test "a request cut short is reset before the connection closes (#481)":
+    var c = open(["/"])
+    check c.readFrames(20_000, until = proc (f: seq[Frame]): bool =
+      f.bodyLen(1) == 2).bodyLen(1) == 2
+    var f = ""
+    f.addRequest(3, {":method": "POST", ":scheme": "http", ":authority": "x",
+                     ":path": "/", "content-length": "10"}, endStream = false)
+    f.addData(3, "half")
+    c.sendRaw(f)
+    c.sock.fin()
+    check c.rest().rstError(3) == int(errCancel)
+    c.close()
+
   test "a connection without requests is closed at once":
     for paths in [@[], @["/"]]:
       var c = open(paths)
