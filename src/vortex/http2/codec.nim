@@ -100,7 +100,6 @@ type
     decoder*: HpackDecoder
     parsePos*: int                   ## consumed offset in conn.rbuf
     connSendWindow*: int32
-    peerMaxFrame*: int
     peerInitialWindow*: int32
     prefaceDone*: bool
     sawFirstFrame*: bool      ## the first frame after the preface was seen
@@ -250,6 +249,11 @@ type
 
 const
   ourMaxFrameSize = defaultMaxFrameSize
+  sentMaxFrame = defaultMaxFrameSize
+    # Largest frame we send, also to a peer that would take more (up to 16 MiB).
+    # Streams take turns by the frame, and the write buffer is checked after
+    # each: one of 8 MiB held the other streams back for as long, and left no
+    # backlog that ws.onDrain could report the end of (#480).
   defaultUrgency* = 3'u8          ## RFC 9218 default urgency when none is signalled
   maxPendingPriority = 128        ## cap on buffered pre-HEADERS PRIORITY_UPDATEs
 
@@ -311,7 +315,6 @@ proc newH2Conn*(core: ptr LoopCore, maxBody, maxHeaderList,
     core: core,
     decoder: initHpackDecoder(4096, maxDecoded = maxHeaderList),
     connSendWindow: defaultInitialWindow,
-    peerMaxFrame: defaultMaxFrameSize,
     peerInitialWindow: defaultInitialWindow,
     maxBody: maxBody,
     maxHeaderList: maxHeaderList,
@@ -807,13 +810,13 @@ proc emitTableSizeUpdate(h2: H2Conn, hb: var string) =
 proc emitHeaderBlock(h2: H2Conn, c: ptr Connection, sid: uint32,
                      hb: string, firstFrameFlags: uint8 = 0) =
   ## Chunk an encoded header block into a HEADERS frame followed by CONTINUATION
-  ## frames, each <= peerMaxFrame, with END_HEADERS on the last fragment (RFC
+  ## frames, each <= sentMaxFrame, with END_HEADERS on the last fragment (RFC
   ## 9113 6.2 / 6.10). `firstFrameFlags` (e.g. flagEndStream) rides the first
   ## frame only. One home for the easy-to-get-wrong CONTINUATION-splitting rule.
   var off = 0
   var first = true
   while first or off < hb.len:
-    let chunk = min(hb.len - off, h2.peerMaxFrame)
+    let chunk = min(hb.len - off, sentMaxFrame)
     var flags = if off + chunk >= hb.len: flagEndHeaders else: 0'u8
     if first: flags = flags or firstFrameFlags
     c.wbuf.addFrameHeader(chunk,
@@ -899,8 +902,8 @@ proc noteDataSent(h2: H2Conn, c: ptr Connection, isWs: bool) {.inline.} =
     c.stall.respEnd = c.stall.taken + pendingOut(c)
 
 proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
-  ## Emit exactly one DATA frame for a stream, bounded by the peer max frame
-  ## size and both flow-control windows. Returns true if a body frame went out.
+  ## Emit exactly one DATA frame for a stream, bounded by sentMaxFrame
+  ## and both flow-control windows. Returns true if a body frame went out.
   ## Terminal handling for an empty backlog that owes END_STREAM: emit trailers
   ## (trailing HEADERS) or a bare END_STREAM DATA, then drop the stream.
   let st = h2.findStream(sid)
@@ -914,7 +917,7 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
         c.wbuf.addFrameHeader(0, ftData, flagEndStream, sid)
         h2.completeStream(c, sid)
     return false
-  var chunk = min(remaining, h2.peerMaxFrame)
+  var chunk = min(remaining, sentMaxFrame)
   chunk = min(chunk, int(st.sendWindow))
   chunk = min(chunk, int(h2.connSendWindow))
   if chunk <= 0: return false                # blocked on a window; re-enter on UPDATE
@@ -1124,7 +1127,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
   ##   * the write buffer is under respHighWater, the same cap the scheduler
   ##     stops at, re-checked per frame so one write cannot buffer a whole
   ##     response in RAM.
-  ## Frame shape is emitOneFrame's: bounded by SETTINGS_MAX_FRAME_SIZE and both
+  ## Frame shape is emitOneFrame's: bounded by sentMaxFrame and both
   ## flow-control windows, never padded. `last` says that `data` ends the response
   ## (a buffered one, h2Respond): the frame with its last byte then carries
   ## END_STREAM, and the caller completes the stream. A mid-body write leaves it
@@ -1137,7 +1140,7 @@ proc h2WriteDirect(h2: H2Conn, c: ptr Connection, sid: uint32,
   var frames = 0
   while off < data.len and h2.connSendWindow > 0 and st.sendWindow > 0 and
         pendingOut(c) < respHighWater:
-    var chunk = min(data.len - off, h2.peerMaxFrame)
+    var chunk = min(data.len - off, sentMaxFrame)
     chunk = min(chunk, int(st.sendWindow))
     chunk = min(chunk, int(h2.connSendWindow))
     let ends = last and off + chunk == data.len
@@ -2457,7 +2460,7 @@ proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     of setMaxFrameSize:
       if value < 16384'u32 or value > 16777215'u32:
         h2.connError(c, errProtocol); return
-      h2.peerMaxFrame = int(value)
+      # Nothing to keep: what we send fits the smallest one allowed (sentMaxFrame).
     of setEnablePush:
       if value > 1'u32: h2.connError(c, errProtocol); return
     of setHeaderTableSize:

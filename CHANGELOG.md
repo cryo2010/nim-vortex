@@ -384,6 +384,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 1.5 MB over HTTP/2 and HTTP/3: 1000 such streams, four connections' worth, were
   enough to use up the memory of a small host. There, files and ranges over
   128 KiB are streamed; it was 512 KiB. (#477)
+- HTTP/2: frames are 16 KiB at most, also for a client that takes larger ones. A
+  response or WebSocket message went out as one frame of up to 16 MiB, which held up
+  every other stream, and `ws.onDrain` was never called for it. (#480)
 - One client can no longer keep an event loop to itself. While a connection had input
   waiting, the loop read and handled it, and every other client of that loop waited: for
   as long as somebody sent small HTTP/2 frames, WebSocket frames, chunks, TLS key updates
