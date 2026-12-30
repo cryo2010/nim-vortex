@@ -352,7 +352,9 @@ proc classifyH3Headers*(headers: openArray[(string, string)]): H3HeaderKind =
   of rhWebSocket: h3hWebSocket
 
 # --- shim callbacks (all loop-thread) ---------------------------------------
-proc h3GracefulClose*(conn: H3Conn, code = 0'u64) {.gcsafe.}
+const h3NoError = 0x0100'u64                   # RFC 9114 8.1
+
+proc h3GracefulClose*(conn: H3Conn, code = h3NoError) {.gcsafe.}
 proc h3StreamAbort*(conn: H3Conn, sid: uint64) {.gcsafe.}
 
 proc h3Fail*(conn: H3Conn) =
@@ -1487,9 +1489,9 @@ proc h3Shutdown*(conn: H3Conn) =
   conn.finalGoaway = true
   vqConnShutdown(conn.vq)
 
-proc h3GracefulClose*(conn: H3Conn, code = 0'u64) =
+proc h3GracefulClose*(conn: H3Conn, code = h3NoError) =
   ## Complete a clean shutdown of this connection: flush the final GOAWAY, then
-  ## emit a QUIC CONNECTION_CLOSE(NO_ERROR) instead of going silent (which would
+  ## emit a QUIC CONNECTION_CLOSE(H3_NO_ERROR) instead of going silent (which would
   ## force the peer to idle-time-out). Unlike h3Free this does NOT tear down the
   ## Nim H3Conn/streams: the shim keeps the connection alive until the frames are
   ## on the wire, then reaps it and fires on_conn_close -> cbConnClose, which
@@ -1523,7 +1525,7 @@ proc h3Free*(conn: H3Conn) =
     conn.core.endDrain(cb, h3SlotFd(conn.slot),
                        conn.core.h3slots[conn.slot].gen, sid)
   if conn.vq != nil:
-    vqConnClose(conn.vq, 0)
+    vqConnClose(conn.vq, h3NoError)
     conn.vq = nil
 
 # --- WebSocket over HTTP/3 (RFC 9220 Extended CONNECT) ----------------------

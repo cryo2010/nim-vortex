@@ -354,6 +354,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3 connections that end without an error are closed with `H3_NO_ERROR`, as RFC
+  9114 asks. The code was 0, which HTTP/3 does not define. (#485)
 - An HTTP/3 client learns that the server closed its connection even if the packet
   that says so is lost: the server answers what it sends in the next seconds with the
   close again. It got no answer, and waited for its idle timeout. (#485)

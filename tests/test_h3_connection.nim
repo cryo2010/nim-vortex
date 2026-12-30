@@ -126,6 +126,7 @@ when not defined(plainHttp):
       check c.waitFor(5, c.dropped > answered)
       c.deaf = false
       check c.waitFor(5, c.closed != -1)
+      check c.closed == 0x100                            # H3_NO_ERROR
       c.close()
       srv.close()
 
