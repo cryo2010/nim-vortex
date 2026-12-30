@@ -377,6 +377,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client. A message or chunk that its window had no room for was left out, nearly all
   of it: a client that read nothing escaped `maxWsSendBacklog`, `onDrain` was called
   and `res.write` said to go on although it had not taken what was sent. (#517)
+- Small pipelined HTTP/1.1 requests cost about what they did in 0.5.0 again. At most
+  16 of one connection were answered per pass of the event loop, each go with a
+  `send()` of its own, which cost more than the requests. Now their output and the
+  time they take set the limit. While requests, WebSocket messages or HTTP/2 frames
+  are quick, only every eighth reads the clock, and an HTTP/2 or HTTP/3 request that
+  is answered from inside its handler is set aside for it with one lookup. (#478)
 - A WebSocket producer that sends until `ws.bufferedAmount` passes a mark and goes on
   from `ws.onDrain` no longer holds its loop thread when the client reads fast. No
   backlog ever built up then, so it sent all it had, and one with an endless source

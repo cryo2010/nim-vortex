@@ -6,7 +6,7 @@
 ## connections. None of that may lose a request, or the turn of one.
 
 import std/[unittest, net, nativesockets, posix, httpcore, strutils, os, atomics,
-            monotimes]
+            monotimes, tables]
 from std/times import inMilliseconds
 import vortex
 from vortex/connection import slots, ConnState, pendingOut
@@ -52,6 +52,10 @@ counted("/file", res.sendFile(filePath))
 counted("/slow"):
   sleep(10)
   res.send(Http200, "slow")
+counted("/pass", res.send(Http200, "pass=" & $req.core.pass & "."))
+counted("/slowpass"):
+  sleep(5)
+  res.send(Http200, "slow=" & $req.core.pass & ".")
 counted("/chunks"):
   res.sendHead(Http200, "text/plain")
   res.write(bigBody)
@@ -294,6 +298,33 @@ suite "pipelined requests that had to wait (#453)":
     check ask(srv.port, "/") == "ok"
     check calls.load < 150
     s.close()
+    srv.close()
+
+  proc perPass(port: Port, path, mark: string, ahead, n: int): CountTable[string] =
+    ## How many of `n` requests, sent in one go, each pass of the loop answered.
+    let s = connectTimeout(port, 20_000)
+    s.send(get("/pass").repeat(ahead) & get(path).repeat(n - 1) &
+           get(path, "Connection: close\r\n"))
+    for part in s.recvUntilClose(20_000).split(mark)[1 .. ^1]:
+      result.inc part[0 ..< part.find('.')]
+    s.close()
+
+  test "small ones are answered together, not a few per pass of the loop (#478)":
+    var srv = serve()
+    var most = 0
+    for _ in 0 ..< 50:                     # it takes a moment without other load
+      most = max(most, srv.port.perPass("/pass", "pass=", 0, 40).largest.val)
+      if most == 40: break
+      sleep(20)
+    check most == 40
+    srv.close()
+
+  test "slow ones behind quick ones hold the loop for a few of them at most (#478)":
+    var srv = serve()
+    for ahead in 1 .. 20:
+      let passes = srv.port.perPass("/slowpass", "slow=", ahead, 20)
+      check passes.largest.val <= 9        # and one in the next turn, the same pass
+      check passes.len >= 3
     srv.close()
 
   test "all are answered, though no more input comes, and before a half-close":

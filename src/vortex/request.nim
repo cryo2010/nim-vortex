@@ -249,16 +249,15 @@ template reqState(res: Response): ptr RequestState =
   reqStateOf(res.core, res.fd, res.gen, res.stream, res.serial)
 
 type KeptRequest = ref object of KeptEntry
-  ## An entry of LoopCore.kept.
+  ## See `keep`.
   snap: ReqSnapshot
 
 proc snapOf(req: Request): ptr ReqSnapshot {.inline.} =
   ## The copy to read the request from, nil if it is live: a `blocking:` body's, or
   ## what was kept of a request that ended before its handler did (#492).
   if req.snap != nil: return req.snap
-  if currentThreadId() == req.core.threadId and req.core.kept.len > 0:
-    let kept = req.core.kept.getOrDefault(
-      reqKey(req.fd, req.gen, req.stream, req.serial))
+  if currentThreadId() == req.core.threadId and req.core.anyKept:
+    let kept = req.core.keptOf(reqKey(req.fd, req.gen, req.stream, req.serial))
     if kept != nil: return addr KeptRequest(kept).snap
 
 proc noteRoute*(req: Request, pattern: string) =
@@ -3657,11 +3656,11 @@ type
     ## cross threads under ORC. Request data is read through `req`, which
     ## stays valid (the connection is pinned) until the body sends.
 
-proc snapshotRequest(req: Request, copy = true, body = true): ReqSnapshot =
+proc snapshotRequest(req: Request, body = true): ReqSnapshot =
   ## Capture everything a handler reads, on the loop thread, so a blocking:
   ## worker reads this value copy instead of live loop memory (IMP2 / C3). Uses
   ## the live accessors (safe here -- called on the loop thread, req.snap == nil).
-  ## Without `copy` it leaves out what `keepRequest` moves, and without `body` that.
+  ## Without `body` it leaves that out.
   result.present = true
   result.httpMethod = req.method
   result.target = req.path
@@ -3673,7 +3672,6 @@ proc snapshotRequest(req: Request, copy = true, body = true): ReqSnapshot =
   if req.core.config.tracksRequests:
     result.route = req.knownRoute
     result.protocol = req.protocol
-  if not copy: return
   if body: result.body = req.body
   result.params = req.params
   result.headers = req.allHeaders
@@ -3683,20 +3681,42 @@ proc snapshotRequest(req: Request, copy = true, body = true): ReqSnapshot =
   # Trailers, if any arrived before dispatch (buffered requests have them all).
   for (n, v) in req.trailers: result.trailers.add (n, v)
 
-proc takeHead(req: Request, snap: var ReqSnapshot, whole: bool) =
-  ## Move what an ending HTTP/2 or HTTP/3 stream holds, rather than copy it.
-  template take(st: untyped) =
-    snap.headers = move st.headers
-    snap.trailers = move st.trailers
-    snap.params = move st.rs.pathParams
-    if whole: snap.body = move st.body
+proc snapshotStream(req: Request, whole: bool): ReqSnapshot =
+  ## The same of an HTTP/2 or HTTP/3 stream that ends, for `keepRequest`: what it
+  ## holds is moved rather than copied. Every request answered from inside its
+  ## handler comes through here, so its stream is looked up once and not for each
+  ## field (#478). The body only if the response is `whole`.
+  template take(carrier, st: untyped) =
+    result.present = true
+    result.remoteAddr = carrier.remoteAddr
+    result.bodyComplete = req.bodyComplete
+    # Before the header fields go, which the proxy's are among.
+    result.secure = if req.core.config.trustedProxies.len > 0: req.isSecure
+                    else: req.fd < 0 or carrier.ssl != nil
+    when not defined(plainHttp):
+      result.clientCertDer = tlscodec.peerCertDer(carrier.ssl)
+    if req.core.config.tracksRequests:
+      result.route = st.rs.route
+      result.protocol = req.protocol
+    result.httpMethod = HttpGet
+    for (n, v) in st.headers:
+      if n == ":method": result.httpMethod = parseMethodStr(v)
+      elif n == ":path": result.target = v
+      elif n.len == 0 or n[0] != ':': break        # the pseudo-headers come first
+    result.headers = move st.headers
+    result.trailers = move st.trailers
+    result.params = move st.rs.pathParams
+    if whole: result.body = move st.body
   if req.fd < 0:
     when not defined(plainHttp):
-      withH3(req, st): take st
+      let h3c = h3ConnOf(req.core, req.fd, req.gen)
+      if h3c != nil:
+        let st = h3StreamPtr(h3c, uint64(req.stream))
+        if st != nil: take(h3c, st)
   else:
     withConn(req, c):
       let st = h2Stream(c, req.stream)
-      if st != nil: take st
+      if st != nil: take(c, st)
 
 proc bytesHeld(s: string): int {.inline.} =
   if s.capacity > 0: s.capacity + 32 else: 0      # and the allocator's part
@@ -3712,6 +3732,9 @@ proc bytesHeld(snap: ReqSnapshot): int =
     snap.target.bytesHeld + snap.remoteAddr.bytesHeld +
     snap.clientCertDer.bytesHeld + snap.route.bytesHeld
 
+keptCost = proc (entry: KeptEntry): int {.nimcall, gcsafe, raises: [].} =
+  KeptRequest(entry).snap.bytesHeld
+
 keepRequest = proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
                                                        raises: [].} =
   ## The body goes along if the response is complete. One that a client gives up on,
@@ -3723,13 +3746,11 @@ keepRequest = proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
   try:
     let rs = reqState(req)
     if rs == nil: return
-    let whole = req.answered(rs) and key notin core.clientLefts
+    let whole = req.answered(rs) and
+      (core.clientLefts.len == 0 or key notin core.clientLefts)
     if key[2] == 0 and key[0] >= 0: kept.snap = snapshotRequest(req, body = whole)
-    else:
-      kept.snap = snapshotRequest(req, copy = false)
-      req.takeHead(kept.snap, whole)
+    else: kept.snap = req.snapshotStream(whole)
     kept.left = not whole
-    kept.cost = kept.snap.bytesHeld
     core.putKept(key, kept)
   except Exception: discard
 

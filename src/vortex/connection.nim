@@ -17,10 +17,10 @@ type
     ## Route parameters captured by the router; exposed as req.params.
 
   KeptEntry* = ref object of RootObj
-    ## An entry of LoopCore.kept; request.nim adds what it holds.
-    cost*: int                ## the memory it takes, in bytes
+    ## What was kept of a request, see `keep`; request.nim adds what that is.
     left*: bool               ## its client went away before the response was complete
-    counted: bool             ## in keptAnswered or keptLeft
+    counted: int              ## what it counts for in keptAnswered or keptLeft, in
+                              ## bytes; 0: not yet
 
   ReqKey* = (int32, uint32, uint32, uint32)
     ## Identifies an in-flight request/stream: (fd, generation, stream id,
@@ -719,6 +719,8 @@ type
     turnEnds*: int64          ## getMonoTime ticks until which the connection the
                               ## loop is busy with may go on, see turnOver
     phaseEnds*: int64         ## see beginTurn
+    turnAsked: int64          ## when turnOver last read the clock,
+    turnStep, turnSkip: int32 ## for how many units, and how many it has yet to skip
     pass*: uint32             ## counts the passes of the event loop
     wsDue*: seq[RootRef]      ## WebSockets the loop has to look at once no user
                               ## code is on the stack: see wsQueueDue
@@ -770,12 +772,15 @@ type
       ## teardown, so an ordinary request never touches it. An entry pushed out
       ## reads as answered: reported too often rather than not at all.
     clientLeftOrder*: Deque[ReqKey]
-    running: seq[ReqKey]
-      ## The requests whose handler, or body sink, is on the stack.
+    running: seq[tuple[key: ReqKey, kept: KeptEntry]]
+      ## The requests whose handler, or body sink, is on the stack, with what is left
+      ## of those that ended meanwhile. Most HTTP/2 and HTTP/3 requests do: they are
+      ## answered from inside their handler. So these stay out of `kept` (#478).
+    runningKept: int          ## how many of `running` have such an entry
     awaited: Table[ReqKey, int]
       ## Those whose async handler is suspended, with the number of such futures.
     kept*: Table[ReqKey, KeptEntry]
-      ## What is left of a request that ended before its handler did: see `keep`.
+      ## What is left of requests that ended before their async handler: see `keep`.
     keptAnswered*, keptLeft*: int
       ## Bytes of `kept` that count towards keptAnsweredMax and keptLeftMax.
     events*: seq[RequestLife]
@@ -1321,9 +1326,27 @@ proc beginTurn*(core: ptr LoopCore) =
   ## has had its share.
   let now = getMonoTime().ticks
   core.turnEnds = now + (if now < core.phaseEnds: turnNs else: lateTurnNs)
+  core.turnAsked = now
+  core.turnStep = 1
+  core.turnSkip = 0
 
 proc phaseOver*(core: ptr LoopCore): bool =
   getMonoTime().ticks >= core.phaseEnds
+
+const
+  quickNs = 100_000
+    ## Units that take less than this together are quick, see turnOver.
+  quickUnits = 8
+    ## Most of them that go by between two looks at the clock.
+
+proc askClock(core: ptr LoopCore): bool =
+  let now = getMonoTime().ticks
+  core.turnStep = if now - core.turnAsked < quickNs: min(2 * core.turnStep, quickUnits)
+                  else: 1
+  core.turnSkip = core.turnStep - 1
+  core.turnAsked = now
+  result = now >= core.turnEnds
+  if result: core.turnSkip = 0         # and still over when asked again
 
 proc turnOver*(core: ptr LoopCore): bool {.inline.} =
   ## Has the connection the loop is busy with had its share of this pass? Asked
@@ -1335,8 +1358,16 @@ proc turnOver*(core: ptr LoopCore): bool {.inline.} =
   ##
   ## Asked after a unit, never before, so that each turn gets something done. The
   ## event loop sets the end (eventloop.beginTurn). Code that runs outside a turn
-  ## finds an old one, does one unit and leaves the rest to the loop.
-  getMonoTime().ticks >= core.turnEnds
+  ## finds an old one, does a few units at most and leaves the rest to the loop.
+  ##
+  ## A look at the clock costs up to half of what a small WebSocket message does. So
+  ## while units are quick only every second, fourth and then eighth one takes it
+  ## (#478): a turn can run over by seven slow units that follow on quick ones, and
+  ## by one where all of them are slow.
+  if core.turnSkip > 0:
+    dec core.turnSkip
+    return false
+  core.askClock
 
 func satAdd*(a, b: int): int {.inline.} =
   ## a + b for non-negative operands, high(int) instead of an OverflowDefect: a
@@ -1600,8 +1631,12 @@ const
 
 var keepRequest*: proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
                                                            raises: [].}
-  ## Internal: puts the request in `core.kept`. Set by request.nim, which knows
+  ## Internal: hands the request to `putKept`. Set by request.nim, which knows
   ## what there is to keep, as the program starts.
+
+var keptCost*: proc (entry: KeptEntry): int {.nimcall, gcsafe, raises: [].}
+  ## Internal, from request.nim too: the memory that `entry` takes, in bytes. More
+  ## than 0.
 
 proc handlersRun*(core: ptr LoopCore): bool {.inline.} =
   ## Internal, for `keep`: is there a handler that is not done yet?
@@ -1612,21 +1647,45 @@ proc count(core: ptr LoopCore, entry: KeptEntry): bool =
   ## as `maxBodySize` allows could be too large to keep.
   let (held, most) = if entry.left: (addr core.keptLeft, keptLeftMax)
                      else: (addr core.keptAnswered, keptAnsweredMax)
-  result = held[] == 0 or held[] + entry.cost <= most
+  let cost = block: {.cast(gcsafe).}: keptCost(entry)
+  result = held[] == 0 or held[] + cost <= most
   if result:
-    held[] += entry.cost
-    entry.counted = true
+    held[] += cost
+    entry.counted = cost
+
+proc isRunning(core: ptr LoopCore, key: ReqKey): bool =
+  for r in core.running:
+    if r.key == key: return true
+
+proc putAwaited(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
+  if core.count(entry): core.kept[key] = entry
+  else: core.awaited.del key           # nothing to let go of when it is done
 
 proc putKept*(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
   ## Internal, for `keepRequest`. Without room for it the request reads as empty from
   ## now on. While its handler is on the stack there is no need to ask: a loop has
   ## only so many of those, and middleware that logs has to find its request.
-  if key in core.running or core.count(entry): core.kept[key] = entry
-  else: core.awaited.del key           # nothing to let go of when it is done
+  for r in core.running.mitems:
+    if r.key == key:
+      if r.kept == nil: inc core.runningKept
+      r.kept = entry
+      return
+  core.putAwaited(key, entry)
+
+proc anyKept*(core: ptr LoopCore): bool {.inline.} =
+  ## Internal: is there anything for `keptOf` to find?
+  core.runningKept > 0 or core.kept.len > 0
+
+proc keptOf*(core: ptr LoopCore, key: ReqKey): KeptEntry =
+  ## Internal: what was kept of the request, nil if nothing.
+  if core.runningKept > 0:
+    for r in core.running:
+      if r.kept != nil and r.key == key: return r.kept
+  if core.kept.len > 0: core.kept.getOrDefault(key) else: nil
 
 proc keepIfHandled*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
   ## Internal, for `keep`.
-  if (key in core.running or key in core.awaited) and key notin core.kept:
+  if (core.isRunning(key) or key in core.awaited) and core.keptOf(key) == nil:
     {.cast(gcsafe).}: keepRequest(core, key)
 
 template keep*(core: ptr LoopCore, key: ReqKey) =
@@ -1634,27 +1693,28 @@ template keep*(core: ptr LoopCore, key: ReqKey) =
   if core.handlersRun: core.keepIfHandled(key)
 
 proc release(core: ptr LoopCore, key: ReqKey) =
-  if core.kept.len == 0 or key in core.running: return
+  if core.kept.len == 0 or key in core.awaited or core.isRunning(key): return
   let entry = core.kept.getOrDefault(key)
   if entry == nil: return
-  if key in core.awaited:
-    if not entry.counted and not core.count(entry):
-      core.kept.del key
-      core.awaited.del key
-    return
-  if entry.counted:
-    if entry.left: core.keptLeft -= entry.cost
-    else: core.keptAnswered -= entry.cost
+  if entry.left: core.keptLeft -= entry.counted
+  else: core.keptAnswered -= entry.counted
   core.kept.del key
 
 proc startRunning*(core: ptr LoopCore, key: ReqKey) {.inline.} =
   ## Internal, for `handling`.
-  core.running.add key
+  core.running.add (key, nil)
 
-proc doneRunning*(core: ptr LoopCore, key: ReqKey) {.inline.} =
+proc doneRunning*(core: ptr LoopCore, key: ReqKey) =
   ## Internal, for `handling`.
-  if core.running.len > 0: core.running.setLen(core.running.len - 1)
-  core.release key
+  if core.running.len == 0: return
+  let entry = move core.running[^1].kept
+  core.running.setLen(core.running.len - 1)
+  if entry == nil:
+    core.release key
+    return
+  dec core.runningKept
+  if core.isRunning(key): core.putKept(key, entry)         # further out as well
+  elif key in core.awaited: core.putAwaited(key, entry)
 
 template handling*(core: ptr LoopCore, key: ReqKey, call: untyped) =
   ## Make `call`, into the application, for the request `key`.

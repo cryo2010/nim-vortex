@@ -1131,9 +1131,10 @@ const h2MaxRefillRounds = 16
   ## trip per chunk used to allow.
 
 const
-  pipelineBatch = 16
+  pipelineBatch = 256
     ## Most pipelined requests of one HTTP/1 connection answered in one go, however
-    ## short its turn: what they buffer adds up.
+    ## short its turn and their responses (outputFull). Each go costs a send() and a
+    ## pass of the loop, more than such a request itself (#478).
   pipelineEnding = 64
     ## Most answered requests whose `onComplete` report waits for the socket: each
     ## holds a copy of its header fields, many times the size of a short response.
@@ -2493,6 +2494,7 @@ proc takeTurn(loop: Loop, c: ptr Connection) =
 proc driveTurns(loop: Loop) =
   ## Go on with the connections that wait in `turns`. Each gets one turn at most,
   ## and those the phase has no time for keep their place.
+  if loop.turns.len == 0: return
   loop.beginPhase()
   for _ in 0 ..< loop.turns.len:
     let (fd, gen) = loop.turns.popFirst()
