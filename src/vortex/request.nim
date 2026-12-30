@@ -3964,7 +3964,7 @@ proc dispatchBlockingResult*[A, R](req: Request,
 # --- file streaming (loop-pull; large static files, see staticfiles.nim) ----
 # The worker reads one chunk and hands it back via the outbox (emitFile*); the
 # loop writes it and pulls the next read (applyFile*), throttled by write
-# backpressure. Memory stays bounded to ~one chunk; the open file travels in the
+# backpressure. Memory stays bounded to two chunks; the open file travels in the
 # messages (FileSource), so the loop keeps no per-stream table.
 
 proc emitFileStart*(res: Response, status: int, contentType: string,
@@ -4002,7 +4002,7 @@ proc fileChunkTrampoline(user, core: pointer, fd: int32, gen: uint32,
   ## which releases the task's pkFileChunk pin. `code` is the byte count, or
   ## `fileChunkFailed`: a read that came up short must never be reported as the
   ## end of the body.
-  let want = int(min(int64(fileChunkCap), workerFile[].remaining))
+  let want = int(min(int64(fileChunkLen(fd, stream)), workerFile[].remaining))
   let ok = workerFile[].readNext(user, want)
   push(cast[ptr LoopCore](core).outbox, OutMsg(
     kind: omFileChunk, fd: fd, gen: gen, stream: stream, serial: serial,
@@ -4051,37 +4051,6 @@ proc dispatchNextRead(res: Response, file: sink FileSource) =
   # than a silent stall until timeout (#272). abort() no-ops on a dead connection.
   res.abort()
 
-const fileReadAhead = fileChunkCap
-  ## Read-ahead budget for streamed downloads: one chunk of headroom. The next
-  ## disk read is dispatched while at most this much response backlog is still
-  ## queued -- and, because the gate now runs BEFORE the arrived chunk is written
-  ## (applyFileChunk, #340), with a full chunk about to be queued behind it. So
-  ## the socket always has bytes to push for the duration of the read (disk I/O
-  ## and network I/O pipeline instead of alternating), while a slow client still
-  ## throttles us: the backlog reaches the budget and reads wait for a drain
-  ## (issue #273).
-  ##
-  ## Was 2 x fileChunkCap with the gate AFTER the write (#340), which is the same
-  ## dispatch instant measured on the other side of a 256 KiB write -- so moving
-  ## the gate ahead of the write is exactly what this halving pays for. Left at
-  ## two chunks it would have bought a whole extra chunk of backlog instead
-  ## (~960 KiB peak measured, against ~736 KiB here).
-  ##
-  ## The ceiling is the budget plus TWO chunks, not one: the chunk that passes
-  ## the gate is written right after it, and the chunk already in flight is
-  ## written unconditionally when it lands (its pooled buffer is recycled at the
-  ## end of that outbox batch, so it cannot be held back). Read-ahead throttling
-  ## can only stop the read AFTER that one.
-  ##
-  ## It must stay >= respHighWater, but for a different reason than it used to.
-  ## Parking no longer relies on the budget implying a write that reported
-  ## backpressure -- the deferred half of the gate asks the write itself
-  ## (pullAfterWrite, #399), because that assumption was false and stalled the
-  ## transfer. What the budget still has to guarantee is the converse: a `write`
-  ## that reports writable leaves both caps under respHighWater, so with the
-  ## budget at or above the mark that verdict also satisfies the gate, and
-  ## pullAfterWrite can dispatch on it without overshooting the budget.
-
 proc parkNextRead(res: Response, file: FileSource) =
   ## Hang the next disk read off the response's drain callback. Taken only when
   ## the write that just ran reported backpressure (see pullAfterWrite): a
@@ -4092,19 +4061,31 @@ proc parkNextRead(res: Response, file: FileSource) =
   res.onDrain(proc(res2: Response) {.gcsafe.} =
     dispatchNextRead(res2, held))
 
+proc unsentAmount(res: Response): int =
+  ## bufferedAmount, and over HTTP/3 also what nghttp3 was handed and has not
+  ## sent: it takes a whole chunk at a time, which a client that shuts its window
+  ## leaves there.
+  when not defined(plainHttp):
+    if res.fd < 0:
+      let h3c = h3ConnOf(res.core, res.fd, res.gen)
+      return if h3c == nil: 0 else: h3StreamUnsent(h3c, uint64(res.stream))
+  res.bufferedAmount()
+
 proc pullNext(res: Response, file: FileSource): bool =
   ## Prefetch the next chunk to overlap its disk read with the current chunk's
   ## socket write, and report whether it did. Called BEFORE the freshly-arrived
   ## chunk is written (see applyFileChunk), so the worker's read runs while the
   ## loop thread pushes that chunk to the socket (#340).
   ##
-  ## This is only the DISPATCH half of the read-ahead gate. False means the
-  ## backlog is already at the budget, so a slow reader must throttle us (issue
-  ## #273) -- but the decision of HOW to wait belongs after the write, in
-  ## pullAfterWrite, because only the write's own verdict says whether a drain
-  ## is still owed (#399). `bufferedAmount` covers the h1 wbuf and the h2/h3
-  ## per-stream backlog.
-  result = res.bufferedAmount() < fileReadAhead
+  ## Only while the client has taken everything so far. That makes two chunks the
+  ## most a response holds when its client stops reading (#477): the one about to
+  ## be written and the one being read, which is written when it lands.
+  ##
+  ## This is only the DISPATCH half of the read-ahead gate. False means that a slow
+  ## reader must throttle us (issue #273) -- but the decision of HOW to wait belongs
+  ## after the write, in pullAfterWrite, because only the write's own verdict says
+  ## whether a drain is still owed (#399).
+  result = res.unsentAmount() == 0
   if result: dispatchNextRead(res, file)
 
 proc pullAfterWrite(res: Response, file: FileSource, writable: bool) =
@@ -4112,7 +4093,7 @@ proc pullAfterWrite(res: Response, file: FileSource, writable: bool) =
   ## `writable` is what `res.write` returned.
   ##
   ## Parking used to be decided before the write, on the assumption that a
-  ## backlog at the budget (>= respHighWater) meant the following write would
+  ## backlog at or over respHighWater meant the following write would
   ## report backpressure and arm the callback. One flush can drain up to
   ## h2MaxRefillRounds x respHighWater (1 MiB) straight to the socket, so on a
   ## wide peer window the write routinely comes back TRUE with the backlog and
@@ -4124,9 +4105,9 @@ proc pullAfterWrite(res: Response, file: FileSource, writable: bool) =
   ## fires on an ack that may already have happened).
   ##
   ## So: a false verdict means the producer was marked backed up and an event is
-  ## owed, which is exactly when parking is safe. A true verdict means both caps
-  ## are under respHighWater, hence under fileReadAhead, so the gate would pass
-  ## now anyway -- dispatch instead of parking on an event that will never come.
+  ## owed, which is exactly when parking is safe. A true verdict means less than
+  ## respHighWater is left -- dispatch instead of parking on an event
+  ## that will never come.
   if writable: dispatchNextRead(res, file)
   else: parkNextRead(res, file)
 
@@ -4140,9 +4121,7 @@ proc applyFileChunk*(res: Response, buf: pointer, n: int, file: FileSource) =
   ## chunk (and refills from the scheduler) before it returns -- so pulling
   ## afterwards left the socket idle for the whole disk read every time. Pulling
   ## first hands the read to a worker while the loop thread is still pushing
-  ## bytes, which is what the read-ahead was for. The gate then sees the backlog
-  ## without this chunk, which is why the budget dropped to one chunk to keep the
-  ## same ceiling (see fileReadAhead).
+  ## bytes, which is what the read-ahead was for.
   ##
   ## When the gate does NOT pass, the wait is decided AFTER the write instead
   ## (pullAfterWrite, #399): parking on a drain is only safe once the write has
@@ -4177,21 +4156,16 @@ proc applyFileStart*(res: Response, status: int, contentType: string,
                      firstChunk: openArray[char], file: FileSource) =
   ## Loop-side: send the head (Content-Length = totalLen), pull the rest through
   ## the buffer pool, and write the first chunk (a plain string from the worker's
-  ## initial read). Head, then read, then write: the second read overlaps the
-  ## first chunk's socket write instead of starting after it (#340, as in
-  ## applyFileChunk).
+  ## initial read). Unlike applyFileChunk it writes first: a client that reads
+  ## nothing at all then costs one chunk (#477).
   let rs = reqState(res)
   if rs == nil or rs.responded: return      # answered since: the file is dropped
   rs.fileAnswer = true                      # not set yet if a worker sent this
   res.sendHead(HttpCode(status), contentType, headers,
                contentLength = int(totalLen))
-  let last = file.isNil
-  let deferred = not last and not pullNext(res, file)
   let writable = res.write(firstChunk)
-  if deferred:
-    pullAfterWrite(res, file, writable)   # #399, as applyFileChunk
-  if last:
-    res.finish()
+  if file.isNil: res.finish()
+  else: pullAfterWrite(res, file, writable)
 
 macro blocking*(request: Request, args: varargs[untyped]): untyped =
   ## Run a block on the worker pool, where blocking calls (sync DB drivers, file

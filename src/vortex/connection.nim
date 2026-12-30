@@ -1359,10 +1359,20 @@ proc releasePin*(s: ptr H3SlotEntry, k: PinKind) {.inline.} =
   doAssert s.pins[k] > 0, "pin release without a matching acquire"
   s.pins.dec k
 
-const fileChunkCap* = 256 * 1024
-  ## Size of a pooled sendFile read buffer (one worker read hop). MUST stay >=
-  ## staticfiles.fileStreamChunk (the bytes a hop reads into it); the two are
-  ## kept equal. Larger chunks cut the per-hop reopen overhead (issue #274).
+const
+  fileChunkCap* = 256 * 1024
+    ## Size of a pooled sendFile read buffer. Larger chunks spread the cost of the
+    ## hop to a worker and back (#274).
+  fileChunkStream* = 64 * 1024
+    ## What an HTTP/2 or HTTP/3 stream has read into one, see fileChunkLen.
+
+func fileChunkLen*(fd: int32, stream: uint32): int =
+  ## The bytes a sendFile response reads at a time. A client that stops reading
+  ## leaves up to two of these behind per response. Over HTTP/1.1 that takes a
+  ## connection each. Over HTTP/2 and HTTP/3 one connection has hundreds, so there
+  ## it is no more than a producer that paces itself leaves (respHighWater, #477),
+  ## for some more time of the server's per byte.
+  if fd >= 0 and stream == 0: fileChunkCap else: fileChunkStream
 
 proc chunkTake*(p: var ChunkPool): pointer =
   ## Borrow a buffer for a file-read worker to fill (loop thread only).
@@ -1371,7 +1381,7 @@ proc chunkTake*(p: var ChunkPool): pointer =
   p.all.add result
 
 const chunkPoolMaxFree* = 16
-  ## Cap on idle pooled buffers kept per loop (16 x 256KiB = 4MiB). Without a cap
+  ## Cap on idle pooled buffers kept per loop (16 x 256 KiB = 4 MiB). Without a cap
   ## the free-list floats to peak-ever concurrency and pins that memory for the
   ## loop's life after a burst subsides; buffers returned past the cap are freed.
 

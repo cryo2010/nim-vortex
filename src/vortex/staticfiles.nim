@@ -24,6 +24,7 @@ from std/posix import nil          # qualified: its open/close would shadow File
 from std/oserrors import osLastError
 import ./filesource
 import ./request
+from ./connection import fileChunkLen
 from ./conditional import evalPreconditions, ifRangeApplies,
                           pcProceed, pcNotModified, pcFailed, httpDate,
                           parseRanges
@@ -149,12 +150,6 @@ proc notFound(res: Response) = res.send(Http404, "404 Not Found")
 
 proc serverError(res: Response) = res.send(Http500, "500 Internal Server Error")
 
-const
-  fileStreamChunk = 256 * 1024      ## the first chunk of a streamed file; the
-                                    ## loop reads the rest in pool buffers of
-                                    ## connection.fileChunkCap
-  fileStreamThreshold = 512 * 1024  ## stream full-file GETs larger than this
-
 proc readWindow(file: FileSource, length: int, buf: var string): bool =
   buf = newString(length)
   length == 0 or file.readNext(addr buf[0], length)
@@ -275,10 +270,13 @@ proc serveResolved(req: Request, res: Response, data: string)
   # Stream any large window -- full file OR a large range -- so the whole thing
   # never sits in memory at once (a partial range is NOT inherently small: e.g.
   # `Range: bytes=1-` on a multi-GB file). Only small responses are buffered.
-  let streamed = respLen > fileStreamThreshold
+  # Small is what a streamed one leaves behind at most when its client stops reading
+  # (#477).
+  let chunk = fileChunkLen(res.fd, res.stream)
+  let streamed = respLen > 2 * chunk
   file.window(startOff, respLen)
   var body: string
-  if not file.readWindow(if streamed: fileStreamChunk else: int(respLen), body):
+  if not file.readWindow(if streamed: chunk else: int(respLen), body):
     # The file cannot supply the bytes its size promised, so the Content-Length
     # about to be declared would be a lie. Nothing has been sent yet: answer with
     # a status code rather than opening a body that can only end short.

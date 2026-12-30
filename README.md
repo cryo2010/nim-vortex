@@ -1195,7 +1195,8 @@ app.get("/blobs/:digest", proc(req: Request, res: Response) =
     res.sendFile(db.blobPath(digest), staticOptions(entityTag = digest)))
 ```
 
-Large `GET` responses, whole files and ranges over 512 KiB alike, are
+Large `GET` responses, whole files and ranges over 512 KiB alike (128 KiB over
+HTTP/2 and HTTP/3), are
 **streamed** from the worker pool in bounded chunks (memory stays flat no matter how big the file is) with `Content-Length`
 preserved (length-delimited, keep-alive intact). Smaller ones
 are read in one shot, and `HEAD` never reads the file. `sendfile(2)` is intentionally not used: it composes with

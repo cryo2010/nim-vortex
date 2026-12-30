@@ -81,7 +81,7 @@ suite "sendFile chunk pull vs a saturated pool (pin/filePinned balance)":
     # pin accounting doAsserts totalPins == 0 on clear()/free, which aborts
     # the server here if the imbalance ever comes back.
     bigFile = getTempDir() / "vortex_pin_bigfile.bin"
-    var payload = newString(8 * 1024 * 1024)   # > fileStreamThreshold: streams
+    var payload = newString(8 * 1024 * 1024)   # > 512 KiB: streams
     for i in 0 ..< payload.len: payload[i] = char(ord('a') + (i mod 23))
     writeFile(bigFile, payload)
     defer: removeFile(bigFile)

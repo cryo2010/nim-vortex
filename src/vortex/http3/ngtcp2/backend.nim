@@ -1392,6 +1392,11 @@ proc h3StreamBacklog*(conn: H3Conn, sid: uint64): int =
   if conn.vq == nil or sid notin conn.streams: return 0
   int(vqStreamBacklog(conn.vq, int64(sid)))
 
+proc h3StreamUnsent*(conn: H3Conn, sid: uint64): int =
+  ## The backlog and what of the chunks nghttp3 has is in no packet yet.
+  if conn.vq == nil or sid notin conn.streams: return 0
+  int(vqStreamUnsent(conn.vq, int64(sid)))
+
 proc h3RespComp*(conn: H3Conn, sid: uint64): RootRef =
   if sid in conn.streams: conn.streams[sid].rs.respComp else: nil
 proc h3RespEnc*(conn: H3Conn, sid: uint64): string =
