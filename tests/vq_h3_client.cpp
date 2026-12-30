@@ -44,6 +44,9 @@ struct Client {
   ngtcp2_conn *conn = nullptr;
   std::map<int64_t, Stream> streams;
   bool handshaked = false, closed = false;
+  uint64_t window = 0;       // of a request stream that is never read, or 0
+  bool deaf = false;         // drop what arrives, as a lossy network would
+  long long dropped = 0;     // datagrams lost that way
   uint64_t closeCode = 0;
 
   ~Client() {
@@ -68,7 +71,7 @@ int onData(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_t,
   Stream &s = self(u)->streams[id];
   if (n) s.in.append(reinterpret_cast<const char *>(data), n);
   if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) s.inFin = true;
-  ngtcp2_conn_extend_max_stream_offset(conn, id, n);
+  if (!self(u)->window) ngtcp2_conn_extend_max_stream_offset(conn, id, n);
   ngtcp2_conn_extend_max_offset(conn, n);
   return 0;
 }
@@ -88,6 +91,15 @@ int onWindow(ngtcp2_conn *, int64_t id, uint64_t, void *u, void *) {
 int onHandshake(ngtcp2_conn *, void *u) {
   self(u)->handshaked = true;
   return 0;
+}
+
+// A socket on another port, connected to the server.
+bool openSocket(Client *c) {
+  c->fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (connect(c->fd, reinterpret_cast<sockaddr *>(&c->remote),
+              sizeof c->remote) != 0) return false;
+  socklen_t ln = sizeof c->local;
+  return getsockname(c->fd, reinterpret_cast<sockaddr *>(&c->local), &ln) == 0;
 }
 
 int newCid(ngtcp2_conn *, ngtcp2_cid *cid, uint8_t *token, size_t n, void *) {
@@ -171,6 +183,7 @@ int h3c_poll(void *p, int ms) {
   for (;;) {
     ssize_t n = recv(c->fd, buf, sizeof buf, MSG_DONTWAIT);
     if (n <= 0) break;
+    if (c->deaf) { c->dropped++; continue; }
     ngtcp2_pkt_info pi{};
     int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf,
                                   static_cast<size_t>(n), now());
@@ -192,20 +205,50 @@ int h3c_poll(void *p, int ms) {
 
 void h3c_free(void *p) { delete static_cast<Client *>(p); }
 
-// Connect to 127.0.0.1:port and complete the handshake; null on failure.
-void *h3c_connect(int port) {
+// Go on from another local port. With `newCid` as a client that knows it moved
+// (RFC 9000 9): it uses another connection id, once it has one to spare.
+// Without, as one behind a NAT that gave it another port. 0 when it is done.
+int h3c_move(void *p, int newCid) {
+  auto *c = static_cast<Client *>(p);
+  using namespace h3client;
+  const int old = c->fd;
+  sockaddr_in was = c->local;
+  if (!openSocket(c)) return -1;
+  ngtcp2_path path{{reinterpret_cast<sockaddr *>(&c->local), sizeof c->local},
+                   {reinterpret_cast<sockaddr *>(&c->remote), sizeof c->remote},
+                   nullptr};
+  if (!newCid) {
+    ngtcp2_conn_set_local_addr(c->conn, &path.local);
+  } else if (int rv = ngtcp2_conn_initiate_immediate_migration(c->conn, &path,
+                                                               now())) {
+    close(c->fd);
+    c->fd = old;
+    c->local = was;
+    return rv;
+  }
+  close(old);
+  return 0;
+}
+
+// Lose every datagram that arrives from now on, or stop losing them.
+void h3c_deaf(void *p, int on) { static_cast<Client *>(p)->deaf = on != 0; }
+long long h3c_dropped(void *p) { return static_cast<Client *>(p)->dropped; }
+int h3c_handshaked(void *p) { return static_cast<Client *>(p)->handshaked; }
+
+// Connect to 127.0.0.1:port and complete the handshake, or have it refused
+// (h3c_handshaked); null if there is not even a socket. `window`: all that the server
+// may send on a request stream, 0 for no such end. Without `alpn` the ClientHello has
+// no such extension.
+void *h3c_connect(int port, uint64_t window, int alpn) {
   using namespace h3client;
   static std::once_flag once;
   std::call_once(once, [] { ngtcp2_crypto_ossl_init(); });
   auto *c = new Client;
-  c->fd = socket(AF_INET, SOCK_DGRAM, 0);
+  c->window = window;
   c->remote.sin_family = AF_INET;
   c->remote.sin_port = htons(static_cast<uint16_t>(port));
   inet_pton(AF_INET, "127.0.0.1", &c->remote.sin_addr);
-  if (connect(c->fd, reinterpret_cast<sockaddr *>(&c->remote),
-              sizeof c->remote) != 0) { delete c; return nullptr; }
-  socklen_t ln = sizeof c->local;
-  getsockname(c->fd, reinterpret_cast<sockaddr *>(&c->local), &ln);
+  if (!openSocket(c)) { delete c; return nullptr; }
 
   c->ctx = SSL_CTX_new(TLS_client_method());
   c->ssl = SSL_new(c->ctx);
@@ -215,8 +258,8 @@ void *h3c_connect(int port) {
   };
   SSL_set_app_data(c->ssl, &c->ref);
   SSL_set_connect_state(c->ssl);
-  static const unsigned char alpn[] = {2, 'h', '3'};
-  SSL_set_alpn_protos(c->ssl, alpn, sizeof alpn);
+  static const unsigned char h3[] = {2, 'h', '3'};
+  if (alpn) SSL_set_alpn_protos(c->ssl, h3, sizeof h3);
   SSL_set_tlsext_host_name(c->ssl, "localhost");
   ngtcp2_crypto_ossl_configure_client_session(c->ssl);
   ngtcp2_crypto_ossl_ctx_new(&c->ossl, c->ssl);
@@ -246,10 +289,11 @@ void *h3c_connect(int port) {
   ngtcp2_transport_params tp;
   ngtcp2_transport_params_default(&tp);
   tp.initial_max_data = 16 << 20;
-  tp.initial_max_stream_data_bidi_local = 4 << 20;
+  tp.initial_max_stream_data_bidi_local = window ? window : 4 << 20;
   tp.initial_max_stream_data_uni = 1 << 20;
   tp.initial_max_streams_uni = 100;
   tp.max_idle_timeout = 60 * NGTCP2_SECONDS;
+  tp.active_connection_id_limit = 8;
   ngtcp2_cid dcid, scid;
   dcid.datalen = scid.datalen = 16;
   RAND_bytes(dcid.data, 16);
@@ -264,7 +308,6 @@ void *h3c_connect(int port) {
   }
   ngtcp2_conn_set_tls_native_handle(c->conn, c->ossl);
   for (int i = 0; i < 1000 && !c->handshaked && !c->closed; i++) h3c_poll(c, 10);
-  if (!c->handshaked) { delete c; return nullptr; }
   return c;
 }
 

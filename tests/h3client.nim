@@ -19,7 +19,11 @@ type
     ended*: bool                 ## the response is complete
     reset*: int64                ## the code of a RESET_STREAM, -1 without one
 
-proc cConnect(port: cint): pointer {.importc: "h3c_connect", cdecl.}
+proc cConnect(port: cint, window: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
+proc cHandshaked(p: pointer): cint {.importc: "h3c_handshaked", cdecl.}
+proc cMove(p: pointer, newCid: cint): cint {.importc: "h3c_move", cdecl.}
+proc cDeaf(p: pointer, on: cint) {.importc: "h3c_deaf", cdecl.}
+proc cDropped(p: pointer): clonglong {.importc: "h3c_dropped", cdecl.}
 proc cFree(p: pointer) {.importc: "h3c_free", cdecl.}
 proc cPoll(p: pointer, ms: cint): cint {.importc: "h3c_poll", cdecl.}
 proc cOpen(p: pointer, uni: cint): clonglong {.importc: "h3c_open", cdecl.}
@@ -75,10 +79,12 @@ proc request*(verb, path: string,
 proc send*(c: H3Raw, id: int64, bytes: string, fin = false) =
   cSend(c.p, id, bytes.cstring, csize_t(bytes.len), cint(fin))
 
-proc h3Connect*(port: int): H3Raw =
-  ## Connected, with an empty SETTINGS frame sent.
-  result = H3Raw(p: cConnect(cint(port)))
-  doAssert result.p != nil, "no HTTP/3 connection"
+proc h3Connect*(port: int, window = 0): H3Raw =
+  ## Connected, with an empty SETTINGS frame sent. With a `window`, the server
+  ## may send that many bytes on a request stream and no more, as to a client that
+  ## does not read.
+  result = H3Raw(p: cConnect(cint(port), uint64(window), 1))
+  doAssert result.p != nil and cHandshaked(result.p) != 0, "no HTTP/3 connection"
   result.control = cOpen(result.p, 1)
   result.send(result.control, "\0" & frame(4, ""))
 
@@ -98,6 +104,26 @@ proc closed*(c: H3Raw): int64 = cClosed(c.p)
 proc poll*(c: H3Raw, ms = 10) = discard cPoll(c.p, cint(ms))
 
 proc close*(c: H3Raw) = cFree(c.p)
+
+proc connectWithoutAlpn*(port: int): int64 =
+  ## The code a client that offers no ALPN protocol is refused with, -1 if it is
+  ## let in.
+  let p = cConnect(cint(port), 0, 0)
+  doAssert p != nil
+  defer: cFree(p)
+  if cHandshaked(p) != 0: -1'i64 else: cClosed(p)
+
+proc rebind*(c: H3Raw) = doAssert cMove(c.p, 0) == 0
+  ## Go on from another port without knowing it, as behind a NAT.
+
+proc migrate*(c: H3Raw): bool = cMove(c.p, 1) == 0
+  ## Go on from another port with another connection id; false while the server has
+  ## given out none to spare.
+
+proc `deaf=`*(c: H3Raw, on: bool) = cDeaf(c.p, cint(on))
+  ## Lose every datagram that arrives, or stop losing them.
+proc dropped*(c: H3Raw): int = int(cDropped(c.p))
+  ## Datagrams lost while deaf.
 
 proc addPair(u, n: pointer, nl: csize_t, v: pointer, vl: csize_t) {.cdecl.} =
   var a = newString(int(nl))
