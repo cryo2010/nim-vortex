@@ -36,7 +36,8 @@ var
   live: Atomic[int]              ## accepted, onClose not delivered
   release: Atomic[bool]          ## lets the "hold" bodies go
   errors: Atomic[int]
-  backlog: Atomic[int]           ## what "backlog" found waiting, -1 before
+  backlog: Atomic[int]           ## what "backlog" found waiting, or "/onDrain" once it
+                                 ## had sent; -1 before
 
 proc act(ws: WebSocket, what: string) {.gcsafe.} =
   ## What the application does to its own socket from a callback.
@@ -79,9 +80,9 @@ proc serve(req: Request) =
   let parts = req.path.strip(chars = {'/'}).split('/')     # /onDrain/abort
   let where = parts[0]
   let what = if parts.len > 1: parts[1].replace("+", " ") else: ""
+  live.atomicInc                 # first: the client can leave with the answer
   let ws = req.acceptWebSocket()
   opens.atomicInc
-  live.atomicInc
   ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
     handled.atomicInc
     if data == "big": ws.send(repeat('b', 200_000))
@@ -104,6 +105,8 @@ proc serve(req: Request) =
         act(ws, what)
       # More than its window takes, or on HTTP/1.1 the socket buffers.
       ws.send(repeat('d', if req.httpVersion == 1: 8_000_000 else: 300_000))
+      ws.loop.post(ws, proc (ws: WebSocket) {.nimcall, gcsafe.} =
+        backlog.store(ws.bufferedAmount))
     elif data.startsWith("number "):
       for i in 0 ..< parseInt(data[7 .. ^1]):
         ws.send($i & " " & repeat('n', if i mod 7 == 0: 5000 else: i mod 200))
@@ -308,6 +311,7 @@ proc start() =
   check until(proc (): bool = live.load == 0)     # what the last test left open
   release.store(false)
   for a in [addr closes, addr handled, addr code, addr errors]: a[].store(0)
+  backlog.store(-1)
 
 proc closedOnce(): bool =
   ## onClose ran, once.
@@ -363,6 +367,9 @@ for kind in Kind:
       # 16 MB: more than the socket buffers in between take.
       for i in 1 .. pings: burst.add buildFrame(opPing, align($i, 125))
       p.send burst
+      if kind == h1:                         # the server has read them all by then
+        p.send text("quiet")
+        check until(proc (): bool = handled.load == 4, 40_000)
       p.send text("done")
       check p.sees("done" in p.texts, 40)
       var pongs: seq[int]
@@ -381,7 +388,6 @@ for kind in Kind:
       test "nor when its window is shut for good (#484)":
         # The client above takes everything, so it is hardly behind.
         start()
-        backlog.store(-1)
         var p = open(kind, window = 100_000)
         p.send text("big") & text("big")
         check p.sees(handled.load == 2)
@@ -766,7 +772,9 @@ for kind in Kind:
           var other = open(kind)               # a sibling is not touched
           if where == "onClose": p.send buildFrame(opClose, "\x03\xe8")
           else: p.send text("go")
-          if where == "onDrain": sleep 300     # a client that keeps up has no backlog
+          if where == "onDrain":               # a client that keeps up has no backlog
+            check until(proc (): bool = backlog.load >= 0)
+            if kind == h1: check backlog.load > 0
           if what == "send" and where != "onClose":
             check p.sees("from the callback" in p.texts)
             check closes.load == 0
