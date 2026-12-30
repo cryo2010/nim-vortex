@@ -354,6 +354,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `--mm:refc`, and every other memory manager without destructors, is refused at compile
+  time. Such a program compiled, and in a release build crashed at its first requests:
+  the collector freed connection tables that the event loops still used. Use `--mm:orc`,
+  the default, or `--mm:atomicArc`. (#523)
 - A WebSocket producer that sends until `ws.bufferedAmount` passes a mark and goes on
   from `ws.onDrain` no longer holds its loop thread when the client reads fast. No
   backlog ever built up then, so it sent all it had, and one with an endless source

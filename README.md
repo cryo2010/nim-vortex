@@ -178,6 +178,9 @@ Release builds use:
 nim c --mm:orc --threads:on -d:danger --passC:-flto app.nim
 ```
 
+`--mm:atomicArc` works too. `--mm:refc` is refused: its collector frees what the event
+loops still use.
+
 | Flag | Default | Effect |
 |------|---------|--------|
 | `-d:plainHttp` | Off | Zero-dependency cleartext build (h1 + h2c); removes OpenSSL and TLS/h2-over-TLS/h3 |

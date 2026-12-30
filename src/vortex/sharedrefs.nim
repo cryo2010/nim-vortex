@@ -53,6 +53,12 @@
 ## and tests/test_shared_closures.nim checks what they do. Written for the ORC of Nim
 ## 2.2.10 and of 2.4.4, whose collector skips cells that have survived some collections.
 
+when not defined(gcDestructors) and not defined(nimdoc):
+  # The connections live in memory that loops and workers share. The collector of refc
+  # does not look there, so a release build crashed at its first requests (#523).
+  {.error: "vortex: this memory manager frees what the event loops still use. " &
+           "Use --mm:orc (the default), or --mm:atomicArc.".}
+
 when defined(gcArc) and not defined(gcAtomicArc):
   {.warning: "vortex: --mm:arc does not count references atomically, so closures " &
              "that run on several event loops can corrupt memory. Use --mm:orc, " &

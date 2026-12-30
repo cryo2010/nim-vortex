@@ -169,7 +169,7 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
   #    awaited req.blocking included (#431).
   for t in ["test_thread_race", "test_blocking_race",
             "test_http2_blocking_input", "test_blocking_args",
-            "test_router_race", "test_drain_blocking", "test_shutdown_threads",
+            "test_router_race", "test_conn_table", "test_drain_blocking", "test_shutdown_threads",
             "test_ratelimit_shared", "test_hooks_race",
             "test_offloop_send",
             "test_drain_delay",

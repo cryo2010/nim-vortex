@@ -199,6 +199,15 @@ jobs:
       - name: Packaging check (sync, asyncdispatch, chronos)
         run: bash tests/packaging/installed_build.sh --chronos
 
+      - name: Event loop suites (kqueue)
+        # The other jobs run on Linux and so test epoll only. These have what depends
+        # on how the kernel reports a connection's end. Cleartext, so no library is
+        # needed.
+        run: |
+          for t in test_loop_fairness test_ws_ends test_half_close; do
+            nim c -r --hints:off -d:plainHttp tests/$t.nim
+          done
+
   distros:
     # Fresh stock images, nothing but distro packages: each builds Nim from the
     # release tarball, compiles consumers outside the checkout and requires them

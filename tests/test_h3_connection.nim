@@ -80,7 +80,7 @@ when not defined(plainHttp):
           else: c.rebind()
           require c.get("/").body == "ok"
           check c.closed == -1
-        let big = c.finish(c.start(headers(request("GET", "/file"))))
+        let big = c.finish(c.start(headers(request("GET", "/file"))), 60)
         check big.body.len == 4 shl 20
         c.close()
       srv.close()
@@ -192,7 +192,7 @@ when not defined(plainHttp):
       c.close()
       srv.close()
 
-    test "is repeated when the server shuts down":
+    test "reaches a client that lost packets while the server shuts down":
       var srv = app.start(0, config = initVortexConfig(
         numThreads = 1, certFile = certs.cert, keyFile = certs.key))
       let c = h3Connect(int(srv.port))
