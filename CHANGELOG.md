@@ -384,6 +384,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 1.5 MB over HTTP/2 and HTTP/3: 1000 such streams, four connections' worth, were
   enough to use up the memory of a small host. There, files and ranges over
   128 KiB are streamed; it was 512 KiB. (#477)
+- One client can no longer keep an event loop to itself. While a connection had input
+  waiting, the loop read and handled it, and every other client of that loop waited: for
+  as long as somebody sent small HTTP/2 frames, WebSocket frames, chunks, TLS key updates
+  or just a fast upload, or while the 250 requests or thousands of messages of one batch
+  were handled. Accepts, timers and a graceful shutdown waited too. Each connection now
+  has a turn of about 2 ms on every protocol, and what is left waits for its next one.
+  An HTTP/2 `WINDOW_UPDATE` no longer searches all streams for a response that may go on.
+  (#478)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a

@@ -34,6 +34,8 @@ type
     data, spare: ptr UncheckedArray[byte]
       ## Made when first needed. `spare` is the loop's: it reads that one while the
       ## others fill `data`.
+    left, at: int               ## datagrams still to read in `spare`, and where;
+                                ## the loop's too
 
   Handover* = object
     key*: array[16, byte]       ## of the ids, see cidLoop in the shim
@@ -73,11 +75,12 @@ proc open*(h: ptr Handover, loop: int, wake: cint) =
   withLock h.boxes[loop].lock: h.boxes[loop].wake = wake
 
 proc close*(h: ptr Handover, loop: int) =
-  ## It takes no more.
+  ## It takes no more. On its own thread.
   withLock h.boxes[loop].lock:
     h.boxes[loop].wake = -1
     h.boxes[loop].count.store(0, moRelaxed)
     h.boxes[loop].used = 0
+  h.boxes[loop].left = 0
 
 proc push*(h: ptr Handover, loop: int, pkt: pointer, len: int,
            peer: pointer, peerLen: int) =
@@ -101,20 +104,22 @@ proc push*(h: ptr Handover, loop: int, pkt: pointer, len: int,
     # datagram it misses has woken it again.
     if queued == 0: wakeLoopFd(box.wake)
 
-iterator takeAll*(h: ptr Handover, loop: int): Handed =
-  ## The datagrams waiting for `loop`, on its own thread.
+iterator take*(h: ptr Handover, loop: int): Handed =
+  ## The datagrams waiting for `loop`, on its own thread. Those left at a `break`
+  ## come first the next time.
   let box = addr h.boxes[loop]
-  if box.count.load(moRelaxed) > 0:
-    var count = 0
-    withLock box.lock:
-      swap(box.data, box.spare)
-      count = box.count.exchange(0, moRelaxed)
-      box.used = 0
-    var at = 0
-    for _ in 0 ..< count:
-      var head: Head
-      copyMem(addr head, addr box.spare[at], sizeof(Head))
-      at += sizeof(Head)
-      yield Handed(peer: addr box.spare[at], peerLen: int(head.peerLen),
-                   pkt: addr box.spare[at + int(head.peerLen)], len: int(head.len))
-      at += int(head.peerLen) + int(head.len)
+  while box.left > 0 or box.count.load(moRelaxed) > 0:
+    if box.left == 0:
+      withLock box.lock:
+        swap(box.data, box.spare)
+        box.left = box.count.exchange(0, moRelaxed)
+        box.used = 0
+      box.at = 0
+    var head: Head
+    copyMem(addr head, addr box.spare[box.at], sizeof(Head))
+    let peer = box.at + sizeof(Head)
+    let pkt = peer + int(head.peerLen)
+    box.at = pkt + int(head.len)
+    dec box.left
+    yield Handed(peer: addr box.spare[peer], peerLen: int(head.peerLen),
+                 pkt: addr box.spare[pkt], len: int(head.len))

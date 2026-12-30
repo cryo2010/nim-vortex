@@ -60,6 +60,7 @@ type
     pendingPos*: int
     pendingIsLast*: bool
     respBackedUp*: bool              ## write() hit the window; onDrain pending
+    inResumeQ: bool                  ## in H2Conn.resumeQ
     drainTold: bool                  ## had its onDrain called by the connection's end
     bodyManualAck*: bool             ## defer stream WINDOW_UPDATE to req.ackBody
     isWsConnect*: bool               ## RFC 8441 Extended CONNECT websocket
@@ -95,6 +96,7 @@ type
   H2Conn* = ref object of RootObj
     core*: ptr LoopCore              ## owning loop core (for WS callbacks)
     streams*: Table[uint32, H2Stream]
+    ready*: Deque[uint32]            ## streams whose handler is to be called
     decoder*: HpackDecoder
     parsePos*: int                   ## consumed offset in conn.rbuf
     connSendWindow*: int32
@@ -237,10 +239,11 @@ type
     windowBlockedStreams*: int     ## of those, the ones with sendWindow <= 0
                                    ## (the connection window is a single value,
                                    ## so it is checked directly, not counted)
-    backedUpProducers*: int   ## streams with respBackedUp set: lets
-                              ## h2ResumeProducers skip the full stream-table
-                              ## scan when nothing is parked (the common case).
-                              ## Maintained only via setBackedUp/clearBackedUp.
+    resumeQ: Deque[uint32]    ## streams whose parked producer may go on, for
+                              ## h2ResumeProducers: see offerResume. A search of
+                              ## the stream table for them, on each WINDOW_UPDATE,
+                              ## cost a client with 100 parked downloads 13 bytes
+                              ## a time (#478)
     # RFC 9218 PRIORITY_UPDATE that arrived before a stream's HEADERS: the raw
     # Priority field value, applied when the stream opens. Capped to bound a flood.
     pendingPriority*: Table[uint32, string]
@@ -466,19 +469,14 @@ proc absorbAfterReset(h2: H2Conn, sid: uint32, length: int,
   if left < 0 or endStream: h2.serverReset.del(sid)
   left >= 0
 
-proc setBackedUp(h2: H2Conn, st: var H2Stream) {.inline.} =
-  ## Mark a stream's producer parked and keep h2.backedUpProducers exact.
-  ## Idempotent: a re-mark does not double-count.
-  if not st.respBackedUp:
-    st.respBackedUp = true
-    inc h2.backedUpProducers
-
-proc clearBackedUp(h2: H2Conn, st: var H2Stream) {.inline.} =
-  ## Clear the parked flag (resume, finish, or teardown) and keep the counter
-  ## exact. Idempotent, so every teardown path can call it unconditionally.
-  if st.respBackedUp:
-    st.respBackedUp = false
-    dec h2.backedUpProducers
+proc offerResume(h2: H2Conn, sid: uint32, st: var H2Stream) {.inline.} =
+  ## Queue a parked producer for h2ResumeProducers if its backlog has room again.
+  ## To be called wherever that may have become true: a drain callback was
+  ## registered (h2ArmDrain), or some of the backlog went out (emitOneFrame).
+  if st.respBackedUp and not st.inResumeQ and
+      st.pendingBody.len - st.pendingPos < respHighWater:
+    st.inResumeQ = true
+    h2.resumeQ.addLast sid
 
 proc syncSendState(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## Reconcile a stream's contribution to backlogStreams / windowBlockedStreams
@@ -599,7 +597,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
     st.rs.onBodyCb = nil
     drainCb = st.rs.onRespDrain
     st.rs.onRespDrain = nil
-    clearBackedUp(h2, st[])               # drop from the parked-producer count
+    st.respBackedUp = false
     dropStreamCounters(h2, st[])          # and from the deadline counters (#339)
   do:
     return                                # not present (already gone)
@@ -937,6 +935,7 @@ proc emitOneFrame(h2: H2Conn, c: ptr Connection, sid: uint32): bool =
   h2.noteDataProgress(chunk)   # outbound progress decays the flood budget (#335)
   compactPendingBody(st[]) # reclaim the sent prefix, not only on a full drain (#331)
   h2.syncSendState(st[])   # backlog / send window both moved (#339)
+  h2.offerResume(sid, st[])
   if last:
     h2.completeStream(c, sid)
   true
@@ -1019,29 +1018,27 @@ proc h2ResumeProducers(h2: H2Conn, c: ptr Connection) =
   ## Resume streamed-response producers parked on the connection write-buffer
   ## cap (respHighWater), now that a scheduler pass, a socket drain or a
   ## WINDOW_UPDATE left room. A parked producer may have no backlog at all, so
-  ## it is NOT in the ready-queue -- only this scan finds it, which is why every
-  ## registration marks (h2ArmDrain, #403). Collect
-  ## ids first (an onRespDrain callback may res.write and mutate the table) and
-  ## stop early if a resumed producer refills the buffer.
+  ## it is NOT in the ready-queue -- only resumeQ has it, which is why every
+  ## registration marks (h2ArmDrain, #403). Those queued meanwhile wait for the
+  ## next call, and so do the rest once a resumed producer refills the buffer.
   if h2.resuming: return
-  if h2.backedUpProducers == 0: return   # nothing parked: skip the table scan
+  if h2.resumeQ.len == 0: return         # nothing to resume
   if pendingOut(c) >= respHighWater: return
   if h2.core.deep:
     h2.resumeLater(c.fd, c.gen)
     return
   h2.resuming = true
-  var resumable: seq[uint32]
-  for sid in h2.streams.keys:
-    template st: H2Stream = h2.streams[sid]
-    if st.respBackedUp and st.rs.onRespDrain != nil and
-       st.pendingBody.len - st.pendingPos < respHighWater:
-      resumable.add sid
-  for sid in resumable:
-    if pendingOut(c) >= respHighWater: break
-    if sid notin h2.streams: continue
-    template st: H2Stream = h2.streams[sid]
-    if not st.respBackedUp or st.rs.onRespDrain == nil: continue
-    clearBackedUp(h2, st)
+  for _ in 0 ..< h2.resumeQ.len:
+    if h2.resumeQ.len == 0 or pendingOut(c) >= respHighWater: break
+    let sid = h2.resumeQ.popFirst()
+    let st = h2.findStream(sid)
+    if st == nil: continue
+    st.inResumeQ = false
+    # Not one that has gone on or filled up since. It is offered again when that
+    # changes.
+    if not st.respBackedUp or st.rs.onRespDrain == nil or
+        st.pendingBody.len - st.pendingPos >= respHighWater: continue
+    st.respBackedUp = false
     # Fires once; the producer re-registers if it backs up again (res.write ->
     # enqueue+schedule).
     if not h2.core.callDrain(st.rs.onRespDrain, c.fd, c.gen, sid):
@@ -1232,7 +1229,7 @@ proc h2MarkRespBackedUp*(c: ptr Connection, sid: uint32) =
   ## even though this stream's send window still has room.
   let h2 = h2Conn(c)
   if h2 != nil and sid in h2.streams:
-    setBackedUp(h2, h2.streams[sid])
+    h2.streams[sid].respBackedUp = true
 
 proc h2ArmDrain*(c: ptr Connection, sid: uint32) =
   ## A drain callback was just registered on `sid` (`res.onDrain`, which
@@ -1258,7 +1255,8 @@ proc h2ArmDrain*(c: ptr Connection, sid: uint32) =
   if h2 == nil: return
   h2.streams.withValue(sid, st):
     if st.ws == nil and st.respPhase in {rpNone, rpStreaming}:
-      setBackedUp(h2, st[])
+      st.respBackedUp = true
+      h2.offerResume(sid, st[])
 
 proc h2DrainKick*(c: ptr Connection, sid: uint32): RespDrain =
   ## The loop pass a registration on `sid` is owed (request.runDrainKicks,
@@ -1291,7 +1289,7 @@ proc h2DrainKick*(c: ptr Connection, sid: uint32): RespDrain =
   if not st.respBackedUp or st.rs.onRespDrain == nil or
       st.pendingBody.len > st.pendingPos or pendingOut(c) > 0:
     return nil
-  clearBackedUp(h2, st)
+  st.respBackedUp = false
   result = st.rs.onRespDrain
   st.rs.onRespDrain = nil
 
@@ -1436,7 +1434,7 @@ proc h2StreamFinish*(c: ptr Connection, sid: uint32,
     return
   st.respPhase = rpFinished
   var drainCb = h2.takeEndedDrain(c, st)
-  clearBackedUp(h2, st)            # finished: never let a drain path resume it
+  st.respBackedUp = false          # finished: never let a drain path resume it
   if not st.isHead:                # HEAD: the stream already closed at its head
     st.pendingIsLast = true
     if trailers.len > 0: st.respTrailers = @trailers
@@ -1922,7 +1920,7 @@ proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
 # --- request validation / dispatch -----------------------------------------
 
 proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
-                   endStream: bool, ready: var seq[uint32]) =
+                   endStream: bool, ready: var Deque[uint32]) =
   ## Decode the accumulated header block and validate the request head.
   h2.headAt = 0                     # a block that follows has its own time
   var fields: seq[(string, string)]
@@ -2029,7 +2027,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     # Dispatch as soon as the headers are in; DATA becomes WebSocket framing.
     st.rs.bodyEnded = true         # a handshake has no request body to wait for
     st.dispatched = true
-    ready.add sid
+    ready.addLast sid
   elif st.rs.reqStreaming and not st.dispatched:
     # Streaming route: run the handler now so it can register req.onBody; the
     # body is delivered as DATA frames arrive.
@@ -2046,7 +2044,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       return
     st.rs.bodyEnded = st.endStreamSeen
     st.dispatched = true
-    ready.add sid
+    ready.addLast sid
   elif st.endStreamSeen and not st.dispatched:
     # Dispatched (END_STREAM reached here, e.g. on the initial HEADERS or via a
     # trailer section): release any un-dispatched buffered-body reservation (#235).
@@ -2058,12 +2056,12 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       return
     st.rs.bodyEnded = true
     st.dispatched = true
-    ready.add sid
+    ready.addLast sid
 
 # --- frame ingestion --------------------------------------------------------
 
 proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                payloadPos: int, ready: var seq[uint32]) =
+                payloadPos: int, ready: var Deque[uint32]) =
   template payload(i: int): char = c.rbuf[payloadPos + i]
   let sid = fh.streamId
   if sid == 0: h2.connError(c, errProtocol); return
@@ -2224,7 +2222,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         elif not st.dispatched:
           st.rs.bodyEnded = true
           st.dispatched = true
-          ready.add sid
+          ready.addLast sid
   # Replenish the connection window eagerly (so a slow stream can't starve
   # the others), EXCEPT a streaming body's DATA payload, which is credited on
   # consumption (h2DeliverBody / ackBody) so the connection window bounds the
@@ -2241,7 +2239,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.creditStream(c, fh.streamId, fh.length)
 
 proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                   payloadPos: int, ready: var seq[uint32]) =
+                   payloadPos: int, ready: var Deque[uint32]) =
   template payload(i: int): char = c.rbuf[payloadPos + i]
   let sid = fh.streamId
   if sid == 0 or (sid mod 2) == 0: h2.connError(c, errProtocol); return
@@ -2387,7 +2385,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     h2.contRefuse = refuseErr
 
 proc handleContinuation(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                        payloadPos: int, ready: var seq[uint32]) =
+                        payloadPos: int, ready: var Deque[uint32]) =
   if h2.contStream == 0 or fh.streamId != h2.contStream:
     h2.connError(c, errProtocol)
     return
@@ -2657,7 +2655,7 @@ proc handleGoaway(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
   h2.peerGoneAway = true
 
 proc handleFrame(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                 payloadPos: int, ready: var seq[uint32]) =
+                 payloadPos: int, ready: var Deque[uint32]) =
   if h2.contStream != 0 and
       (fh.typ != uint8(ftContinuation) or fh.streamId != h2.contStream):
     h2.connError(c, errProtocol)
@@ -2697,9 +2695,10 @@ proc bringsRequest(h2: H2Conn, fh: FrameHeader): bool =
   elif fh.typ == uint8(ftHeaders): fh.streamId > h2.lastStreamId or awaited
   else: fh.typ == uint8(ftContinuation)
 
-proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
-  ## Consume the connection preface and all complete frames from the
-  ## receive buffer; append stream ids ready for handler dispatch.
+proc h2Feed*(c: ptr Connection): bool =
+  ## Consume the connection preface and the complete frames in the receive
+  ## buffer; append stream ids ready for handler dispatch to `ready`. True if the
+  ## turn was over first (turnOver) and input is left, to be fed next time.
   let h2 = h2Conn(c)
   if not h2.prefaceDone:
     if c.rlen - h2.parsePos < connectionPreface.len:
@@ -2738,7 +2737,10 @@ proc h2Feed*(c: ptr Connection, ready: var seq[uint32]) =
         break
     let payloadPos = h2.parsePos + frameHeaderLen
     h2.parsePos += frameHeaderLen + fh.length
-    h2.handleFrame(c, fh, payloadPos, ready)
+    h2.handleFrame(c, fh, payloadPos, h2.ready)
+    if h2.core.turnOver:
+      result = h2.parsePos < c.rlen and c.state != csClosing
+      break
   # Compact consumed bytes.
   if h2.parsePos > 0:
     if h2.parsePos >= c.rlen:
@@ -2826,16 +2828,15 @@ proc h2CheckCounters*(c: ptr Connection) =
   when not defined(release):
     if c.h2 == nil: return
     let h2 = h2Conn(c)
-    var awaiting, backlogged, blocked, parked, websockets = 0
+    var awaiting, backlogged, blocked, websockets = 0
     var buffered = 0
-    var orphaned = -1
+    var orphaned, unoffered = -1
     for sid, st in h2.streams.mpairs:   # mpairs: no per-stream value copy
       if not st.endStreamSeen and st.ws == nil: inc awaiting
       if st.ws != nil: inc websockets
       if st.pendingBody.len > st.pendingPos:
         inc backlogged
         if st.sendWindow <= 0: inc blocked
-      if st.respBackedUp: inc parked
       # A drain callback on an open response that is not marked backed up is
       # one h2ResumeProducers will never fire, whatever is or is not queued:
       # the scan only visits marked streams. This used to be asserted only with
@@ -2852,6 +2853,10 @@ proc h2CheckCounters*(c: ptr Connection) =
       if orphaned < 0 and st.rs.onRespDrain != nil and not st.respBackedUp and
           st.ws == nil and st.respPhase in {rpNone, rpStreaming}:
         orphaned = int(sid)
+      if unoffered < 0 and st.rs.onRespDrain != nil and st.respBackedUp and
+          not st.inResumeQ and st.pendingBody.len - st.pendingPos < respHighWater and
+          st.ws == nil and st.respPhase in {rpNone, rpStreaming}:
+        unoffered = int(sid)
       buffered += st.bufferedCounted
     assert awaiting == h2.awaitingClientStreams,
       "h2 awaitingClientStreams drift: " & $h2.awaitingClientStreams & " vs " & $awaiting
@@ -2863,10 +2868,10 @@ proc h2CheckCounters*(c: ptr Connection) =
       "h2 windowBlockedStreams drift: " & $h2.windowBlockedStreams & " vs " & $blocked
     assert buffered == h2.bufferedBytes,
       "h2 bufferedBytes drift: " & $h2.bufferedBytes & " vs " & $buffered
-    assert parked == h2.backedUpProducers,
-      "h2 backedUpProducers drift: " & $h2.backedUpProducers & " vs " & $parked
     assert orphaned < 0,
       "h2 stream " & $orphaned & " parked an onDrain nothing will fire"
+    assert unoffered < 0,
+      "h2 stream " & $unoffered & " may go on but is not in resumeQ"
 
 proc h2StreamAlive*(c: ptr Connection, sid: uint32): bool =
   c.h2 != nil and sid in h2Conn(c).streams

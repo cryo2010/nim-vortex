@@ -2,7 +2,8 @@
 ## nonblocking accept/read/write, request dispatch, and a coarse 1-second
 ## timeout sweep (slowloris protection without per-connection timers).
 
-import std/[selectors, httpcore, times, monotimes, atomics, options, oserrors]
+import std/[selectors, httpcore, times, monotimes, atomics, options, oserrors,
+            deques]
 when defined(nimdoc):
   # `nim doc` defines `nimdoc`, which flips std/net & std/nativesockets to their
   # winlean (Windows) socket types so Windows APIs document on any host -- that
@@ -187,7 +188,6 @@ type
                                  # end of processOutbox, which flushes each
                                  # connection once (#333); the async pump holds
                                  # its flushes the same way (pumpHold)
-    readyStreams: seq[uint32]    # reused h2 dispatch buffer
     unpackCt: string             # reused worker-response unpack buffers, so
     unpackHeaders: seq[(string, string)]  # draining the outbox allocates no
                                  # per-header string/seq (see unpackResponseInto)
@@ -201,7 +201,7 @@ type
                                  # datagram budget rather than on an empty
                                  # socket, so QUIC ingress has more to read.
                                  # While set the selector does not wait at all
-                                 # (the sslReady pattern below): the loop goes
+                                 # (as with `turns` below): the loop goes
                                  # round, services its TCP fds, and comes back
                                  # for the next budget, so a UDP flood costs
                                  # bounded time per pass instead of pinning the
@@ -238,25 +238,20 @@ type
                                  # deregistered after an fd/memory-exhaustion
                                  # accept() error (EMFILE/ENFILE/...), then
                                  # re-armed in tick(). 0 = listener armed.
-    sslReady: seq[(int32, uint32)]
-                                 # TLS connections whose SSL object still holds
-                                 # decrypted plaintext the recv loop stopped
-                                 # consuming: their socket is drained, so no fd
-                                 # event is coming and only the loop can come
-                                 # back for those bytes (#366). fd+generation,
-                                 # like pendingFlush, so a recycled slot is
-                                 # skipped instead of read under its new
-                                 # occupant. Drained once per pass by
-                                 # driveSslReady; while non-empty the selector
-                                 # does not wait at all.
-    sslReadyScratch: seq[(int32, uint32)]
-                                 # drain buffer for the above, swapped in so a
-                                 # re-queue from inside the drain lands on the
-                                 # next pass instead of extending this one
-    pipeReady, pipeScratch: seq[(int32, uint32)]
-                                 # connections whose pipelined requests may go on
-                                 # (holdPipeline), and its drain buffer as above.
-                                 # While non-empty the selector does not wait
+    turns: Deque[(int32, uint32)]
+                                 # connections that only the loop can go on with,
+                                 # as no fd event is coming, first come first
+                                 # served by driveTurns (queueTurn): their last
+                                 # turn ended with input left (Connection.
+                                 # inputLeft, #478), their next pipelined request
+                                 # may go on (holdPipeline), or their TLS session
+                                 # holds decrypted bytes the recv loop left there
+                                 # while the socket is drained (#366).
+                                 # fd+generation, like pendingFlush, so a recycled
+                                 # slot is skipped instead of read under its new
+                                 # occupant. While non-empty the selector does not
+                                 # wait at all.
+    phaseEnds: int64             # see beginTurn
     bodyPausedConns: int         # HTTP/1 streaming connections whose socket read
                                  # is paused at the read-ahead high-water (the recv
                                  # loop stops pulling; the fd stays armed). While
@@ -691,13 +686,34 @@ proc checkParked(loop: Loop) =
           "reads parked with nothing to unpark them (unacked " &
           $c.bodyUnacked & ")"
 
-proc queueSslReady(loop: Loop, c: ptr Connection) =
-  ## Queue a connection for a re-drive on this loop pass: OpenSSL holds decrypted
-  ## plaintext that the recv loop stopped consuming, and the socket it came from
-  ## is already drained, so a level-triggered fd will never report readable for
-  ## those bytes. Nothing but the loop itself can come back for them (#366).
-  c.sslPending = false           # the debt is now the queue's, not the flag's
-  loop.sslReady.add (c.fd, c.gen)
+const
+  turnNs = 2_000_000
+    ## How long one connection may keep the loop thread busy before the others get
+    ## their turn: enough for a few megabytes of a plain upload, so that taking
+    ## turns costs a busy connection next to nothing.
+  phaseNs = 10_000_000
+    ## How long the connections of one phase of a pass (those the selector
+    ## reported, those that wait in `turns`, ...) may take such turns.
+  lateTurnNs = 250_000
+    ## The turn of the rest of them, so that very many busy ones add up to little.
+
+proc beginPhase(loop: Loop) =
+  loop.phaseEnds = getMonoTime().ticks + phaseNs
+
+proc beginTurn(loop: Loop) =
+  ## The loop turns to the next connection: from now on `turnOver` tells when that
+  ## has had its share.
+  let now = getMonoTime().ticks
+  loop.core.turnEnds = now + (if now < loop.phaseEnds: turnNs else: lateTurnNs)
+
+proc phaseOver(loop: Loop): bool =
+  getMonoTime().ticks >= loop.phaseEnds
+
+proc queueTurn(loop: Loop, c: ptr Connection) =
+  ## Have driveTurns go on with this connection, on this pass or the next.
+  if c.turnQueued: return
+  c.turnQueued = true
+  loop.turns.addLast (c.fd, c.gen)
 
 proc noteSslPending(loop: Loop, c: ptr Connection) =
   ## Settle what OpenSSL still holds after the recv loop stopped early. Drivable
@@ -710,9 +726,8 @@ proc noteSslPending(loop: Loop, c: ptr Connection) =
     if not tlsPending(c.ssl):
       c.sslPending = false
       return
-    if loop.recvHeld(c): c.sslPending = true
-    else:
-      loop.queueSslReady(c)
+    c.sslPending = loop.recvHeld(c)
+    if not c.sslPending: loop.queueTurn(c)
 
 proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## Re-check the debt from a resume path (a body ack, a worker unpin, a deferred
@@ -725,7 +740,9 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   if loop.recvHeld(c): return
   loop.unparkReads(c)
   when not defined(plainHttp):
-    if c.sslPending and c.state == csActive: loop.queueSslReady(c)
+    if c.sslPending and c.state == csActive:
+      c.sslPending = false       # the debt is now the queue's, not the flag's
+      loop.queueTurn(c)
 
 template leftOpen(c: ptr Connection): bool =
   ## An HTTP/1 request is with its handler, which has not completed the response.
@@ -1082,8 +1099,8 @@ const h2MaxRefillRounds = 16
 
 const
   pipelineBatch = 16
-    ## Most pipelined requests of one HTTP/1 connection answered in one go. The
-    ## loop's other connections get their turn before the next ones.
+    ## Most pipelined requests of one HTTP/1 connection answered in one go, however
+    ## short its turn: what they buffer adds up.
   pipelineEnding = 64
     ## Most answered requests whose `onComplete` report waits for the socket: each
     ## holds a copy of its header fields, many times the size of a short response.
@@ -1094,30 +1111,25 @@ func outputFull(c: ptr Connection): bool {.inline.} =
   ## costs: it is given back only once all of it has left.
   c.wbuf.len >= respHighWater or c.ending.len >= pipelineEnding
 
-proc queuePipeline(loop: Loop, c: ptr Connection) =
-  if c.pipeQueued: return
-  c.pipeQueued = true
-  loop.pipeReady.add (c.fd, c.gen)
-
 proc holdPipeline(loop: Loop, c: ptr Connection) =
   ## Leave the next pipelined request of an HTTP/1 connection in the receive buffer
   ## for now: others have to get their turn, or too much output waits already. A
   ## client that pipelines sends some 40 bytes for a response of any size, so
   ## without this its requests alone filled the server's memory, however fast it
-  ## read (#453). drivePipelines goes on with it: on the next pass or, if the
+  ## read (#453). driveTurns goes on with it: on the next pass or, if the
   ## socket does not take all of the output, once it has. Meanwhile the client's
   ## further requests wait in the kernel (readsHeld), and writeTimeout ends one
   ## that does not read.
   c.pipeHeld = true
   c.deadline = 0
   c.dlKind = dkNone
-  loop.queuePipeline(c)
+  loop.queueTurn(c)
 
 proc noteSocketTook(loop: Loop, c: ptr Connection, n: int) {.inline.} =
   ## `n` bytes of wbuf left for the socket.
   if c.stall.noteTaken(n): inc c.outMoves
   if c.ending.len > 0: releaseEnding(addr loop.core, c)
-  if c.pipeHeld and c.pendingOut == 0: loop.queuePipeline(c)
+  if c.pipeHeld and c.pendingOut == 0: loop.queueTurn(c)
 
 proc flushOut(loop: Loop, c: ptr Connection) =
   ## Write as much pending output as the socket accepts; arm write
@@ -1346,12 +1358,13 @@ proc h2Input(loop: Loop, c: ptr Connection) =
   if c.inputPausePins > 0:
     # As much `blocking:` work waits for this client as one connection may have
     # (HeldWork): take no more until some of it is done. releasePin resumes this.
+    c.inputLeft = false
     return
-  loop.readyStreams.setLen(0)
-  h2Feed(c, loop.readyStreams)
-  h2NoteHead(c, loop.core.nowSec)
-  for sid in loop.readyStreams:
-    if c.state == csClosing: break
+  let h2 = h2Conn(c)
+  c.inputLeft = h2Feed(c)
+  if not c.inputLeft: h2NoteHead(c, loop.core.nowSec)
+  while h2.ready.len > 0 and c.state != csClosing:
+    let sid = h2.ready.popFirst()
     # Rapid Reset: a stream can be RST in the same read batch after it was
     # queued as ready. Skip it so the handler (and any blocking: worker
     # task) never runs for an already-cancelled request.
@@ -1375,7 +1388,11 @@ proc h2Input(loop: Loop, c: ptr Connection) =
           w.preAcceptFin = false
           wsPeerClosed(addr loop.core, c, w)
         loop.flushOut(c)
+    if h2.ready.len > 0 and loop.core.addr.turnOver:
+      c.inputLeft = true
+      break
   if c.state == csActive:
+    if c.inputLeft: loop.queueTurn(c)
     let dk = h2Deadline(c)
     if dk == dkNone:
       c.deadline = 0
@@ -1589,6 +1606,8 @@ proc processInput(loop: Loop, c: ptr Connection) =
       # closeAfterFlush, so the close still rides this flush.
       holdFlush(c)
       wsInput(addr loop.core, c)
+      c.inputLeft = c.ws != nil and WsConn(c.ws).cut
+      if c.inputLeft and c.state == csActive: loop.queueTurn(c)
       if releaseFlushHold(c) and c.state != csFree and
           (c.pendingOut > 0 or c.closeAfterFlush):
         loop.flushOut(c)
@@ -1598,6 +1617,7 @@ proc processInput(loop: Loop, c: ptr Connection) =
       # the idle-ping deadline so sweepWsPing's pong timeout can't close a
       # healthy connection whose pong sits unparsed in rbuf. h2/h3 get this for
       # free: wsFeed updates lastRx on raw bytes even while a worker holds it.
+      c.inputLeft = false          # the unpin goes on with them
       armWsPing(addr loop.core, c)
     return
   if c.h2 != nil:
@@ -1635,7 +1655,8 @@ proc processInput(loop: Loop, c: ptr Connection) =
   var answered = 0               # requests, in this call
   while true:
     if c.rlen > 0 and not c.parser.started and
-        (answered == pipelineBatch or c.outputFull):
+        (answered == pipelineBatch or c.outputFull or
+         (answered > 0 and loop.core.addr.turnOver)):
       loop.holdPipeline(c)
       return
     if c.rs.life == nil and not c.rs.responded and c.rlen > c.parser.reqStart:
@@ -1798,11 +1819,16 @@ proc pumpHold(loop: Loop, c: ptr Connection): bool =
   c.pendingOut < respHighWater
 
 proc endHalfClosed(loop: Loop, c: ptr Connection, wrote: bool) =
-  ## The peer of an HTTP/1 connection sends nothing more, and what it had sent has
-  ## been taken as far as it can be now: close once the last response is written.
-  ## The peer may still be reading, and may take as long as it likes. `wrote`: some
-  ## of a response went out just now.
-  if c.pipeHeld: discard         # there are more requests, see nextRequests
+  ## The peer sends nothing more, and what it had sent has been taken as far as it
+  ## can be now: close once the last response is written. The peer may still be
+  ## reading, and may take as long as it likes. `wrote`: some of a response went out
+  ## just now.
+  if c.h2 != nil or c.ws != nil:
+    # What came with the end is still owed: the last messages and the close frame of
+    # a WebSocket, whose sender may close right behind them, or the last frames of
+    # an HTTP/2 upload (#432).
+    if not c.inputLeft: loop.closeConn(c)
+  elif c.pipeHeld: discard         # there are more requests, see nextRequests
   elif c.awaitingResponse:
     # The response is still owed (a deferred or worker one) or mid-stream (a
     # sendFile between two chunks, an SSE stream). keepAlive = false makes its own
@@ -1838,27 +1864,6 @@ proc nextRequests(loop: Loop, c: ptr Connection) =
     if c.rlen == 0: c.setDeadline(loop, dkIdle)
     if c.peerHalfClosed: loop.endHalfClosed(c, wrote = true)
   if c.state != csFree: loop.sslResumeCheck(c)   # a read pause may be over
-
-proc drivePipelines(loop: Loop) =
-  ## Go on with the connections holdPipeline held back.
-  if loop.pipeReady.len == 0: return
-  swap(loop.pipeReady, loop.pipeScratch)
-  for (fd, gen) in loop.pipeScratch:
-    let c = conn(addr loop.core, fd, gen)   # nil once closed or recycled
-    if c == nil: continue
-    c.pipeQueued = false
-    if not c.pipeHeld or c.state != csActive: continue
-    try:
-      if c.pendingOut > 0: loop.flushOut(c)
-      if c.state != csActive or c.pendingOut > 0: continue   # noteSocketTook
-      c.pipeHeld = false
-      loop.nextRequests(c)
-    except Exception as e:
-      # A per-connection bug must never take down the loop thread (as in run()).
-      loop.reportCaught(c, e)
-      if c.gen == gen and c.state != csFree:
-        loop.closeConn(c, RequestOutcome.Aborted)
-  loop.pipeScratch.setLen(0)
 
 proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
   ## Flush a response that was produced outside the dispatch call
@@ -1955,7 +1960,8 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
     if c.state == csFree: return false
     loop.sslResumeCheck(c)         # the peer's close frame is still to be read
     return true
-  if c.inputPausePins == 0 and c.rlen > 0:
+  if c.inputPausePins == 0 and
+      (c.rlen > 0 or (c.h2 != nil and h2Conn(c).ready.len > 0)):
     loop.processInput(c)
     if c.state == csClosing and c.closeAfterFlush and c.pendingOut == 0:
       loop.flushOut(c)           # ended with nothing left to write: no message
@@ -2116,16 +2122,6 @@ const wsCompactAt = 64 * 1024
   ## An HTTP/1.1 WebSocket's receive buffer grows to this under load, and further
   ## only for a message that needs it.
 
-proc endOfInput(loop: Loop, c: ptr Connection) =
-  ## The peer has ended the connection. What came with the end is still owed: the
-  ## last messages and the close frame of a WebSocket, whose sender may close right
-  ## behind them, or the last frames of an HTTP/2 upload (#432).
-  if (c.h2 != nil or c.ws != nil) and c.rlen > 0 and c.state == csActive:
-    loop.processInput(c)
-    if c.state != csFree and c.pendingOut > 0: loop.flushOut(c)
-    if c.state == csFree: return
-  loop.closeConn(c)
-
 proc handleRead(loop: Loop, c: ptr Connection) =
   # processInput (called from the grow branches below) can transition the
   # connection out of csActive -- e.g. a frame-size / protocol error queues a
@@ -2136,6 +2132,18 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   # branch rather than after the read loop). Flush the pending output here before
   # unwinding. csFree means processInput already closed the slot: nothing to
   # flush -- just return.
+  template returnAfterStateChange() =
+    if c.state != csFree and (c.pendingOut > 0 or c.closeAfterFlush):
+      loop.flushOut(c)
+    return
+  if c.inputLeft:
+    # Before anything more is read, or the buffer would grow with each turn.
+    loop.processInput(c)
+    if c.state != csActive: returnAfterStateChange()
+    if c.inputLeft: return
+    if c.peerHalfClosed:
+      loop.endHalfClosed(c, wrote = true)
+      return
   if c.peerHalfClosed or c.readParked:
     # The EOF was read already (plaintext HTTP/1, or a WebSocket accepted since:
     # see below) or the bytes have to wait, so this wake is one of those again,
@@ -2145,10 +2153,6 @@ proc handleRead(loop: Loop, c: ptr Connection) =
   if c.state == csClosing and c.h2 == nil and c.ws == nil and
       not c.closeRequested:
     loop.discardInput(c)         # nothing more is parsed: keep the peer moving
-    return
-  template returnAfterStateChange() =
-    if c.state != csFree and (c.pendingOut > 0 or c.closeAfterFlush):
-      loop.flushOut(c)
     return
   template compactThenRetry() =
     ## rbuf is full at a soft compaction threshold (the streaming-body or
@@ -2168,12 +2172,10 @@ proc handleRead(loop: Loop, c: ptr Connection) =
     ## side, after a complete request, and now be waiting for the response (a
     ## legitimate client pattern), so process what is buffered and close after
     ## replying rather than dropping the request. h2/ws treat it as the
-    ## connection going away.
-    if c.h2 != nil or c.ws != nil:
-      loop.endOfInput(c)
-      return
+    ## connection going away, once what came before it is handled.
     c.peerHalfClosed = true
-    fireGone(addr loop.core, c.rs)   # all that HTTP/1 shows of a client leaving
+    if c.h2 == nil and c.ws == nil:
+      fireGone(addr loop.core, c.rs) # all that HTTP/1 shows of a client leaving
   let taken = c.stall.taken
   var pinnedFull = false       # readsHeld stopped the recv loop, see parkReads
   while true:
@@ -2198,6 +2200,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
       # after a pause, are no flood. One message that fills the buffer grows it.
       loop.processInput(c)
       if c.state != csActive: returnAfterStateChange()
+      if c.inputLeft: break
       if c.wsReadHeld or c.rlen < c.rbuf.len: continue
     if c.rlen == c.rbuf.len:
       if c.h2 != nil:
@@ -2207,6 +2210,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
         # be compacted (input is paused, see h2Input), up to a hard ceiling.
         loop.processInput(c)
         if c.state != csActive: returnAfterStateChange()
+        if c.inputLeft: break
         if c.rlen == c.rbuf.len:
           if c.rbuf.len >= h2RecvBufferCap:
             if c.readsHeld:
@@ -2281,7 +2285,8 @@ proc handleRead(loop: Loop, c: ptr Connection) =
         case st
         of tlsOk:
           c.rlen += n
-          continue
+          if loop.core.addr.turnOver: break   # noteSslPending, or the selector,
+          continue                            # brings it back
         of tlsWantRead:
           break
         of tlsWantWrite:
@@ -2306,6 +2311,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
       c.rlen += n
       if n < wanted:
         break                  # kernel buffer drained; skip the EAGAIN syscall
+      if loop.core.addr.turnOver: break       # the selector reports the rest
     elif n == 0:
       halfClosed()               # peer sent FIN
       break
@@ -2415,27 +2421,35 @@ proc feedBodyImpl(loopPtr: pointer, fd: int32, gen: uint32) {.nimcall, gcsafe.} 
     if c.gen == gen and c.endedEarly and loop.finishEarly(c):
       loop.flushOut(c)
 
-proc driveSslReady(loop: Loop) =
-  ## Read the connections queueSslReady flagged: OpenSSL is holding decrypted
-  ## plaintext for them and no fd event will arrive, so the loop drives the read
-  ## itself. Costs one length check per idle pass. A connection that is blocked
-  ## again by the time we get here (the pause came back, a fresh worker pin) goes
-  ## back on the flag and is re-queued by the resume paths, so this never spins.
-  if loop.sslReady.len == 0: return
-  swap(loop.sslReady, loop.sslReadyScratch)
-  for (fd, gen) in loop.sslReadyScratch:
+proc takeTurn(loop: Loop, c: ptr Connection) =
+  if c.pipeHeld:
+    if c.pendingOut > 0: loop.flushOut(c)
+    if c.state != csActive or c.pendingOut > 0: return   # noteSocketTook
+    c.pipeHeld = false
+    loop.nextRequests(c)
+  elif loop.recvHeld(c):
+    # Blocked again since: the resume paths queue it once more, so this never spins.
+    loop.noteSslPending(c)
+  else: loop.handleRead(c)
+
+proc driveTurns(loop: Loop) =
+  ## Go on with the connections that wait in `turns`. Each gets one turn at most,
+  ## and those the phase has no time for keep their place.
+  loop.beginPhase()
+  for _ in 0 ..< loop.turns.len:
+    let (fd, gen) = loop.turns.popFirst()
     let c = conn(addr loop.core, fd, gen)   # nil once closed or recycled
-    if c == nil or c.state != csActive or c.ssl == nil: continue
-    if loop.recvHeld(c):
-      c.sslPending = true
-      continue
-    try:
-      loop.handleRead(c)
+    if c == nil: continue
+    c.turnQueued = false
+    if c.state != csActive: continue
+    loop.beginTurn()
+    try: loop.takeTurn(c)
     except Exception as e:
       # A per-connection bug must never take down the loop thread (as in run()).
       loop.reportCaught(c, e)
-      if c.state != csFree: loop.closeConn(c, RequestOutcome.Aborted)
-  loop.sslReadyScratch.setLen(0)
+      if c.gen == gen and c.state != csFree:
+        loop.closeConn(c, RequestOutcome.Aborted)
+    if loop.phaseOver: break
 
 proc startTls(loop: Loop, c: ptr Connection): bool =
   ## Begin TLS for a TLS listener (leave plaintext otherwise). Returns false if
@@ -2491,7 +2505,10 @@ proc suspendAccept(loop: Loop) =
       "(raise the fd rlimit or lower maxConnections)")
 
 proc handleAccept(loop: Loop) =
+  var some = false
   while true:
+    if some and loop.core.addr.turnOver: return   # the selector reports the rest
+    some = true
     var sa: Sockaddr_storage
     var saLen = SockLen(sizeof(sa))
     let client = posix.accept(SocketHandle(loop.listenFd),
@@ -2664,13 +2681,29 @@ when not defined(plainHttp):
     ## Advance the QUIC stack: the ngtcp2/nghttp3 shim accepts connections and
     ## parses HTTP/3 via its callbacks (which fill h3slots and the ready list);
     ## we drain UDP in, run timers, dispatch ready requests, and flush UDP out.
+    ## Datagrams other loops handed over, those of our own socket and requests get
+    ## a turn each (turnOver); what is left waits for the next pass
+    ## (quicMorePending).
     ##
     ## ngReceive takes at most ngRecvBudget datagrams and reports whether it
     ## stopped on the budget rather than on an empty socket. Record that: the
     ## selector must not wait while QUIC ingress still has work, or a flood's
     ## backlog would be drained one budget per second-long sleep (#381).
-    loop.quicMorePending = ngReceive()
-    for (slot, gen, sid) in ngTakeReady():
+    loop.beginPhase()
+    loop.beginTurn()
+    let moreHanded = ngReceiveHanded()
+    loop.beginTurn()
+    loop.quicMorePending = ngReceive() or moreHanded
+    loop.beginTurn()
+    var next: tuple[slot: int, gen: uint32, sid: uint64]
+    var some = false
+    while ngAnyReady():
+      if some and loop.core.addr.turnOver:
+        loop.quicMorePending = true
+        break
+      some = true
+      if not ngNextReady(next): break
+      let (slot, gen, sid) = next
       if slot < loop.core.h3slots.len and
           loop.core.h3slots[slot].gen == gen and
           loop.core.h3slots[slot].conn != nil:
@@ -2688,8 +2721,8 @@ when not defined(plainHttp):
         if ready == nil or not h3StreamAlive(ready, sid) or
             h3StreamRejected(ready, sid) or h3Failed(ready):
           continue
-        # A raise ends its own connection and no more: the list may hold other
-        # clients' requests, and it has been taken.
+        # A raise ends its own connection and no more: other clients' requests may
+        # come next.
         try:
           let req = Request(core: addr loop.core, fd: h3SlotFd(slot),
                             gen: gen, stream: uint32(sid),
@@ -3078,8 +3111,13 @@ proc driveWsDue(loop: Loop) =
   ## wsQueueDue): drop the WebSockets that are too far behind, close those whose
   ## onDrain raised, and go on with those whose reading was resumed.
   if loop.core.wsDue.len == 0: return
-  for r in takeDue(addr loop.core):
+  loop.beginPhase()
+  let due = takeDue(addr loop.core)
+  for i, r in due:
     let w = WsConn(r)
+    if i > 0 and loop.phaseOver:           # the rest keep their place
+      putBackDue(addr loop.core, due.toOpenArray(i, due.high))
+      break
     if w.ended: continue
     let c = if w.fd >= 0: conn(addr loop.core, w.fd, w.gen) else: nil
     if w.fd >= 0 and (c == nil or c.closeRequested or c.state != csActive):
@@ -3094,6 +3132,7 @@ proc driveWsDue(loop: Loop) =
         else: loop.h3FlushPending = true
       elif w.resumeDue and not w.readPaused:
         w.resumeDue = false
+        loop.beginTurn()
         if c == nil:
           wsFeed(addr loop.core, nil, w, "")
           loop.h3FlushPending = true
@@ -3203,6 +3242,7 @@ proc processOutbox(loop: Loop) =
     for m in loop.outboxScratch.mitems:
       # One guard for every kind: the rest of the batch still has pins to
       # release and responses to deliver.
+      loop.beginTurn()
       try:
         if m.kind == omWs: loop.core.outbox.noteApplying(m)
         if m.kind == omTask:
@@ -4062,13 +4102,12 @@ proc run*(loop: Loop) =
         if qt >= 0:
           timeoutMs = max(1, min(timeoutMs, qt))
       if loop.h3FlushPending: timeoutMs = 0        # runEvents had one send
-    if loop.sslReady.len > 0:
-      # Decrypted plaintext is waiting inside OpenSSL for a connection whose
-      # socket is drained: there is no event to wait for, so do not wait. Without
-      # this a body that paused and then resumed stalls until some unrelated
-      # event happens to wake the loop (#366).
+    if loop.turns.len > 0:
+      # Input is waiting where no event announces it, a receive buffer or OpenSSL's:
+      # there is nothing to wait for, so do not wait. Without this a body that
+      # paused and then resumed stalls until some unrelated event happens to wake
+      # the loop (#366).
       timeoutMs = 0
-    if loop.pipeReady.len > 0: timeoutMs = 0      # see drivePipelines
     if loop.core.wsDue.len > 0: timeoutMs = 0     # see driveWsDue
     if loop.pumpOwed:
       # The last pump's held flushes ran after it computed pumpCap, and one of
@@ -4089,7 +4128,7 @@ proc run*(loop: Loop) =
     when not defined(plainHttp):
       if loop.quicMorePending:
         # The previous pass hit ngReceive's datagram budget with the UDP socket
-        # still readable. Same rule as sslReady: there is known work in hand, so
+        # still readable. Same rule as `turns`: there is known work in hand, so
         # do not sleep on the selector. The point of the budget is to come back
         # here between batches so this iteration's TCP fds get serviced; waiting
         # would undo it (#381).
@@ -4100,8 +4139,10 @@ proc run*(loop: Loop) =
     except IOSelectorsException, OSError:
       continue                 # interrupted by a signal
     var quicWork = false
+    loop.beginPhase()
     for i in 0 ..< n:
       let key = keys[i]
+      loop.beginTurn()
       loop.core.nowSec = monoSec()   # the wait, or the handler before, took time
       if key.fd == loop.wakeFd:
         # A worker's push or a stop request (#418) wrote the outbox's wakeup
@@ -4147,7 +4188,7 @@ proc run*(loop: Loop) =
             continue
         if Event.Write in key.events:
           when not defined(plainHttp):
-            if c.sslReadWantsWrite:
+            if c.sslReadWantsWrite and not c.turnQueued:
               loop.handleRead(c)     # retry the SSL_read that wanted the write
               if c.state == csFree:
                 continue
@@ -4162,20 +4203,20 @@ proc run*(loop: Loop) =
         # A peer FIN arrives as Event.Error (kqueue EV_EOF) alongside any
         # buffered request. Read it -- handleRead drains the request, responds,
         # and closes gracefully on the EOF -- rather than resetting, which
-        # would discard a response the peer half-closed to wait for.
-        if Event.Read in key.events or Event.Error in key.events:
+        # would discard a response the peer half-closed to wait for. One that waits
+        # in `turns` is read when its turn comes.
+        if (Event.Read in key.events or Event.Error in key.events) and
+            not c.turnQueued:
           loop.handleRead(c)
       except Exception as e:
         # A per-connection bug must never take down the loop thread.
         loop.reportCaught(c, e)
         if c.state != csFree:
           loop.closeConn(c, RequestOutcome.Aborted)
-    # Connections whose plaintext sits inside OpenSSL rather than in the kernel:
-    # drive them here so bytes that arrived with this batch are consumed in the
-    # same pass (#366). Anything queued after this point (an ack from the async
-    # pump, a worker unpinning) rides the next pass, which does not wait.
-    loop.driveSslReady()
-    loop.drivePipelines()
+    # Connections with input that no event announces. Anything queued after this
+    # point (an ack from the async pump, a worker unpinning) rides the next pass,
+    # which does not wait.
+    loop.driveTurns()
     loop.driveWsDue()
     # Fire the res.onDrain registrations that are already drained (#403). Ahead
     # of h3Drive, so what a resumed h3 producer writes goes out this pass, and of

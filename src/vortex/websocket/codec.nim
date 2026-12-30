@@ -85,10 +85,12 @@ type
                              ## cleared exclusively via wsAcquireStreamPin /
                              ## wsReleaseStreamPin.
     readPaused*: bool        ## ws.pauseReading: dispatch no frame
-    resumeDue*: bool         ## it was lifted: the loop pumps what is buffered
+    resumeDue*: bool         ## the loop pumps what is buffered: the pause was
+                             ## lifted, or `cut`
+    cut*: bool               ## frames are left as the turn was over (turnOver)
     failDue*: bool           ## onDrain raised: the loop closes it (wsFail)
     peerFin: bool            ## the peer ended its side while frames were held
-    uncredited*: int         ## h2/h3: bytes received while reading was paused, not
+    uncredited*: int         ## h2/h3: bytes received while frames were held, not
                              ## yet returned to the stream's window (wsTakeCredit)
     overflow*: bool          ## past maxWsSendBacklog: drops what is sent, and goes
     aborted*: bool           ## `ws.abort`: goes, closing or not
@@ -294,10 +296,11 @@ proc wsHoldCap(w: WsConn): int {.inline.} = satAdd(w.maxMessage, 1024)
   ## Most bytes wsFeed buffers for an h2/h3 WebSocket, reading paused aside.
 
 proc wsHoldsCredit*(w: WsConn): bool {.inline.} =
-  ## Must the bytes just fed wait for their stream credit? While reading is paused
-  ## they stay in `inBuf`, so the window the peer has left bounds it, and stops the
-  ## peer. After that too, until what was held is down to the usual bound.
-  w.readPaused or (w.uncredited > 0 and w.inBuf.len > wsHoldCap(w))
+  ## Must the bytes just fed wait for their stream credit? While reading is paused,
+  ## or frames wait for the next turn, they stay in `inBuf`, so the window the peer
+  ## has left bounds it, and stops the peer. After that too, until what was held is
+  ## down to the usual bound.
+  w.readPaused or w.cut or (w.uncredited > 0 and w.inBuf.len > wsHoldCap(w))
 
 proc wsTakeCredit*(w: WsConn): int {.inline.} =
   ## Bytes to return to the stream's window now. The connection's window got its
@@ -627,6 +630,8 @@ proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   ## Parse and dispatch complete frames from buf[0 ..< avail]; return the
   ## number of bytes consumed. Transport-agnostic (the buffer is the h1
   ## receive buffer or an h2 stream's inBuf); the caller compacts and flushes.
+  ## `w.cut`: it stopped as the turn was over, and has to be called again.
+  w.cut = false
   var pos = 0
   var open = true
   var peak = 0
@@ -655,6 +660,9 @@ proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
       # note QUIC stream ids start at 0, so w.stream alone cannot
       # discriminate h1 from h3 here).
       if (c != nil and c.pins[pkWsBlocking] > 0) or w.pinnedByWorker:
+        break
+      if pos < avail and core.turnOver:
+        w.cut = true
         break
   if peak > pumpFrameKeep:
     pumpFrame.payload = ""     # don't pin an outsized buffer on the loop thread
@@ -697,20 +705,27 @@ proc wsFeed*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     let old = w.inBuf.len
     w.inBuf.setLen(old + data.len)
     copyMem(addr w.inBuf[old], unsafeAddr data[0], data.len)
-  if not w.pinnedByWorker:
+  if data.len > 0 and not w.pinnedByWorker and (w.cut or core.turnOver):
+    # One frame per call would still add up: a read batch holds many DATA frames.
+    w.cut = true
+  elif not w.pinnedByWorker:
     let consumed = wsPump(core, c, w, w.inBuf, w.inBuf.len)
     if consumed > 0:
       let remain = w.inBuf.len - consumed
       if remain > 0:
         moveMem(addr w.inBuf[0], addr w.inBuf[consumed], remain)
       w.inBuf.setLen(remain)
+  if w.cut and not w.pinnedByWorker:       # else the end of the worker's task does it
+    w.resumeDue = true
+    wsQueueDue(core, w)
   # Bound the buffer like HTTP/1 bounds its receive buffer: if frames pile up
   # faster than they drain (a flood while a ws.blocking worker holds the
   # stream, or an over-long message), close instead of buffering unboundedly.
-  # What piled up while reading was paused is bounded by the stream's window.
-  if w.inBuf.len > wsHoldCap(w) and not w.readPaused and w.uncredited == 0:
+  # What piled up while frames were held is bounded by the stream's window.
+  if w.inBuf.len > wsHoldCap(w) and not w.readPaused and not w.cut and
+      w.uncredited == 0:
     failClose(core, c, w, 1009)
-  if w.peerFin and not w.readPaused and not w.pinnedByWorker:
+  if w.peerFin and not w.readPaused and not w.cut and not w.pinnedByWorker:
     w.peerFin = false
     concludePeer(c, w)
   if w.flush != nil:
@@ -774,9 +789,9 @@ proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection,
 proc wsPeerClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## The transport reports the peer closed without a WebSocket close frame
   ## (e.g. an h2 stream END_STREAM): queue a normal close and flush it. Frames held
-  ## back by a read pause came first, so then it waits for them (wsFeed).
+  ## back came first, so then it waits for them (wsFeed).
   if w.closeSent: return
-  if w.readPaused and w.inBuf.len > 0:
+  if (w.readPaused or w.cut) and w.inBuf.len > 0:
     w.peerFin = true
     return
   concludePeer(c, w)
@@ -1186,6 +1201,15 @@ proc takeDue*(core: ptr LoopCore): seq[RootRef] =
   ## The WebSockets queued by wsQueueDue, which may be queued again from here on.
   result = move core.wsDue
   for r in result: WsConn(r).due = false
+
+proc putBackDue*(core: ptr LoopCore, rest: openArray[RootRef]) =
+  ## The loop did not get to these after takeDue: ahead of those queued since.
+  var first: seq[RootRef]
+  for r in rest:
+    if not WsConn(r).due:                  # else queued again already
+      WsConn(r).due = true
+      first.add r
+  core.wsDue = first & core.wsDue
 
 proc wsGiveUp*(w: WsConn) =
   ## The loop is about to drop this WebSocket.

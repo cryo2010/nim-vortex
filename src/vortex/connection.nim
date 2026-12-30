@@ -420,7 +420,9 @@ type
                               ## but a buffered one still gets its response
     pipeHeld*: bool           ## HTTP/1: the next pipelined request waits, see
                               ## eventloop.holdPipeline (#453)
-    pipeQueued*: bool         ## it is in Loop.pipeReady
+    inputLeft*: bool          ## its turn ended with input still to be handled in
+                              ## rbuf, or HTTP/2 requests to be dispatched (#478)
+    turnQueued*: bool         ## it is in Loop.turns
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
     respFraming*: RespFraming ## how the open streaming body is delimited
     respBackedUp*: bool       ## write() reported backpressure; onDrain pending
@@ -437,7 +439,7 @@ type
                               ## drained, so a level-triggered fd never reports
                               ## readable for those bytes again: the loop owes
                               ## this connection another read once the block
-                              ## clears (see eventloop sslReady, #366).
+                              ## clears (see eventloop Loop.turns, #366).
     bodyReadPaused*: bool     ## reads paused: bodyUnacked hit the high-water, so
                               ## the socket recv loop stops pulling (kernel holds
                               ## the rest as TCP backpressure) until ackBody drains
@@ -685,6 +687,8 @@ type
                                         ## (loop-thread only, precomputed once)
     nowSec*: int64            ## coarse monotonic seconds, as of the event being
                               ## handled. A timeout that starts now: deadlineIn
+    turnEnds*: int64          ## getMonoTime ticks until which the connection the
+                              ## loop is busy with may go on, see turnOver
     wsDue*: seq[RootRef]      ## WebSockets the loop has to look at once no user
                               ## code is on the stack: see wsQueueDue
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
@@ -1241,6 +1245,19 @@ when defined(linux):
 else:
   proc monoSec*(): int64 {.inline.} =
     getMonoTime().ticks div 1_000_000_000
+
+proc turnOver*(core: ptr LoopCore): bool {.inline.} =
+  ## Has the connection the loop is busy with had its share of this pass? Asked
+  ## after each unit of a client's work (a read, a frame, a message, a request)
+  ## wherever one client can bring any number of them: what is left then waits for
+  ## the next turn, and the loop's other connections get theirs (#478). Measured
+  ## in time, as nothing else tells what a unit costs: a message of 1 KB may
+  ## inflate to a megabyte.
+  ##
+  ## Asked after a unit, never before, so that each turn gets something done. The
+  ## event loop sets the end (eventloop.beginTurn). Code that runs outside a turn
+  ## finds an old one, does one unit and leaves the rest to the loop.
+  getMonoTime().ticks >= core.turnEnds
 
 func satAdd*(a, b: int): int {.inline.} =
   ## a + b for non-negative operands, high(int) instead of an OverflowDefect: a
@@ -1907,7 +1924,8 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.closeRequested = false
   c.drainQueued = false
   c.pipeHeld = false
-  c.pipeQueued = false
+  c.inputLeft = false
+  c.turnQueued = false
   c.closeAfterFlush = false
   c.cutShort = false
   c.lingerClose = false

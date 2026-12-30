@@ -1,0 +1,274 @@
+## One client must not keep a loop thread to itself (#478). Whatever a client
+## sends without a pause, frames, chunks, messages or requests, and however much
+## the server makes of it, the other connections of the loop get their turn in
+## between, and a shutdown ends on time. What waits for its next turn is not lost,
+## also when the client has left behind it.
+
+import std/[unittest, net, nativesockets, posix, httpcore, strutils, os, atomics,
+            monotimes]
+from std/times import inMilliseconds
+import vortex
+import vortex/http2/frames
+import ./helper
+import ./h2client
+import ./wsclient
+when not defined(plainHttp):
+  import ./tlsclient
+  import ./h3client
+
+const floodSecs = 15           ## far longer than any of the answers below may take
+
+var
+  calls: Atomic[int]           ## slow requests and messages so far
+  bodyBytes: Atomic[int]
+  lastBody: Atomic[bool]
+  stop: Atomic[bool]           ## ends the flood
+  flooding: Atomic[bool]
+  stopped: Atomic[bool]        ## the loop has ended, rather than been left behind
+
+let app = newVortex()
+app.get("/", proc (req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, $calls.load))
+app.get("/slow", proc (req: Request, res: Response) {.gcsafe.} =
+  sleep(5)
+  calls.atomicInc
+  res.send(Http200, "slow"))
+proc upload(req: Request, res: Response) {.gcsafe.} =
+  req.onBody proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+    discard bodyBytes.fetchAdd(chunk.len)
+    if last:
+      lastBody.store(req.bodyComplete)
+      res.send(Http200, "done")
+app.post("/up", upload, streaming = true)
+proc produce(res: Response) {.gcsafe.} =
+  while res.write("x".repeat(65536)): discard
+  res.onDrain produce
+app.get("/endless", proc (req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http200, "text/plain")
+  produce(res))
+proc accept(req: Request, res: Response) {.gcsafe.} =
+  let ws = req.acceptWebSocket()
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    if data.startsWith("slow"):
+      sleep(5)
+      calls.atomicInc
+    ws.send(data)
+app.get("/ws", accept)
+app.addRoute(HttpConnect, "/ws", accept)
+
+let (cert, key) = makeCertPair("vortex_fair_")
+
+proc serve(tls = false): Vortex =
+  var cfg = initVortexConfig(numThreads = 1, shutdownGrace = 1)
+  cfg.onLoopStop = proc (loop: LoopHandle) {.gcsafe.} = stopped.store(true)
+  if tls:
+    cfg.certFile = cert
+    cfg.keyFile = key
+    cfg.http3 = true
+  calls.store(0)
+  bodyBytes.store(0)
+  lastBody.store(false)
+  stop.store(false)
+  flooding.store(false)
+  stopped.store(false)
+  app.start(0, config = cfg)
+
+proc get(path: string): string = "GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n"
+
+proc ask(port: Port): int =
+  ## GET / on a connection of its own: how many slow calls there were until then.
+  let s = connectTimeout(port, 10_000)
+  defer: s.close()
+  s.send(get("/"))
+  let body = s.readHttpResponse(10_000).body
+  if body.len == 0: -1 else: parseInt(body)
+
+# --- floods -----------------------------------------------------------------
+
+type Flood = object
+  port: Port
+  opening, piece: string
+
+proc flood(f: Flood) {.thread.} =
+  ## Send `opening`, then `piece` again and again, and throw away what comes back.
+  let s = connectTimeout(f.port, 10_000)
+  s.send(f.opening)
+  sleep(300)
+  s.getFd.setBlocking(false)
+  let t0 = getMonoTime()
+  var sink = newString(1 shl 18)
+  var at = 0
+  while not stop.load and (getMonoTime() - t0).inMilliseconds < floodSecs * 1000:
+    let n = posix.send(s.getFd, unsafeAddr f.piece[at], f.piece.len - at, cint(0))
+    if n > 0:
+      at = (at + n) mod f.piece.len
+      flooding.store(true)
+    elif errno notin [EAGAIN, EWOULDBLOCK]: break
+    while recv(s.getFd, addr sink[0], sink.len, cint(0)) > 0: discard
+  s.close()
+
+template underFlood(open, repeated: string, body: untyped) =
+  var srv {.inject.} = serve()
+  var t: Thread[Flood]
+  createThread(t, flood, Flood(port: srv.port, opening: open, piece: repeated))
+  while not flooding.load: sleep(1)
+  sleep(200)
+  body
+  stop.store(true)
+  joinThread(t)
+  srv.close()
+
+proc h2Hello(): string =
+  result = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+  result.addFrameHeader(0, ftSettings, 0, 0)
+
+proc h2Request(verb, path: string): seq[(string, string)] =
+  @[(":method", verb), (":scheme", "http"), (":path", path), (":authority", "x")]
+
+proc emptyData(): (string, string) =
+  result[0] = h2Hello()
+  result[0].addRequest(1, h2Request("POST", "/up"), endStream = false)
+  var one = ""
+  one.addData(1, "")
+  result[1] = one.repeat(10_000)
+
+proc windowUpdates(): (string, string) =
+  ## Over many downloads whose windows are shut.
+  result[0] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+  result[0].addSettingFrame(4, 0)
+  result[0].addWindowUpdate(0, 1 shl 30)
+  for i in 0 ..< 100: result[0].addRequest(uint32(2 * i + 1), h2Request("GET", "/endless"))
+  for i in 0 ..< 100: result[1].addWindowUpdate(uint32(2 * i + 1), 256)
+  result[1] = result[1].repeat(20)
+
+const upgrade = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" &
+  "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
+  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+suite "the other connections get their turn under a flood (#478)":
+  let floods = {
+    "empty DATA frames": emptyData(),
+    "WINDOW_UPDATEs for many streams": windowUpdates(),
+    "chunks of 1 byte": ("POST /up HTTP/1.1\r\nHost: x\r\n" &
+      "Transfer-Encoding: chunked\r\n\r\n", "1\r\nx\r\n".repeat(10_000)),
+    "WebSocket messages of 1 byte": (upgrade, buildFrame(1, "a").repeat(10_000)),
+    "WebSocket pings": (upgrade, buildFrame(9, "").repeat(10_000)),
+    "empty WebSocket fragments": (upgrade & buildFrame(1, "a", fin = false),
+                                  buildFrame(0, "", fin = false).repeat(10_000))}
+  for (name, sent) in floods:
+    let (open, piece) = sent
+    test name:
+      underFlood(open, piece):
+        for _ in 0 ..< 5:
+          let t0 = getMonoTime()
+          check ask(srv.port) == 0
+          check (getMonoTime() - t0).inMilliseconds < 3000
+
+  test "a shutdown ends on time":
+    let (open, piece) = emptyData()
+    underFlood(open, piece):
+      let t0 = getMonoTime()
+      srv.close()
+      check (getMonoTime() - t0).inMilliseconds < 8000
+      check stopped.load
+
+suite "one client's work is spread over turns, and none of it is lost (#478)":
+  const n = 200                # of 5 ms each: a second in one go
+
+  proc messages(count = n): string =
+    for i in 0 ..< count: result.add buildFrame(1, "slow" & $i)
+  template checkEchoes(got: string) =
+    let frames = parseFrames(got)[0]
+    check frames.len >= n
+    for i in 0 ..< min(n, frames.len): check frames[i].payload == "slow" & $i
+
+  test "requests of one HTTP/2 batch":
+    var srv = serve()
+    var c = newH2TestConn(srv.port)
+    var batch = ""
+    for i in 0 ..< 100: batch.addRequest(uint32(2 * i + 1), h2Request("GET", "/slow"))
+    c.sendAll(batch)
+    while calls.load == 0: sleep(1)
+    check ask(srv.port) in 1 .. 50
+    let frames = c.readFrames(10_000, until = proc (f: seq[Frame]): bool =
+      f.count(ftHeaders) == 100)
+    check frames.count(ftHeaders) == 100
+    c.close()
+    srv.close()
+
+  test "messages of an HTTP/1.1 WebSocket, and the client gone behind them":
+    var srv = serve()
+    let s = openWs(srv.port, "/ws").sock
+    s.send(messages())
+    discard shutdown(s.getFd, SHUT_WR)
+    while calls.load == 0: sleep(1)
+    check ask(srv.port) in 1 .. n div 2
+    checkEchoes(s.recvUntilClose(20_000))
+    s.close()
+    srv.close()
+
+  test "messages of an HTTP/2 WebSocket, and its END_STREAM behind them":
+    var srv = serve()
+    var c = newH2TestConn(srv.port)
+    check c.extendedConnect(1, "/ws") == "200"
+    var batch = ""
+    batch.addData(1, messages(), endStream = true)
+    c.sendAll(batch)
+    while calls.load == 0: sleep(1)
+    check ask(srv.port) in 1 .. n div 2
+    checkEchoes(c.streamData(1, (proc (acc: string): bool =
+      parseFrames(acc)[0].len >= n), tries = 2 * n))
+    c.close()
+    srv.close()
+
+  test "the DATA frames of an upload, and the client gone behind them":
+    var srv = serve()
+    var c = newH2TestConn(srv.port)
+    var batch = ""
+    batch.addRequest(1, h2Request("POST", "/up"), endStream = false)
+    for _ in 0 ..< 50_000: batch.addData(1, "x")
+    batch.addData(1, "x", endStream = true)
+    c.sendAll(batch)
+    discard shutdown(c.sock.getFd, SHUT_WR)
+    for _ in 0 ..< 2000:
+      if lastBody.load: break
+      sleep(5)
+    check lastBody.load
+    check bodyBytes.load == 50_001
+    c.close()
+    srv.close()
+
+  when not defined(plainHttp):
+    test "requests of one HTTP/3 connection":
+      var srv = serve(tls = true)
+      let c = h3Connect(int(srv.port))
+      let other = h3Connect(int(srv.port))
+      var ids: seq[int64]
+      for _ in 0 ..< 60: ids.add c.start(headers(request("GET", "/slow")))
+      check c.waitFor(10, calls.load > 0)
+      let first = other.get("/")
+      check first.status == 200
+      check parseInt(first.body) < 45
+      for id in ids: check c.finish(id, 20).status == 200
+      c.close()
+      other.close()
+      srv.close()
+
+    test "messages of an HTTP/3 WebSocket":
+      var srv = serve(tls = true)
+      let c = h3Connect(int(srv.port))
+      let id = c.start(headers(@[(":method", "CONNECT"), (":protocol", "websocket"),
+        (":scheme", "https"), (":authority", "localhost"), (":path", "/ws"),
+        ("sec-websocket-version", "13")]), fin = false)
+      check c.waitFor(10, c.answer(id).status == 200)
+      c.send(id, data(messages()), fin = true)
+      check c.waitFor(10, calls.load > 0)
+      let probe = connectTls(srv.port)
+      probe.send(get("/"))
+      let got = probe.recvSome()
+      check parseInt(got[got.find("\r\n\r\n") + 4 .. ^1]) in 1 .. n div 2
+      probe.close()
+      check c.waitFor(20, parseFrames(c.answer(id).body)[0].len >= n)
+      checkEchoes(c.answer(id).body)
+      c.close()
+      srv.close()

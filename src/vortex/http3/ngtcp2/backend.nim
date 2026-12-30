@@ -5,7 +5,7 @@
 ## (one engine per thread). Building HTTP/3 (any non -d:plainHttp build) links
 ## ngtcp2 + nghttp3 (see transport/ossl_link).
 
-import std/[tables, strutils, json, options, os, monotimes, atomics]
+import std/[tables, strutils, json, options, os, monotimes, atomics, deques]
 from std/httpcore import HttpCode, Http413, Http503, `$`
 import ../../connection
 import ../../lifecycle
@@ -222,6 +222,8 @@ type
     slot*: int
     vq: ptr VqConn
     streams*: Table[uint64, H3Stream]
+    ready: Deque[uint64]    ## streams whose handler is to be called; while it has
+                            ## any, the connection is in gReady
     closing: bool
     failed: bool              ## see h3Fail
     routeCap: int           ## the largest route maxBodySize a buffered request on
@@ -250,7 +252,7 @@ var
   gConnWindow {.threadvar.}: uint64          # h3 connection recv window (#254 cap)
   gLocalSa {.threadvar.}: array[128, byte]   # bound local sockaddr (for the QUIC path)
   gLocalLen {.threadvar.}: cuint
-  gReady {.threadvar.}: seq[tuple[slot: int, gen: uint32, sid: uint64]]
+  gReady {.threadvar.}: Deque[tuple[slot: int, gen: uint32]]
   gRecvBuf {.threadvar.}: seq[uint8]         # ngReceive's datagram buffer, sized
                                              # from the max_udp_payload_size the
                                              # shim advertises (#380)
@@ -506,6 +508,12 @@ proc openStream(h3c: H3Conn, usid: uint64) =
                                  respDeclaredLen: -1)
     beginLife(h3c.core, h3c.streams[usid].rs, HttpProtocol.Http3, h3c.remoteAddr)
 
+proc noteReady(h3c: H3Conn, usid: uint64) =
+  ## This stream's handler is to be called, see ngNextReady.
+  h3c.ready.addLast usid
+  if h3c.ready.len == 1:
+    gReady.addLast (h3c.slot, h3c.core.h3slots[h3c.slot].gen)
+
 proc rejectHead(h3c: H3Conn, usid: uint64) =
   ## A malformed request head: an error of its stream (RFC 9114 4.1.2).
   endLife(h3c.core, h3c.streams[usid].rs, RequestOutcome.Aborted)
@@ -596,7 +604,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   if (st.isWsConnect or st.rs.reqStreaming) and not st.dispatched:
     if st.isWsConnect: st.rs.bodyEnded = true   # no request body to wait for
     st.dispatched = true
-    gReady.add (h3c.slot, h3c.core.h3slots[h3c.slot].gen, usid)
+    noteReady(h3c, usid)
 
 proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) {.gcsafe.}
 
@@ -768,7 +776,7 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
     h3c.bufferedBytes -= st.bufferedCounted
     st.bufferedCounted = 0
     st.dispatched = true
-    gReady.add (h3c.slot, h3c.core.h3slots[h3c.slot].gen, usid)
+    noteReady(h3c, usid)
 
 proc creditRemainder(h3c: H3Conn, st: var H3Stream) =
   ## A streaming stream is going away with body bytes received but never
@@ -1225,11 +1233,23 @@ const ngRecvBudget* = 256
   ## accept-side backoff, except that there is nothing to back off from here --
   ## the next pass simply continues.
 
+proc ngReceiveHanded*(): bool =
+  ## Take what other loops received for connections of ours, until the turn is over
+  ## or as many are done as fit the inbox. True if there may be more.
+  if gHandover == nil: return false
+  var budget = maxQueued
+  for d in gHandover.take(gCore.id):
+    vqEngineRecvHanded(gEngine, d.pkt, csize_t(d.len), d.peer,
+                       csize_t(d.peerLen), ngNowNs())
+    dec budget
+    if budget == 0 or gCore.turnOver: return true
+
 proc ngReceive*(): bool =
   ## Drain pending datagrams from the loop's (nonblocking) UDP socket into the
-  ## engine, up to ngRecvBudget of them; the shim's callbacks populate
-  ## connections and the ready list. Returns true when the budget ran out before
-  ## the socket did, i.e. the caller should come back without waiting on the
+  ## engine, up to ngRecvBudget of them, or until the turn is over (turnOver: what
+  ## they carry may cost far more than they do); the shim's callbacks populate
+  ## connections and the ready list. Returns true when either ran out before the
+  ## socket did, i.e. the caller should come back without waiting on the
   ## selector. (The UDP fd is level-triggered, so a plain return re-fires too,
   ## but the caller would first have blocked in select for up to a second.)
   ##
@@ -1246,13 +1266,6 @@ proc ngReceive*(): bool =
   if gRecvBuf.len == 0: gRecvBuf = newSeq[uint8](ngMaxRecvUdpPayload())
   var peer: array[128, byte]
   var budget = ngRecvBudget
-  if gHandover != nil:
-    # What other loops received for a connection of ours. Their part of the budget
-    # is at most maxQueued, so neither way in can shut out the other.
-    for d in gHandover.takeAll(gCore.id):
-      dec budget
-      vqEngineRecvHanded(gEngine, d.pkt, csize_t(d.len), d.peer,
-                         csize_t(d.peerLen), ngNowNs())
   while budget > 0:
     var plen = cuint(sizeof(peer))
     let n = recvfromUdp(gUdpFd, addr gRecvBuf[0], csize_t(gRecvBuf.len),
@@ -1267,6 +1280,7 @@ proc ngReceive*(): bool =
       continue
     vqEngineRecv(gEngine, addr gRecvBuf[0], csize_t(n), addr peer[0], csize_t(plen),
                  addr gLocalSa[0], csize_t(gLocalLen), ngNowNs())
+    if gCore.turnOver: break
   true                                 # budget spent; the socket may hold more
 
 proc ngPump*() = vqEnginePump(gEngine, ngNowNs())
@@ -1299,9 +1313,18 @@ proc ngLastError*(): string =
   ## after a failed ngSetup -- why the engine could not be built (#352). The
   ## shim owns the buffer, so copy it out before the next call.
   $vqEngineLastError(gEngine)
-proc ngTakeReady*(): seq[tuple[slot: int, gen: uint32, sid: uint64]] =
-  result = gReady
-  gReady.setLen(0)
+proc ngNextReady*(next: var tuple[slot: int, gen: uint32, sid: uint64]): bool =
+  ## Take the next request to dispatch, one connection after the other, so that one
+  ## with many does not hold up the rest (#478). False if there is none.
+  while gReady.len > 0:
+    let (slot, gen) = gReady.popFirst()
+    let h3c = h3ConnOf(gCore, h3SlotFd(slot), gen)
+    if h3c == nil: continue
+    next = (slot, gen, h3c.ready.popFirst())
+    if h3c.ready.len > 0: gReady.addLast (slot, gen)
+    return true
+proc ngAnyReady*(): bool = gReady.len > 0
+
 proc leaveHandover*() =
   ## Other loops keep what they get for this one from now on.
   if gHandover != nil: gHandover.close(gCore.id)
@@ -1317,7 +1340,7 @@ proc ngEngineFree*() =
     vqEngineFree(gEngine)
     gEngine = nil
   gRecvBuf = @[]
-  gReady = @[]
+  reset(gReady)
 
 # --- response emission (codec-compatible) -----------------------------------
 proc toVq(hdrs: seq[(string, string)]): seq[VqHeader] =
