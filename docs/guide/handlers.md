@@ -22,8 +22,7 @@ proc greet(name: string): RequestHandler =       # one `name` for all loops
 
 - Reading a captured value is safe, and so are closures that a handler makes over
   it, as above.
-- Changing one is not, unless it is an `Atomic` or a lock guards it. State that each
-  loop can have for itself belongs in a `{.threadvar.}`, opened in `onLoopStart`.
+- Changing one is not, unless it is an `Atomic` or a lock guards it.
 - Reading *through* a captured `ref` is safe. **Copying** it (`let s = store`, or
   passing it to an `{.async.}` proc, which keeps its arguments) changes its reference
   count, which Nim does not do atomically. vortex takes care of the refs that Nim's
@@ -31,6 +30,27 @@ proc greet(name: string): RequestHandler =       # one `name` for all loops
   other type, a plain `ref object` of strings, say, build with `-d:gcAtomicArc`,
   which with `--mm:orc` makes the counts of exactly those refs atomic. An inheritable
   type that is marked `{.acyclic.}` has neither: leave the mark out.
+- **vortex can only take care of what is there when the first server that uses it
+  starts.** A closure or `ref` that is put into shared state later (a list of
+  subscribers, a cache of objects) has an ordinary count. Two loops that copy it can
+  crash the program, with a lock around each copy too, since the copies are dropped
+  outside of it. Plain values, strings included, are fine under a lock.
+
+For such state there are two ways:
+
+- Give each loop its own, in a `{.threadvar.}`, and reach the others with
+  [`loop.post`](/guide/lifecycle#work-on-an-event-loop), which takes a value to each of them:
+
+  ```nim
+  var subscribers {.threadvar.}: Table[int, proc (s: string) {.gcsafe.}]
+
+  proc deliver(news: string) {.gcsafe.} =          # runs on each loop
+    for tell in subscribers.values: tell(news)
+
+  for loop in server.loops: loop.post("news", deliver)
+  ```
+- Build with `--mm:atomicArc`, where every count is atomic. It has no cycle collector,
+  so a cycle that your code makes and does not break is never freed.
 
 What handlers, middleware and hooks capture stays for the life of the process, since a
 reference to it may have gone anywhere. A destructor does not close a captured file or
@@ -38,7 +58,9 @@ database: close it yourself after `close`. (With Nim 2.2, also drop what handler
 to a thread of your own before `close`, or build with `-d:useMalloc`: its allocator
 can crash when it frees what a thread that has ended made.) To start the same application again costs
 nothing; a program that builds a new one for each start keeps the closures of all. Two
-servers may share an application.
+servers may share an application. What they do not share is best made in a proc for
+each: the closures in one proc have all its captured variables in common, and those
+that are set after the first of the servers started are "later" as above.
 
 ## Blocking work
 

@@ -15,8 +15,7 @@
 ##   it to zero;
 ## - sets `rootIdx` to a place in the list of possible cycles, so ORC takes the cell for
 ##   listed, and no thread lists it. (Above zero: Nim 2.4 has another use for the rest);
-## - puts a hook before the trace proc of the cell's type, if the object carries that
-##   (an environment does), which lets no collector into
+## - puts a hook before the trace proc of the cell's type, which lets no collector into
 ##   a shared cell. What handlers share, a table under a lock, say, is changed by one
 ##   thread while another collects.
 ##
@@ -55,7 +54,8 @@ when defined(gcArc) and not defined(gcAtomicArc):
 
 when defined(gcOrc):
   import system {.all.}
-  import std/[importutils, locks, sets, tables]
+  import std/[importutils, locks, macros, sets, tables]
+  import ./oplog
 
   privateAccess(RefHeader)
   privateAccess(GcEnv)
@@ -63,6 +63,7 @@ when defined(gcOrc):
   privateAccess(TNimTypeV2)
 
   const
+    maxUntyped = 256        ## see `hookType`
     weight = 1 shl 56 + 1 shl 41
     lasting = 1 shl 57 + 1 shl 40
       ## In references. Not powers of two: a collection adds up counts, and no
@@ -76,9 +77,11 @@ when defined(gcOrc):
       entries: UncheckedArray[tuple[desc: PNimTypeV2, tracer: pointer]]
 
     Registry = object
-      guard: Lock                   ## of the rest, `typed` for writing
+      guard: Lock                   ## of the rest, `typed` and `untyped` for writing
       tracers: Table[PNimTypeV2, pointer]  ## the trace procs of the types with a hook
-      typed: ptr TypeMap            ## the same for the hook
+      typed: ptr TypeMap            ## the same for the hooks, by kind of type
+      untyped: array[maxUntyped, pointer]
+      untypedLen: int
       own: HashSet[PNimTypeV2]      ## see `walkThrough`
       kept: seq[pointer]            ## what was shared first, for leak checkers
       cells: int                    ## how many are shared
@@ -165,7 +168,7 @@ void AnnotateBenignRaceSized(const char*, int, const volatile void*, unsigned lo
 
   proc isShared(cell: Cell): bool {.inline.} = cell.rc shr rcShift > lasting div 2
 
-  # --- the hook before trace procs ---------------------------------------------
+  # --- the hooks before trace procs --------------------------------------------
 
   proc slotOf(m: ptr TypeMap, desc: PNimTypeV2): int =
     ## Where `desc` is, or where it belongs.
@@ -185,7 +188,19 @@ void AnnotateBenignRaceSized(const char*, int, const volatile void*, unsigned lo
       tracer = m.entries[m.slotOf(typeOf(p))].tracer
     cast[TraceProc](tracer)(p, env)
 
+  proc untypedHook[i: static int](p, env: pointer) {.nimcall, gcsafe, raises: [].} =
+    ## An object without its type does not say which it is, so each type needs a proc.
+    if head(p).isShared: return
+    var tracer: pointer
+    while tracer == nil: tracer = atomicLoadN(addr reg.untyped[i], ATOMIC_ACQUIRE)
+    cast[TraceProc](tracer)(p, env)
   {.pop.}
+
+  macro allUntypedHooks(): untyped =
+    result = newNimNode(nnkBracket)
+    for i in 0 ..< maxUntyped:
+      result.add newTree(nnkBracketExpr, ident"untypedHook", newLit(i))
+  let untypedHooks = allUntypedHooks()
 
   proc addTyped(desc: PNimTypeV2, tracer: pointer) =
     proc put(m: ptr TypeMap, desc: PNimTypeV2, tracer: pointer) =
@@ -207,13 +222,23 @@ void AnnotateBenignRaceSized(const char*, int, const volatile void*, unsigned lo
 
   proc hookType(desc: PNimTypeV2, p: pointer) =
     ## Keep collectors out of the shared objects of a type, of which `p` is one.
-    if typeOf(p) != desc or desc.traceImpl == nil or desc in reg.tracers: return
+    if desc.traceImpl == nil or desc in reg.tracers: return
     let tracer = cast[pointer](desc.traceImpl)
-    addTyped(desc, tracer)
+    var hook = typedHook
+    if typeOf(p) != desc:
+      if reg.untypedLen == maxUntyped:
+        opLog "handlers capture objects of more than " & $maxUntyped &
+          " types that can be part of a cycle; collections walk those of the rest"
+        reg.tracers[desc] = tracer
+        return
+      hook = untypedHooks[reg.untypedLen]
+      atomicStoreN(addr reg.untyped[reg.untypedLen], tracer, ATOMIC_RELEASE)
+      inc reg.untypedLen
+    else: addTyped(desc, tracer)
     reg.tracers[desc] = tracer
     let word = cast[ptr pointer](addr desc.traceImpl)
     benignRace(word, csize_t(sizeof(pointer)))   # a collector may read it, old or new
-    atomicStoreN(word, cast[pointer](typedHook), ATOMIC_RELEASE)
+    atomicStoreN(word, cast[pointer](hook), ATOMIC_RELEASE)
 
   # --- the walk ------------------------------------------------------------------
 
@@ -229,7 +254,7 @@ void AnnotateBenignRaceSized(const char*, int, const volatile void*, unsigned lo
       let known = cell.isShared
       if known and (desc notin reg.own or again.containsOrIncl(cell)): continue
       hookType(desc, p)
-      let tracer = reg.tracers.getOrDefault(desc, cast[pointer](desc.traceImpl))
+      let tracer = reg.tracers.getOrDefault(desc)
       if tracer != nil: cast[TraceProc](tracer)(p, addr j)
       if known: continue
       benignRace(addr cell.rc, csize_t(sizeof(cell.rc)))

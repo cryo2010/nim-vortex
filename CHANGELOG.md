@@ -570,9 +570,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the default, crashed it within a minute. `start` now makes everything that Nim's
   cycle collector can reach from the application's closures safe to share, and keeps
   it for the life of the process. (#489)
-- A plain `ref object` that handlers copy still needs the new `-d:gcAtomicArc` build
-  flag; see "What handlers share" in the guide. A build with `--mm:arc`, where nothing
-  can be done, gives a warning: use `--mm:orc`, or `--mm:atomicArc`. (#489)
+- What a handler shares under a lock is no longer walked by the cycle collectors of
+  other loops, which take no lock. (#489)
+- Not covered, and now described in "What handlers share" in the guide, with what to do:
+  a plain `ref object` that handlers copy (`-d:gcAtomicArc`), and closures and refs
+  that handlers store in shared state while the server runs (one state per loop, or
+  `--mm:atomicArc`). `--mm:arc`, where nothing can be done, gives a warning. (#489)
 - `router.toHandler` and `router.streamPredicate` return the same closure each time
   instead of a new one, unless middleware was added in between. A middleware is called
   once to wrap the handler, not once per call of `toHandler` or `start`. (#489)

@@ -5,7 +5,7 @@
 ##
 ## `Canary` tells of its end, so a test need not wait for a crash.
 
-import std/[unittest, net, atomics, httpcore, locks, strutils]
+import std/[unittest, net, atomics, httpcore, locks, strutils, tables]
 import vortex
 import ./helper
 
@@ -337,6 +337,62 @@ when defined(gcOrc):
       make = nil
       GC_fullCollect()
       check alive.load == 1
+
+    test "a collector does not enter a shared object of any kind (#489)":
+      # Changed under a lock that no collector takes.
+      type
+        Plain = ref object                   # does not carry its type
+          items: Table[int, proc () {.gcsafe.}]
+          next: Plain
+        Typed = ref object of RootObj
+          items: seq[Typed]
+        Last {.final.} = object of RootObj   # carries it, but is traced as if not
+          items: seq[ref Last]
+        Other[N: static int] = ref object
+          next: Other[N]
+      proc edges[T](x: ref T): int =
+        ## How many references a collector finds in the object.
+        var r = x
+        let env = beginTrace()
+        `=trace`(r, env)
+        let j = cast[ptr GcEnv](env)
+        let (slot, desc) = j.traceStack.pop()
+        cast[TraceProc](desc.traceImpl)(slot[], env)
+        result = j.traceStack.len
+        dropTrace env
+      proc plain(): Plain =
+        result = Plain(next: Plain())
+        for i in 1 .. 3:
+          let n = i
+          result.items[i] = proc () {.gcsafe.} = sum += n
+      proc last(): ref Last =
+        result = (ref Last)()
+        result.items.add (ref Last)()
+      proc run() =                           # so that closures capture its variables
+        let p = plain()
+        let t = Typed(items: @[Typed(), Typed()])
+        let l = last()
+        check (edges(p), edges(t), edges(l)) == (4, 2, 1)
+        var use = proc () = echo p.items.len, t.items.len, l.items.len
+        share([slot use])
+        check (edges(p), edges(t), edges(l)) == (0, 0, 0)
+        # One that is not shared is entered, by collectors that must see it all.
+        check (edges(plain()), edges(Typed(items: @[t])), edges(last())) == (4, 1, 1)
+        GC_fullCollect()
+        check (p.items.len, t.items.len, l.items.len) == (3, 2, 1)
+      run()
+
+      # More types than the first map of them has room for.
+      proc many[N: static int]() =
+        let x = Other[N](next: Other[N]())
+        var f = proc (): bool = x.next == nil
+        check edges(x) == 1
+        share([slot f])
+        check edges(x) == 0
+        check edges(Other[N](next: x)) == 1
+        check entered(rawEnv(f)) == 0
+        when N > 0: many[N - 1]()
+      many[40]()
 
     test "a collection that finds another thread's mark frees nothing in use":
       var make = factory(canary(alive))
