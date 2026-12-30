@@ -105,6 +105,7 @@ proc hold(req: Request, res: Response) {.gcsafe.} =       # never answers
 
 let served = newRouter()
 served.get("/hold", hold)
+served.post("/hold", hold, streaming = true)
 served.post("/streamed", hold, streaming = true, maxBodySize = uploadCap)
 served.post("/buffered", hold, maxBodySize = uploadCap)
 served.post("/answered", proc(req: Request, res: Response) {.gcsafe.} =
@@ -126,11 +127,19 @@ served.addRoute(HttpConnect, "/ws", proc(req: Request, res: Response) {.gcsafe.}
   req.acceptWebSocket().onMessage =
     proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} = ws.abort())
 
-proc serve(responseTimeout = 0, bodyTimeout = 30): Vortex =
+const
+  streamWindow = 65535        # the least there is, one byte less than four DATA frames
+  connWindow = 2 * 65536
+  headerCap = 4096
+
+proc serve(responseTimeout = 0, bodyTimeout = 30, maxResets = resetCap): Vortex =
   newVortex(served.toHandler,
-            initVortexConfig(numThreads = 1, maxResetStreams = resetCap,
+            initVortexConfig(numThreads = 1, maxResetStreams = maxResets,
                              responseTimeout = responseTimeout,
-                             bodyTimeout = bodyTimeout),
+                             bodyTimeout = bodyTimeout,
+                             maxHeaderSize = headerCap,
+                             h2StreamWindow = streamWindow,
+                             h2ConnWindow = connWindow),
             served.streamPredicate).start(0)
 
 var srvServed = serve()
@@ -676,9 +685,10 @@ suite "HTTP/2 requests the peer makes the server end":
   provoke("HEADERS after END_STREAM", proc(b: var string, sid: uint32) =
     b.addHeaders(sid))
 
-  proc addPost(b: var string, sid: uint32, path: string) =
+  proc addPost(b: var string, sid: uint32, path: string,
+               more: seq[(string, string)] = @[]) =
     b.addRequest(sid, @[(":method", "POST"), (":scheme", "http"),
-                        (":path", path), (":authority", "localhost")],
+                        (":path", path), (":authority", "localhost")] & more,
                  endStream = false)
 
   proc awaitCalls(n: int) =
@@ -697,7 +707,57 @@ suite "HTTP/2 requests the peer makes the server end":
     check frames.hasResponse(sid)
     check frames.goawayError() == -1
 
-  proc oversized(c: var H2TestConn, path: string, n: int): seq[Frame] =
+  const fiveBytes = @[("content-length", "5")]
+  type Provocation = tuple[name: string, more: seq[(string, string)],
+                           frame: proc(b: var string, sid: uint32)]
+  let provocations: seq[Provocation] = @[
+    ("trailers over maxHeaderSize", @[],
+        proc(b: var string, sid: uint32) =
+          b.addRequest(sid, [("a", 'a'.repeat(headerCap + 100))])),
+    ("trailers without END_STREAM", @[],
+        proc(b: var string, sid: uint32) =
+          b.addRequest(sid, [("a", "b")], endStream = false)),
+      ("a trailer field that is not allowed", @[],
+        proc(b: var string, sid: uint32) = b.addRequest(sid, [("te", "gzip")])),
+    ("trailers after too short a body", fiveBytes,
+        proc(b: var string, sid: uint32) =
+          b.addData(sid, "1234")
+          b.addRequest(sid, [("a", "b")])),
+      ("a body past its content-length", fiveBytes,
+        proc(b: var string, sid: uint32) = b.addData(sid, "123456")),
+      ("a body short of its content-length", fiveBytes,
+        proc(b: var string, sid: uint32) =
+          b.addData(sid, "1234", endStream = true)),
+      ("a body past the stream's window", @[],
+        proc(b: var string, sid: uint32) =
+          for _ in 1 .. 4: b.addData(sid, 'x'.repeat(16384)))]
+  for (name, more, frame) in provocations:
+    test name & " counts while the handler runs, once":
+      calls.store(0)
+      var c = newH2TestConn(srvServed.port)
+      var frames: seq[Frame]
+      var sid = 1'u32
+      for i in 1 .. resetCap + 1:
+        if i > resetCap:                        # not before the cap
+          c.survives(frames, sid)
+          sid += 2
+        var f = ""
+        f.addPost(sid, "/hold", more)
+        c.sendAll(f)
+        awaitCalls(i)
+        f = ""
+        frame(f, sid)
+        f.addRstStream(sid, errCancel)          # the client's end of the same one
+        c.sendAll(f)
+        sid += 2
+      frames.add c.readFrames(2000)
+      check frames.goawayError() == int(errEnhanceYourCalm)
+      check frames.rstError(sid - 2) >= 0       # the stream error itself
+      check frames[^1].typ == uint8(ftGoaway)
+      c.close()
+
+  proc oversized(c: var H2TestConn, path: string, n: int, size = uploadCap + 1,
+                 viaRst = true): seq[Frame] =
     ## `n` uploads, one after another, each over its limit without having said so.
     calls.store(0)
     var sid = 1'u32
@@ -708,8 +768,9 @@ suite "HTTP/2 requests the peer makes the server end":
       if path == "/streamed": awaitCalls(i)
       elif path == "/open": result.add c.readUntilResponse(sid)
       f = ""
-      f.addData(sid, 'x'.repeat(uploadCap + 1))
-      f.addRstStream(sid, errCancel)            # must not count once more
+      f.addData(sid, 'x'.repeat(size))
+      if viaRst: f.addRstStream(sid, errCancel) # must not count once more
+      else: f.addWindowUpdate(sid, 0)           # nor a stream error
       c.sendAll(f)
       result.add c.readUntilResponse(sid)
       doAssert result.hasResponse(sid) or result.goawayError() >= 0
@@ -744,17 +805,57 @@ suite "HTTP/2 requests the peer makes the server end":
     c.survives(frames, sid)
     c.close()
 
-  test "a 413 that waits for the client's window counts once":
-    # The stream is still there then, and the client's reset of it ends nothing.
-    calls.store(0)
+  test "nothing follows the GOAWAY that a refused upload brings about":
+    # Together the bodies are half the connection's window, at which credit is due,
+    # only with the last one.
+    const size = 14_000
+    doAssert resetCap * size * 2 < connWindow and
+             (resetCap + 1) * size * 2 >= connWindow
+    var c = newH2TestConn(srvServed.port)
+    var frames = c.oversized("/streamed", resetCap + 1, size)
+    frames.add c.readFrames(2000)
+    check frames.goawayError() == int(errEnhanceYourCalm)
+    check frames[^1].typ == uint8(ftGoaway)
+    c.close()
+
+  for viaRst in [true, false]:
+    test "a 413 that waits for the client's window counts once, then " &
+        (if viaRst: "RST_STREAM" else: "a stream error"):
+      # The stream is still there then, and what ends it ends no request.
+      var c = newH2TestConn(srvServed.port)
+      var f = ""
+      f.addSettingFrame(uint16(setInitialWindowSize), 0)
+      c.sendAll(f)
+      var frames = c.oversized("/streamed", resetCap, viaRst = viaRst)
+      check frames.dataBytes(1) == 0
+      c.survives(frames, 101)
+      c.close()
+
+  test "the client's reset of a 413 that did not count does":
+    # As any reset of an open stream: the handler was never called.
     var c = newH2TestConn(srvServed.port)
     var f = ""
     f.addSettingFrame(uint16(setInitialWindowSize), 0)
     c.sendAll(f)
-    var frames = c.oversized("/streamed", resetCap)
-    check frames.dataBytes(1) == 0
-    c.survives(frames, 101)
+    var frames = c.oversized("/buffered", resetCap + 1)
+    frames.add c.readUntilGoaway()
+    check frames.goawayError() == int(errEnhanceYourCalm)
     c.close()
+
+  test "maxResetStreams = 0 sets no limit":
+    var srvNoCap = serve(maxResets = 0)
+    var c = newH2TestConn(srvNoCap.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      f.addRequest(sid, get("/hold"), endStream = true)
+      f.addRstStream(sid, errCancel)
+      sid += 2
+    c.sendAll(f)
+    var frames: seq[Frame]
+    c.survives(frames, sid)
+    c.close()
+    srvNoCap.close()
 
   test "a 413 on a buffered route, whose handler never starts, does not count":
     var c = newH2TestConn(srvServed.port)

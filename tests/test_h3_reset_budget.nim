@@ -27,6 +27,7 @@ when not defined(plainHttp):
     park(req, res)
   app.get("/park", park)
   app.post("/park", park, streaming = true)
+  app.post("/buffered", park)
   app.post("/limited", park, streaming = true, maxBodySize = 10)
   app.post("/limited/open", open, streaming = true, maxBodySize = 10)
   proc early(req: Request, res: Response) {.gcsafe.} =
@@ -59,6 +60,10 @@ when not defined(plainHttp):
   config.h3StreamWindow = 100_000
   var hasty = app.start(0, config = config)
   let hastyPort = int(hasty.port)
+  config.responseTimeout = 0
+  config.maxResetStreams = 0
+  var unlimited = app.start(0, config = config)
+  let unlimitedPort = int(unlimited.port)
 
   proc startHandler(c: H3Raw, verb, path: string,
                     more: openArray[(string, string)] = [], fin = false): int64 =
@@ -131,6 +136,24 @@ when not defined(plainHttp):
           let id = c.startHandler("POST", "/park")
           c.send(id, data("abc") & headers(fields), fin = true)
           check c.finish(id).reset == code or c.closed != -1
+
+    test "a malformed request counts though its handler never starts":
+      counts:
+        let id = c.start(headers({":method": "GET"}))
+        check c.finish(id).reset == messageError or c.closed != -1
+      counts:
+        let id = c.start(headers(request("POST", "/buffered")) & data("abc") &
+          headers({"te": "gzip"}))
+        check c.finish(id).reset == messageError or c.closed != -1
+
+    test "maxResetStreams = 0 sets no limit":
+      let c = h3Connect(unlimitedPort)
+      for _ in 1 .. budget * 3:
+        c.abandon(c.startHandler("GET", "/park", fin = true))
+      c.settle(50)
+      check c.closed == -1
+      check c.get("/").body == "ok"
+      c.close()
 
     test "an upload refused before its handler started does not count":
       free:
@@ -219,3 +242,4 @@ when not defined(plainHttp):
 
   srv.close()
   hasty.close()
+  unlimited.close()
