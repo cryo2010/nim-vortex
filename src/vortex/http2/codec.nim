@@ -2040,7 +2040,7 @@ proc h2BodyRefused*(c: ptr Connection, sid: uint32): bool =
 # --- request validation / dispatch -----------------------------------------
 
 proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
-                   endStream: bool, ready: var Deque[uint32]) =
+                   endStream: bool) =
   ## Decode the accumulated header block and validate the request head.
   h2.headAt = 0                     # a block that follows has its own time
   var fields: seq[(string, string)]
@@ -2155,7 +2155,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     # Dispatch as soon as the headers are in; DATA becomes WebSocket framing.
     st.rs.bodyEnded = true         # a handshake has no request body to wait for
     st.dispatched = true
-    ready.addLast sid
+    h2.ready.addLast sid
   elif st.rs.reqStreaming and not st.dispatched:
     # Streaming route: run the handler now so it can register req.onBody; the
     # body is delivered as DATA frames arrive.
@@ -2172,7 +2172,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       return
     st.rs.bodyEnded = st.endStreamSeen
     st.dispatched = true
-    ready.addLast sid
+    h2.ready.addLast sid
   elif st.endStreamSeen and not st.dispatched:
     # Dispatched (END_STREAM reached here, e.g. on the initial HEADERS or via a
     # trailer section): release any un-dispatched buffered-body reservation (#235).
@@ -2184,12 +2184,12 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       return
     st.rs.bodyEnded = true
     st.dispatched = true
-    ready.addLast sid
+    h2.ready.addLast sid
 
 # --- frame ingestion --------------------------------------------------------
 
 proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                payloadPos: int, ready: var Deque[uint32]) =
+                payloadPos: int) =
   template payload(i: int): char = c.rbuf[payloadPos + i]
   let sid = fh.streamId
   if sid == 0: h2.connError(c, errProtocol); return
@@ -2349,7 +2349,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         elif not st.dispatched:
           st.rs.bodyEnded = true
           st.dispatched = true
-          ready.addLast sid
+          h2.ready.addLast sid
   # Replenish the connection window eagerly (so a slow stream can't starve
   # the others), EXCEPT a streaming body's DATA payload, which is credited on
   # consumption (h2DeliverBody / ackBody) so the connection window bounds the
@@ -2366,7 +2366,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.creditStream(c, fh.streamId, fh.length)
 
 proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                   payloadPos: int, ready: var Deque[uint32]) =
+                   payloadPos: int) =
   template payload(i: int): char = c.rbuf[payloadPos + i]
   let sid = fh.streamId
   if sid == 0 or (sid mod 2) == 0: h2.connError(c, errProtocol); return
@@ -2500,7 +2500,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         h2.pendingPriority.del(sid)
       h2.noteControlProgress()     # a real request: decay the flood budget
   if (fh.flags and flagEndHeaders) != 0:
-    h2.finishHeaders(c, sid, (fh.flags and flagEndStream) != 0, ready)
+    h2.finishHeaders(c, sid, (fh.flags and flagEndStream) != 0)
     # finishHeaders decoded the block; a refused stream is not in the table so
     # it returned without dispatching. Budget the refusal (overhead) then RST
     # it. Skip if decoding or the budget already tore the connection down.
@@ -2513,7 +2513,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     h2.contRefuse = refuseErr
 
 proc handleContinuation(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                        payloadPos: int, ready: var Deque[uint32]) =
+                        payloadPos: int) =
   if h2.contStream == 0 or fh.streamId != h2.contStream:
     h2.connError(c, errProtocol)
     return
@@ -2535,7 +2535,7 @@ proc handleContinuation(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     h2.contStream = 0
     let refuse = h2.contRefuse
     h2.contRefuse = 0
-    h2.finishHeaders(c, sid, h2.contEndStream, ready)
+    h2.finishHeaders(c, sid, h2.contEndStream)
     if refuse != 0 and refuse != refuseSilent and not c.closing:
       # decoded above; now refuse (#233/#239)
       h2.noteControlFrame(c)
@@ -2794,7 +2794,7 @@ proc handleGoaway(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
   h2.peerGoneAway = true
 
 proc handleFrame(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
-                 payloadPos: int, ready: var Deque[uint32]) =
+                 payloadPos: int) =
   if h2.contStream != 0 and
       (fh.typ != uint8(ftContinuation) or fh.streamId != h2.contStream):
     h2.connError(c, errProtocol)
@@ -2811,9 +2811,9 @@ proc handleFrame(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     return
 
   case FrameType(fh.typ)
-  of ftData: h2.handleData(c, fh, payloadPos, ready)
-  of ftHeaders: h2.handleHeaders(c, fh, payloadPos, ready)
-  of ftContinuation: h2.handleContinuation(c, fh, payloadPos, ready)
+  of ftData: h2.handleData(c, fh, payloadPos)
+  of ftHeaders: h2.handleHeaders(c, fh, payloadPos)
+  of ftContinuation: h2.handleContinuation(c, fh, payloadPos)
   of ftSettings: h2.handleSettings(c, fh, payloadPos)
   of ftPing: h2.handlePing(c, fh, payloadPos)
   of ftWindowUpdate: h2.handleWindowUpdate(c, fh, payloadPos)
@@ -2876,7 +2876,7 @@ proc h2Feed*(c: ptr Connection): bool =
         break
     let payloadPos = h2.parsePos + frameHeaderLen
     h2.parsePos += frameHeaderLen + fh.length
-    h2.handleFrame(c, fh, payloadPos, h2.ready)
+    h2.handleFrame(c, fh, payloadPos)
     if h2.core.turnOver:
       result = h2.parsePos < c.rlen and not c.closing
       break
