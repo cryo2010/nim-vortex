@@ -6,7 +6,7 @@
 ## ngtcp2 + nghttp3 (see transport/ossl_link).
 
 import std/[tables, strutils, json, options, os, monotimes, atomics, deques]
-from std/httpcore import HttpCode, Http413, Http503, `$`
+from std/httpcore import HttpCode, Http413, Http501, Http503, `$`
 import ../../connection
 import ../../lifecycle
 import ../../fieldrules   # pseudo-header machine shared with the h2 codec
@@ -342,7 +342,7 @@ proc h3BodyWhole*(conn: H3Conn, sid: uint64): bool =
   st != nil and st.rs.bodyEnded and not st.rs.reqStreaming
 
 # --- header validation (RFC 9114 pseudo-header rules; pure) -----------------
-type H3HeaderKind* = enum h3hInvalid, h3hRequest, h3hWebSocket
+type H3HeaderKind* = enum h3hInvalid, h3hRequest, h3hWebSocket, h3hProtocol
 
 proc classifyH3Headers*(headers: openArray[(string, string)]): H3HeaderKind =
   ## Validate the pseudo-header set and classify it as a normal request, an
@@ -355,6 +355,7 @@ proc classifyH3Headers*(headers: openArray[(string, string)]): H3HeaderKind =
   of rhInvalid: h3hInvalid
   of rhRequest: h3hRequest
   of rhWebSocket: h3hWebSocket
+  of rhProtocol: h3hProtocol
 
 # --- shim callbacks (all loop-thread) ---------------------------------------
 const h3NoError = 0x0100'u64                   # RFC 9114 8.1
@@ -573,6 +574,11 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
     rejectHead(h3c, usid)
     return
   of h3hWebSocket: st.isWsConnect = true
+  of h3hProtocol:                   # as in the h2 codec (#488)
+    st.headersDone = true
+    st.refused = true
+    h3c.answerOver(usid, Http501)
+    return
   of h3hRequest: discard
   for (name, val) in st.headers:
     if name == ":method": st.isHead = val == "HEAD"

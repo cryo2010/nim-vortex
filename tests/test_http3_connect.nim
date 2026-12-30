@@ -43,6 +43,13 @@ when not defined(plainHttp):
         [(":method", "CONNECT"), (":protocol", "websocket"),
          (":scheme", "https"), (":authority", "example.com")]) == h3hInvalid
 
+    test "connect for another protocol is well-formed, for a 501 (#488)":
+      for (path, kind) in {"/": h3hProtocol, "": h3hInvalid}:
+        check classifyH3Headers(
+          [(":method", "CONNECT"), (":protocol", "connect-udp"),
+           (":scheme", "https"), (":path", path),
+           (":authority", "example.com")]) == kind
+
     test ":protocol on a non-CONNECT method is invalid":
       check classifyH3Headers(
         [(":method", "GET"), (":protocol", "websocket"),

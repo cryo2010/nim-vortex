@@ -4,7 +4,7 @@
 ## (workers respond through the protocol-neutral outbox).
 
 import std/[tables, strutils, json, deques, options, sets]
-from std/httpcore import HttpCode, Http413, Http503, `$`
+from std/httpcore import HttpCode, Http413, Http501, Http503, `$`
 import ./frames, ./hpack
 import ../connection
 import ../lifecycle
@@ -2083,6 +2083,12 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
                                     protocol)
     if klass == rhInvalid:
       h2.streamError(c, sid, errProtocol)
+      return
+    if klass == rhProtocol:
+      st.headersDone = true
+      st.bodyRefused = true          # and what follows is not read
+      if endStream: h2.noteEndStream(st[])
+      h2.answerOver(c, sid, Http501)
       return
     st.isWsConnect = klass == rhWebSocket
     # h2-local concerns: the priority and content-length capture.

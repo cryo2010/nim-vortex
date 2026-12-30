@@ -187,6 +187,12 @@ when defined(wsDeflate):
     clientNoCtx: bool         ## client resets its window per message
     serverWindow: int         ## our deflate window (from server_max_window_bits)
 
+  proc windowBits(val: string): int =
+    ## "8" to "15" as the grammar has them, without a leading zero; else -1.
+    for n in 8 .. 15:
+      if val == $n: return n
+    -1
+
   proc negotiatePmd(offer: string): PmdNegotiation =
     ## Parse the client's Sec-WebSocket-Extensions offer (RFC 7692 7.1) and,
     ## if it includes an acceptable permessage-deflate offer, produce the
@@ -201,27 +207,34 @@ when defined(wsDeflate):
       var srvNoCtx, cliNoCtx = false
       var srvWin = 15
       var ok = true
+      var seen: seq[string]
       for i in 1 ..< parts.len:
         let p = parts[i].strip
         if p.len == 0: continue
         let eq = p.find('=')
         let name = (if eq >= 0: p[0 ..< eq] else: p).strip.toLowerAscii
         let val = (if eq >= 0: p[eq+1 .. ^1].strip.strip(chars = {'"'}) else: "")
+        # RFC 7692 7.1: an offer with a parameter given twice, an unknown one or a
+        # value that is not valid is declined.
+        if name in seen: ok = false
+        seen.add name
         case name
-        of "server_no_context_takeover": srvNoCtx = true
-        of "client_no_context_takeover": cliNoCtx = true
+        of "server_no_context_takeover":
+          srvNoCtx = true
+          if eq >= 0: ok = false
+        of "client_no_context_takeover":
+          cliNoCtx = true
+          if eq >= 0: ok = false
         of "server_max_window_bits":
-          if val.len > 0:
-            let n = (try: parseInt(val) except: -1)
-            # zlib raw deflate has no window below 9, so we cannot honor a
-            # request for 8 (advertising 8 while emitting a 9-bit window would
-            # violate RFC 7692 7.1.2.2): decline this offer rather than
-            # mis-advertise. 9..15 are honored.
-            if n in 9 .. 15: srvWin = n else: ok = false
+          let n = windowBits(val)
+          # zlib raw deflate has no window below 9, so we cannot honor a
+          # request for 8 (advertising 8 while emitting a 9-bit window would
+          # violate RFC 7692 7.1.2.2): decline this offer rather than
+          # mis-advertise. 9..15 are honored.
+          if n in 9 .. 15: srvWin = n else: ok = false
         of "client_max_window_bits":
-          if val.len > 0 and (try: parseInt(val) except: -1) notin 8 .. 15:
-            ok = false                         # malformed value
-        else: ok = false                       # unknown param: decline offer
+          if eq >= 0 and windowBits(val) notin 8 .. 15: ok = false
+        else: ok = false
       if not ok: continue
       result.accept = true
       result.serverNoCtx = srvNoCtx

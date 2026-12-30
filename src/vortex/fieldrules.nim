@@ -196,6 +196,7 @@ type RequestHeadClass* = enum
   rhInvalid    ## malformed: reject the request / reset the stream
   rhRequest    ## a normal request (:method/:path/:scheme present, authority ok)
   rhWebSocket  ## RFC 8441/9220 Extended CONNECT with :protocol == "websocket"
+  rhProtocol   ## an Extended CONNECT for another protocol: well-formed, answer 501
 
 proc classifyRequestHead*(headers: openArray[(string, string)];
                           meth, path, scheme, authority,
@@ -248,10 +249,12 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
   # An Extended CONNECT websocket carries :protocol plus a full
   # :scheme/:path/:authority (unlike a plain CONNECT, which omits them and
   # we do not support).
-  if meth == "CONNECT" and protocol == "websocket":
+  if meth == "CONNECT" and seenProtocol:
     if not validPath(path, meth) or not validScheme(scheme) or
         not seenAuthority: return rhInvalid
-    return rhWebSocket
+    # RFC 9220 3 wants a 501 for a protocol the server does not know, so that the
+    # client can tell that from a request it got wrong (#488).
+    return if protocol == "websocket": rhWebSocket else: rhProtocol
   if seenProtocol: return rhInvalid            # :protocol only for a ws-connect
   if meth == "CONNECT":
     # RFC 9113 8.5: a plain (non-Extended) CONNECT carries :authority and MUST

@@ -454,6 +454,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ws.blocking:` body was running, and over HTTP/2 and HTTP/3 then answered with a
   close code of 1000. They are handled first, over HTTP/1.1 also when the client
   closes only its sending side. (#487)
+- The WebSocket handshake accepts `Connection` and `Upgrade` in several lines. It
+  refuses `Upgrade` values that only contain "websocket", an HTTP/1.0 request, a
+  `Sec-WebSocket-Key` that is not 16 bytes or is given twice, and permessage-deflate
+  offers with a duplicate or invalid parameter. An Extended CONNECT for another
+  `:protocol` is answered 501 and not reset. (#488)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a

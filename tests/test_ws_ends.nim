@@ -2,7 +2,7 @@
 ## HTTP/2 and HTTP/3: the client that never reads (#483, #484), that is still
 ## sending when the server closes (#468), that sends more than the application keeps
 ## up with (#469), that ends its side in ways it may or may not (#470, #487), or
-## whose message is too big (#486). The conforming paths are in
+## whose message is too big (#486); and the handshakes that are refused (#488). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
@@ -464,5 +464,82 @@ for kind in Kind:
             p.take(300)
             check p.reset < 1000              # the connection goes on
           p.close()
+
+      test "a protocol the server does not know gets a 501 (#488)":
+        proc status(fields: seq[(string, string)]): int =
+          if kind == h2:
+            var c = newH2TestConn(plain.port)
+            var f = ""
+            f.addExtendedConnect(1, fields)
+            c.sendRaw(f)
+            let fr = c.readFrames(10_000, until = proc (fr: seq[Frame]): bool =
+              fr.hasResponse(1) or fr.rstError(1) >= 0)
+            if fr.hasResponse(1):
+              for (n, v) in decodeHeaders(fr.headerPayload(1)):
+                if n == ":status": result = parseInt(v)
+            c.close()
+          else:
+            when not defined(plainHttp):
+              let q = h3Connect(int(secure.port))
+              let id = q.start(headers(fields))
+              discard h3client.waitFor(q, 10, q.answer(id).status != 0 or q.answer(id).reset != -1)
+              result = q.answer(id).status
+              q.close()
+        proc asking(protocol: string, verb = "CONNECT"): seq[(string, string)] =
+          for (n, v) in connect("/"):
+            result.add (n, if n == ":protocol": protocol
+                           elif n == ":method": verb else: v)
+        let before = opens.load
+        check status(asking("connect-udp")) == 501
+        check status(asking("xwebsocket")) == 501
+        check status(asking("")) == 501
+        check opens.load == before
+        check status(asking("websocket", "GET")) == 0    # malformed: a reset
+        check status(asking("websocket")) == 200
+
+suite "the HTTP/1.1 handshake (#488)":
+  proc answer(lines: openArray[string], version = "1.1", verb = "GET"): string =
+    let s = connectTimeout(plain.port, 10_000)
+    defer: s.close()
+    s.send(verb & " / HTTP/" & version & "\r\nHost: x\r\n" & lines.join("\r\n") &
+           "\r\n\r\n")
+    while "\r\n\r\n" notin result:
+      let b = s.recv(1)
+      if b.len == 0: break
+      result.add b
+    result = result.split(' ')[1]
+
+  const
+    key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    other = "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA=="
+    v13 = "Sec-WebSocket-Version: 13"
+    up = "Upgrade: websocket"
+    conn = "Connection: Upgrade"
+
+  test "a list may come in several lines, or with other entries":
+    check answer([up, conn, key, v13]) == "101"
+    check answer([up, "Connection: keep-alive", conn, key, v13]) == "101"
+    check answer([up, conn, "Connection: keep-alive", key, v13]) == "101"
+    check answer([up, "Connection: keep-alive, UPGRADE", key, v13]) == "101"
+    check answer(["Upgrade: h2c, WebSocket", conn, key, v13]) == "101"
+    check answer(["Upgrade: h2c", up, conn, key, v13]) == "101"
+
+  test "another protocol is no WebSocket":
+    for u in ["xwebsocket", "websocketx", "websocket/13", "web, socket"]:
+      check answer(["Upgrade: " & u, conn, key, v13]) == "200"
+    check answer([up, "Connection: xupgrade", key, v13]) == "426"
+
+  test "HTTP/1.0 has no upgrade":
+    check answer([up, conn, key, v13], version = "1.0") == "200"
+
+  test "the key is one, of 16 bytes":
+    for k in ["", "x", "dGhlIHNhbXBsZSBub25jZQ", "dGhlIHNhbXBsZSBub25jZ===",
+              "dGhlIHNhbXBsZSBub25j", "dGhlIHNhbXBsZSBub25jZSE=",
+              "!Ghl!HNhbXBsZSBub25jZQ==", "dGhlIHNhbXBsZSBub25jZQ==AAAA"]:
+      checkpoint k
+      check answer([up, conn, "Sec-WebSocket-Key: " & k, v13]) == "426"
+    check answer([up, conn, key, other, v13]) == "426"
+    check answer([up, conn, v13]) == "426"
+
 when not defined(plainHttp): secure.close()
 plain.close()

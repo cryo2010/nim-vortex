@@ -4301,11 +4301,35 @@ macro blocking*(request: Request, args: varargs[untyped]): untyped =
 
 # --- WebSockets -------------------------------------------------------------
 
-proc headerHasToken(value, token: string): bool =
-  ## Case-insensitive search for `token` in a comma-separated header value.
-  for part in value.split(','):
+proc listField(req: Request, name: string): string =
+  ## All lines of a list field as one (RFC 9110 5.3): a handshake may repeat its
+  ## extensions and its subprotocols (RFC 6455 11.3.2, 11.3.4), and a proxy
+  ## `Connection`.
+  for (n, v) in req.headers:
+    if cmpIgnoreCase(n, name) == 0:
+      if result.len > 0: result.add ", "
+      result.add v
+
+proc fieldHasToken(req: Request, name, token: string): bool =
+  ## Case-insensitive search for `token` in a list field.
+  for part in req.listField(name).split(','):
     if part.strip.toLowerAscii == token: return true
   false
+
+proc validWsKey(key: string): bool =
+  ## RFC 6455 4.2.1: base64 that decodes to 16 bytes. Two lines of it (11.3.1 allows
+  ## one) come joined, and are too long.
+  if key.len != 24 or not key.endsWith("=="): return false
+  for i in 0 ..< 22:
+    if key[i] notin {'A' .. 'Z', 'a' .. 'z', '0' .. '9', '+', '/'}: return false
+  true
+
+proc asksUpgrade(req: Request): bool =
+  ## An HTTP/1.1 `Upgrade: websocket`. In an HTTP/1.0 request the field means nothing
+  ## (RFC 9110 7.8): a proxy of that version would pass on what it does not know.
+  req.httpVersion == 1 and req.header("upgrade").len > 0 and   # mostly not there
+    req.protocol != HttpProtocol.Http10 and
+    req.fieldHasToken("upgrade", "websocket")
 
 proc isWebSocketUpgrade*(req: Request): bool =
   ## True when this request is a WebSocket handshake: an RFC 6455 upgrade over
@@ -4327,11 +4351,10 @@ proc isWebSocketUpgrade*(req: Request): bool =
     return req.method == HttpConnect and
       req.header(":protocol") == "websocket" and
       req.header("sec-websocket-version") == "13"
-  req.httpVersion == 1 and req.method == HttpGet and
-  "websocket" in req.header("upgrade").toLowerAscii and
-  headerHasToken(req.header("connection"), "upgrade") and
+  req.method == HttpGet and req.asksUpgrade and
+  req.fieldHasToken("connection", "upgrade") and
   req.header("sec-websocket-version") == "13" and
-  req.header("sec-websocket-key").len > 0 and
+  validWsKey(req.listField("sec-websocket-key")) and
   req.bodyComplete        # on a streaming route a body may still be arriving:
                           # its bytes must not be read as WebSocket frames
 
@@ -4358,8 +4381,7 @@ proc isWebSocketIntent*(req: Request): bool =
   if req.httpVersion == 2:
     return req.method == HttpConnect and
       req.header(":protocol") == "websocket"
-  req.httpVersion == 1 and
-  "websocket" in req.header("upgrade").toLowerAscii
+  req.asksUpgrade
 
 proc flushHandshake(req: Request) {.raises: [].} =
   ## An accept that comes after an `await` runs outside the dispatch, whose return
@@ -4368,14 +4390,6 @@ proc flushHandshake(req: Request) {.raises: [].} =
   if req.core.hooks.flushHook == nil: return
   try: req.core.hooks.flushHook(req.core.loopPtr, req.fd, req.gen)
   except Exception: discard
-
-proc listField(req: Request, name: string): string =
-  ## All lines of a list field as one: RFC 6455 lets a handshake repeat both its
-  ## extensions and its subprotocols (11.3.2, 11.3.4).
-  for (n, v) in req.headers:
-    if cmpIgnoreCase(n, name) == 0:
-      if result.len > 0: result.add ", "
-      result.add v
 
 proc acceptWebSocket*(req: Request,
                       protocols: openArray[string] = []): WebSocket =

@@ -106,6 +106,25 @@ withServer(RequestHandler(handler),
       c.s.sendFrame(0x1, msg & "x")
       check c.s.recvFrame().payload == "\x03\xf1"          # 1009
 
+    test "an offer with a parameter that is not valid is declined (#488)":
+      for (offer, taken) in {
+          "permessage-deflate; client_max_window_bits": true,
+          "permessage-deflate; server_max_window_bits=\"10\"": true,
+          "permessage-deflate; server_no_context_takeover; server_no_context_takeover": false,
+          "permessage-deflate; server_max_window_bits=9; server_max_window_bits=9": false,
+          "permessage-deflate; server_max_window_bits=09": false,
+          "permessage-deflate; server_max_window_bits": false,
+          "permessage-deflate; client_max_window_bits=": false,
+          "permessage-deflate; client_no_context_takeover=1": false,
+          "permessage-deflate; foo, permessage-deflate": true}:
+        checkpoint offer
+        let (s, head) = openWs(port, timeoutMs = 3000,
+          extraHeaders = "Sec-WebSocket-Extensions: " & offer & "\r\n")
+        check ("permessage-deflate" in head) == taken
+        s.sendText("either way")
+        check s.recvFrame().op == 0x1
+        s.close()
+
     test "an uncompressed frame is still accepted":
       var c = open()
       defer: c.s.close()
