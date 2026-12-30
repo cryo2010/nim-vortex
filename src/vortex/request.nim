@@ -1520,6 +1520,12 @@ proc request(res: Response): Request =
       workerSnapshot != nil and workerSnapshot.present:
     result.snap = workerSnapshot
 
+proc pinRelease(res: Response): PinRelease {.inline.} =
+  ## What an answer sent from here releases: the running task's pin if `res` is its
+  ## own request. Not res.relKind, as it may be another copy of the handle: the
+  ## handler's, passed to the block, or one that an earlier task kept.
+  if res.isWorkerTaskHandle: workerTaskRelease else: prNone
+
 proc markWorkerAnswered(res: Response) {.inline.} =
   ## Record an outbox answer for `res`; only the task's own handle latches.
   if res.isWorkerTaskHandle: workerTaskAnswered = true
@@ -1646,8 +1652,7 @@ proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
   let code = finalCode(code)
   if currentThreadId() != res.core.threadId:
     # Off-loop (a worker or an app-owned thread): pack protocol-neutrally; the
-    # loop serializes. Each push is one OutMsg carrying res.relKind as its pin
-    # release. A worker task's OWN handle carries the task's pin release, so
+    # loop serializes. Each push is one OutMsg carrying res.pinRelease. A worker task's OWN handle carries the task's pin release, so
     # it is answered at most once from that task (R3): a blocking: body that
     # calls send twice, or raises after answering, must not push a second
     # response, which would release the pin twice (an AssertionDefect that
@@ -1662,7 +1667,7 @@ proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
     push(res.core.outbox, OutMsg(
       fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
       code: int32(code), data: packResponse(contentType, headers, body),
-      answer: answer, release: res.relKind))
+      answer: answer, release: res.pinRelease))
     res.markWorkerAnswered()
     return
   # On HTTP/1.1 and HTTP/2 the request is looked up once: whether there is a response
@@ -1683,7 +1688,7 @@ proc failTask(res: Response) =
     push(res.core.outbox, OutMsg(
       fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
       code: 500, data: packResponse("text/plain", [], msg), answer: akFailed,
-      release: res.relKind))
+      release: res.pinRelease))
     res.markWorkerAnswered()
 
 when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
@@ -4279,7 +4284,7 @@ proc emitFileStart*(res: Response, status: int, contentType: string,
                     firstChunk: openArray[char], file: sink FileSource) =
   ## Worker-side: send the head (with Content-Length) plus the first chunk back
   ## to the loop. `file` supplies the rest; nil if there is none. Marks the task
-  ## as having responded (no fallback 500). Releases res.relKind -- prBlocking
+  ## as having responded (no fallback 500). Releases res.pinRelease -- prBlocking
   ## for the initial-read task (serveResolved), whose pin this message ends. The
   ## task's own handle is answered at most once, as in sendRaw.
   if res.isWorkerTaskHandle and workerTaskAnswered: return
@@ -4288,7 +4293,7 @@ proc emitFileStart*(res: Response, status: int, contentType: string,
     serial: res.serial,
     code: int32(status), data: packResponse(contentType, headers, firstChunk),
     file: file, n64: totalLen,
-    release: res.relKind))
+    release: res.pinRelease))
   res.markWorkerAnswered()
 
 const fileChunkFailed* = -1
