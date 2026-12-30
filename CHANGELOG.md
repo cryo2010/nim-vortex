@@ -435,6 +435,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers, which `maxWsSendBacklog` did not count. One that is behind has a single
   pong waiting, for its latest ping. A full send backlog also takes about what it
   holds and no longer several times that. (#484)
+- Over HTTP/2 and HTTP/3, small messages that waited behind a `ws.blocking:` body
+  were taken for one that was too big, and the WebSocket was closed with 1009. The
+  client is now held up by flow control, as over HTTP/1.1. (#469)
 - `decompressRequest` decodes all members of a gzip body and all frames of a zstd one,
   within `maxBodySize` together, and answers `400` to a body with anything after its
   end. The handler got the first member or frame, and the rest was dropped without a

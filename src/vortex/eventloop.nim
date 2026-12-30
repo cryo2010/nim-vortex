@@ -2265,7 +2265,7 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           # one over the limit gets its 413 however fast the client sends.
           compactThenRetry()
         let cap =
-          if c.ws != nil: satAdd(loop.settings.maxWsMessageSize, 1024)
+          if c.ws != nil: wsHoldCap(WsConn(c.ws))
           elif c.rs.reqStreaming: satAdd(loop.settings.maxHeaderSize,
                                          loop.settings.maxBodySize)
           else: satAdd(loop.settings.maxHeaderSize,

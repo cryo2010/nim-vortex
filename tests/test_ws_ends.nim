@@ -1,5 +1,6 @@
 ## How a WebSocket ends, and what a client can make one hold, the same over HTTP/1.1,
-## HTTP/2 and HTTP/3: the client that never reads (#483, #484). The conforming paths are in
+## HTTP/2 and HTTP/3: the client that never reads (#483, #484), that sends more than the application keeps
+## up with (#469). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
@@ -358,6 +359,22 @@ for kind in Kind:
         if t != $i & " " & repeat('n', if i mod 7 == 0: 5000 else: i mod 200):
           check "message " & $i == t
           break
+      check closes.load == 0
+      p.close()
+
+    test "small ones behind a ws.blocking body wait for it (#469)":
+      start()
+      var p = open(kind)
+      p.send text("hold")
+      # Twice maxWsMessageSize and more, which together were taken for one message.
+      for i in 0 ..< 45: p.send text(align($i, 4000))
+      check handled.load <= 1
+      p.take(300)
+      check not p.ended and p.reset < 0
+      release.store(true)
+      check p.sees(p.texts.len == 46, 15)
+      check p.texts[0] == "held"
+      for i in 1 ..< p.texts.len: check p.texts[i] == align($(i - 1), 4000)
       check closes.load == 0
       p.close()
 
