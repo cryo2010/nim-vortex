@@ -99,7 +99,7 @@ suite "frame parsing":
   test "payload larger than the cap is rejected":
     var pos = 0
     var f: WsFrame
-    check parseFrame(masked(0x2, newString(200)), 300, pos, 100, f) == wpError
+    check parseFrame(masked(0x2, newString(200)), 300, pos, 100, f) == wpTooBig
 
   test "RFC 6455 5.7 masked vectors":
     # "A single-frame masked text message" and "a masked Ping request", verbatim

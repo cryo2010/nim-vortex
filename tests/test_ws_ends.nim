@@ -1,7 +1,8 @@
 ## How a WebSocket ends, and what a client can make one hold, the same over HTTP/1.1,
 ## HTTP/2 and HTTP/3: the client that never reads (#483, #484), that is still
 ## sending when the server closes (#468), that sends more than the application keeps
-## up with (#469), that ends its side while its messages wait (#487). The conforming paths are in
+## up with (#469), that ends its side while its messages wait (#487), or
+## whose message is too big (#486). The conforming paths are in
 ## test_websocket_*.nim and test_http2_websocket.nim.
 
 import std/[unittest, net, httpcore, strutils, atomics, os, monotimes, times, tables,
@@ -378,6 +379,27 @@ for kind in Kind:
       for i in 1 ..< p.texts.len: check p.texts[i] == align($(i - 1), 4000)
       check closes.load == 0
       p.close()
+
+    test "one that is too big gets a 1009 (#486)":
+      for how in ["one frame", "fragments", "the limit"]:
+        checkpoint how
+        start()
+        var p = open(kind)
+        case how
+        of "one frame": p.send text(repeat('m', message + 1))
+        of "fragments":
+          p.send buildFrame(opText, repeat('m', message), fin = false)
+          p.send buildFrame(0, "m")
+        else: p.send text(repeat('m', message))
+        if how == "the limit":
+          check p.sees(p.texts.len == 1)
+          check closes.load == 0
+        else:
+          check p.sees(p.ended)
+          check p.closeCode == 1009
+          check closedOnce()
+          check code.load == 1009
+        p.close()
 
   suite "the end, " & $kind:
     test "a client that is still sending gets the close frame (#468)":

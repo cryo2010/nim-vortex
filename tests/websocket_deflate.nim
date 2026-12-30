@@ -88,6 +88,24 @@ withServer(RequestHandler(handler),
       c.sendText("hello hello hello world")
       check c.recvText() == "hello hello hello world"
 
+    test "a message at the limit that does not compress (#486)":
+      var c = open()
+      defer: c.s.close()
+      const size = 8 * 1024                  # maxWsMessageSize
+      let msg = repeat('m', size)
+      # A stored block (RFC 1951 3.2.4), as an encoder has for what gets no smaller,
+      # and the header of the empty one that ends a message (RFC 7692 7.2.1).
+      let wire = "\0" & char(size and 255) & char(size shr 8) &
+                 char(not size and 255) & char((not size shr 8) and 255) & msg & "\0"
+      c.s.sendFrame(0x1, wire, rsv1 = true)
+      check c.recvText() == msg
+      c.s.sendFrame(0x1, wire[0 ..< 5000], rsv1 = true, fin = false)
+      c.s.sendFrame(0x0, wire[5000 .. ^1])
+      check c.recvText() == msg
+      # The allowance is for compressed ones only.
+      c.s.sendFrame(0x1, msg & "x")
+      check c.s.recvFrame().payload == "\x03\xf1"          # 1009
+
     test "an uncompressed frame is still accepted":
       var c = open()
       defer: c.s.close()

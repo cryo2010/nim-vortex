@@ -23,6 +23,7 @@ type
     wpNeedMore                 ## incomplete; call again with more bytes
     wpFrame                    ## a full frame was produced
     wpError                    ## protocol violation (close the connection)
+    wpTooBig                   ## a data frame over the size limit (close with 1009)
 
 proc isControl*(op: WsOpcode): bool {.inline.} =
   op in {opClose, opPing, opPong}
@@ -35,7 +36,7 @@ proc parseFrame*(buf: string, avail: int, pos: var int,
   ## Parse one frame from buf[pos ..< avail]. On wpFrame, `pos` advances
   ## past it and `frame` is filled (payload unmasked). Client frames must
   ## be masked (RFC 6455 5.1); control frames must be final and <= 125
-  ## bytes. A single frame larger than `maxPayload` is rejected.
+  ## bytes. A data frame larger than `maxPayload` is rejected from its header.
   let start = pos
   if avail - start < 2: return wpNeedMore
   let b0 = uint8(buf[start])
@@ -72,10 +73,10 @@ proc parseFrame*(buf: string, avail: int, pos: var int,
       ext = (ext shl 8) or uint64(bv)
     # Reject anything past our cap (which also bounds it below high(int)) before
     # narrowing, so a huge advertised length can never drive an allocation.
-    if ext > uint64(maxPayload): return wpError
+    if ext > uint64(maxPayload): return wpTooBig
     payloadLen = int(ext)
     header = 10
-  if payloadLen > maxPayload: return wpError
+  if payloadLen > maxPayload and not op.isControl: return wpTooBig
 
   let maskOff = start + header
   let dataOff = maskOff + 4

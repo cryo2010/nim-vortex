@@ -377,7 +377,15 @@ proc wsRefused(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     wsQueueDue(core, w)
     return true
 
-proc wsHoldCap*(w: WsConn): int {.inline.} = satAdd(w.maxMessage, 1024)
+proc wireMax(w: WsConn): int =
+  ## Most bytes a message may have on the wire. A compressed one may be larger than
+  ## what comes out of it, if that did not compress; maxWsMessageSize is for the
+  ## message, which is checked as it is decompressed (#486).
+  result = w.maxMessage
+  when defined(wsDeflate):
+    if w.pmd: result = satAdd(result, result div 8 + 1024)
+
+proc wsHoldCap*(w: WsConn): int {.inline.} = satAdd(w.wireMax, 1024)
   ## Room for any one frame: what an h2/h3 WebSocket buffers before it holds the
   ## peer up, and the limit of an HTTP/1 one's receive buffer.
 
@@ -656,6 +664,9 @@ proc handleFrame(core: ptr LoopCore, c: ptr Connection, w: WsConn,
       failClose(core, c, w, 1002)          # RSV1 set without permessage-deflate
       return false
     let compressed = fr.rsv1
+    if not compressed and fr.payload.len > w.maxMessage:
+      failClose(core, c, w, 1009)          # past wireMax's allowance
+      return false
     if fr.fin:
       result = dispatchMessage(core, c, w, fr.opcode, fr.payload, compressed)
     else:
@@ -672,7 +683,10 @@ proc handleFrame(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     if fr.rsv1:
       failClose(core, c, w, 1002)          # RSV1 only on the first frame
       return false
-    if w.frag.len + fr.payload.len > w.maxMessage:
+    var most = w.maxMessage
+    when defined(wsDeflate):
+      if w.msgCompressed: most = w.wireMax
+    if w.frag.len + fr.payload.len > most:
       failClose(core, c, w, 1009)          # message too big (still compressed)
       return false
     w.frag.add fr.payload
@@ -727,11 +741,14 @@ proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     # Once onClose has been delivered (peer close, error, or teardown) the ws is
     # finished: do not dispatch further frames onto freed handler state.
     if w.isOver or w.readPaused: break
-    case parseFrame(buf, avail, pos, w.maxMessage, pumpFrame)
+    case parseFrame(buf, avail, pos, w.wireMax, pumpFrame)
     of wpNeedMore:
       break
     of wpError:
       failClose(core, c, w, 1002)
+      open = false
+    of wpTooBig:
+      failClose(core, c, w, 1009)
       open = false
     of wpFrame:
       if pumpFrame.payload.len > peak: peak = pumpFrame.payload.len
