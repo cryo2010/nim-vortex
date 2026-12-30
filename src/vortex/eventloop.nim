@@ -33,6 +33,7 @@ else:
   import std/[net, nativesockets, posix]
 import ./settings
 import ./connection
+import ./entropy
 from ./fieldrules import wireValue
 import ./lifecycle
 import ./oplog
@@ -560,6 +561,8 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
   # of refusing it (#343). A large fd rlimit is NOT used as the initial size:
   # preallocating millions of slots wastes memory and startup time.
   result.core.conns = initConnTable()
+  let random = urandom(sizeof(uint32))
+  copyMem(addr result.core.firstGen, unsafeAddr random[0], sizeof(uint32))
   result.refreshDate()
   result.selector.registerHandle(int(listenFd), {Event.Read}, fkListen)
   # The outbox's wakeup is a plain descriptor vortex owns (an eventfd on Linux,
@@ -2610,6 +2613,7 @@ proc handleAccept(loop: Loop) =
       loop.core.conns.grow(fd)
     let c = loop.core.conns.at(fd)
     c.fd = int32(fd)
+    if c.gen == 0: c.gen = loop.core.firstGen     # never used
     c[].clear(loop.settings.initialBufferSize)
     # Record the peer IP for req.remoteAddress (access logging, rate limiting,
     # audit). Best-effort: a formatting failure just leaves it empty.

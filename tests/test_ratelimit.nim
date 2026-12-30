@@ -1,8 +1,11 @@
 ## SEC3: per-client token-bucket rate limiting (OWASP API4:2023).
 
-import std/[unittest, net, httpcore, sequtils, os, monotimes, times, strutils]
+import std/[unittest, hashes, sets, tables, importutils, net, httpcore, sequtils, os, monotimes,
+            times, strutils]
 import std/httpclient except Response
-import vortex/[settings, request, server, ratelimit]
+import vortex/[settings, request, server]
+import vortex/ratelimit {.all.}
+import ./collide
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
   # ~0 refill so burst is the only budget in the test window; burst 3 per IP.
@@ -20,6 +23,17 @@ suite "rate limiting (SEC3)":
     check rateLimit("a", 0.0001, 3)
     check rateLimit("a", 0.0001, 3)
     check not rateLimit("a", 0.0001, 3)     # 4th over burst 3
+
+  test "keys that a client made to collide do not (#522)":
+    # std/hashes gives them all one hash, and each was compared with all others.
+    privateAccess(Table[BucketId, Bucket])
+    privateAccess(BucketId)
+    let keys = collidingKeys(3000)
+    for key in keys: check rateLimit(key, 0.0001, 1)
+    var hashes: HashSet[Hash]
+    for slot in buckets.data:
+      if slot.hcode != 0 and slot.key.key.len == 32: hashes.incl slot.hcode
+    check hashes.len == 3000
 
   test "separate keys have independent buckets":
     check rateLimit("b", 0.0001, 1)

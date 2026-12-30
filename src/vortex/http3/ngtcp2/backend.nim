@@ -391,7 +391,7 @@ proc cbAccept(user: pointer, conn: ptr VqConn, peerIp: cstring): pointer {.cdecl
     if core.h3slots[i].conn == nil and core.h3slots[i].totalPins == 0:
       idx = i; break
   if idx < 0:
-    core.h3slots.add H3SlotEntry()
+    core.h3slots.add H3SlotEntry(gen: core.firstGen)
     idx = core.h3slots.len - 1
   let h3c = H3Conn(core: core, vq: conn, slot: idx, idleSince: monoSec(),
                    ssl: vqConnSsl(conn),

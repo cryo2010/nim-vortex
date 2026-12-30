@@ -704,6 +704,10 @@ type
     # The fields above outlive the loop; `conns` must stay the first of the rest.
     conns*: ConnTable
     h3slots*: seq[H3SlotEntry]
+    firstGen*: uint32         ## the generation a slot starts with. Random, as it
+                              ## is part of every ReqKey: a client that could tell
+                              ## the whole key would pick stream ids that all meet
+                              ## in one slot of the tables of requests (#522)
     altSvc*: string           ## advertised on h1/h2 responses when h3 is on
     dateStr*: string          ## cached RFC 7231 date, refreshed once/second
     serverHeader*: string

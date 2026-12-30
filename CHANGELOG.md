@@ -361,6 +361,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time. Such a program compiled, and in a release build crashed at its first requests:
   the collector freed connection tables that the event loops still used. Use `--mm:orc`,
   the default, or `--mm:atomicArc`. (#523)
+- Clients could pick keys that collide in tables of vortex. `rateLimit` with a key that
+  the client sends, such as the name in a login, took 0.05 ms for a call after 20,000
+  such keys, and more with each; with `newRateLimiter`, 1562 of them turned the limit
+  off for a key of the client's choice. Both now hash with a secret of the process.
+  HTTP/3 connection ids could be picked so that each packet was compared with all
+  connections, and HTTP/2 and HTTP/3 stream ids so that each request was compared with
+  all that wait for an answer. (#522)
+- `req.json` raises `JsonParsingError` for an object with keys that were picked to
+  collide in a hash table. Each was compared with all before it, so that a body of 200 KB
+  held an event loop for a quarter of a second, and one twice as long four times that.
+  Keys that nobody made for this are never refused, however many they are and whatever
+  they look like. (#522)
 - A WebSocket producer that sends until `ws.bufferedAmount` passes a mark and goes on
   from `ws.onDrain` no longer holds its loop thread when the client reads fast. No
   backlog ever built up then, so it sent all it had, and one with an endless source
@@ -382,11 +394,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS and the BSDs: a client that closed its sending side after a pipeline of
   requests, and then reset the connection just while its last request was in line,
   went unnoticed. The connection stayed open until that request was answered. (#519)
-- `req.json` raises `JsonParsingError` for an object with keys that were picked to
-  collide in a hash table. Each was compared with all before it, so that a body of 200 KB
-  held an event loop for a quarter of a second, and one twice as long four times that.
-  Keys that nobody made for this are never refused, however many they are and whatever
-  they look like. (#522)
 - A compressed request body (`decompressRequest`) may have 1000 gzip members or zstd
   frames, and one more for every 16 KiB of `maxBodySize`; past that it is answered `400`.
   A body of hundreds of thousands of empty ones held an event loop for a tenth of a

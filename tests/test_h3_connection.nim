@@ -1,7 +1,7 @@
 ## What an HTTP/3 connection does over its life, driven by a client that chooses
 ## its own window, moves to another port and loses packets (tests/h3client.nim).
 
-import std/[unittest, httpcore, os, strutils, monotimes, times]
+import std/[unittest, httpcore, os, strutils, sequtils, monotimes, times]
 import vortex
 import ./helper
 
@@ -32,6 +32,21 @@ when not defined(plainHttp):
     ## Bytes the server holds for another stream of this connection.
     let conn = h3ConnOf(res.core, res.fd, res.gen)
     res.send(Http200, $h3StreamUnsent(conn, uint64(parseInt(req.param("sid"))))))
+
+  app.get("/generation", proc (req: Request, res: Response) {.gcsafe.} =
+    res.send(Http200, $req.gen))
+
+  suite "HTTP/3 generations":
+    test "start where a client cannot know (#522)":
+      var seen: seq[string]
+      for i in 0 ..< 3:
+        var srv = app.start(0, config = initVortexConfig(
+          numThreads = 1, certFile = certs.cert, keyFile = certs.key))
+        let c = h3Connect(int(srv.port))
+        seen.add c.get("/generation").body
+        c.close()
+        srv.close()
+      check seen.deduplicate.len == 3
 
   suite "HTTP/3 downloads":
     test "sendFile holds two 64 KiB chunks for a client that does not read (#477)":

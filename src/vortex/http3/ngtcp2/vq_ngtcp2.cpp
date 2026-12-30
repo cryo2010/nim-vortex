@@ -43,6 +43,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -315,11 +316,13 @@ struct Engine {
   // reload with no paths means "re-read what was configured", which needs the
   // configured sources, not just the bytes they produced at startup.
   Material def_material;
-  // Every CID that routes to a conn (our SCIDs + the client's original DCID).
-  std::unordered_map<std::string, Conn *> byCid;
+  // Every CID that routes to a conn (our SCIDs + the client's original DCID). Not an
+  // unordered_map: the client picks that DCID, std::hash has no secret, and ids that
+  // hash alike would be compared one by one for each packet (#522).
+  std::map<std::string, Conn *> byCid;
   std::vector<std::unique_ptr<Conn>> conns;
   std::deque<std::shared_ptr<Closed>> closed;
-  std::unordered_map<std::string, std::shared_ptr<Closed>> closedByCid;
+  std::map<std::string, std::shared_ptr<Closed>> closedByCid;
   uint64_t closingUntil = 0;           // 3 PTO after the last close
   CipherPtr cidSeal, cidOpen;          // AES-128 under cfg.cid_key, see makeCid.
                                        // Null when the server has one loop
