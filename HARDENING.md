@@ -102,7 +102,9 @@ echo "refused: ", d.total, " (cap=", d.cap, " tls=", d.tls,
 The tally is process-wide and monotonic, so sample it and watch the rate. A
 rising `cap` means raise `maxConnections` or add loop threads (the cap is per
 thread); a rising `acceptSuspend` means raise the fd rlimit. Both are the server
-shedding load on purpose, not a broken network.
+shedding load on purpose, not a broken network. The counts are of attempts, not of
+clients: one that is refused may try again at once, and curl does so over HTTP/3 about
+five times a second.
 
 #### QUIC ingress (HTTP/3)
 
