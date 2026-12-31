@@ -155,9 +155,9 @@ proc settled(port: Port, tls = false): Held =
     last = calls.load
     sleep(100)
 
-proc smallWindow(port: Port): Socket =
+proc smallWindow(port: Port, window = 64 * 1024): Socket =
   result = newSocket(buffered = false)
-  var size = cint(64 * 1024)
+  var size = cint(window)
   discard setsockopt(result.getFd, SOL_SOCKET, SO_RCVBUF, addr size,
                      SockLen(sizeof(size)))
   result.connect("127.0.0.1", port)
@@ -235,7 +235,9 @@ suite "a response that is cut leaves the ones before it whole (#544)":
 
   test "what a client that does not read holds of the cut one is given back":
     var srv = serve()
-    let s = smallWindow(srv.port)
+    # Some of the response before it has to wait in the server, or that has nothing
+    # to hold. Linux doubles both sizes.
+    let s = smallWindow(srv.port, 8 * 1024)
     s.send(get("/narrow") & get("/size/60000") & get("/cut/abort/4000000"))
     var h = held(srv.port)
     for _ in 0 ..< 100:
