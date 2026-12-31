@@ -111,6 +111,7 @@ type
     loop_count: cint
     cid_key: ptr uint8
     reset_key: cstring
+    local_port: cint
 
   H3SniCert* = object
     ## Per-host certificate material for the QUIC SNI callback (#374). The same
@@ -135,6 +136,7 @@ proc vqEngineRecvHanded(e: ptr VqEngine, pkt: ptr uint8, len: csize_t, peer: poi
   peerLen: csize_t, nowNs: uint64) {.importc: "vq_engine_recv_handed".}
 proc vqEnginePump(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_pump".}
 proc vqEngineClosing(e: ptr VqEngine, nowNs: uint64): cint {.importc: "vq_engine_closing".}
+proc vqEngineDrain(e: ptr VqEngine) {.importc: "vq_engine_drain".}
 proc vqEngineNextExpiry(e: ptr VqEngine, nowNs: uint64): uint64 {.importc: "vq_engine_next_expiry_ns".}
 proc vqEngineHandleExpiry(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_handle_expiry".}
 proc vqSubmitResponse(conn: ptr VqConn, sid: int64, status: cint, hdrs: ptr VqHeader,
@@ -1304,7 +1306,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
               verifyClient = 0, clientCaFile = "", clientCaPem = "",
               sni: openArray[H3SniCert] = [],
               maxIdleTimeout = 0, handshakeTimeout = 0,
-              handover: ptr Handover = nil, resetKey = ""): bool =
+              handover: ptr Handover = nil, resetKey = "", localPort = 0): bool =
   ## Build this loop's QUIC engine. tlsCipherSuites / maxTlsVersion carry the
   ## operator's TLS policy onto the QUIC side (#359); maxTlsVersion is an
   ## OpenSSL version constant (0 = no cap) and anything below TLS 1.3 makes the
@@ -1317,7 +1319,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   ## keep-alive at a third of it. handshakeTimeout is in seconds too (0 = none but
   ## that one). `handover` connects the server's loops, if it has
   ## more than one; this loop takes part in it from here to ngEngineFree. `resetKey` is
-  ## the h3ResetKey setting.
+  ## the h3ResetKey setting, `localPort` the port of `udpFd`.
   gCore = core
   gUdpFd = udpFd
   gMaxBody = maxBody
@@ -1366,6 +1368,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   cfg.handshake_timeout_sec = uint64(max(0, handshakeTimeout))
   cfg.loop_count = 1
   cfg.reset_key = resetKey.cstring
+  cfg.local_port = cint(localPort)
   gHandover = handover
   if handover != nil:
     cfg.loop_index = cint(core.id)
@@ -1508,6 +1511,8 @@ proc ngPump*() = vqEnginePump(gEngine, ngNowNs())
 proc ngHandleExpiry*() = vqEngineHandleExpiry(gEngine, ngNowNs())
 proc ngClosing*(): bool = vqEngineClosing(gEngine, ngNowNs()) != 0
   ## A client may have missed that we closed its connection (vq_engine_closing).
+proc ngDrain*() = vqEngineDrain(gEngine)
+  ## The server is about to leave (vq_engine_drain).
 proc ngTimeoutMs*(): int =
   let now = ngNowNs()
   let e = vqEngineNextExpiry(gEngine, now)

@@ -37,10 +37,11 @@ have the same port, also when one of them is the wildcard: a server on `127.0.0.
 then gets every connection to that address, and one on all interfaces the others.
 
 TCP connections stay with the old process then. Those over HTTP/3 may not: the kernel
-divides the UDP packets anew among the sockets of both, so more than half of the open
-connections end when the second process starts, with the requests on them. Give both the
-same `h3ResetKey`, and their clients are told at once and connect again. Without it they
-wait for their idle timeout. The same goes for the clients of a process that crashed.
+divides the UDP packets anew among the sockets of both, so half of the open connections,
+if both have as many threads, end when the second process starts, with the requests on
+them. Give both the same `h3ResetKey`, and their clients are told at once and connect
+again. Without it they wait for their idle timeout. The same goes for the clients of a
+process that crashed.
 
 ```nim
 app.serve(443, config = initVortexConfig(

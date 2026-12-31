@@ -349,6 +349,7 @@ struct Engine {
                                        // Null when the server has one loop and no
                                        // cfg.reset_key
   std::string resetKey;                // empty without cfg.reset_key
+  bool draining = false;               // see vq_engine_drain
   // Scratch set on entry to vq_engine_recv so on_send/accept can address replies.
   const void *cur_peer = nullptr; size_t cur_peer_len = 0;
   const void *cur_local = nullptr; size_t cur_local_len = 0;
@@ -376,9 +377,11 @@ bool keyed(Engine *e, const char *what, const uint8_t *data, size_t len,
 
 constexpr size_t kCidTag = 6;
 
-// What stands in an id for the client's address and port.
+// What stands in an id for the client's address and port, and for the port of ours.
 bool addrTag(Engine *e, const void *addr, uint8_t *tag) {
-  uint8_t at[18] = {};
+  uint8_t at[20] = {};
+  at[18] = static_cast<uint8_t>(e->cfg.local_port >> 8);
+  at[19] = static_cast<uint8_t>(e->cfg.local_port);
   const auto *sa = static_cast<const sockaddr *>(addr);
   if (sa && sa->sa_family == AF_INET) {
     const auto *v4 = static_cast<const sockaddr_in *>(addr);
@@ -1748,13 +1751,17 @@ bool answerClosed(Engine *e, const std::string &cid, size_t n, const void *peer,
 // host, which is why a key must not be used on two. It also means that a client which
 // moved since it got the id is not told.
 //
+// Nor does a server that drains tell anybody. The sockets of its loops close one after
+// the other, and each time the kernel divides the clients anew. So a packet for the
+// new process may land here in between, of a connection that is fine once we are gone.
+//
 // The answer is smaller than the packet, which rules out amplification and two ends
 // that reset each other for ever.
 void resetClient(Engine *e, const CidParts &id, const ngtcp2_version_cid &vc,
                  const uint8_t *pkt, size_t n, const void *peer, size_t peer_len) {
   constexpr size_t kMin = NGTCP2_MIN_STATELESS_RESET_RANDLEN +
                           NGTCP2_STATELESS_RESET_TOKENLEN;
-  if (e->resetKey.empty() || id.loop < 0 || (pkt[0] & 0x80) || n <= kMin ||
+  if (e->resetKey.empty() || e->draining || id.loop < 0 || (pkt[0] & 0x80) || n <= kMin ||
       !e->cfg.cb.on_send)
     return;
   uint8_t tag[kCidTag], token[NGTCP2_STATELESS_RESET_TOKENLEN], random[32], buf[64];
@@ -3070,6 +3077,8 @@ void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns) {
 int vq_engine_closing(VqEngine *eng, uint64_t now_ns) {
   return now_ns < reinterpret_cast<Engine *>(eng)->closingUntil;
 }
+
+void vq_engine_drain(VqEngine *eng) { reinterpret_cast<Engine *>(eng)->draining = true; }
 
 // --- response submission ----------------------------------------------------
 

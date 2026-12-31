@@ -599,7 +599,8 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
                  maxIdleTimeout = settings.keepAliveTimeout,
                  handshakeTimeout = settings.headerTimeout,
                  handover = cast[ptr Handover](handover),
-                 resetKey = settings.h3ResetKey):
+                 resetKey = settings.h3ResetKey,
+                 localPort = int(settings.port)):
         result.udpFd = int(udpFd)
         result.selector.registerHandle(int(udpFd), {Event.Read}, fkQuic)
         # Counted last: a loop that fails to start never reaches leaveQuic, and the
@@ -4008,6 +4009,7 @@ proc beginDrain(loop: Loop) =
   for c in loop.core.conns.slots:
     loop.markDrain(c)
   when not defined(plainHttp):
+    if loop.servesQuic: ngDrain()
     for i in 0 ..< loop.core.h3slots.len:
       let slot = addr loop.core.h3slots[i]
       # Also to one that a worker holds, as over HTTP/2 (see markDrain).

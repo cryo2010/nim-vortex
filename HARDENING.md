@@ -138,7 +138,9 @@ The reset is smaller than the packet, and it goes only to the address and port f
 the id was made. So somebody who has seen a client's packets cannot end its connection by
 sending copies of them: from one address, the kernel gives all packets to the same socket.
 Between hosts nothing ensures that, so never use one key on two hosts, and keep it out of
-the repository like a private key.
+the repository like a private key. Servers on different ports of one host may have the same
+one: the port is part of the id. A server that is draining sends no resets, because the
+kernel may give it packets of connections that its successor has.
 
 **Residual risk.** Two things the budget does not fix:
 

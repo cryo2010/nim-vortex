@@ -201,8 +201,10 @@ typedef struct {
   /* A secret (NUL-terminated) that a process shares with the one that takes the port
    * over from it, or NULL/empty. The ids are made from this then, not from cid_key,
    * so that each knows the other's: a client whose connection this process does not
-   * have gets a stateless reset. See resetClient. */
+   * have gets a stateless reset. See resetClient. `local_port` is the server's: the
+   * ids of a server on another port with the same secret mean nothing here. */
   const char *reset_key;
+  int local_port;
 } VqConfig;
 
 /* Set the UDP socket never to have IP fragment what it sends, as QUIC requires (RFC
@@ -275,6 +277,10 @@ void vq_engine_handle_expiry(VqEngine *e, uint64_t now_ns);
 /* Nonzero while a client may still have to be told again that we closed its
  * connection: for 3 PTO after the close (RFC 9000 10.2). */
 int vq_engine_closing(VqEngine *e, uint64_t now_ns);
+
+/* The server is about to leave: from now on it resets nobody else's clients (see
+ * resetClient). */
+void vq_engine_drain(VqEngine *e);
 
 /* ---- response submission (from the loop thread) --------------------------- */
 /* One-shot response: status + headers (+ optional body), FIN if fin!=0. */
