@@ -22,6 +22,7 @@ type
 proc cConnect(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
 proc cBegin(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_begin", cdecl.}
 proc cCopies(p: pointer, n: cint) {.importc: "h3c_copies", cdecl.}
+proc cPathLimit(p: pointer, n: csize_t): csize_t {.importc: "h3c_path_limit", cdecl.}
 proc cHandshaked(p: pointer): cint {.importc: "h3c_handshaked", cdecl.}
 proc cMove(p: pointer, newCid: cint): cint {.importc: "h3c_move", cdecl.}
 proc cDeaf(p: pointer, on: cint) {.importc: "h3c_deaf", cdecl.}
@@ -137,6 +138,11 @@ proc h3Knock*(port: int, copies = 1): H3Raw =
   cCopies(result.p, 1)
 
 proc handshaked*(c: H3Raw): bool = cHandshaked(c.p) != 0
+
+proc pathLimit*(c: H3Raw, n = 65536): int {.discardable.} =
+  ## Datagrams of more than `n` bytes get lost from now on. The largest that has
+  ## arrived since the last call.
+  int(cPathLimit(c.p, csize_t(n)))
 
 proc resetOurs*(c: H3Raw, id: int64, code = 0x10c) =
   ## Give up sending on the stream, and go on reading it.

@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace h3client {
@@ -53,6 +54,8 @@ struct Client {
   uint64_t closeCode = 0;
   bool hold = false;         // keep what is to go out in `held`
   int copies = 1;
+  size_t maxRx = 65536;      // what is bigger does not arrive
+  size_t largest = 0;        // of what did
   std::vector<std::string> held;
   int64_t holeId = -1;       // the packets with byte `holeAt` of this stream are
   uint64_t holeAt = 0;       // never taken, nor acknowledged
@@ -245,7 +248,8 @@ int h3c_poll(void *p, int ms) {
   for (;;) {
     ssize_t n = recv(c->fd, buf, sizeof buf, MSG_DONTWAIT);
     if (n <= 0) break;
-    if (c->deaf) { c->dropped++; continue; }
+    if (c->deaf || static_cast<size_t>(n) > c->maxRx) { c->dropped++; continue; }
+    c->largest = std::max(c->largest, static_cast<size_t>(n));
     ngtcp2_pkt_info pi{};
     reading = c;
     int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf,
@@ -422,6 +426,14 @@ void h3c_abandon(void *p, long long id, unsigned long long code) {
 
 // Send every datagram this many times.
 void h3c_copies(void *p, int n) { static_cast<Client *>(p)->copies = n; }
+
+// From now on datagrams over `n` bytes get lost on their way here, as on a path whose
+// MTU is smaller. Returns the largest that has arrived since the last call.
+size_t h3c_path_limit(void *p, size_t n) {
+  auto *c = static_cast<Client *>(p);
+  c->maxRx = n;
+  return std::exchange(c->largest, 0);
+}
 
 // RESET_STREAM alone: the server's side stays open.
 void h3c_reset_ours(void *p, long long id, unsigned long long code) {

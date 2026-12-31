@@ -196,6 +196,10 @@ struct Stream {
                               // sends on it is not read
   bool cancelled = false;     // see cancelSection
   bool ended = false;         // the client's side is read to its FIN
+  // For lookForBlackHole. Offsets on the wire, frames included.
+  uint64_t txSent = 0, txAcked = 0;   // up to where: sent, all acknowledged
+  uint64_t txBig = 0;                 // the end of the last that a big packet had
+  uint64_t txStillSince = 0;          // when txAcked, or txBig past it, last moved
   RequestReader rd;
   void *conn_ud = nullptr;    // vortex per-conn context (cached for callbacks)
 };
@@ -210,6 +214,7 @@ struct Conn {
   nghttp3_conn *h3Failed = nullptr;   // what it was, while a call into it runs
   int h3Calls = 0;                    // such calls, see H3Call
   bool reading = false;               // ngtcp2 reads a packet
+  uint64_t readAt = 0;                // when it last did
   struct Shut { int64_t id; bool both; uint64_t app_error; };
   std::vector<Shut> shutLater;        // see shutStream
   // A second decoder of the client's field sections, see feedRequest.
@@ -243,6 +248,10 @@ struct Conn {
   uint64_t ackedTunnel = 0;           // the same for WebSocket streams
   std::vector<int64_t> tunnelsBehind; // WebSocket streams that have had their
                                       // turn, see takeTurn. Only open ones
+  std::vector<int64_t> inPacket;      // whose data the packet being written has
+  uint64_t smallUntil = 0;            // send no packets over 1200 bytes, see
+  uint64_t smallFor = 0;              // lookForBlackHole
+  uint64_t holeCheckAt = 0;
   uint64_t reset_count = 0;           // requests the client gave up or had us
                                       // give up (rapid-reset budget, #251)
   ngtcp2_ccerr ccerr{};               // application error for the close
@@ -1186,9 +1195,13 @@ int cbRecvStopSending(ngtcp2_conn *, int64_t stream_id, uint64_t,
 }
 #endif
 
-int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t,
+int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t offset,
                             uint64_t datalen, void *user_data, void *) {
   auto *c = static_cast<Conn *>(user_data);
+  if (Stream *s = c->stream(stream_id); s && datalen) {
+    s->txAcked = offset + datalen;
+    s->txStillSince = c->readAt;
+  }
   if (!c->h3) return 0;
   H3Call call(c);
   const int rv = nghttp3_conn_add_ack_offset(c->h3, stream_id, datalen);
@@ -1711,6 +1724,10 @@ void noteWritten(Conn *c, int64_t sid, const nghttp3_vec *vec, nghttp3_ssize n,
     c->cancelBytes -= std::min(c->cancelBytes, static_cast<uint64_t>(taken));
   if (sid & 3) return;                  // not a request stream
   Stream *s = c->stream(sid);
+  if (s && taken > 0) {
+    s->txSent += static_cast<uint64_t>(taken);
+    c->inPacket.push_back(sid);
+  }
   size_t offered = 0;
   for (nghttp3_ssize i = 0; i < n; i++) {
     if (s && taken > static_cast<ngtcp2_ssize>(offered))
@@ -1722,6 +1739,52 @@ void noteWritten(Conn *c, int64_t sid, const nghttp3_vec *vec, nghttp3_ssize n,
   auto &cb = c->engine->cfg.cb;
   if (static_cast<size_t>(taken) == offered && cb.on_stream_sent && c->conn_ud)
     cb.on_stream_sent(c->engine->cfg.user, c->conn_ud, sid);
+}
+
+// Every path takes packets of this size (RFC 9000 14).
+constexpr size_t kSmallPacket = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+constexpr uint64_t kSmallFor = 600 * NGTCP2_SECONDS;   // RFC 8899 5.1.1
+
+// How big the next packets may be. Once a path was seen to lose the big ones, small,
+// until ngtcp2 knows no more than that of it (the client moved: it looks for the
+// path's size anew), or for ten minutes, since routes change.
+size_t packetRoom(Conn *c, uint64_t now_ns) {
+  if (!c->smallUntil) return kMaxUdpPayload;
+  if (now_ns < c->smallUntil &&
+      ngtcp2_conn_get_path_max_tx_udp_payload_size(c->conn) > kSmallPacket)
+    return kSmallPacket;
+  c->smallUntil = 0;
+  return kMaxUdpPayload;
+}
+
+void notePacket(Conn *c, size_t n, uint64_t now_ns) {
+  if (n > kSmallPacket)
+    for (int64_t sid : c->inPacket)
+      if (Stream *s = c->stream(sid)) {
+        if (s->txBig <= s->txAcked) s->txStillSince = now_ns;
+        s->txBig = s->txSent;
+      }
+  c->inPacket.clear();
+}
+
+// Black hole detection (RFC 8899 4.3): ngtcp2 finds out how big a packet the path
+// takes, but not that it takes less than before, and so repeated the lost ones as big
+// as they were until the client gave up. If a stream gets nothing acknowledged for
+// three probe timeouts, and big packets had some of it, go on with small ones. Wrong
+// only if the path lost everything for so long, and then it costs next to nothing.
+void lookForBlackHole(Conn *c, uint64_t now_ns) {
+  if (c->smallUntil || now_ns < c->holeCheckAt) return;
+  c->holeCheckAt = now_ns + NGTCP2_SECONDS / 10;
+  if (ngtcp2_conn_get_path_max_tx_udp_payload_size(c->conn) <= kSmallPacket) return;
+  const uint64_t still = std::max<uint64_t>(3 * ngtcp2_conn_get_pto(c->conn),
+                                            NGTCP2_SECONDS);
+  for (auto &[sid, s] : c->streams)
+    if (s->txBig > s->txAcked && !s->writeShut && now_ns >= s->txStillSince + still) {
+      // Half the rate each time on a path that stays like that.
+      c->smallFor = c->smallFor ? std::min(2 * c->smallFor, 16 * kSmallFor) : kSmallFor;
+      c->smallUntil = now_ns + c->smallFor;
+      return;
+    }
 }
 
 void writeConn(Conn *c, uint64_t now_ns) {
@@ -1739,6 +1802,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
     return;
   }
 
+  const size_t room = packetRoom(c, now_ns);
   for (;;) {
     int64_t sid = -1;
     int fin = 0;
@@ -1762,7 +1826,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
     uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
     if (fin) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
     ngtcp2_ssize nw = ngtcp2_conn_writev_stream(
-        c->conn, &ps.path, &pi, buf, sizeof buf, &ndatalen, flags, sid,
+        c->conn, &ps.path, &pi, buf, room, &ndatalen, flags, sid,
         reinterpret_cast<const ngtcp2_vec *>(vec),
         static_cast<size_t>(vcnt < 0 ? 0 : vcnt), now_ns);
     if (nw < 0) {
@@ -1801,6 +1865,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
       if (c->wantGracefulClose) sendConnClose(c, now_ns);
       return;   // congestion-limited or nothing left to send
     }
+    notePacket(c, static_cast<size_t>(nw), now_ns);
     if (send && send(c->engine->cfg.user, reinterpret_cast<VqConn *>(c), buf,
                      static_cast<size_t>(nw), ps.path.remote.addr,
                      ps.path.remote.addrlen) < 0)
@@ -2768,6 +2833,7 @@ static void feedConn(Conn *c, const uint8_t *pkt, size_t len, const void *peer,
       static_cast<socklen_t>(peer_len), nullptr);
   ngtcp2_pkt_info pi{};
   c->reading = true;
+  c->readAt = now_ns;
   int r = ngtcp2_conn_read_pkt(c->conn, &ps.path, &pi, pkt, len, now_ns);
   c->reading = false;
   for (const Conn::Shut &s : c->shutLater)
@@ -2912,8 +2978,10 @@ void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns) {
   while (!e->closed.empty() && e->closed.front()->until <= now_ns)
     forgetOldestClosed(e);
   for (auto &c : e->conns)
-    if (c->conn && ngtcp2_conn_get_expiry(c->conn) <= now_ns)
+    if (c->conn && ngtcp2_conn_get_expiry(c->conn) <= now_ns) {
       if (ngtcp2_conn_handle_expiry(c->conn, now_ns) != 0) c->closed = true;
+      else lookForBlackHole(c.get(), now_ns);
+    }
 }
 
 int vq_engine_closing(VqEngine *eng, uint64_t now_ns) {

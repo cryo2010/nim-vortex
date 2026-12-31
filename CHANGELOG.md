@@ -362,6 +362,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: a connection whose path takes smaller packets than before, over a VPN that was
+  just turned on, say, goes on with packets of 1200 bytes after a pause of about a
+  second. The same big packets were sent again and again, and nothing longer arrived for
+  the rest of the connection. Bigger ones are tried again after ten minutes, or once the
+  client has another address. (#557)
 - HTTP/3: connections refused at `maxConnections` are counted in `acceptDrops().cap` and
   logged, as the documentation says, and the client gets `CONNECTION_REFUSED` instead of
   silence. (#559)
