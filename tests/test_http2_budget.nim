@@ -56,6 +56,8 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   case req.path
   of "/parked":
     res.send(Http200, 'z'.repeat(parkedResp))
+  of "/64k":
+    res.send(Http200, 'z'.repeat(64 * 1024))
   of "/big":
     res.send(Http200, 'z'.repeat(bigResp))
   of "/large":
@@ -86,6 +88,9 @@ var srv = newVortex(RequestHandler(handler),
 var srvDefault = newVortex(RequestHandler(handler),
                            initVortexConfig(numThreads = 1)).start(0)
   ## Default maxControlFrames (1000), for the two clients that must NOT trip it.
+
+var srvUncapped = newVortex(RequestHandler(handler),
+                            initVortexConfig(numThreads = 1, maxControlFrames = 0)).start(0)
 
 const resetCap = 4
   ## maxResetStreams for srvReset: a cancelled download answered with one
@@ -346,6 +351,74 @@ suite "HTTP/2 control-frame budget (#234)":
     var f = ""
     f.addPackedSettings(budget * 2)
     check floodOf(f).goawayError() == int(errEnhanceYourCalm)
+
+  test "a new window size is charged for the streams it touches (#579)":
+    # Each change moves the window of every open stream, so that 250 of them make it
+    # dear: 1 for the entry and 1 for every 32 streams.
+    const streams = 250
+    for (sizes, tripped) in {[100'u32, 101]: true, [100'u32, 100]: false}:
+      var c = newH2TestConn(srvDefault.port)
+      var f = ""
+      f.addSettingFrame(uint16(setInitialWindowSize), 0)
+      for i in 0 ..< streams:
+        f.addRequest(uint32(2 * i + 1), get("/parked"), endStream = true)
+      c.sendAll(f)
+      var frames = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftHeaders) == streams)
+      check frames.count(ftHeaders) == streams
+      f = ""
+      for i in 0 ..< 200: f.addSettingFrame(uint16(setInitialWindowSize), sizes[i and 1])
+      f.addPing()
+      c.sendAll(f)
+      frames = c.readFrames(3000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftPing) > 0 or fs.goawayError() >= 0)
+      check frames.goawayError() == (if tripped: int(errEnhanceYourCalm) else: -1)
+      c.close()
+
+  test "a new window size that lets nothing go costs no work on the bodies (#579)":
+    # Each change used to copy what every stream had waiting.
+    const streams = 200
+    var spent: array[2, float]
+    for i, body in ["/open", "/64k"]:
+      var c = newH2TestConn(srvUncapped.port)
+      var f = ""
+      f.addSettingFrame(uint16(setInitialWindowSize), 0)
+      for i in 0 ..< streams:
+        f.addRequest(uint32(2 * i + 1), get(body), endStream = true)
+      c.sendAll(f)
+      var frames = c.readFrames(10_000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftHeaders) == streams)
+      check frames.count(ftHeaders) == streams
+      f = ""
+      for i in 0 ..< 1000:
+        f.addSettingFrame(uint16(setInitialWindowSize), uint32(100 + (i and 1)))
+      f.addPing()
+      let start = cpuTime()
+      c.sendAll(f)
+      frames = c.readFrames(20_000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftPing) > 0)
+      spent[i] = cpuTime() - start
+      check frames.count(ftPing) > 0
+      c.close()
+    checkpoint $spent
+    check spent[1] < 3 * spent[0]
+
+  test "a new window size sends what waited for it":
+    var c = newH2TestConn(srvDefault.port)
+    var f = ""
+    f.addSettingFrame(uint16(setInitialWindowSize), 0)
+    for sid in [1'u32, 3, 5]: f.addRequest(sid, get("/parked"), endStream = true)
+    c.sendAll(f)
+    discard c.readFrames(2000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftHeaders) == 3)
+    f = ""
+    f.addSettingFrame(uint16(setInitialWindowSize), 2000)
+    f.addSettingFrame(uint16(setInitialWindowSize), parkedResp)
+    c.sendAll(f)
+    let frames = c.readFrames(1000, until = proc(fs: seq[Frame]): bool =
+      fs.endStreamSeen(1) and fs.endStreamSeen(3) and fs.endStreamSeen(5))
+    for sid in [1'u32, 3, 5]: check frames.dataBytes(sid) == parkedResp
+    c.close()
 
   test "one request per control-frame burst still trips ENHANCE_YOUR_CALM":
     # The counter used to be zeroed by every accepted HEADERS, which made
@@ -1040,5 +1113,6 @@ srvServed.close()
 srvDead.close()
 srv.close()
 srvDefault.close()
+srvUncapped.close()
 srvReset.close()
 echo "http2 control-frame budget ok"

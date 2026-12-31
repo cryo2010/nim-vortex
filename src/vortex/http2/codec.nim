@@ -1298,7 +1298,7 @@ proc h2SendHeld*(c: ptr Connection): bool =
   if h2.heldSince == 0 or h2.core.nowSec - h2.heldSince < 2: return false
   h2.heldSince = 0
   h2.sendHeld = true
-  for sid, st in h2.streams:
+  for sid, st in h2.streams.mpairs:           # no per-stream value copy
     if st.hadBacklog: h2.h2Enqueue(sid)
   h2.h2Schedule(c)
   h2.sendHeld = false
@@ -2597,6 +2597,19 @@ proc handleContinuation(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       h2.noteControlFrame(c)
       if not c.closing: h2.streamError(c, sid, refuse)
 
+const streamsPerCharge = 32
+  ## A new SETTINGS_INITIAL_WINDOW_SIZE costs one unit of maxControlFrames more for
+  ## as many open streams.
+
+proc unblocks(h2: H2Conn, st: H2Stream): bool =
+  ## The window of this stream, which has a backlog, has grown: can some of that go out
+  ## now? Not into a window so small that it waits for more of it (holdBack), and then
+  ## it need not take a turn to find that out.
+  if st.sendWindow <= 0: return false
+  let want = min(st.pendingBody.len - st.pendingPos, sentMaxFrame)
+  result = st.sendWindow >= want or not tinyWindow(st.sendWindow, st.sendWindowTop)
+  if not result and h2.heldSince == 0: h2.heldSince = h2.core.nowSec
+
 proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
                     payloadPos: int) =
   if fh.streamId != 0: h2.connError(c, errProtocol); return
@@ -2617,7 +2630,7 @@ proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   h2.noteControlFrame(c, max(1, fh.length div 6))
   if c.closing: return
   var i = 0
-  var initialWindowChanged = false
+  var unblocked = false
   while i < fh.length:
     let id = get16(c.rbuf, payloadPos + i)
     let value = get32(c.rbuf, payloadPos + i + 2)
@@ -2626,6 +2639,12 @@ proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       if value > 0x7fffffff'u32:
         h2.connError(c, errFlowControl); return
       let delta = int32(value) - h2.peerInitialWindow
+      if delta == 0:
+        i += 6
+        continue
+      # Each open stream's window moves with it, and that has its price (#579).
+      h2.noteControlFrame(c, h2.streams.len div streamsPerCharge)
+      if c.closing: return
       h2.peerInitialWindow = int32(value)
       for sid, st in h2.streams.mpairs:
         # A stream's send window may already be near 2^31-1 (raised by
@@ -2639,7 +2658,9 @@ proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         st.sendWindowTop = int32(clamp(int64(st.sendWindowTop) + int64(delta),
                                        0'i64, 0x7fffffff'i64))
         h2.syncSendState(st)             # the send window moved (#339)
-      initialWindowChanged = true
+        if delta > 0 and st.hadBacklog and h2.unblocks(st):
+          h2.h2Enqueue(sid)
+          unblocked = true
     of setMaxFrameSize:
       if value < 16384'u32 or value > 16777215'u32:
         h2.connError(c, errProtocol); return
@@ -2658,12 +2679,7 @@ proc handleSettings(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     else: discard
     i += 6
   c.wbuf.addFrameHeader(0, ftSettings, flagAck, 0)
-  if initialWindowChanged:
-    # Raising SETTINGS_INITIAL_WINDOW_SIZE grows every stream's send window
-    # (RFC 7540 6.9.2): re-enqueue any stream with a backlog and run a pass.
-    for sid, st in h2.streams:
-      if st.pendingBody.len - st.pendingPos > 0: h2.h2Enqueue(sid)
-    h2.h2Schedule(c)
+  if unblocked: h2.h2Schedule(c)
 
 proc handlePing(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
                 payloadPos: int) =
@@ -2967,7 +2983,7 @@ proc h2PeerDone*(c: ptr Connection) =
   if h2.peerDone: return
   h2.peerDone = true
   var cut: seq[uint32]
-  for sid, st in h2.streams:
+  for sid, st in h2.streams.mpairs:
     if not st.endStreamSeen: cut.add sid
   for sid in cut:
     if h2.gone(c): return                # by a callback of the one before

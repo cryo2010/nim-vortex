@@ -455,6 +455,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loop raised and the one that had published was closed with 1011; if it took a lock that
   the broadcast held, the event loop hung. `ws.close` could do the same. The request can
   still be read in it. (#588)
+- An HTTP/2 client with 250 responses waiting for its window cost the server up to 3 ms of
+  CPU with every `SETTINGS_INITIAL_WINDOW_SIZE`, though it let nothing be sent. Such a
+  change now costs microseconds, and counts more towards `maxControlFrames` the more
+  streams are open. (#579)
 - HTTP/2 and HTTP/3 answer 501 to a request whose method this server does not have, such
   as `PROPFIND` or `delete`, as HTTP/1.1 does. They reset it as malformed. A method that
   is not a token still is. (#572)
