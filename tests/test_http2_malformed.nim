@@ -13,6 +13,7 @@
 import std/[unittest, net, httpcore]
 import vortex/[settings, request, server]
 import vortex/http2/frames
+import vortex/fieldrules
 import ./h2client
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
@@ -172,6 +173,32 @@ suite "HTTP/2 conformance follow-ups (#240)":
     check sendReq(@[(":method", "CONNECT"), (":scheme", "http"),
                     (":path", "/"), (":authority", "localhost")])
       .rstError(1) == int(errProtocol)
+
+  test "a host that differs from :authority is malformed (RFC 9113 8.3.1)":
+    check sendReq(base & @[("host", "other")]).rstError(1) == int(errProtocol)
+    check sendReq(base & @[("host", "LocalHost:80")]).hasResponse(1)
+    proc class(scheme, authority, host: string, more: seq[(string, string)] = @[]):
+        RequestHeadClass =
+      var meth, path, s, a, protocol: string
+      let first = @[(":method", if more.len > 0: "CONNECT" else: "GET"), (":path", "/"),
+                    (":authority", authority), (":scheme", scheme)] & more
+      classifyRequestHead(first & @[("host", host)], meth, path, s, a, protocol)
+    for (scheme, a, b) in [("https", "a.test", "A.Test"), ("https", "a.test", "a.test:443"),
+                           ("HTTPS", "a.test:443", "a.test"), ("http", "a.test:80", "a.test:"),
+                           ("http", "[::1]", "[::1]:80"), ("https", "a.test:81", "a.TEST:81")]:
+      checkpoint scheme & " " & a & " " & b
+      check class(scheme, a, b) == rhRequest
+      check class(scheme, b, a) == rhRequest
+    for (scheme, a, b) in [("https", "a.test", "b.test"), ("https", "a.test", "a.test:80"),
+                           ("http", "a.test", "a.test:443"), ("https", "a.test", "a.test."),
+                           ("https", "a.test:4430", "a.test"), ("ftp", "a.test:80", "a.test"),
+                           ("http", "[::1]", "[::1:80]"), ("http", "a.test:180", "a.test:1")]:
+      checkpoint scheme & " " & a & " " & b
+      check class(scheme, a, b) == rhInvalid
+      check class(scheme, b, a) == rhInvalid
+    let ws = @[(":protocol", "websocket")]
+    check class("http", "a.test", "a.test:80", ws) == rhWebSocket
+    check class("http", "a.test", "b.test", ws) == rhInvalid
 
   test "a '+'-prefixed Content-Length is rejected (#240.6)":
     # RFC 9110 8.6 is 1*DIGIT. parseBiggestInt read "+5" as 5, which matches

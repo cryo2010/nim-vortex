@@ -394,6 +394,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- An HTTP/2 or HTTP/3 request whose `host` field names another target than its
+  `:authority` is reset as malformed. `req.host` gave the one and `req.header("host")`
+  the other. They may differ in case, and in having the default port of the scheme.
+  (#545)
 - `staticHandler` answers 404 to a path with a `.` or `..` segment, also `%2e%2e`, or
   with an escaped `/`. It resolved them within its directory, so that
   `/assets/x/../private/f` or `/assets/private%2Ff` got a file past a middleware that

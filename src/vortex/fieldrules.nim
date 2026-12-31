@@ -4,7 +4,7 @@
 ## machine instead of drifting mirrors (a divergence here is a smuggling
 ## vector: bytes one protocol accepts that another would reject).
 
-from std/strutils import strip, find, toLowerAscii, HexDigits
+from std/strutils import strip, find, toLowerAscii, removeSuffix, HexDigits
 
 const tokenDelims* = {'"', '(', ')', ',', '/', ':', ';', '<', '=', '>',
                       '?', '@', '[', '\\', ']', '{', '}'}
@@ -211,6 +211,16 @@ func validAuthority*(s: openArray[char]): bool =
     while i < s.len and s[i] in {'0'..'9'}: inc i
   i == s.len and i > 0
 
+func sameAuthority(a, b, scheme: string): bool =
+  ## Do two valid authorities name one origin? In any case, and with the default port
+  ## of the scheme or without it (RFC 9110 4.2.3).
+  func bare(s, scheme: string): string =
+    result = s.toLowerAscii
+    if eqIgnoreAsciiCase(scheme, "https"): result.removeSuffix(":443")
+    elif eqIgnoreAsciiCase(scheme, "http"): result.removeSuffix(":80")
+    result.removeSuffix(':')
+  a == b or bare(a, scheme) == bare(b, scheme)
+
 func validScheme(s: string): bool =
   for ch in s:
     if ch notin schemeChars: return false
@@ -235,7 +245,9 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
   ## Validate a decoded h2/h3 request field list (RFC 9113 8.3 / RFC 9114
   ## 4.3): pseudo-header dedup and ordering (none after a regular field),
   ## unknown pseudo names, field name/value byte validation, the
-  ## authority-or-Host rule (RFC 9113 8.3.1), connection-specific fields, and
+  ## authority-or-Host rule (RFC 9113 8.3.1), a Host that differs from the
+  ## `:authority` (two targets, of which an application may check one and a proxy
+  ## in front have checked the other), connection-specific fields, and
   ## Extended CONNECT classification. Extracts the pseudo-header values into
   ## the out-params. Pure (no live connection), so it is unit-testable.
   ##
@@ -243,9 +255,9 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
   ## error of the whole connection. So it must refuse all that nghttp3 refuses
   ## (nghttp3_http.c), or one bad request ends its neighbours again (#465).
   var seenMethod, seenPath, seenScheme, seenAuthority, seenProtocol = false
-  var hasHost = false
+  var host = -1
   var pseudoDone = false
-  for (name, val) in headers:
+  for i, (name, val) in headers:
     if name.len == 0: return rhInvalid
     if not validFieldValue(val): return rhInvalid
     if name[0] == ':':
@@ -272,11 +284,13 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
       pseudoDone = true
       if not validFieldName(name): return rhInvalid
       if name == "host":
-        if hasHost or not validAuthority(val): return rhInvalid
-        hasHost = true
+        if host >= 0 or not validAuthority(val): return rhInvalid
+        host = i
       # RFC 9113 8.2.2 / RFC 9114 4.2: connection-specific fields.
       if isConnectionField(name) or name == "te" and val != "trailers":
         return rhInvalid
+  if seenAuthority and host >= 0 and
+      not sameAuthority(authority, headers[host][1], scheme): return rhInvalid
   # An Extended CONNECT websocket carries :protocol plus a full
   # :scheme/:path/:authority (unlike a plain CONNECT, which omits them and
   # we do not support).
@@ -299,7 +313,7 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
   if not validPath(path, meth) or not validScheme(scheme): return rhInvalid
   # RFC 9113 8.3.1 / RFC 9110 7.2: a request needs a target authority, from
   # :authority or a Host field.
-  if not seenAuthority and not hasHost: return rhInvalid
+  if not seenAuthority and host < 0: return rhInvalid
   rhRequest
 
 # --- values with quoted strings (RFC 9110 5.6.4) -----------------------------

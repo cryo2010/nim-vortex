@@ -79,6 +79,7 @@ when not defined(plainHttp):
     "a scheme that is none": changed(":scheme", "1https"),
     "an unknown method": changed(":method", "G T"),
     "two hosts": good & @[("host", "a"), ("host", "a")],
+    "a host other than the authority": good & @[("host", "other")],
     "an empty host": good & @[("host", "")],
     "an uppercase name": good & @[("X-A", "b")],
     "a space in a name": good & @[("x a", "b")],
