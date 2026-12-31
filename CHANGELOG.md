@@ -464,6 +464,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   body of 8 MB of `&` took 850 MB, and one of `a&` 680 MB. An urlencoded body with over
   10,000 fields, and one more for every 16 bytes, now raises the new `FormLimitError`.
   (#551)
+- A server with an async adapter no longer stops accepting for good when a client uses
+  up its file descriptors. With chronos, an event loop ended if the first task posted to
+  it (`loop.post`) ran while there was no descriptor for its dispatcher; with
+  asyncdispatch, the task or handler that needed the dispatcher failed. Each loop now
+  creates it as it starts, and `start` raises if there are too few descriptors for
+  that. It takes one to four a loop, also in a program that imports an adapter and
+  never uses it.
+  (#547)
 - An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
   request that was answered from its `req.onBody` callback, or refused in the middle of
   its body, was stopped while ngtcp2 delivered parts of it that had arrived out of

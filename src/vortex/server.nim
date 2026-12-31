@@ -13,7 +13,7 @@ when defined(nimdoc):
 else:
   import std/[posix, nativesockets, net]
 import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs, ./serverstate
-from ./loops import loopOfThread
+from ./loops import installAsync, loopOfThread
 when not defined(plainHttp):
   import ./transport/tls
   import ./http3/handover
@@ -390,6 +390,72 @@ proc teardownResources(server: var Server) =
       free(cast[ptr Handover](server.handover))
       server.handover = nil
 
+const loopDescriptors = when defined(linux): 4 else: 8
+  ## What a loop with an async adapter opens as it starts, at most: its wakeup, its
+  ## selector and the dispatcher, whose parts differ between adapters and versions.
+
+proc checkDescriptors(like: SocketHandle, loops: int) =
+  ## Raise unless there are enough of them for `loops` event loops. Asked before any
+  ## loop starts, and not left to the dispatchers: chronos 4.6 frees a dispatcher
+  ## that gets a selector and no wakeup descriptor twice, and leaks the selector.
+  let needed = loops * loopDescriptors
+  var taken = newSeqOfCap[cint](needed)
+  var failure: cint
+  while failure == 0 and taken.len < needed:
+    let fd = fcntl(cint(like), F_DUPFD_CLOEXEC, 0)
+    if fd >= 0: taken.add fd
+    else: failure = posix.errno
+  for fd in taken: discard posix.close(fd)
+  if failure != 0:
+    raiseOSError(OSErrorCode(failure), $loops & " event loops with an async adapter" &
+      " need " & $needed & " free file descriptors, there are " & $taken.len)
+
+proc prepareAsync(core: ptr LoopCore) =
+  ## Have the async adapter create this loop thread's dispatcher; raises if it cannot.
+  ##
+  ## That takes descriptors, one to four of them. The adapters would create it at the
+  ## first use of async on the loop, which is any time later, a task posted to the
+  ## loop included, and a client can use up the process's descriptors until then:
+  ## the chronos adapter's pump then raised, which ended the loop. With asyncdispatch
+  ## a completed future had no queue to resume its handler from. At the start there
+  ## is still somebody to tell.
+  posix.errno = 0
+  installAsync(core)
+  # asyncdispatch's adapter creates it in there and keeps a failure to itself:
+  # errno is what is left of that.
+  let failure = posix.errno
+  if core.hooks.ioFdHook() >= 0: return        # chronos's adapter creates it here
+  if failure != 0: raiseOSError(OSErrorCode(failure))
+  # A dispatcher without a descriptor of its own to watch (chronos on poll).
+  discard core.hooks.pumpHook()
+
+proc loopThread(arg: LoopThreadArg) {.thread, gcsafe.} =
+  ## `runLoopThread`, with a dispatcher there from before the first event to after the
+  ## last. A program without an async adapter has none.
+  let core = arg.core
+  if installAsync == nil:
+    runLoopThread(arg)
+    return
+  var failure = ""
+  try: prepareAsync(core)
+  except CatchableError, Defect:
+    failure = "the async dispatcher of event loop " & $core.id &
+              " cannot be created: " & getCurrentExceptionMsg()
+  if failure.len > 0:
+    # As runLoopThread does for a loop that cannot be created, but this start fails:
+    # better than a server that would lose the loop later.
+    closeOutbox core.outbox
+    arg.gate.arrive(failure)
+    if arg.listenFd != osInvalidSocket: discard posix.close(cint(arg.listenFd))
+    if arg.udpFd != osInvalidSocket: discard posix.close(cint(arg.udpFd))
+    retireCore(core)
+    unguardThread()      # collects on this thread, see runLoopThread
+    discard arg.alive[].fetchSub(1, moAcquireRelease)
+    return
+  let release = core.hooks.teardownHook        # retireCore clears the hooks
+  runLoopThread(arg)
+  release()              # for a loop that could not be created; else done already
+
 proc startServer(handler: RequestHandler, config: VortexConfig,
                  streamRoute: StreamRouteCb,
                  closures: openArray[ptr pointer]): Server =
@@ -493,6 +559,7 @@ proc startServer(handler: RequestHandler, config: VortexConfig,
     result.threads = newSeq[Thread[LoopThreadArg]](numLoops)
     result.outboxes = newSeq[ptr Outbox](numLoops)
     result.cores = newSeq[ptr LoopCore](numLoops)
+    if installAsync != nil: checkDescriptors(fds[0], numLoops)
     # Also without a hook: a loop that could not be created refuses tasks by the
     # time anybody has a handle to it, instead of losing those it took.
     result.gate = newStartGate(numLoops)
@@ -503,7 +570,7 @@ proc startServer(handler: RequestHandler, config: VortexConfig,
       result.cores[i].outbox = result.outboxes[i]
       result.cores[i].shared = result.shared
       result.shutdown.wake[i].store(result.outboxes[i].wakeWrite, moRelease)
-      createThread(result.threads[i], runLoopThread,
+      createThread(result.threads[i], loopThread,
                    (settings: cfg, handler: result.handler,
                     shared: result.shared, listenFd: fds[i],
                     pool: cast[pointer](result.pool),
