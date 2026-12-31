@@ -1,8 +1,9 @@
 ## Paths that take smaller packets than HTTP/3 connections send. The client is
 ## tests/h3client.nim, which can lose the big ones.
 
-import std/[unittest, httpcore, strutils, monotimes, times]
+import std/[unittest, httpcore, strutils, monotimes, times, posix, nativesockets]
 import vortex
+from vortex/eventloop import boundPort
 import ./helper
 
 when not defined(plainHttp):
@@ -18,6 +19,31 @@ when not defined(plainHttp):
   var srv = app.start(0, config = initVortexConfig(numThreads = 1,
     certFile = certs.cert, keyFile = certs.key))
   let port = int(srv.port)
+
+  when defined(linux):
+    var ipOpt {.importc: "IP_MTU_DISCOVER", header: "<netinet/in.h>".}: cint
+    var ip6Opt {.importc: "IPV6_MTU_DISCOVER", header: "<netinet/in.h>".}: cint
+    const (want, want6) = (3.cint, 3.cint)      # IP_PMTUDISC_PROBE, and IPv6's
+  else:
+    var ipOpt {.importc: "IP_DONTFRAG", header: "<netinet/in.h>".}: cint
+    const ip6Opt = 62.cint     # IPV6_DONTFRAG, which macOS' header hides
+    const (want, want6) = (1.cint, 1.cint)
+
+  proc quicSocket(port: Port): SocketHandle =
+    ## The server's own, found among the descriptors of this process.
+    for fd in 3 ..< 200:
+      var kind: cint
+      var n = SockLen(sizeof kind)
+      if getsockopt(SocketHandle(fd), SOL_SOCKET, SO_TYPE, addr kind, addr n) == 0 and
+          kind == posix.SOCK_DGRAM:
+        try:
+          if boundPort(SocketHandle(fd)) == port: return SocketHandle(fd)
+        except OSError: discard
+    osInvalidSocket
+
+  proc option(fd: SocketHandle, level, name: cint): cint =
+    var n = SockLen(sizeof result)
+    if getsockopt(fd, level, name, addr result, addr n) != 0: result = -1
 
   suite "the path MTU of an HTTP/3 connection":
     test "a path that takes less than before gets smaller packets":
@@ -52,6 +78,29 @@ when not defined(plainHttp):
       let got = c.finish(id, 20)
       check got.body.len == size and got.ended
       check c.get("/").body == "ok"
+      c.close()
+
+    test "its packets are never fragmented by IP":
+      let both = quicSocket(srv.port)              # for IPv6, and IPv4 clients
+      check both != osInvalidSocket
+      check both.option(IPPROTO_IPV6, ip6Opt) == want6
+      when defined(linux):
+        check both.option(IPPROTO_IP, ipOpt) == want
+      proc other(req: Request, res: Response) {.gcsafe.} = discard
+      let srv4 = newVortex(RequestHandler(other), initVortexConfig(numThreads = 1,
+        address = "127.0.0.1", certFile = certs.cert, keyFile = certs.key)).start(0)
+      check quicSocket(srv4.port).option(IPPROTO_IP, ipOpt) == want
+      srv4.close()
+
+    test "a packet too big for the interface is a lost one":
+      # A send buffer that small makes sendto fail the same way, on macOS.
+      let c = h3Connect(port)
+      check c.get("/").body == "ok"
+      var room: cint = 1300
+      discard setsockopt(quicSocket(srv.port), SOL_SOCKET, SO_SNDBUF, addr room,
+                         SockLen(sizeof room))
+      let got = c.finish(c.start(headers(request("GET", "/big"))), 20)
+      check got.body.len == size and got.ended
       c.close()
 
   srv.close()

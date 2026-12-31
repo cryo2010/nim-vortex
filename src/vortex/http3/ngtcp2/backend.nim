@@ -6,6 +6,7 @@
 ## ngtcp2 + nghttp3 (see transport/ossl_link).
 
 import std/[tables, strutils, json, options, os, monotimes, atomics, deques]
+from std/posix import errno, EMSGSIZE
 from std/httpcore import HttpCode, Http413, Http501, Http503, `$`
 import ../../connection
 import ../../lifecycle
@@ -122,6 +123,7 @@ type
 
 {.push header: "vq_ngtcp2.h", cdecl.}
 proc vqEngineNew(cfg: ptr VqConfig): ptr VqEngine {.importc: "vq_engine_new".}
+proc vqSocketNoFragments(fd: cint) {.importc: "vq_socket_no_fragments".}
 proc vqEngineFree(e: ptr VqEngine) {.importc: "vq_engine_free".}
 proc vqEngineReloadCert(e: ptr VqEngine, certFile, keyFile: cstring,
   sni: ptr VqSniCert, sniLen: csize_t, clientCaPem: cstring): cint {.importc: "vq_engine_reload_cert".}
@@ -1150,7 +1152,11 @@ proc cbSend(user: pointer, conn: ptr VqConn, data: ptr uint8, len: csize_t,
   # buffer) so writeConn stops this cycle instead of spinning out datagrams that
   # the kernel drops. QUIC loss recovery retransmits and the next pump retries
   # the drained socket -- swallowing the failure just wasted work (R15).
-  if sendtoUdp(gUdpFd, data, len, cint(0), peer, cuint(peerLen)) < 0: cint(-1)
+  #
+  # Except for a packet that is too big for the interface: that one is lost, like
+  # one too big for the path further on, and what comes next may be smaller.
+  if sendtoUdp(gUdpFd, data, len, cint(0), peer, cuint(peerLen)) < 0 and
+      errno != EMSGSIZE: cint(-1)
   else: cint(0)
 
 var gRefused {.threadvar.}: int   ## since ngTakeRefused
@@ -1260,6 +1266,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   gEngine = vqEngineNew(addr cfg)
   if gEngine == nil: return false
   if handover != nil: handover.open(core.id, core.outbox.wakeWrite)
+  vqSocketNoFragments(udpFd)
   gLocalLen = cuint(sizeof(gLocalSa))
   discard getsocknameC(udpFd, addr gLocalSa[0], addr gLocalLen)
   # Size the receive buffer from the max_udp_payload_size the shim advertises,

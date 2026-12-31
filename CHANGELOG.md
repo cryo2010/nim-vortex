@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: IP never fragments the server's packets, as RFC 9000 requires. Linux did once it
+  had been told of a smaller path MTU, so that a big response could not find out what the
+  path takes and lost a whole packet with each fragment. (#558)
 - HTTP/3: a connection whose path takes smaller packets than before, over a VPN that was
   just turned on, say, goes on with packets of 1200 bytes after a pause of about a
   second. The same big packets were sent again and again, and nothing longer arrived for

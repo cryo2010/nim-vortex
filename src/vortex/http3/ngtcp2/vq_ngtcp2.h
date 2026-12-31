@@ -200,6 +200,10 @@ typedef struct {
   const uint8_t *cid_key;
 } VqConfig;
 
+/* Set the UDP socket never to have IP fragment what it sends, as QUIC requires (RFC
+ * 9000 14). Best effort. */
+void vq_socket_no_fragments(int fd);
+
 /* Create/destroy the per-loop engine. Returns NULL on failure (bad cert etc.).*/
 VqEngine *vq_engine_new(const VqConfig *cfg);
 void      vq_engine_free(VqEngine *e);

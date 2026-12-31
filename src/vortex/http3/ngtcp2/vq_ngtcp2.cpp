@@ -2,6 +2,7 @@
 // See vq_ngtcp2.h for the C ABI and threading contract. C++20; one VqEngine per
 // loop thread, single-threaded (no locking).
 
+#define __APPLE_USE_RFC_3542 1   // else macOS hides IPV6_DONTFRAG
 #include "vq_ngtcp2.h"
 
 #include <ngtcp2/ngtcp2.h>
@@ -2636,6 +2637,28 @@ static bool osslInitOnce() {
     ++gOsslInitRuns;
   });
   return gOsslInitRv == 0;
+}
+
+void vq_socket_no_fragments(int fd) {
+  // On an IPv6 socket the IPv4 option is for its IPv4 clients. The one that does not
+  // apply fails.
+#if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_PROBE)
+  // PROBE rather than DO: the kernel then neither refuses packets for a path MTU it
+  // was told of, by anybody who can send an ICMP message, nor fragments them to it.
+  // ngtcp2 finds out what the path takes.
+  int v4 = IP_PMTUDISC_PROBE;
+  setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &v4, sizeof v4);
+#elif defined(IP_DONTFRAG)
+  int v4 = 1;
+  setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &v4, sizeof v4);
+#endif
+#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_PROBE)
+  int v6 = IPV6_PMTUDISC_PROBE;
+  setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v6, sizeof v6);
+#elif defined(IPV6_DONTFRAG)
+  int v6 = 1;
+  setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &v6, sizeof v6);
+#endif
 }
 
 VqEngine *vq_engine_new(const VqConfig *cfg) {
