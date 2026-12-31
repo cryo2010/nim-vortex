@@ -287,6 +287,7 @@ proc knownRoute(req: Request): string =
 
 var endingSink {.threadvar.}: bool          ## endSink is running, for the request
 var endingSinkKey {.threadvar.}: ReqKey     ## this names
+var sinksToEnd {.threadvar.}: seq[BodyCb]   ## registered for it meanwhile
 
 proc bodyComplete*(req: Request): bool {.raises: [].} =
   ## True once the whole request body has really arrived: the chunked
@@ -344,17 +345,27 @@ proc bodyComplete*(req: Request): bool {.raises: [].} =
 proc endSink(req: Request, cb: BodyCb) =
   ## End a sink that can no longer get the body (it was delivered to another one,
   ## or the request is gone): one empty `last` call, in which `req.bodyComplete`
-  ## is false. Never nested for one request, so a sink that registers another
-  ## from that call does not recurse.
+  ## is false. Never nested for one request: one registered in that call gets its
+  ## own when that has returned.
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
-  if endingSink and endingSinkKey == key: return
+  if endingSink and endingSinkKey == key:
+    sinksToEnd.add cb
+    return
   let (was, wasKey) = (endingSink, endingSinkKey)
+  var wasToEnd = move sinksToEnd
   endingSink = true
   endingSinkKey = key
-  try: cb(toOpenArray("", 0, -1), true)
+  try:
+    var next = cb
+    while true:
+      next(toOpenArray("", 0, -1), true)
+      if sinksToEnd.len == 0: break
+      next = sinksToEnd[0]
+      sinksToEnd.delete 0
   finally:
     endingSink = was
     endingSinkKey = wasKey
+    sinksToEnd = move wasToEnd
 
 template offLoopNoSnap(req: Request): bool =
   ## The fail-closed rule of `withCarrier` (#413), for the accessors that read
@@ -2449,7 +2460,8 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## the first sink was given any of it, no sink sees all of it and
   ## `req.bodyComplete` is false. One made after the body was delivered, or after
   ## the request is gone, gets a single empty `last` call with
-  ## `req.bodyComplete` false. What a replaced `manualAck` sink had not
+  ## `req.bodyComplete` false (one made in such a call, once that has returned).
+  ## What a replaced `manualAck` sink had not
   ## acknowledged is credited to the peer then; its later acks count for nothing
   ## over HTTP/2 and HTTP/3.
   ##

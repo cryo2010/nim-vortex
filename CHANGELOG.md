@@ -398,6 +398,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
   none for the life of the connection. (#561)
+- A `req.onBody` sink registered inside the empty last call of another was never called,
+  so a request that it was to answer stayed open. It gets its own empty last call once
+  the other has returned (#580).
 - Over HTTP/1.1 a `res.onDrain` callback that was registered while nothing was queued,
   before `sendHead`, was never called, so a response that the callback begins never
   came. It is called on the next pass of the loop, as over HTTP/2 and HTTP/3, or once
