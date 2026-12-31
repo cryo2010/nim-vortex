@@ -3463,44 +3463,66 @@ proc abort*(res: Response) {.raises: [].} =
   except Exception:
     discard
 
-macro notesHandled*(handled, body: untyped): untyped =
-  ## Internal, for `runBlock`: `body`, with the exception being handled put into
-  ## `handled` before a `return`, `break` or `continue` leaves it from an `except`. One
-  ## that is hidden in a template counts as a raise.
-  let note = newAssignment(handled, newCall(bindSym"getCurrentException"))
-  proc walk(n: NimNode, inExcept, inLoop: bool, labels: seq[string]): NimNode =
+macro notesJumps*(left, handled, body: untyped): untyped =
+  ## Internal, for `runBlock`: `body`, with `left` set right before each `return`,
+  ## `break` and `continue` that leaves it, and `handled` to the exception that is
+  ## being handled there. Not before one that only may leave it: an unlabelled `break`
+  ## in the block of some other template, which can be a loop.
+  let flag = left                      # `walk` cannot capture a parameter
+  let note = newStmtList(newAssignment(left, ident"true"),
+                         newAssignment(handled, newCall(bindSym"getCurrentException")))
+  proc walk(n: NimNode, inLoop, inBlock, inCall: bool, labels: seq[string]): NimNode =
+    var (inLoop, inBlock, inCall, labels) = (inLoop, inBlock, inCall, labels)
     case n.kind
     of RoutineNodes: return n          # what returns there is another proc
-    of nnkReturnStmt, nnkBreakStmt, nnkContinueStmt:
-      let stays = n.kind != nnkReturnStmt and
-        (if n[0].kind == nnkEmpty: inLoop else: $n[0] in labels)
-      if not inExcept or stays: return n
-      return newStmtList(copyNimTree(note), n)
+    of nnkReturnStmt:
+      result = newStmtList()
+      if n[0].kind in {nnkEmpty, nnkIdent, nnkSym} + nnkLiterals:
+        result.add copyNimTree(note), n
+      else:                            # the value may raise, and is no part of the jump
+        let value = if n[0].kind == nnkAsgn: n[0]        # the compiler was here
+                    else: newAssignment(ident"result", n[0])
+        result.add value, copyNimTree(note), newTree(nnkReturnStmt, newEmptyNode())
+      return
+    of nnkBreakStmt, nnkContinueStmt:
+      let stays =
+        if n[0].kind != nnkEmpty: $n[0] in labels
+        else: inLoop or inCall or (inBlock and n.kind == nnkBreakStmt)
+      return if stays: n else: newStmtList(copyNimTree(note), n)
+    of nnkForStmt, nnkWhileStmt: inLoop = true
+    of nnkBlockStmt, nnkBlockExpr:
+      inBlock = true
+      if n[0].kind != nnkEmpty: labels.add $n[0]
+    of nnkCallKinds: inCall = true
     else: discard
     result = n
-    var labels = labels
-    if n.kind == nnkBlockStmt and n[0].kind != nnkEmpty: labels.add $n[0]
-    for i in 0 ..< n.len:
-      result[i] = walk(n[i], inExcept or n.kind == nnkExceptBranch,
-                       inLoop or n.kind in {nnkForStmt, nnkWhileStmt}, labels)
-  walk(body, false, false, @[])
+    for i in 0 ..< n.len: result[i] = walk(n[i], inLoop, inBlock, inCall, labels)
+    if n.kind in {nnkFinally, nnkDefer}:
+      # It runs after the jump, and may raise yet.
+      let was = genSym(nskLet, "was")
+      result[0] = newStmtList(newLetStmt(was, flag), newAssignment(flag, ident"false"),
+                              result[0], newAssignment(flag, was))
+  walk(body, false, false, false, @[])
 
 template runBlock*(body, finished, raised: untyped) =
   ## Internal: `body`, then `finished`, also if it is left by a `return`, `break` or
   ## `continue`, or `raised` if an exception leaves it. Not an `except`, whose raise
   ## would tell the compiler that any exception can come out of the caller, which
-  ## chronos refuses. Which it was, `finally` can tell only by the current exception,
-  ## and that is also one that code around the block, or in it, is handling.
+  ## chronos refuses. `finally` knows only the current exception, and that can be one
+  ## that code around the block, or in it, is handling: with that, only a jump that is
+  ## noted is one. Another, hidden in a template, counts as raised, so that a failure
+  ## never looks like a success.
   let outer = getCurrentException()
+  var left, atEnd = false
   var handled = outer
-  var atEnd = false
   # `atEnd = true` is unreachable when `body` ends in a `return`: silence that.
   {.push warning[UnreachableCode]: off.}
   try:
-    notesHandled(handled, body)
+    notesJumps(left, handled, body)
     atEnd = true
   finally:
-    if atEnd or getCurrentException() in [nil, outer, handled]: finished
+    let current = getCurrentException()
+    if atEnd or current == nil or (left and current in [outer, handled]): finished
     else: raised
   {.pop.}
 
