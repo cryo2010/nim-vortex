@@ -129,6 +129,15 @@ plain HTTP/1.1 request on the same server unserved until the client gave up; it
 is now answered while the flood runs, in well under 2 s with every core but one
 blasting (`tests/test_h3_udp_flood.nim` asserts it, with a 5 s bound).
 
+`h3ResetKey` (off by default) has the server answer a packet for a connection it does
+not have with a stateless reset, which ends the connection, if the connection's id was
+made with the same key. That is for a process that takes the port over from another one.
+The reset is smaller than the packet, and it goes only to the address and port for which
+the id was made. So somebody who has seen a client's packets cannot end its connection by
+sending copies of them: from one address, the kernel gives all packets to the same socket.
+Between hosts nothing ensures that, so never use one key on two hosts, and keep it out of
+the repository like a private key.
+
 **Residual risk.** Two things the budget does not fix:
 
 - **No address validation.** The server does not issue a Retry token, so a

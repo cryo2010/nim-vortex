@@ -312,6 +312,10 @@ proc validateConfig(s: VortexConfig) =
   if s.minTlsVersion == TlsVersion.V13 and s.maxTlsVersion == TlsVersion.V12:
     raise newException(CatchableError,
       "maxTlsVersion (TLS 1.2) is below minTlsVersion (TLS 1.3).")
+  if s.h3ResetKey.len > 0 and (s.h3ResetKey.len < 32 or '\0' in s.h3ResetKey):
+    raise newException(CatchableError,
+      "h3ResetKey must have at least 32 characters, none of them NUL: take the " &
+      "output of `openssl rand -hex 32`.")
   if hasCert and s.http3 and s.maxTlsVersion == TlsVersion.V12:
     # QUIC mandates TLS 1.3 (RFC 9001 4.2), so h3 cannot honor a TLS 1.2
     # ceiling. Serving it anyway would apply the policy on TCP and silently

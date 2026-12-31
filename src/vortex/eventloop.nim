@@ -596,7 +596,8 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
                  # it stays wider than the h3 drain grace.
                  maxIdleTimeout = settings.keepAliveTimeout,
                  handshakeTimeout = settings.headerTimeout,
-                 handover = cast[ptr Handover](handover)):
+                 handover = cast[ptr Handover](handover),
+                 resetKey = settings.h3ResetKey):
         result.udpFd = int(udpFd)
         result.selector.registerHandle(int(udpFd), {Event.Read}, fkQuic)
         # Counted last: a loop that fails to start never reaches leaveQuic, and the

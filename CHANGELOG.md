@@ -362,6 +362,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: a new process that takes the port over from an old one tells the old one's
+  clients that their connections are gone, if both have the same new `h3ResetKey`. The
+  kernel gives the new process the packets of more than half of the connections that are
+  open, and those clients heard nothing until their idle timeout. The key is not to be
+  used on more than one host, see HARDENING.md. (#565)
 - `reloadTls()`: HTTP/3 serves the same certificates as TCP. It opened the files again up
   to a second after the reload had returned, and so got other ones, or none, if they had
   been replaced in the meantime. Now each file is read once. (#562)

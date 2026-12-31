@@ -110,6 +110,7 @@ type
     loop_index: cint
     loop_count: cint
     cid_key: ptr uint8
+    reset_key: cstring
 
   H3SniCert* = object
     ## Per-host certificate material for the QUIC SNI callback (#374). The same
@@ -1200,7 +1201,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
               verifyClient = 0, clientCaFile = "", clientCaPem = "",
               sni: openArray[H3SniCert] = [],
               maxIdleTimeout = 0, handshakeTimeout = 0,
-              handover: ptr Handover = nil): bool =
+              handover: ptr Handover = nil, resetKey = ""): bool =
   ## Build this loop's QUIC engine. tlsCipherSuites / maxTlsVersion carry the
   ## operator's TLS policy onto the QUIC side (#359); maxTlsVersion is an
   ## OpenSSL version constant (0 = no cap) and anything below TLS 1.3 makes the
@@ -1212,7 +1213,8 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   ## shim default), which also caps the peer's idle timer and arms ngtcp2's
   ## keep-alive at a third of it. handshakeTimeout is in seconds too (0 = none but
   ## that one). `handover` connects the server's loops, if it has
-  ## more than one; this loop takes part in it from here to ngEngineFree.
+  ## more than one; this loop takes part in it from here to ngEngineFree. `resetKey` is
+  ## the h3ResetKey setting.
   gCore = core
   gUdpFd = udpFd
   gMaxBody = maxBody
@@ -1258,6 +1260,8 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   cfg.sni_len = csize_t(sniC.len)
   cfg.max_idle_timeout_sec = uint64(max(0, maxIdleTimeout))
   cfg.handshake_timeout_sec = uint64(max(0, handshakeTimeout))
+  cfg.loop_count = 1
+  cfg.reset_key = resetKey.cstring
   gHandover = handover
   if handover != nil:
     cfg.loop_index = cint(core.id)

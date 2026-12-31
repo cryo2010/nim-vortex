@@ -42,6 +42,7 @@ struct Client {
   ngtcp2_crypto_conn_ref ref{};
   int fd = -1;
   sockaddr_in local{}, remote{};
+  sockaddr_in dest{};        // where packets go: `remote`, but see h3c_aim
   SSL_CTX *ctx = nullptr;
   SSL *ssl = nullptr;
   ngtcp2_crypto_ossl_ctx *ossl = nullptr;
@@ -54,6 +55,7 @@ struct Client {
   uint64_t closeCode = 0;
   bool hold = false;         // keep what is to go out in `held`
   int copies = 1;
+  bool stateless = false;    // a stateless reset ended the connection
   size_t maxRx = 65536;      // what is bigger does not arrive
   size_t largest = 0;        // of what did
   std::vector<std::string> held;
@@ -153,8 +155,8 @@ int onHandshake(ngtcp2_conn *, void *u) {
 // A socket on another port, connected to the server.
 bool openSocket(Client *c) {
   c->fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (connect(c->fd, reinterpret_cast<sockaddr *>(&c->remote),
-              sizeof c->remote) != 0) return false;
+  if (connect(c->fd, reinterpret_cast<sockaddr *>(&c->dest),
+              sizeof c->dest) != 0) return false;
   socklen_t ln = sizeof c->local;
   return getsockname(c->fd, reinterpret_cast<sockaddr *>(&c->local), &ln) == 0;
 }
@@ -337,6 +339,7 @@ void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   c->remote.sin_family = AF_INET;
   c->remote.sin_port = htons(static_cast<uint16_t>(port));
   inet_pton(AF_INET, "127.0.0.1", &c->remote.sin_addr);
+  c->dest = c->remote;
   if (!openSocket(c)) { delete c; return nullptr; }
 
   c->ctx = SSL_CTX_new(TLS_client_method());
@@ -371,6 +374,11 @@ void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   cb.extend_max_stream_data = onWindow;
   cb.rand = randCb;
   cb.get_new_connection_id = newCid;
+  cb.recv_stateless_reset = [](ngtcp2_conn *, const ngtcp2_pkt_stateless_reset *,
+                               void *u) {
+    static_cast<Client *>(u)->stateless = true;
+    return 0;
+  };
 
   ngtcp2_settings st;
   ngtcp2_settings_default(&st);
@@ -422,6 +430,16 @@ void h3c_abandon(void *p, long long id, unsigned long long code) {
   auto *c = static_cast<Client *>(p);
   c->streams[id].stopped = true;
   ngtcp2_conn_shutdown_stream(c->conn, 0, id, code);
+}
+
+// Whether a stateless reset ended the connection.
+int h3c_stateless(void *p) { return static_cast<Client *>(p)->stateless; }
+
+// Send to another port from now on, from the same one. The connection does not know.
+void h3c_aim(void *p, int port) {
+  auto *c = static_cast<Client *>(p);
+  c->dest.sin_port = htons(static_cast<uint16_t>(port));
+  connect(c->fd, reinterpret_cast<sockaddr *>(&c->dest), sizeof c->dest);
 }
 
 // Send every datagram this many times.

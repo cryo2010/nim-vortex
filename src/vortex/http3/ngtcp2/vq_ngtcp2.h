@@ -198,6 +198,11 @@ typedef struct {
   int loop_index;
   int loop_count;
   const uint8_t *cid_key;
+  /* A secret (NUL-terminated) that a process shares with the one that takes the port
+   * over from it, or NULL/empty. The ids are made from this then, not from cid_key,
+   * so that each knows the other's: a client whose connection this process does not
+   * have gets a stateless reset. See resetClient. */
+  const char *reset_key;
 } VqConfig;
 
 /* Set the UDP socket never to have IP fragment what it sends, as QUIC requires (RFC

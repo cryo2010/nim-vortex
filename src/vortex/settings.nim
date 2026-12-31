@@ -192,6 +192,15 @@ type
                                   ## initial_max_data, the aggregate flow-control
                                   ## limit across all of a connection's streams.
                                   ## Should be >= h3StreamWindow.
+    h3ResetKey*: string           ## a secret of 32 characters or more that this
+                                  ## process has in common with the ones before and
+                                  ## after it on this host and port ("" = none).
+                                  ## With it, an HTTP/3 client whose connection was
+                                  ## with one of those is told so and reconnects at
+                                  ## once, instead of waiting for its idle timeout.
+                                  ## Not for more than one host: whoever sees the
+                                  ## traffic of a client could then end its
+                                  ## connections through the other one.
 
     # Timeouts (seconds; 0 disables). Never early, up to about two seconds late.
     # Here and above high(int) means unlimited; no number may be negative.
@@ -370,6 +379,7 @@ proc initVortexConfig*(
     h2ConnWindow = 1024 * 1024,
     h3StreamWindow = 1024 * 1024,
     h3ConnWindow = 4 * 1024 * 1024,
+    h3ResetKey = "",
     headerTimeout = 10,
     bodyTimeout = 30,
     keepAliveTimeout = 60,

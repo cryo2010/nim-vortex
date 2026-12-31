@@ -14,6 +14,7 @@
 #include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/params.h>
 #include <openssl/rand.h>
 #include <openssl/pemerr.h>
@@ -343,7 +344,9 @@ struct Engine {
   std::map<std::string, std::shared_ptr<Closed>> closedByCid;
   uint64_t closingUntil = 0;           // 3 PTO after the last close
   CipherPtr cidSeal, cidOpen;          // AES-128 under cfg.cid_key, see makeCid.
-                                       // Null when the server has one loop
+                                       // Null when the server has one loop and no
+                                       // cfg.reset_key
+  std::string resetKey;                // empty without cfg.reset_key
   // Scratch set on entry to vq_engine_recv so on_send/accept can address replies.
   const void *cur_peer = nullptr; size_t cur_peer_len = 0;
   const void *cur_local = nullptr; size_t cur_local_len = 0;
@@ -353,35 +356,86 @@ std::string cidKey(const uint8_t *d, size_t n) {
   return std::string(reinterpret_cast<const char *>(d), n);
 }
 
-// A connection id of ours. With several loops it says which has the connection, for
-// a packet that reaches another one (#472). A plain number would do for that, but
-// ids of one connection could then be told to belong together, which changing them
-// on a new network is to prevent (RFC 9000 5.1), and anybody could make up ids to
-// have packets passed to a loop of their choice. So 16 of the 18 bytes are one AES
-// block of the number, 4 zero bytes to know it by and 8 random ones.
-bool makeCid(Engine *e, uint8_t *cid) {
+// HMAC-SHA256 of `what` and `data` under cfg.reset_key, the first `n` bytes of it.
+bool keyed(Engine *e, const char *what, const uint8_t *data, size_t len,
+           uint8_t *out, size_t n) {
+  std::string in(what);
+  in.push_back('\0');
+  in.append(reinterpret_cast<const char *>(data), len);
+  uint8_t md[EVP_MAX_MD_SIZE];
+  unsigned int mdLen = 0;
+  if (!HMAC(EVP_sha256(), e->resetKey.data(), static_cast<int>(e->resetKey.size()),
+            reinterpret_cast<const uint8_t *>(in.data()), in.size(), md, &mdLen) ||
+      mdLen < n)
+    return false;
+  memcpy(out, md, n);
+  return true;
+}
+
+constexpr size_t kCidTag = 6;
+
+// What stands in an id for the client's address and port.
+bool addrTag(Engine *e, const void *addr, uint8_t *tag) {
+  uint8_t at[18] = {};
+  const auto *sa = static_cast<const sockaddr *>(addr);
+  if (sa && sa->sa_family == AF_INET) {
+    const auto *v4 = static_cast<const sockaddr_in *>(addr);
+    at[10] = at[11] = 0xff;                    // as a dual-stack socket has it
+    memcpy(at + 12, &v4->sin_addr, 4);
+    memcpy(at + 16, &v4->sin_port, 2);
+  } else if (sa && sa->sa_family == AF_INET6) {
+    const auto *v6 = static_cast<const sockaddr_in6 *>(addr);
+    memcpy(at, &v6->sin6_addr, 16);
+    memcpy(at + 16, &v6->sin6_port, 2);
+  } else {
+    return false;
+  }
+  return keyed(e, "vortex h3 address", at, sizeof at, tag, kCidTag);
+}
+
+// A connection id of ours, for a client at `peer`. With several loops it says which
+// has the connection, for a packet that reaches another one (#472). A plain number
+// would do for that, but ids of one connection could then be told to belong together,
+// which changing them on a new network is to prevent (RFC 9000 5.1), and anybody could
+// make up ids to have packets passed to a loop of their choice. So 16 of the 18 bytes
+// are one AES block: the number (2), zeros to know it by (4), random bytes (4), and
+// between them 6 that are random too, or with a reset key the addrTag.
+bool makeCid(Engine *e, const void *peer, uint8_t *cid) {
   if (RAND_bytes(cid, kScidLen) != 1) return false;
   if (!e->cidSeal) return true;
   uint8_t block[16] = {};
-  const uint32_t loop = static_cast<uint32_t>(e->cfg.loop_index);
+  const uint16_t loop = static_cast<uint16_t>(e->cfg.loop_index);
   memcpy(block, &loop, sizeof loop);
-  memcpy(block + 8, cid, 8);
+  memcpy(block + 6, cid, 10);
+  if (!e->resetKey.empty() && !addrTag(e, peer, block + 6)) return false;
   int n = 0;
   return EVP_EncryptUpdate(e->cidSeal.get(), cid, &n, block, sizeof block) == 1;
 }
 
-// The loop that made this id, -1 if none did.
-int cidLoop(Engine *e, const uint8_t *cid, size_t len) {
-  if (!e->cidOpen || len != kScidLen) return -1;
+struct CidParts {
+  int loop = -1;             // that made the id, -1 if it is not one of ours
+  uint8_t tag[kCidTag] = {};
+};
+
+CidParts openCid(Engine *e, const uint8_t *cid, size_t len) {
+  CidParts id;
+  if (!e->cidOpen || len != kScidLen) return id;
   uint8_t block[16];
   int n = 0;
   if (EVP_DecryptUpdate(e->cidOpen.get(), block, &n, cid, sizeof block) != 1)
-    return -1;
-  uint32_t loop, zero;
+    return id;
+  uint16_t loop;
+  uint32_t zero;
   memcpy(&loop, block, sizeof loop);
-  memcpy(&zero, block + 4, sizeof zero);
-  if (zero != 0 || loop >= static_cast<uint32_t>(e->cfg.loop_count)) return -1;
-  return static_cast<int>(loop);
+  memcpy(&zero, block + 2, sizeof zero);
+  if (zero != 0) return id;
+  id.loop = loop;
+  memcpy(id.tag, block + 6, sizeof id.tag);
+  return id;
+}
+
+bool resetToken(Engine *e, const uint8_t *cid, size_t len, uint8_t *token) {
+  return keyed(e, "vortex h3 reset", cid, len, token, NGTCP2_STATELESS_RESET_TOKENLEN);
 }
 
 bool initCidKey(Engine *e, const uint8_t *key) {
@@ -393,6 +447,13 @@ bool initCidKey(Engine *e, const uint8_t *key) {
          EVP_DecryptInit_ex(e->cidOpen.get(), aes, nullptr, key, nullptr) == 1 &&
          EVP_CIPHER_CTX_set_padding(e->cidSeal.get(), 0) == 1 &&
          EVP_CIPHER_CTX_set_padding(e->cidOpen.get(), 0) == 1;
+}
+
+bool initResetKey(Engine *e, const char *key) {
+  e->resetKey = key;
+  uint8_t cidKey[16];
+  return keyed(e, "vortex h3 id", nullptr, 0, cidKey, sizeof cidKey) &&
+         initCidKey(e, cidKey);
 }
 
 void addCid(Conn *c, const uint8_t *d, size_t n) {
@@ -525,10 +586,15 @@ void cbRand(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *) {
 int cbGetNewCid(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
                 size_t cidlen, void *user_data) {
   auto *c = static_cast<Conn *>(user_data);
-  if (cidlen != kScidLen || !makeCid(c->engine, cid->data))
+  Engine *e = c->engine;
+  if (cidlen != kScidLen ||
+      !makeCid(e, ngtcp2_conn_get_path(conn)->remote.addr, cid->data))
     return NGTCP2_ERR_CALLBACK_FAILURE;
   cid->datalen = cidlen;
-  if (RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (e->resetKey.empty()
+          ? RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1
+          : !resetToken(e, cid->data, cidlen, token))
+    return NGTCP2_ERR_CALLBACK_FAILURE;
   addCid(c, cid->data, cid->datalen);
   return 0;
 }
@@ -1453,7 +1519,7 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
 
   ngtcp2_cid scid;
   scid.datalen = kScidLen;
-  if (!makeCid(e, scid.data)) return nullptr;
+  if (!makeCid(e, e->cur_peer, scid.data)) return nullptr;
 
   ngtcp2_path_storage ps;
   ngtcp2_path_storage_init(&ps,
@@ -1528,6 +1594,11 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   tp.max_udp_payload_size = kMaxRecvUdpPayload;
   tp.original_dcid = hd.dcid;
   tp.original_dcid_present = 1;
+  if (!e->resetKey.empty()) {
+    if (!resetToken(e, scid.data, scid.datalen, tp.stateless_reset_token))
+      return nullptr;
+    tp.stateless_reset_token_present = 1;
+  }
 
   ngtcp2_callbacks cbs{};
   cbs.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
@@ -1643,9 +1714,7 @@ bool sameAddr(const void *a, const void *b) {
 // stop, and never more than three times the bytes that came: the address may not
 // be validated. False if we did not close such a connection.
 //
-// An id we know nothing of gets no answer. A stateless reset would tell a client of
-// a server that was restarted, but only with a key for the tokens that outlives the
-// process, which would be one more secret to configure.
+// An id we know nothing of is for resetClient.
 bool answerClosed(Engine *e, const std::string &cid, size_t n, const void *peer,
                   size_t peer_len, uint64_t now_ns) {
   auto it = e->closedByCid.find(cid);
@@ -1662,6 +1731,41 @@ bool answerClosed(Engine *e, const std::string &cid, size_t n, const void *peer,
                       const_cast<void *>(peer), peer_len);
   }
   return true;
+}
+
+// A packet for a connection that we do not have, though the id was made with our reset
+// key: by the process that was here before, or that is about to leave and still has the
+// connection, while the kernel divides the port's clients anew among all sockets. Its
+// client would try on until its idle timeout. A stateless reset (RFC 9000 10.3) ends
+// the connection at once, and it makes another.
+//
+// Whoever sees one packet of a connection could have the same done to it by sending us
+// a copy (RFC 9000 21.11), if its own packets go to somebody else. But the id has the
+// client's address in it, and the kernel sends what comes from one address to one
+// socket: so if the copy reaches us, then so do the client's packets. That holds for one
+// host, which is why a key must not be used on two. It also means that a client which
+// moved since it got the id is not told.
+//
+// The answer is smaller than the packet, which rules out amplification and two ends
+// that reset each other for ever.
+void resetClient(Engine *e, const CidParts &id, const ngtcp2_version_cid &vc,
+                 const uint8_t *pkt, size_t n, const void *peer, size_t peer_len) {
+  constexpr size_t kMin = NGTCP2_MIN_STATELESS_RESET_RANDLEN +
+                          NGTCP2_STATELESS_RESET_TOKENLEN;
+  if (e->resetKey.empty() || id.loop < 0 || (pkt[0] & 0x80) || n <= kMin ||
+      !e->cfg.cb.on_send)
+    return;
+  uint8_t tag[kCidTag], token[NGTCP2_STATELESS_RESET_TOKENLEN], random[32], buf[64];
+  if (!addrTag(e, peer, tag) || CRYPTO_memcmp(tag, id.tag, sizeof tag) != 0 ||
+      !resetToken(e, vc.dcid, vc.dcidlen, token) ||
+      RAND_bytes(random, sizeof random) != 1)
+    return;
+  const ngtcp2_ssize nw = ngtcp2_pkt_write_stateless_reset(
+      buf, sizeof buf, token, random,
+      std::min(n - 1 - sizeof token, sizeof random));
+  if (nw > 0)
+    e->cfg.cb.on_send(e->cfg.user, nullptr, buf, static_cast<size_t>(nw),
+                      const_cast<void *>(peer), peer_len);
 }
 
 // Emit the pending CONNECTION_CLOSE(ccerr) and mark the conn for reaping: the
@@ -2686,7 +2790,10 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   e->cfg.sni = nullptr;
   e->cfg.sni_len = 0;
   e->cfg.cid_key = nullptr;
-  if (cfg->cid_key && !initCidKey(e.get(), cfg->cid_key)) {
+  e->cfg.reset_key = nullptr;
+  const bool hasResetKey = cfg->reset_key && cfg->reset_key[0];
+  if (hasResetKey ? !initResetKey(e.get(), cfg->reset_key)
+                  : cfg->cid_key && !initCidKey(e.get(), cfg->cid_key)) {
     gEngineError = "cannot set up the connection id cipher";
     return nullptr;
   }
@@ -2877,11 +2984,15 @@ void vq_engine_recv(VqEngine *eng, const uint8_t *pkt, size_t len,
     // connection another loop has (#472). Before the handshake is over a client
     // uses an id of its own making, which says nothing. If it moves that early we
     // accept it anew, and what the other loop has of it times out.
-    const int loop = cidLoop(e, vc.dcid, vc.dcidlen);
-    if (loop >= 0 && loop != e->cfg.loop_index) {
+    const CidParts id = openCid(e, vc.dcid, vc.dcidlen);
+    if (id.loop >= 0 && id.loop < e->cfg.loop_count && id.loop != e->cfg.loop_index) {
       if (e->cfg.cb.on_foreign)
-        e->cfg.cb.on_foreign(e->cfg.user, loop, const_cast<uint8_t *>(pkt), len,
+        e->cfg.cb.on_foreign(e->cfg.user, id.loop, const_cast<uint8_t *>(pkt), len,
                              const_cast<void *>(peer), peer_len);
+      return;
+    }
+    if (!(pkt[0] & 0x80)) {              // not the first packet of a new connection
+      resetClient(e, id, vc, pkt, len, peer, peer_len);
       return;
     }
     c = acceptConn(e, pkt, len, &vc, now_ns);
@@ -2903,8 +3014,8 @@ void vq_engine_recv_handed(VqEngine *eng, const uint8_t *pkt, size_t len,
   auto it = e->byCid.find(cid);
   if (it != e->byCid.end())
     feedConn(it->second, pkt, len, &from, peer_len, now_ns);
-  else
-    answerClosed(e, cid, len, &from, peer_len, now_ns);
+  else if (!answerClosed(e, cid, len, &from, peer_len, now_ns))
+    resetClient(e, openCid(e, vc.dcid, vc.dcidlen), vc, pkt, len, &from, peer_len);
 }
 
 void vq_engine_pump(VqEngine *eng, uint64_t now_ns) {
