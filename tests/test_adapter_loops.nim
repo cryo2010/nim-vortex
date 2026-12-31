@@ -6,6 +6,8 @@
 # through an awaited req.blocking (test_ref_crossing.nim has the sync forms).
 import std/[unittest, net, httpcore, strutils, os, atomics, monotimes]
 from std/times import inMilliseconds, cpuTime
+from std/posix import RLimit, RLIMIT_NOFILE, F_GETFD, getrlimit, setrlimit, fcntl,
+  dup, close
 import vortex/[settings, server, routing]
 import vortex/http2/frames
 import ./helper
@@ -253,3 +255,96 @@ suite suiteName & "loop hooks and posted tasks (#431)":
     c.close()
     check k.finishClose() < 10_000
     check ended.load == 2
+
+proc openFds(): seq[cint] =
+  for fd in 0.cint ..< 4096:
+    if fcntl(fd, F_GETFD) != -1: result.add fd
+
+template withFdLimit(limit: int, body: untyped) =
+  var saved: RLimit
+  doAssert getrlimit(RLIMIT_NOFILE, saved) == 0
+  var lowered = saved
+  lowered.rlim_cur = limit
+  doAssert setrlimit(RLIMIT_NOFILE, lowered) == 0
+  try: body
+  finally: doAssert setrlimit(RLIMIT_NOFILE, saved) == 0
+
+suite suiteName & "no descriptor left":
+  test "tasks run, and may start coroutines, as the loop's first use of async":
+    let srv = server(hooks = false)
+    withFdLimit(openFds()[^1] + 1):
+      var taken: seq[cint]
+      while (let fd = dup(0); fd >= 0): taken.add fd
+      try:
+        for i in 1 .. 100:
+          check srv.loops[0].post(proc () {.nimcall, gcsafe.} =
+            discard ticks.fetchAdd(1))
+        check srv.loops[0].post(proc () {.nimcall, gcsafe.} =
+          proc sleeper() {.async.} =
+            await sleepMs(20)
+            discard ended.fetchAdd(1)
+          {.gcsafe.}: detach sleeper())
+        check until(proc(): bool = ended.load == 1)
+        check ticks.load == 100
+        let cpu = cpuTime()
+        sleep 1000
+        check cpuTime() - cpu < 0.2         # it does not spin until there are some
+      finally:
+        for fd in taken: discard close(fd)
+    let s = connectTimeout(srv.port, 5000)
+    s.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    check s.readHttpResponse(5000).body == "ok"
+    s.close()
+    srv.close()
+    check ticks.load == 100
+    check ended.load == 1
+
+  test "start raises when there are too few for the loops' dispatchers":
+    let before = openFds()
+    var told = 0
+    for room in 1 .. 30:
+      ticks.store(0)
+      let srv = newVortex(app.toHandler, initVortexConfig(numThreads = 2,
+        workerThreads = 1, shutdownGrace = 1))
+      var up = false
+      var accepted = 0
+      withFdLimit(before[^1] + 1 + room):
+        try:
+          srv.start(0)
+          up = true
+        except CatchableError as e:
+          if "need" in e.msg and "free file descriptors" in e.msg: inc told
+        if up:
+          for loop in srv.loops:
+            if loop.post(proc () {.nimcall, gcsafe.} = discard ticks.fetchAdd(1)):
+              inc accepted
+      if up: srv.close()
+      check accepted == (if up: 2 else: 0)  # no loop was lost on the way
+      check ticks.load == accepted
+      check openFds() == before
+    check told > 0
+
+  test "but it asks for no more than they take":
+    const loops = 8
+    let cfg = initVortexConfig(numThreads = loops, workerThreads = 1, shutdownGrace = 1)
+    let before = openFds()
+    let srv = newVortex(app.toHandler, cfg).start(0)
+    let need = openFds().len - before.len      # listeners, wakeups, selectors, dispatchers
+    srv.close()
+    checkpoint $need & " descriptors for " & $loops & " loops"
+    var limit = 0                              # with `need` free ones below it
+    var free = 0
+    while free < need:
+      if cint(limit) notin before: inc free
+      inc limit
+    for i in 1 .. 3:
+      let tight = newVortex(app.toHandler, cfg)
+      withFdLimit(limit):
+        tight.start(0)
+        for loop in tight.loops:
+          check loop.post(proc () {.nimcall, gcsafe.} = discard)
+      tight.close()
+      check openFds() == before
+    withFdLimit(limit - 1):
+      expect CatchableError: newVortex(app.toHandler, cfg).start(0)
+    check openFds() == before

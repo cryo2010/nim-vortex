@@ -1,6 +1,6 @@
 // Test harness for the shim's TLS-context plumbing: the once-per-process
 // ngtcp2 ossl initializer (#357), the certificate chain a reload installs
-// (#354), what a refused reload leaves the engine serving (#352, #353, #379)
+// (#354), what a refused reload leaves the engine serving (#352, #379)
 // and the process-wide session-ticket key (#382).
 //
 // None of this is reachable through a QUIC client: the initializer runs before
@@ -63,7 +63,7 @@ int vq_test_p12_chain_len_after_loads(const uint8_t *der, size_t len,
   return chainLen(ctx.get());
 }
 
-// --- #352 / #353: what a reload installs, and what a refused one leaves ---
+// --- #352: what a reload installs, and what a refused one leaves ---
 //
 // An engine built from any of the material sources VqConfig accepts, with an
 // optional single per-host (SNI) certificate read from files so the per-host
@@ -136,12 +136,15 @@ void vq_test_engine_host_subject(VqEngine *eng, char *buf, size_t len) {
 // for the life of the process.
 //
 // `h1` comes from files, `h2` from in-memory PEM, so both material sources in a
-// replacement set are driven. An empty host skips that entry; no entries at all
-// means "keep the configured material". Returns the real ABI's return code.
-int vq_test_reload_with_sni(VqEngine *eng, const char *cert_file,
-                            const char *key_file, const char *h1,
-                            const char *c1, const char *k1, const char *h2,
-                            const char *p2, const char *pk2) {
+// replacement set are driven. An empty host skips that entry. Returns the real
+// ABI's return code.
+int vq_test_reload(VqEngine *eng, const char *cert_file, const char *key_file,
+                   const char *h1, const char *c1, const char *k1,
+                   const char *h2, const char *p2, const char *pk2,
+                   const char *client_ca) {
+  VqSniCert def{};
+  def.cert_file = cert_file;
+  def.key_file = key_file;
   VqSniCert sc[2]{};
   size_t n = 0;
   if (h1 && h1[0]) {
@@ -156,13 +159,12 @@ int vq_test_reload_with_sni(VqEngine *eng, const char *cert_file,
     sc[n].key_pem = pk2;
     ++n;
   }
-  return vq_engine_reload_cert(eng, cert_file, key_file, n ? sc : nullptr, n,
-                               nullptr);
+  return vq_engine_reload_cert(eng, &def, sc, n, client_ca);
 }
 
 // How many per-host contexts the engine holds.
 int vq_test_engine_host_count(VqEngine *eng) {
-  return static_cast<int>(reinterpret_cast<Engine *>(eng)->sni.size());
+  return static_cast<int>(reinterpret_cast<Engine *>(eng)->sni_hosts.size());
 }
 
 // The subject the engine serves for the SNI name `name`, chosen exactly as
@@ -176,10 +178,10 @@ void vq_test_sni_subject(VqEngine *eng, const char *name, char *buf,
   const size_t n = e->sni_ctx.size();
   size_t idx = n;
   for (size_t i = 0; i < n; i++)
-    if (hostEq(name, e->sni[i].host)) { idx = i; break; }
+    if (hostEq(name, e->sni_hosts[i])) { idx = i; break; }
   if (idx == n)
     for (size_t i = 0; i < n; i++)
-      if (hostWildMatch(name, e->sni[i].host)) { idx = i; break; }
+      if (hostWildMatch(name, e->sni_hosts[i])) { idx = i; break; }
   if (idx < n) sel = e->sni_ctx[idx].get();
   subjectOf(sel, buf, len);
 }

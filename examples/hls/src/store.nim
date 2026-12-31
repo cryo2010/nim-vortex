@@ -5,6 +5,7 @@
 ## more value: whoever takes it out of the table, under the lock, answers it.
 
 import std/[atomics, locks, monotimes, os, tables, times]
+from std/posix import fsync
 import vortex/asyncdispatch
 import ./config, ./metrics
 
@@ -53,6 +54,16 @@ var
 proc objectPath*(stream, obj: string): string = conf.dataDir / stream / "obj" / obj
 proc partPath*(stream: string, start: int64): string =
   conf.dataDir / stream / "tmp" / $start & ".part"
+
+proc writeOut*(path, data: string, mode: FileMode, sync = false) =
+  ## Raises unless all of it was written. Unbuffered for that: what a File still holds
+  ## in its buffer is lost without an error if the disk is full by the time of
+  ## `flushFile` or `close`.
+  let f = open(path, mode, bufSize = 0)
+  try:
+    f.write data
+    if sync and fsync(f.getFileHandle) != 0: raiseOSError(osLastError())
+  finally: f.close()
 
 proc addStream*(name: string): ptr Stream =
   result = createShared(Stream)
@@ -105,19 +116,20 @@ proc playlist*(s: ptr Stream, variant: string, dvr: bool, msn: int,
       return Lookup(status: Ready, body: v.body[dvr], tag: v.tag[dvr])
     if msn > v.nextMsn + 1: return Lookup(status: TooFarAhead)
     # `closing` is read under the lock: closeStore takes it after setting the flag.
-    if closing.load or waitersNow.get >= conf.maxWaiters:
+    if closing.load or not waitersNow.take(conf.maxWaiters):
       return Lookup(status: NoRoom)
     result = Lookup(status: Parked, waiter: waiterIds.fetchAdd(1))
-    waitersNow.add
     s.waiters[result.waiter] = Waiter(res: res, variant: variant, msn: msn,
       dvr: dvr, deadline: getMonoTime() +
         initDuration(seconds = 3 * max(1, v.targetDuration)))
 
-proc leave*(s: ptr Stream, waiter: int) =
-  ## The client of a parked request went away.
+proc leave*(s: ptr Stream, waiter: int): bool =
+  ## The client of a parked request went away. True if the caller has to answer it,
+  ## false if another thread does.
   locked(s):
     var w: Waiter
-    if s.waiters.pop(waiter, w):
+    result = s.waiters.pop(waiter, w)
+    if result:
       waitersNow.add -1
       waitersLeft.add
 

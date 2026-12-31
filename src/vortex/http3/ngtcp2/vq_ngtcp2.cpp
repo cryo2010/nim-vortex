@@ -2,6 +2,7 @@
 // See vq_ngtcp2.h for the C ABI and threading contract. C++20; one VqEngine per
 // loop thread, single-threaded (no locking).
 
+#define __APPLE_USE_RFC_3542 1   // else macOS hides IPV6_DONTFRAG
 #include "vq_ngtcp2.h"
 
 #include <ngtcp2/ngtcp2.h>
@@ -13,6 +14,7 @@
 #include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/params.h>
 #include <openssl/rand.h>
 #include <openssl/pemerr.h>
@@ -186,8 +188,10 @@ struct Stream {
   bool writeShut = false;     // the peer sent STOP_SENDING (or we reset the
                               // stream): nothing more is delivered on it
   bool tunnel = false;        // an accepted WebSocket, see Conn::ackedTunnel
-  uint32_t urgency = 0;       // of a tunnel: what the client asked for
-  bool behind = false;        // in Conn::tunnelsBehind
+  bool turns = false;         // takes turns with others, see takeTurn: tunnels, and
+                              // responses that carry server-sent events
+  uint32_t urgency = 0;       // of such a one: what the client asked for
+  bool behind = false;        // in Conn::turnsTaken
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
   bool headDone = false;      // the request's header section is complete
@@ -195,6 +199,11 @@ struct Stream {
   bool dropped = false;       // reset or stopped by us: what the client still
                               // sends on it is not read
   bool cancelled = false;     // see cancelSection
+  bool ended = false;         // the client's side is read to its FIN
+  // For lookForBlackHole. Offsets on the wire, frames included.
+  uint64_t txSent = 0, txAcked = 0;   // up to where: sent, all acknowledged
+  uint64_t txBig = 0;                 // the end of the last that a big packet had
+  uint64_t txStillSince = 0;          // when txAcked, or txBig past it, last moved
   RequestReader rd;
   void *conn_ud = nullptr;    // vortex per-conn context (cached for callbacks)
 };
@@ -209,6 +218,7 @@ struct Conn {
   nghttp3_conn *h3Failed = nullptr;   // what it was, while a call into it runs
   int h3Calls = 0;                    // such calls, see H3Call
   bool reading = false;               // ngtcp2 reads a packet
+  uint64_t readAt = 0;                // when it last did
   struct Shut { int64_t id; bool both; uint64_t app_error; };
   std::vector<Shut> shutLater;        // see shutStream
   // A second decoder of the client's field sections, see feedRequest.
@@ -240,8 +250,18 @@ struct Conn {
   uint64_t ackedBody = 0;             // response body bytes the peer has
                                       // acknowledged, over all streams ever
   uint64_t ackedTunnel = 0;           // the same for WebSocket streams
-  std::vector<int64_t> tunnelsBehind; // WebSocket streams that have had their
-                                      // turn, see takeTurn. Only open ones
+  std::vector<int64_t> turnsTaken;    // the streams with `turns` that have had
+                                      // theirs, see takeTurn. Only open ones
+  std::vector<int64_t> inPacket;      // whose data the packet being written has
+  bool trial = false;                 // send no packets over 1200 bytes: as a
+  uint64_t smallUntil = 0;            // trial, or since that has worked. See
+  uint64_t smallFor = 0;              // lookForBlackHole
+  uint64_t trialEnd = 0;              // the last moment for an answer to the first
+                                      // of the trial, 0 until that is sent
+  uint64_t holeCheckAt = 0;
+  int64_t bigSid = -1;                // the first big packet since then had data
+  uint64_t bigEnd = 0;                // of this stream, up to there: once that is
+                                      // acknowledged, the path takes them again
   uint64_t reset_count = 0;           // requests the client gave up or had us
                                       // give up (rapid-reset budget, #251)
   ngtcp2_ccerr ccerr{};               // application error for the close
@@ -281,16 +301,6 @@ struct Conn {
   }
 };
 
-// An owned copy of one certificate's material. The caller's VqConfig /
-// VqSniCert strings are borrowed for the vq_engine_new call only, and a per-host
-// context must stay rebuildable on a certificate reload, so the engine keeps its
-// own copies. Same sources and precedence as VqConfig's default cert fields.
-struct Material {
-  std::string host;   // "" for the default certificate
-  std::string cert_file, key_file, cert_pem, key_pem, key_password, pkcs12_file;
-  std::string pkcs12;  // PKCS#12 DER bytes
-};
-
 // What is left of a connection we closed: enough to tell the client again (RFC
 // 9000 10.2.1). It may not have got the packet that said so, and would go on
 // sending until its idle timeout (#485).
@@ -312,18 +322,14 @@ struct Engine {
   VqConfig cfg{};
   SslCtxPtr ssl_ctx;                   // RAII: freed when the Engine is deleted
   std::string last_error;  // why the last certificate reload was refused (#352)
-  std::string key_pw;   // owns the passphrase (cfg.key_password char* may dangle)
   std::string cipher_suites;  // ditto for the TLS 1.3 suite list (#359)
   std::string client_ca_file, client_ca_pem;   // ... and the mTLS CA (#351)
-  // Per-host certificates (SNI, #374): the material and the contexts built from
-  // it, parallel arrays. The contexts are freed with the Engine; a connection
-  // that already switched to one keeps it alive through its own reference.
-  std::vector<Material> sni;
+  // Per-host certificates (SNI, #374): the names and their contexts, parallel
+  // arrays. The contexts are freed with the Engine; a connection that already
+  // switched to one keeps it alive through its own reference. The material they
+  // and ssl_ctx were made from is not kept: a reload brings it all.
+  std::vector<std::string> sni_hosts;
   std::vector<SslCtxPtr> sni_ctx;
-  // The DEFAULT certificate's material, kept for the same reason (#353): a
-  // reload with no paths means "re-read what was configured", which needs the
-  // configured sources, not just the bytes they produced at startup.
-  Material def_material;
   // Every CID that routes to a conn (our SCIDs + the client's original DCID). Not an
   // unordered_map: the client picks that DCID, std::hash has no secret, and ids that
   // hash alike would be compared one by one for each packet (#522).
@@ -333,7 +339,10 @@ struct Engine {
   std::map<std::string, std::shared_ptr<Closed>> closedByCid;
   uint64_t closingUntil = 0;           // 3 PTO after the last close
   CipherPtr cidSeal, cidOpen;          // AES-128 under cfg.cid_key, see makeCid.
-                                       // Null when the server has one loop
+                                       // Null when the server has one loop and no
+                                       // cfg.reset_key
+  std::string resetKey;                // empty without cfg.reset_key
+  bool draining = false;               // see vq_engine_drain
   // Scratch set on entry to vq_engine_recv so on_send/accept can address replies.
   const void *cur_peer = nullptr; size_t cur_peer_len = 0;
   const void *cur_local = nullptr; size_t cur_local_len = 0;
@@ -343,35 +352,88 @@ std::string cidKey(const uint8_t *d, size_t n) {
   return std::string(reinterpret_cast<const char *>(d), n);
 }
 
-// A connection id of ours. With several loops it says which has the connection, for
-// a packet that reaches another one (#472). A plain number would do for that, but
-// ids of one connection could then be told to belong together, which changing them
-// on a new network is to prevent (RFC 9000 5.1), and anybody could make up ids to
-// have packets passed to a loop of their choice. So 16 of the 18 bytes are one AES
-// block of the number, 4 zero bytes to know it by and 8 random ones.
-bool makeCid(Engine *e, uint8_t *cid) {
+// HMAC-SHA256 of `what` and `data` under cfg.reset_key, the first `n` bytes of it.
+bool keyed(Engine *e, const char *what, const uint8_t *data, size_t len,
+           uint8_t *out, size_t n) {
+  std::string in(what);
+  in.push_back('\0');
+  in.append(reinterpret_cast<const char *>(data), len);
+  uint8_t md[EVP_MAX_MD_SIZE];
+  unsigned int mdLen = 0;
+  if (!HMAC(EVP_sha256(), e->resetKey.data(), static_cast<int>(e->resetKey.size()),
+            reinterpret_cast<const uint8_t *>(in.data()), in.size(), md, &mdLen) ||
+      mdLen < n)
+    return false;
+  memcpy(out, md, n);
+  return true;
+}
+
+constexpr size_t kCidTag = 6;
+
+// What stands in an id for the client's address and port, and for the port of ours.
+bool addrTag(Engine *e, const void *addr, uint8_t *tag) {
+  uint8_t at[20] = {};
+  at[18] = static_cast<uint8_t>(e->cfg.local_port >> 8);
+  at[19] = static_cast<uint8_t>(e->cfg.local_port);
+  const auto *sa = static_cast<const sockaddr *>(addr);
+  if (sa && sa->sa_family == AF_INET) {
+    const auto *v4 = static_cast<const sockaddr_in *>(addr);
+    at[10] = at[11] = 0xff;                    // as a dual-stack socket has it
+    memcpy(at + 12, &v4->sin_addr, 4);
+    memcpy(at + 16, &v4->sin_port, 2);
+  } else if (sa && sa->sa_family == AF_INET6) {
+    const auto *v6 = static_cast<const sockaddr_in6 *>(addr);
+    memcpy(at, &v6->sin6_addr, 16);
+    memcpy(at + 16, &v6->sin6_port, 2);
+  } else {
+    return false;
+  }
+  return keyed(e, "vortex h3 address", at, sizeof at, tag, kCidTag);
+}
+
+// A connection id of ours, for a client at `peer`. With several loops it says which
+// has the connection, for a packet that reaches another one (#472). A plain number
+// would do for that, but ids of one connection could then be told to belong together,
+// which changing them on a new network is to prevent (RFC 9000 5.1), and anybody could
+// make up ids to have packets passed to a loop of their choice. So 16 of the 18 bytes
+// are one AES block: the number (2), zeros to know it by (4), random bytes (4), and
+// between them 6 that are random too, or with a reset key the addrTag.
+bool makeCid(Engine *e, const void *peer, uint8_t *cid) {
   if (RAND_bytes(cid, kScidLen) != 1) return false;
   if (!e->cidSeal) return true;
   uint8_t block[16] = {};
-  const uint32_t loop = static_cast<uint32_t>(e->cfg.loop_index);
+  const uint16_t loop = static_cast<uint16_t>(e->cfg.loop_index);
   memcpy(block, &loop, sizeof loop);
-  memcpy(block + 8, cid, 8);
+  memcpy(block + 6, cid, 10);
+  if (!e->resetKey.empty() && !addrTag(e, peer, block + 6)) return false;
   int n = 0;
   return EVP_EncryptUpdate(e->cidSeal.get(), cid, &n, block, sizeof block) == 1;
 }
 
-// The loop that made this id, -1 if none did.
-int cidLoop(Engine *e, const uint8_t *cid, size_t len) {
-  if (!e->cidOpen || len != kScidLen) return -1;
+struct CidParts {
+  int loop = -1;             // that made the id, -1 if it is not one of ours
+  uint8_t tag[kCidTag] = {};
+};
+
+CidParts openCid(Engine *e, const uint8_t *cid, size_t len) {
+  CidParts id;
+  if (!e->cidOpen || len != kScidLen) return id;
   uint8_t block[16];
   int n = 0;
   if (EVP_DecryptUpdate(e->cidOpen.get(), block, &n, cid, sizeof block) != 1)
-    return -1;
-  uint32_t loop, zero;
+    return id;
+  uint16_t loop;
+  uint32_t zero;
   memcpy(&loop, block, sizeof loop);
-  memcpy(&zero, block + 4, sizeof zero);
-  if (zero != 0 || loop >= static_cast<uint32_t>(e->cfg.loop_count)) return -1;
-  return static_cast<int>(loop);
+  memcpy(&zero, block + 2, sizeof zero);
+  if (zero != 0) return id;
+  id.loop = loop;
+  memcpy(id.tag, block + 6, sizeof id.tag);
+  return id;
+}
+
+bool resetToken(Engine *e, const uint8_t *cid, size_t len, uint8_t *token) {
+  return keyed(e, "vortex h3 reset", cid, len, token, NGTCP2_STATELESS_RESET_TOKENLEN);
 }
 
 bool initCidKey(Engine *e, const uint8_t *key) {
@@ -383,6 +445,13 @@ bool initCidKey(Engine *e, const uint8_t *key) {
          EVP_DecryptInit_ex(e->cidOpen.get(), aes, nullptr, key, nullptr) == 1 &&
          EVP_CIPHER_CTX_set_padding(e->cidSeal.get(), 0) == 1 &&
          EVP_CIPHER_CTX_set_padding(e->cidOpen.get(), 0) == 1;
+}
+
+bool initResetKey(Engine *e, const char *key) {
+  e->resetKey = key;
+  uint8_t cidKey[16];
+  return keyed(e, "vortex h3 id", nullptr, 0, cidKey, sizeof cidKey) &&
+         initCidKey(e, cidKey);
 }
 
 void addCid(Conn *c, const uint8_t *d, size_t n) {
@@ -515,10 +584,15 @@ void cbRand(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *) {
 int cbGetNewCid(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token,
                 size_t cidlen, void *user_data) {
   auto *c = static_cast<Conn *>(user_data);
-  if (cidlen != kScidLen || !makeCid(c->engine, cid->data))
+  Engine *e = c->engine;
+  if (cidlen != kScidLen ||
+      !makeCid(e, ngtcp2_conn_get_path(conn)->remote.addr, cid->data))
     return NGTCP2_ERR_CALLBACK_FAILURE;
   cid->datalen = cidlen;
-  if (RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (e->resetKey.empty()
+          ? RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1
+          : !resetToken(e, cid->data, cidlen, token))
+    return NGTCP2_ERR_CALLBACK_FAILURE;
   addCid(c, cid->data, cid->datalen);
   return 0;
 }
@@ -541,6 +615,7 @@ int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
 int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t offset,
                             uint64_t datalen, void *user_data,
                             void *stream_user_data);
+void endTrial(Conn *c);
 int cbStreamOpen(ngtcp2_conn *, int64_t stream_id, void *user_data);
 int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t final_size,
                   uint64_t app_error_code, void *user_data,
@@ -574,7 +649,7 @@ int h3StreamClose(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code,
     cb.on_stream_close(c->engine->cfg.user, c->conn_ud, stream_id,
                        app_error_code);
   if (Stream *s = c->stream(stream_id); s && s->behind) {
-    auto &behind = c->tunnelsBehind;
+    auto &behind = c->turnsTaken;
     behind.erase(std::remove(behind.begin(), behind.end(), stream_id),
                  behind.end());
   }
@@ -1030,6 +1105,7 @@ int feedRequest(Conn *c, Stream *s, const uint8_t *p, size_t n, int fin) {
     if (rd.hasLength && rd.body != rd.declared)
       return refuse(NGHTTP3_H3_MESSAGE_ERROR);
   }
+  if (fin) s->ended = true;
   return pass(end, fin);
 }
 
@@ -1137,8 +1213,8 @@ int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
 
 int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t, uint64_t,
                   void *user_data, void *) {
-  // RESET_STREAM from the client. Only recorded: ngtcp2 already stops
-  // forwarding the stream's data, and cbStreamClose finalizes it. The flag is
+  // RESET_STREAM from the client. ngtcp2 already stops forwarding the stream's
+  // data, and cbStreamClose finalizes it. The flag is
   // what tells vq_stream_stop_sending that the client abandoned the request on
   // its own, so a response that completes afterwards (a route that answers at
   // once) does not earn the #404 rapid-reset exemption: the close is the
@@ -1146,7 +1222,19 @@ int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t, uint64_t,
   // our stop is that reply (RFC 9000 3.5) and is not recorded.
   auto *c = static_cast<Conn *>(user_data);
   Stream *s = c->stream(stream_id);
-  if (s && !s->stopSent) s->peerReset = true;
+  if (!s) return 0;
+  if (!s->stopSent) s->peerReset = true;
+  if (s->ended || !c->h3) return 0;
+  // Its field sections are not read any more, or never were (RFC 9204 2.2.2.2).
+  if (dropRequest(c, s) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  // The request will never be whole (RFC 9114 4.1). Unless it is being answered
+  // already, end it here: the client need not send STOP_SENDING, and until our side
+  // is over the stream keeps its place under maxConcurrentStreams.
+  auto &cb = c->engine->cfg.cb;
+  if (!cb.on_stream_reset ||
+      cb.on_stream_reset(c->engine->cfg.user, c->conn_ud, stream_id))
+    vq_stream_reset(reinterpret_cast<VqConn *>(c), stream_id,
+                    NGHTTP3_H3_REQUEST_INCOMPLETE);
   return 0;
 }
 
@@ -1172,9 +1260,15 @@ int cbRecvStopSending(ngtcp2_conn *, int64_t stream_id, uint64_t,
 }
 #endif
 
-int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t,
+int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t offset,
                             uint64_t datalen, void *user_data, void *) {
   auto *c = static_cast<Conn *>(user_data);
+  if (Stream *s = c->stream(stream_id); s && datalen) {
+    s->txAcked = offset + datalen;
+    s->txStillSince = c->readAt;
+    if (c->trialEnd) endTrial(c);
+    if (stream_id == c->bigSid && s->txAcked >= c->bigEnd) c->smallFor = 0;
+  }
   if (!c->h3) return 0;
   H3Call call(c);
   const int rv = nghttp3_conn_add_ack_offset(c->h3, stream_id, datalen);
@@ -1340,6 +1434,34 @@ void frameLogPrintf(void *, const char *fmt, ...) {
 
 // --- connection creation ----------------------------------------------------
 
+void remember(Engine *e, std::shared_ptr<Closed> k) {
+  for (const std::string &key : k->cids) e->closedByCid[key] = k;
+  e->closed.push_back(std::move(k));
+}
+
+// Say that there is no room, so that the client does not go on trying: one small
+// packet for its big one. What else it has sent already gets the same answer
+// (answerClosed), and is not another connection refused.
+void refuseConn(Engine *e, const ngtcp2_pkt_hd &hd, uint64_t now_ns) {
+  if (e->cfg.cb.on_refused) e->cfg.cb.on_refused(e->cfg.user);
+  uint8_t buf[256];
+  const ngtcp2_ssize nw = ngtcp2_crypto_write_connection_close(
+      buf, sizeof buf, hd.version, &hd.scid, &hd.dcid, NGTCP2_CONNECTION_REFUSED,
+      nullptr, 0);
+  if (nw <= 0 || !e->cfg.cb.on_send) return;
+  e->cfg.cb.on_send(e->cfg.user, nullptr, buf, static_cast<size_t>(nw),
+                    const_cast<void *>(e->cur_peer), e->cur_peer_len);
+  // Never in place of a connection that was closed: their packets are owed more.
+  if (e->closed.size() >= kMaxClosed) return;
+  auto k = std::make_shared<Closed>();
+  k->pkt.assign(reinterpret_cast<const char *>(buf), static_cast<size_t>(nw));
+  const auto *addr = static_cast<const uint8_t *>(e->cur_peer);
+  k->peer.assign(addr, addr + e->cur_peer_len);
+  k->cids.push_back(cidKey(hd.dcid.data, hd.dcid.datalen));
+  k->until = now_ns + kClosedFor;
+  remember(e, std::move(k));
+}
+
 Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
                  const ngtcp2_version_cid *vc, uint64_t now_ns) {
   ngtcp2_pkt_hd hd;
@@ -1354,8 +1476,10 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   // datagram budget on the Nim side (ngRecvBudget, #381), which keeps the flood
   // from monopolising the loop thread; a Retry token would stop the state being
   // committed at all and is the real fix, still outstanding.
-  if (e->cfg.max_connections != 0 && e->conns.size() >= e->cfg.max_connections)
+  if (e->cfg.max_connections != 0 && e->conns.size() >= e->cfg.max_connections) {
+    refuseConn(e, hd, now_ns);
     return nullptr;
+  }
 
   auto owned = std::make_unique<Conn>();
   Conn *c = owned.get();
@@ -1396,7 +1520,7 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
 
   ngtcp2_cid scid;
   scid.datalen = kScidLen;
-  if (!makeCid(e, scid.data)) return nullptr;
+  if (!makeCid(e, e->cur_peer, scid.data)) return nullptr;
 
   ngtcp2_path_storage ps;
   ngtcp2_path_storage_init(&ps,
@@ -1408,6 +1532,11 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   ngtcp2_settings settings;
   ngtcp2_settings_default(&settings);
   settings.initial_ts = now_ns;
+  // Without this the idle timeout alone would end a handshake that the client, who
+  // may not even be at the address it wrote, does not go on with, and its place
+  // under max_connections would be taken that long.
+  if (e->cfg.handshake_timeout_sec)
+    settings.handshake_timeout = e->cfg.handshake_timeout_sec * NGTCP2_SECONDS;
 #ifdef VQ_FRAME_LOG
   // Test-only observation of the frames we transmit (see frameLogPrintf). Path
   // MTU discovery goes with it: ngtcp2 probes the path by sending a PING padded
@@ -1466,6 +1595,11 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   tp.max_udp_payload_size = kMaxRecvUdpPayload;
   tp.original_dcid = hd.dcid;
   tp.original_dcid_present = 1;
+  if (!e->resetKey.empty()) {
+    if (!resetToken(e, scid.data, scid.datalen, tp.stateless_reset_token))
+      return nullptr;
+    tp.stateless_reset_token_present = 1;
+  }
 
   ngtcp2_callbacks cbs{};
   cbs.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
@@ -1558,8 +1692,7 @@ void rememberClosed(Conn *c, const uint8_t *pkt, size_t n, const ngtcp2_addr &to
   const uint64_t closing = 3 * ngtcp2_conn_get_pto(c->conn);
   k->until = now_ns + std::max(closing, kClosedFor);
   e->closingUntil = std::max(e->closingUntil, now_ns + closing);
-  for (const std::string &key : k->cids) e->closedByCid[key] = k;
-  e->closed.push_back(std::move(k));
+  remember(e, std::move(k));
 }
 
 bool sameAddr(const void *a, const void *b) {
@@ -1582,9 +1715,7 @@ bool sameAddr(const void *a, const void *b) {
 // stop, and never more than three times the bytes that came: the address may not
 // be validated. False if we did not close such a connection.
 //
-// An id we know nothing of gets no answer. A stateless reset would tell a client of
-// a server that was restarted, but only with a key for the tokens that outlives the
-// process, which would be one more secret to configure.
+// An id we know nothing of is for resetClient.
 bool answerClosed(Engine *e, const std::string &cid, size_t n, const void *peer,
                   size_t peer_len, uint64_t now_ns) {
   auto it = e->closedByCid.find(cid);
@@ -1601,6 +1732,45 @@ bool answerClosed(Engine *e, const std::string &cid, size_t n, const void *peer,
                       const_cast<void *>(peer), peer_len);
   }
   return true;
+}
+
+// A packet for a connection that we do not have, though the id was made with our reset
+// key: by the process that was here before, or that is about to leave and still has the
+// connection, while the kernel divides the port's clients anew among all sockets. Its
+// client would try on until its idle timeout. A stateless reset (RFC 9000 10.3) ends
+// the connection at once, and it makes another.
+//
+// Whoever sees one packet of a connection could have the same done to it by sending us
+// a copy (RFC 9000 21.11), if its own packets go to somebody else. But the id has the
+// client's address in it, and the kernel sends what comes from one address to one
+// socket: so if the copy reaches us, then so do the client's packets. That holds for one
+// host, which is why a key must not be used on two. It also means that a client which
+// moved since it got the id is not told.
+//
+// Nor does a server that drains tell anybody. The sockets of its loops close one after
+// the other, and each time the kernel divides the clients anew. So a packet for the
+// new process may land here in between, of a connection that is fine once we are gone.
+//
+// The answer is smaller than the packet, which rules out amplification and two ends
+// that reset each other for ever.
+void resetClient(Engine *e, const CidParts &id, const ngtcp2_version_cid &vc,
+                 const uint8_t *pkt, size_t n, const void *peer, size_t peer_len) {
+  constexpr size_t kMin = NGTCP2_MIN_STATELESS_RESET_RANDLEN +
+                          NGTCP2_STATELESS_RESET_TOKENLEN;
+  if (e->resetKey.empty() || e->draining || id.loop < 0 || (pkt[0] & 0x80) || n <= kMin ||
+      !e->cfg.cb.on_send)
+    return;
+  uint8_t tag[kCidTag], token[NGTCP2_STATELESS_RESET_TOKENLEN], random[32], buf[64];
+  if (!addrTag(e, peer, tag) || CRYPTO_memcmp(tag, id.tag, sizeof tag) != 0 ||
+      !resetToken(e, vc.dcid, vc.dcidlen, token) ||
+      RAND_bytes(random, sizeof random) != 1)
+    return;
+  const ngtcp2_ssize nw = ngtcp2_pkt_write_stateless_reset(
+      buf, sizeof buf, token, random,
+      std::min(n - 1 - sizeof token, sizeof random));
+  if (nw > 0)
+    e->cfg.cb.on_send(e->cfg.user, nullptr, buf, static_cast<size_t>(nw),
+                      const_cast<void *>(peer), peer_len);
 }
 
 // Emit the pending CONNECTION_CLOSE(ccerr) and mark the conn for reaping: the
@@ -1635,23 +1805,25 @@ void setUrgency(Conn *c, int64_t sid, uint32_t urgency) {
 // got neither its handshake answered nor a ping or a close out until that was
 // over. So WebSockets take turns with ordinary responses: one is served a level
 // ahead of its urgency, then a level behind it until an ordinary stream has sent
-// something. (At urgency 0 there is no level ahead: it waits among its equals.)
+// something. (At urgency 0 there is no level ahead: it waits among its equals.
+// Changing the ordinary response instead would have nghttp3 ignore what the client says
+// of its priority from then on.)
 // Called after each write on stream `sid`.
 void takeTurn(Conn *c, int64_t sid) {
   if (sid & 3) return;                  // control and QPACK streams
   Stream *s = c->stream(sid);
-  if (s && s->tunnel) {
+  if (s && s->turns) {
     if (s->behind) return;
     s->behind = true;
-    c->tunnelsBehind.push_back(sid);
+    c->turnsTaken.push_back(sid);
     setUrgency(c, sid, std::min<uint32_t>(s->urgency + 1, NGHTTP3_URGENCY_LOW));
-  } else if (!c->tunnelsBehind.empty()) {
-    for (int64_t t : c->tunnelsBehind)
+  } else if (!c->turnsTaken.empty()) {
+    for (int64_t t : c->turnsTaken)
       if (Stream *w = c->stream(t)) {
         w->behind = false;
         setUrgency(c, t, w->urgency > 0 ? w->urgency - 1 : 0);
       }
-    c->tunnelsBehind.clear();
+    c->turnsTaken.clear();
   }
 }
 
@@ -1663,6 +1835,10 @@ void noteWritten(Conn *c, int64_t sid, const nghttp3_vec *vec, nghttp3_ssize n,
     c->cancelBytes -= std::min(c->cancelBytes, static_cast<uint64_t>(taken));
   if (sid & 3) return;                  // not a request stream
   Stream *s = c->stream(sid);
+  if (s && taken > 0) {
+    s->txSent += static_cast<uint64_t>(taken);
+    c->inPacket.push_back(sid);
+  }
   size_t offered = 0;
   for (nghttp3_ssize i = 0; i < n; i++) {
     if (s && taken > static_cast<ngtcp2_ssize>(offered))
@@ -1674,6 +1850,76 @@ void noteWritten(Conn *c, int64_t sid, const nghttp3_vec *vec, nghttp3_ssize n,
   auto &cb = c->engine->cfg.cb;
   if (static_cast<size_t>(taken) == offered && cb.on_stream_sent && c->conn_ud)
     cb.on_stream_sent(c->engine->cfg.user, c->conn_ud, sid);
+}
+
+// Every path takes packets of this size (RFC 9000 14).
+constexpr size_t kSmallPacket = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+// How long to do without big ones, at first and at most (the latter from RFC 8899 5.1.1).
+constexpr uint64_t kSmallFor = 30 * NGTCP2_SECONDS, kSmallForMax = 600 * NGTCP2_SECONDS;
+
+// How big the next packets may be. On a path that was seen to lose the big ones, small,
+// until ngtcp2 knows no more than that of it (the client moved: it looks for the
+// path's size anew) or it is time to try again, since routes change.
+size_t packetRoom(Conn *c, uint64_t now_ns) {
+  if (!c->trial && !c->smallUntil) return kMaxUdpPayload;
+  if ((c->trial || now_ns < c->smallUntil) &&
+      ngtcp2_conn_get_path_max_tx_udp_payload_size(c->conn) > kSmallPacket)
+    return kSmallPacket;
+  c->trial = false;
+  c->trialEnd = c->smallUntil = 0;
+  return kMaxUdpPayload;
+}
+
+void notePacket(Conn *c, size_t n, uint64_t now_ns) {
+  if (n > kSmallPacket)
+    for (int64_t sid : c->inPacket)
+      if (Stream *s = c->stream(sid)) {
+        if (s->txBig <= s->txAcked) s->txStillSince = now_ns;
+        s->txBig = s->txSent;
+        if (c->smallFor && c->bigSid < 0) {
+          c->bigSid = sid;
+          c->bigEnd = s->txSent;
+        }
+      }
+  // Half a packet at least: repeated data, not an acknowledgement or the like.
+  if (c->trial && !c->trialEnd && n > kSmallPacket / 2)
+    c->trialEnd = now_ns + std::max<uint64_t>(ngtcp2_conn_get_pto(c->conn),
+                                              NGTCP2_SECONDS / 10);
+  c->inPacket.clear();
+}
+
+// Black hole detection (RFC 8899 4.3): ngtcp2 finds out how big a packet the path
+// takes, but not that it takes less than before, and so repeated the lost ones as big
+// as they were until the client gave up. If a stream gets nothing acknowledged for
+// three probe timeouts, and big packets had some of it, repeat it in small ones. If
+// that is acknowledged at once, it was the size (endTrial).
+//
+// Called when a timer has fired, unless the loop has not read the socket for a while:
+// the answer may lie there. If it was not the probe timer, ngtcp2 repeats nothing yet.
+void lookForBlackHole(Conn *c, uint64_t now_ns) {
+  if (c->trial || c->smallUntil || now_ns < c->holeCheckAt) return;
+  c->holeCheckAt = now_ns + NGTCP2_SECONDS / 10;
+  if (ngtcp2_conn_get_path_max_tx_udp_payload_size(c->conn) <= kSmallPacket) return;
+  const uint64_t still = std::max<uint64_t>(3 * ngtcp2_conn_get_pto(c->conn),
+                                            NGTCP2_SECONDS);
+  for (auto &[sid, s] : c->streams)
+    if (s->txBig > s->txAcked && !s->writeShut && now_ns >= s->txStillSince + still) {
+      c->trial = true;
+      c->bigSid = -1;                          // what it had is repeated in small ones
+      return;
+    }
+}
+
+// Something was acknowledged. Later than a probe timeout after the first small packet,
+// it is only that the client is back from a pause, in which it got none of any size.
+void endTrial(Conn *c) {
+  if (c->readAt <= c->trialEnd) {
+    // Longer each time on a path that stays like that: finding out costs a second.
+    c->smallFor = c->smallFor ? std::min(2 * c->smallFor, kSmallForMax) : kSmallFor;
+    c->smallUntil = c->readAt + c->smallFor;
+  }
+  c->trial = false;
+  c->trialEnd = 0;
 }
 
 void writeConn(Conn *c, uint64_t now_ns) {
@@ -1691,6 +1937,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
     return;
   }
 
+  const size_t room = packetRoom(c, now_ns);
   for (;;) {
     int64_t sid = -1;
     int fin = 0;
@@ -1714,7 +1961,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
     uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
     if (fin) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
     ngtcp2_ssize nw = ngtcp2_conn_writev_stream(
-        c->conn, &ps.path, &pi, buf, sizeof buf, &ndatalen, flags, sid,
+        c->conn, &ps.path, &pi, buf, room, &ndatalen, flags, sid,
         reinterpret_cast<const ngtcp2_vec *>(vec),
         static_cast<size_t>(vcnt < 0 ? 0 : vcnt), now_ns);
     if (nw < 0) {
@@ -1753,6 +2000,7 @@ void writeConn(Conn *c, uint64_t now_ns) {
       if (c->wantGracefulClose) sendConnClose(c, now_ns);
       return;   // congestion-limited or nothing left to send
     }
+    notePacket(c, static_cast<size_t>(nw), now_ns);
     if (send && send(c->engine->cfg.user, reinterpret_cast<VqConn *>(c), buf,
                      static_cast<size_t>(nw), ps.path.remote.addr,
                      ps.path.remote.addrlen) < 0)
@@ -1845,7 +2093,7 @@ static bool loadCertChain(SSL_CTX *ctx, const char *pem) {
   // into it, so there is never a second slot to leave behind.
   (void)SSL_CTX_clear_chain_certs(ctx);
   ERR_clear_error();   // so the peek below sees only our own errors
-  X509Ptr leaf(PEM_read_bio_X509(b.get(), nullptr, nullptr, nullptr));
+  X509Ptr leaf(PEM_read_bio_X509_AUX(b.get(), nullptr, nullptr, nullptr));
   bool ok = leaf && SSL_CTX_use_certificate(ctx, leaf.get()) == 1;
   while (ok) {
     X509Ptr x(PEM_read_bio_X509(b.get(), nullptr, nullptr, nullptr));
@@ -2357,86 +2605,55 @@ static SslCtxPtr makeCtx(const VqConfig *cfg, std::string *err = nullptr) {
 
 // --- SNI: one context per host, switched by the servername callback (#374) ---
 
-static Material materialOf(const VqSniCert *s) {
-  auto str = [](const char *p) { return std::string(p ? p : ""); };
-  Material m;
-  m.host = str(s->host);
-  m.cert_file = str(s->cert_file);
-  m.key_file = str(s->key_file);
-  m.cert_pem = str(s->cert_pem);
-  m.key_pem = str(s->key_pem);
-  m.key_password = str(s->key_password);
-  m.pkcs12_file = str(s->pkcs12_file);
-  if (s->pkcs12 && s->pkcs12_len)
-    m.pkcs12.assign(reinterpret_cast<const char *>(s->pkcs12), s->pkcs12_len);
-  return m;
-}
-
-// Same, for the default certificate's material in a VqConfig.
-static Material materialOfConfig(const VqConfig *c) {
-  auto str = [](const char *p) { return std::string(p ? p : ""); };
-  Material m;
-  m.cert_file = str(c->cert_file);
-  m.key_file = str(c->key_file);
-  m.cert_pem = str(c->cert_pem);
-  m.key_pem = str(c->key_pem);
-  m.key_password = str(c->key_password);
-  m.pkcs12_file = str(c->pkcs12_file);
-  if (c->pkcs12 && c->pkcs12_len)
-    m.pkcs12.assign(reinterpret_cast<const char *>(c->pkcs12), c->pkcs12_len);
-  return m;
-}
-
 // A VqConfig view over the engine's retained TLS policy, `client_ca_pem` (a
 // reload stages a new one before the engine adopts it) and `m`'s certificate
-// material: what makeCtx needs to build a per-host context, or rebuild one after
-// the caller's pointers are gone. Going through makeCtx is the point -- a host
-// context inherits the client verification, cipher suites and TLS 1.3 pinning of
-// the default one instead of drifting from it.
-static VqConfig ctxConfig(const Engine *e, const Material &m,
+// material: what makeCtx needs to build a per-host context, or any at a reload.
+// Going through makeCtx is the point -- a host context inherits the client
+// verification, cipher suites and TLS 1.3 pinning of the default one instead of
+// drifting from it.
+static VqConfig ctxConfig(const Engine *e, const VqSniCert &m,
                           const std::string &client_ca_pem) {
   VqConfig c = e->cfg;    // policy fields (its string pointers were cleared)
   c.tls_cipher_suites = e->cipher_suites.c_str();
   c.client_ca_file = e->client_ca_file.c_str();
   c.client_ca_pem = client_ca_pem.c_str();
-  c.cert_file = m.cert_file.c_str();
-  c.key_file = m.key_file.c_str();
-  c.cert_pem = m.cert_pem.c_str();
-  c.key_pem = m.key_pem.c_str();
-  c.key_password = m.key_password.c_str();
-  c.pkcs12_file = m.pkcs12_file.c_str();
-  c.pkcs12 = m.pkcs12.empty()
-                 ? nullptr
-                 : reinterpret_cast<const uint8_t *>(m.pkcs12.data());
-  c.pkcs12_len = m.pkcs12.size();
+  c.cert_file = m.cert_file;
+  c.key_file = m.key_file;
+  c.cert_pem = m.cert_pem;
+  c.key_pem = m.key_pem;
+  c.key_password = m.key_password;
+  c.pkcs12_file = m.pkcs12_file;
+  c.pkcs12 = m.pkcs12;
+  c.pkcs12_len = m.pkcs12_len;
   c.sni = nullptr;
   c.sni_len = 0;
   return c;
 }
 
-// (Re)build a per-host context for every entry in `mats` into `out`. All or
-// nothing: nothing is written unless every host built, so a broken per-host
-// certificate cannot quietly drop that host back to the default certificate.
-// Writing into a caller-supplied vector is what lets a reload stage the
-// per-host contexts alongside the new default one and publish both together
-// (#352), and taking the material as a parameter is what lets it stage a
-// REPLACEMENT host set the same way (#356).
-static bool buildSniCtxs(Engine *e, const std::vector<Material> &mats,
+// Build a per-host context for each of the `n` entries at `sni` into `hosts` and
+// `out`. All or nothing: nothing is written unless every host built, so a broken
+// per-host certificate cannot quietly drop that host back to the default
+// certificate. Writing into caller-supplied vectors is what lets a reload stage
+// the per-host contexts alongside the new default one and publish both together
+// (#352).
+static bool buildSniCtxs(Engine *e, const VqSniCert *sni, size_t n,
                          const std::string &client_ca_pem,
-                         std::vector<SslCtxPtr> &out,
-                         std::string *err = nullptr) {
+                         std::vector<std::string> &hosts,
+                         std::vector<SslCtxPtr> &out, std::string *err) {
+  std::vector<std::string> names;
   std::vector<SslCtxPtr> built;
-  built.reserve(mats.size());
-  for (const auto &m : mats) {
-    VqConfig c = ctxConfig(e, m, client_ca_pem);
+  for (size_t i = 0; i < n; i++) {
+    names.push_back(sni[i].host ? sni[i].host : "");
+    VqConfig c = ctxConfig(e, sni[i], client_ca_pem);
     std::string why;
     SslCtxPtr hc = makeCtx(&c, &why);
     if (!hc) {
-      if (err) *err = "per-host certificate for \"" + m.host + "\": " + why;
+      *err = "per-host certificate for \"" + names.back() + "\": " + why;
       return false;
     }
     built.push_back(std::move(hc));
   }
+  hosts = std::move(names);
   out = std::move(built);
   return true;
 }
@@ -2482,10 +2699,10 @@ static int servernameCb(SSL *ssl, int * /*al*/, void *arg) {
     size_t n = e->sni_ctx.size();
     size_t idx = n;
     for (size_t i = 0; i < n; i++)
-      if (hostEq(name, e->sni[i].host)) { idx = i; break; }
+      if (hostEq(name, e->sni_hosts[i])) { idx = i; break; }
     if (idx == n)
       for (size_t i = 0; i < n; i++)
-        if (hostWildMatch(name, e->sni[i].host)) { idx = i; break; }
+        if (hostWildMatch(name, e->sni_hosts[i])) { idx = i; break; }
     if (idx < n) SSL_set_SSL_CTX(ssl, e->sni_ctx[idx].get());
   }
   return SSL_TLSEXT_ERR_OK;
@@ -2525,6 +2742,28 @@ static bool osslInitOnce() {
   return gOsslInitRv == 0;
 }
 
+void vq_socket_no_fragments(int fd) {
+  // On an IPv6 socket the IPv4 option is for its IPv4 clients. The one that does not
+  // apply fails.
+#if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_PROBE)
+  // PROBE rather than DO: the kernel then neither refuses packets for a path MTU it
+  // was told of, by anybody who can send an ICMP message, nor fragments them to it.
+  // ngtcp2 finds out what the path takes.
+  int v4 = IP_PMTUDISC_PROBE;
+  setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &v4, sizeof v4);
+#elif defined(IP_DONTFRAG)
+  int v4 = 1;
+  setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &v4, sizeof v4);
+#endif
+#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_PROBE)
+  int v6 = IPV6_PMTUDISC_PROBE;
+  setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v6, sizeof v6);
+#elif defined(IPV6_DONTFRAG)
+  int v6 = 1;
+  setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &v6, sizeof v6);
+#endif
+}
+
 VqEngine *vq_engine_new(const VqConfig *cfg) {
   gEngineError.clear();
   if (!osslInitOnce()) {
@@ -2533,7 +2772,6 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   }
   auto e = std::make_unique<Engine>();
   e->cfg = *cfg;
-  e->key_pw = cfg->key_password ? cfg->key_password : "";
   // Don't retain the caller's (possibly transient) TLS-material pointers.
   e->cfg.cert_pem = e->cfg.key_pem = e->cfg.key_password = nullptr;
   e->cfg.cert_file = e->cfg.key_file = nullptr;
@@ -2546,13 +2784,13 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   e->client_ca_pem = cfg->client_ca_pem ? cfg->client_ca_pem : "";
   e->cfg.tls_cipher_suites = nullptr;
   e->cfg.client_ca_file = e->cfg.client_ca_pem = nullptr;
-  e->def_material = materialOfConfig(cfg);
-  for (size_t i = 0; i < cfg->sni_len; i++)
-    e->sni.push_back(materialOf(&cfg->sni[i]));
   e->cfg.sni = nullptr;
   e->cfg.sni_len = 0;
   e->cfg.cid_key = nullptr;
-  if (cfg->cid_key && !initCidKey(e.get(), cfg->cid_key)) {
+  e->cfg.reset_key = nullptr;
+  const bool hasResetKey = cfg->reset_key && cfg->reset_key[0];
+  if (hasResetKey ? !initResetKey(e.get(), cfg->reset_key)
+                  : cfg->cid_key && !initCidKey(e.get(), cfg->cid_key)) {
     gEngineError = "cannot set up the connection id cipher";
     return nullptr;
   }
@@ -2563,9 +2801,9 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   // certificate per engine, so a client asking for an SNI host over h3 was
   // served the default certificate and aborted, while the same request over TCP
   // got the right one (#374).
-  if (!e->sni.empty()) {
-    if (!buildSniCtxs(e.get(), e->sni, e->client_ca_pem, e->sni_ctx,
-                      &gEngineError))
+  if (cfg->sni_len) {
+    if (!buildSniCtxs(e.get(), cfg->sni, cfg->sni_len, e->client_ca_pem,
+                      e->sni_hosts, e->sni_ctx, &gEngineError))
       return nullptr;
     SSL_CTX_set_tlsext_servername_callback(e->ssl_ctx.get(), servernameCb);
     SSL_CTX_set_tlsext_servername_arg(e->ssl_ctx.get(), e.get());
@@ -2586,9 +2824,9 @@ const char *vq_engine_last_error(VqEngine *eng) {
   return reinterpret_cast<Engine *>(eng)->last_error.c_str();
 }
 
-int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
-                          const char *key_file, const VqSniCert *sni,
-                          size_t sni_len, const char *client_ca_pem) {
+int vq_engine_reload_cert(VqEngine *eng, const VqSniCert *def,
+                          const VqSniCert *sni, size_t sni_len,
+                          const char *client_ca_pem) {
   auto *e = reinterpret_cast<Engine *>(eng);
   e->last_error.clear();
   // Build a complete replacement context and publish it only once every piece
@@ -2601,89 +2839,30 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   // private key. Every later h3 handshake on that loop then failed, for good,
   // while the caller was told the old certificate was still serving (#352).
   //
-  // Empty paths mean "rebuild from the configured material, re-reading any
-  // files", which is what a bare reloadTls() asks for and what the TCP path has
-  // always done. Before this the loop resolved nothing: applyQuicReload did
-  // readFile("") and the reload failed, so the certbot pattern the project
-  // documents (renew in place, then srv.reloadTls()) rotated HTTP/1.1 and
-  // HTTP/2 and left HTTP/3 on the certificate loaded at startup until it
-  // expired, at which point h3 broke on its own while the other protocols
-  // stayed healthy (#353). For material configured as PEM bytes or PKCS#12
-  // *bytes* there is nothing to re-read, so the rebuild is a no-op for the
-  // default certificate (a configured pkcs12_file IS re-read) and still picks
-  // up per-host files replaced on disk.
-  const bool haveCert = cert_file && cert_file[0];
-  const bool haveKey = key_file && key_file[0];
-  Material m = e->def_material;
-  // Explicit paths replace whatever the material was sourced from, with the
-  // same rules as the TCP path's reloadTlsConfig: a certificate path clears the
-  // in-memory PEM and the bundle, and a key-only rotation against a
-  // PKCS#12-sourced certificate is refused rather than silently rebuilding the
-  // old pair (the bundle carries both halves and takes precedence, so the new
-  // key would never be opened).
-  const bool p12Sourced = !m.pkcs12.empty() || !m.pkcs12_file.empty();
-  if (haveCert && !haveKey && p12Sourced) {
-    // The mirror image of the key-only rejection below, and refused for the
-    // same reason: clearing the bundle leaves the key half with nothing to
-    // load, so makeCtx would report a bare "certificate/key mismatch" (or, on
-    // an engine with no key file at all, a certificate with no private key)
-    // instead of naming the one thing the operator has to change. Same wording
-    // as the TCP path's reloadTlsConfig.
-    e->last_error =
-        "a certificate-only reload cannot replace a PKCS#12 bundle; rotate "
-        "certFile and keyFile together";
-    return -1;
-  }
-  if (haveCert) {
-    m.cert_file = cert_file;
-    m.cert_pem.clear();
-    m.pkcs12.clear();
-    m.pkcs12_file.clear();
-  }
-  if (haveKey) {
-    if (!haveCert && p12Sourced) {
-      e->last_error = "a key-only reload cannot replace a PKCS#12 certificate";
-      return -1;
-    }
-    m.key_file = key_file;
-    m.key_pem.clear();
-    m.pkcs12.clear();
-    m.pkcs12_file.clear();
-  }
-  // A hot cert/key swap keeps the passphrase the engine was built with, and
   // ctxConfig carries over the verify policy, cipher suites, version pinning
   // and client CA, so the replacement is the same context with new material.
-  m.key_password = e->key_pw;
   const std::string caPem =
       client_ca_pem && client_ca_pem[0] ? client_ca_pem : e->client_ca_pem;
-  VqConfig c = ctxConfig(e, m, caPem);
+  VqConfig c = ctxConfig(e, *def, caPem);
   SslCtxPtr fresh = makeCtx(&c, &e->last_error);
   if (!fresh) return -1;
   // The per-host rebuild joins the same transaction: a per-host certificate
   // rotated on disk by the same renewal is picked up with the default one
   // (#374), and a failure anywhere leaves EVERY context untouched.
   //
-  // A non-empty `sni` REPLACES the per-host set wholesale, host names
-  // included, which is the override reloadTlsConfig takes on the TCP side.
-  // Before this it reached the TCP listener alone: the loops were signalled
-  // with the cert/key paths only and rebuilt their host contexts from the
-  // material vq_engine_new was given, so a host added through the override was
-  // served the DEFAULT certificate over h3 and every client that followed
-  // Alt-Svc failed on a name mismatch, while a host removed from it kept being
-  // served over h3 for the life of the process (#356, the #374 bug for any
-  // host configured after startup). An empty set still means "rebuild the
-  // configured per-host material, re-reading its files"; there is deliberately
-  // no spelling for "drop every host", matching the TCP path.
-  const std::vector<Material> sniM = [&] {
-    if (!sni_len) return e->sni;
-    std::vector<Material> v;
-    v.reserve(sni_len);
-    for (size_t i = 0; i < sni_len; i++) v.push_back(materialOf(&sni[i]));
-    return v;
-  }();
+  // `sni` REPLACES the per-host set wholesale, host names included, which is the
+  // override reloadTlsConfig takes on the TCP side. Before this it reached the TCP
+  // listener alone: the loops were signalled with the cert/key paths only and
+  // rebuilt their host contexts from the material vq_engine_new was given, so a
+  // host added through the override was served the DEFAULT certificate over h3 and
+  // every client that followed Alt-Svc failed on a name mismatch, while a host
+  // removed from it kept being served over h3 for the life of the process (#356,
+  // the #374 bug for any host configured after startup).
+  std::vector<std::string> freshHosts;
   std::vector<SslCtxPtr> freshSni;
-  if (!sniM.empty()) {
-    if (!buildSniCtxs(e, sniM, caPem, freshSni, &e->last_error)) return -1;
+  if (!buildSniCtxs(e, sni, sni_len, caPem, freshHosts, freshSni, &e->last_error))
+    return -1;
+  if (sni_len) {
     SSL_CTX_set_tlsext_servername_callback(fresh.get(), servernameCb);
     SSL_CTX_set_tlsext_servername_arg(fresh.get(), e);
   }
@@ -2694,15 +2873,9 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   // its SSL is freed. The same goes for a per-host context a connection already
   // switched to: SSL_set_SSL_CTX up-refs what it is handed, so a host dropped
   // by the override here cannot pull the context out from under it.
-  if (!sniM.empty()) {
-    e->sni = sniM;
-    e->sni_ctx = std::move(freshSni);
-  }
+  e->sni_hosts = std::move(freshHosts);
+  e->sni_ctx = std::move(freshSni);
   e->ssl_ctx = std::move(fresh);
-  // Remember what was actually loaded, so the NEXT bare reload re-reads these
-  // paths rather than the ones configured at startup. Nothing is persisted on a
-  // rejection, matching reloadTlsConfig.
-  e->def_material = m;
   e->client_ca_pem = caPem;
   return 0;
 }
@@ -2720,6 +2893,7 @@ static void feedConn(Conn *c, const uint8_t *pkt, size_t len, const void *peer,
       static_cast<socklen_t>(peer_len), nullptr);
   ngtcp2_pkt_info pi{};
   c->reading = true;
+  c->readAt = now_ns;
   int r = ngtcp2_conn_read_pkt(c->conn, &ps.path, &pi, pkt, len, now_ns);
   c->reading = false;
   for (const Conn::Shut &s : c->shutLater)
@@ -2793,11 +2967,15 @@ void vq_engine_recv(VqEngine *eng, const uint8_t *pkt, size_t len,
     // connection another loop has (#472). Before the handshake is over a client
     // uses an id of its own making, which says nothing. If it moves that early we
     // accept it anew, and what the other loop has of it times out.
-    const int loop = cidLoop(e, vc.dcid, vc.dcidlen);
-    if (loop >= 0 && loop != e->cfg.loop_index) {
+    const CidParts id = openCid(e, vc.dcid, vc.dcidlen);
+    if (id.loop >= 0 && id.loop < e->cfg.loop_count && id.loop != e->cfg.loop_index) {
       if (e->cfg.cb.on_foreign)
-        e->cfg.cb.on_foreign(e->cfg.user, loop, const_cast<uint8_t *>(pkt), len,
+        e->cfg.cb.on_foreign(e->cfg.user, id.loop, const_cast<uint8_t *>(pkt), len,
                              const_cast<void *>(peer), peer_len);
+      return;
+    }
+    if (!(pkt[0] & 0x80)) {              // not the first packet of a new connection
+      resetClient(e, id, vc, pkt, len, peer, peer_len);
       return;
     }
     c = acceptConn(e, pkt, len, &vc, now_ns);
@@ -2819,8 +2997,8 @@ void vq_engine_recv_handed(VqEngine *eng, const uint8_t *pkt, size_t len,
   auto it = e->byCid.find(cid);
   if (it != e->byCid.end())
     feedConn(it->second, pkt, len, &from, peer_len, now_ns);
-  else
-    answerClosed(e, cid, len, &from, peer_len, now_ns);
+  else if (!answerClosed(e, cid, len, &from, peer_len, now_ns))
+    resetClient(e, openCid(e, vc.dcid, vc.dcidlen), vc, pkt, len, &from, peer_len);
 }
 
 void vq_engine_pump(VqEngine *eng, uint64_t now_ns) {
@@ -2856,7 +3034,7 @@ uint64_t vq_engine_next_expiry_ns(VqEngine *eng, uint64_t) {
   return m;
 }
 
-void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns) {
+void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns, uint64_t read_ns) {
   auto *e = reinterpret_cast<Engine *>(eng);
   // The loops run this on every pass (at least once a second), which is where
   // the session-ticket key's hourly rotation is driven from: see ticketKeyTick.
@@ -2864,13 +3042,17 @@ void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns) {
   while (!e->closed.empty() && e->closed.front()->until <= now_ns)
     forgetOldestClosed(e);
   for (auto &c : e->conns)
-    if (c->conn && ngtcp2_conn_get_expiry(c->conn) <= now_ns)
+    if (c->conn && ngtcp2_conn_get_expiry(c->conn) <= now_ns) {
       if (ngtcp2_conn_handle_expiry(c->conn, now_ns) != 0) c->closed = true;
+      else if (now_ns < read_ns + NGTCP2_SECONDS / 20) lookForBlackHole(c.get(), now_ns);
+    }
 }
 
 int vq_engine_closing(VqEngine *eng, uint64_t now_ns) {
   return now_ns < reinterpret_cast<Engine *>(eng)->closingUntil;
 }
+
+void vq_engine_drain(VqEngine *eng) { reinterpret_cast<Engine *>(eng)->draining = true; }
 
 // --- response submission ----------------------------------------------------
 
@@ -2954,9 +3136,15 @@ size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {
 
 void vq_stream_tunnel(VqConn *conn, int64_t stream_id) {
   auto *c = reinterpret_cast<Conn *>(conn);
+  if (Stream *s = c->stream(stream_id)) s->tunnel = true;
+  vq_stream_take_turns(conn, stream_id);
+}
+
+void vq_stream_take_turns(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
   Stream *s = c->stream(stream_id);
-  if (!s) return;
-  s->tunnel = true;
+  if (!s || s->turns) return;
+  s->turns = true;
   nghttp3_pri pri;
   if (c->h3 && nghttp3_conn_get_stream_priority(c->h3, &pri, stream_id) == 0) {
     s->urgency = pri.urgency;
@@ -2983,6 +3171,7 @@ int vq_stream_write_shut(VqConn *conn, int64_t stream_id) {
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
   shutStream(c, stream_id, true, app_error);
+  if (Stream *s = c->stream(stream_id); s && !s->ended) cancelSection(c, s);
   if (c->h3) nghttp3_conn_shutdown_stream_write(c->h3, stream_id);
   // The Stream stays until the client has acknowledged the reset and ended its own
   // side, which it may never do, so the body goes now (#530). Nothing reads it

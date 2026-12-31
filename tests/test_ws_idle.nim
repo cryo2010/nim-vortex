@@ -132,4 +132,52 @@ suite "WebSocket idle registration":
     discard wsSetup(addr core, -2, 0, 1024, 0, "", "", [])  # h3: fd < 0
     check core.wsIdle.len == 2
 
+suite "messages that nobody has asked for (#586)":
+  proc feedText(core: ptr LoopCore, w: WsConn, s: string) =
+    # One masked text frame, with a key of zeros.
+    core.beginPhase()
+    core.beginTurn()
+    let bytes = "\x81" & char(0x80 or s.len) & "\0\0\0\0" & s
+    wsFeed(core, nil, w, bytes.toOpenArray(0, bytes.high))
+
+  proc accepted(core: ptr LoopCore, handled: bool): WsConn =
+    ## `handled`: by an async handler, which still runs.
+    result = wsSetup(core, -1, 0, 1000, 0, "", "", []).w
+    result.flush = testFlush
+    if handled: core.handlerWaits reqKey(result.fd, result.gen, result.stream, 0)
+
+  proc mkCore(limit: int): LoopCore =
+    LoopCore(config: LoopConfig(maxWsReceiveQueue: limit), nowSec: 100)
+
+  test "the client is held up at maxWsReceiveQueue, for 30 seconds at most":
+    var core = mkCore(100)
+    let w = accepted(addr core, handled = true)
+    feedText(addr core, w, "a")
+    check not w.readPaused
+    for _ in 1 .. 5: feedText(addr core, w, "a")
+    check w.readPaused
+    check core.wsWaits.len == 1                  # once, however many
+    core.nowSec = 130
+    check not wsWaitOver(addr core, w)
+    check w.readPaused
+    core.nowSec = 131                            # one that only sends, then
+    check wsWaitOver(addr core, w)
+    check not w.readPaused
+    check core.wsDue.len == 1                    # the loop goes on reading
+    for _ in 1 .. 5: feedText(addr core, w, "a")
+    check not w.readPaused                       # and drops them
+
+  test "or until the handler is done, and none are kept without one":
+    var core = mkCore(100)
+    let w = accepted(addr core, handled = true)
+    for _ in 1 .. 5: feedText(addr core, w, "a")
+    check w.readPaused
+    handlerDone(addr core, reqKey(w.fd, w.gen, w.stream, 0))
+    check wsWaitOver(addr core, w)
+    check not w.readPaused
+    let other = accepted(addr core, handled = false)
+    for _ in 1 .. 5: feedText(addr core, other, "a")
+    check not other.readPaused
+    check core.wsWaits.len == 1                  # the first
+
 echo "ws idle ok"

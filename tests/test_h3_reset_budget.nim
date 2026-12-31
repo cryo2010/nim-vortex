@@ -103,6 +103,7 @@ when not defined(plainHttp):
     test "a client that gives up its request":
       counts: c.abandon(c.startHandler("GET", "/park", fin = true))
       counts: c.abandon(c.startHandler("POST", "/park"))
+      counts: c.resetOurs(c.startHandler("POST", "/park"))
 
     test "an upload refused while its handler runs":
       counts:

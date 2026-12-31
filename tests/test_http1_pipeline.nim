@@ -85,6 +85,20 @@ app.get("/accept", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok"))
 app.post("/early", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http403, "no"), streaming = true)
+app.get("/size/:n", proc (req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, repeat('w', parseInt(req.param("n")))))
+app.get("/cut/:how/:n", proc (req: Request, res: Response) {.gcsafe.} =
+  ## A response that is begun, and cut.
+  if req.param("how") == "file":
+    {.gcsafe.}: res.sendFile(filePath)
+  else:
+    res.sendHead(Http200, "text/plain")
+    res.write(repeat('c', parseInt(req.param("n"))))
+    if req.param("how") == "raise": raise newException(ValueError, "as a test")
+    if req.param("how") == "later":
+      req.loop.post(res, proc (res: Response) {.nimcall, gcsafe.} = res.abort())
+      return
+  res.abort())
 app.get("/held", proc (req: Request, res: Response) {.gcsafe.} =
   ## What the server holds in memory for the largest other connection: the bytes of
   ## its responses, of its requests, and the reports it still owes.
@@ -141,9 +155,9 @@ proc settled(port: Port, tls = false): Held =
     last = calls.load
     sleep(100)
 
-proc smallWindow(port: Port): Socket =
+proc smallWindow(port: Port, window = 64 * 1024): Socket =
   result = newSocket(buffered = false)
-  var size = cint(64 * 1024)
+  var size = cint(window)
   discard setsockopt(result.getFd, SOL_SOCKET, SO_RCVBUF, addr size,
                      SockLen(sizeof(size)))
   result.connect("127.0.0.1", port)
@@ -186,6 +200,58 @@ template checkAnswers(readSome: untyped) =
       inc bodies
   check bodies == depth
 
+suite "a response that is cut leaves the ones before it whole (#544)":
+  # They wait in the server: the client's window and the kernel's buffer are small.
+  # The last request is never read by the server, which must not make its close a reset.
+  for tls in (when defined(plainHttp): @[false] else: @[false, true]):
+    for size in [6_000, 30_000, 60_000]:
+      test $size & " bytes before it" & (if tls: ", over TLS" else: ""):
+        var srv = serve(tls)
+        for path in ["/cut/abort/10", "/cut/abort/300000", "/cut/raise/40000",
+                     "/cut/later/90000", "/cut/file/0"]:
+          checkpoint path
+          let requests = get("/narrow") & get("/size/" & $size) & get(path) &
+                         get("/big").repeat(40)
+          var got = ""
+          let t0 = getMonoTime()
+          if tls:
+            let c = connectTls(srv.port)
+            c.send(requests)
+            sleep(150)
+            got = c.recvUntilClose()
+            c.close()
+          else:
+            let s = smallWindow(srv.port)
+            s.send(requests)
+            sleep(150)
+            got = s.recvUntilClose(10_000)
+            s.close()
+          let whole = "\r\n\r\n" & repeat('w', size) in got
+          check whole
+          check bigBody[0 ..< 100] notin got or path == "/cut/file/0"
+          check not got.endsWith("\r\n0\r\n\r\n")
+          check (getMonoTime() - t0).inMilliseconds < 4000
+        srv.close()
+
+  test "what a client that does not read holds of the cut one is given back":
+    var srv = serve()
+    # Some of the response before it has to wait in the server, or that has nothing
+    # to hold. Linux doubles both sizes.
+    let s = smallWindow(srv.port, 8 * 1024)
+    s.send(get("/narrow") & get("/size/60000") & get("/cut/abort/4000000"))
+    var h = held(srv.port)
+    for _ in 0 ..< 100:
+      if calls.load == 0 and h.output in 1 .. 70_000: break
+      sleep(20)
+      h = held(srv.port)
+    checkpoint $h
+    check h.output in 1 .. 70_000
+    let got = s.recvUntilClose(10_000)
+    let whole = "\r\n\r\n" & repeat('w', 60_000) in got
+    check whole
+    s.close()
+    srv.close()
+
 suite "a client that pipelines and does not read costs one response (#453)":
   for path in ["/big", "/chunks", "/file", "/worker"]:
     test path & " over HTTP":
@@ -201,18 +267,19 @@ suite "a client that pipelines and does not read costs one response (#453)":
       s.close()
       srv.close()
 
-    test path & " over TLS":
-      var srv = serve(tls = true)
-      let c = connectTls(srv.port)
-      c.send(get(path).repeat(depth))
-      let h = settled(srv.port, tls = true)
-      checkpoint($h & ", requests taken: " & $calls.load)
-      check h.output < 3 * bigLen
-      check calls.load < depth div 4
-      checkAnswers(c.recvSome())
-      check calls.load == depth
-      c.close()
-      srv.close()
+    when not defined(plainHttp):
+      test path & " over TLS":
+        var srv = serve(tls = true)
+        let c = connectTls(srv.port)
+        c.send(get(path).repeat(depth))
+        let h = settled(srv.port, tls = true)
+        checkpoint($h & ", requests taken: " & $calls.load)
+        check h.output < 3 * bigLen
+        check calls.load < depth div 4
+        checkAnswers(c.recvSome())
+        check calls.load == depth
+        c.close()
+        srv.close()
 
   test "short responses, requests without end, a report due for each":
     var srv = serve(hook = true)

@@ -4,7 +4,7 @@
 ## machine instead of drifting mirrors (a divergence here is a smuggling
 ## vector: bytes one protocol accepts that another would reject).
 
-from std/strutils import strip
+from std/strutils import strip, find, toLowerAscii, removeSuffix, HexDigits, cmpIgnoreCase
 
 const tokenDelims* = {'"', '(', ')', ',', '/', ':', ';', '<', '=', '>',
                       '?', '@', '[', '\\', ']', '{', '}'}
@@ -66,14 +66,20 @@ func validFieldValue*(val: string): bool =
 
 func isKnownMethod*(m: string): bool =
   ## An exact-match check against the HTTP methods this server can route
-  ## (std/httpcore's HttpMethod set). Unknown or mis-cased methods have no
-  ## handler and must NOT silently fall back to GET: that lets `PURGE` (or a
+  ## (std/httpcore's HttpMethod set). Unknown or mis-cased methods get a 501: they
+  ## have no handler and must NOT silently fall back to GET: that lets `PURGE` (or a
   ## method carrying a space) execute the GET handler, a method-ACL-bypass
   ## differential with the h1 parser, which 501s them (#240.4).
   case m
   of "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE",
      "CONNECT": true
   else: false
+
+func isToken(s: string): bool =
+  ## RFC 9110 5.6.2.
+  for ch in s:
+    if ch <= ' ' or ch >= '\x7f' or ch in tokenDelims: return false
+  s.len > 0
 
 func validFieldName*(name: string): bool =
   ## RFC 9113 8.2.1 / RFC 9114 4.2: a regular field name must be a valid
@@ -150,9 +156,7 @@ func isFramingField(name: string): bool =
 func sendableField*(name: string): bool =
   ## May a response, or its trailer section, have a field of this name from the
   ## application? Case-insensitive and allocation-free.
-  for ch in name:
-    if ch <= ' ' or ch >= '\x7f' or ch in tokenDelims: return false
-  name.len > 0 and not isFramingField(name)
+  isToken(name) and not isFramingField(name)
 
 func wireValue*(val: string): string =
   ## `val` as it may go out. To save the copy, a caller on the hot path first asks
@@ -185,16 +189,41 @@ func validTrailerField*(name, val: string): bool =
     not isFramingField(name)
 
 const
-  authorityChars = {'0'..'9', 'A'..'Z', 'a'..'z', '-', '.', '_', '~', '%', '!',
-                    '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '[', ']'}
-    ## RFC 3986 3.2.2 and 3.2.3: a host and port, with no userinfo (RFC 9113
-    ## 8.3.1 / RFC 9114 4.3.1).
+  regNameChars = {'0'..'9', 'A'..'Z', 'a'..'z', '-', '.', '_', '~', '%', '!',
+                  '$', '&', '\'', '(', ')', '*', '+', ',', ';', '='}
   schemeChars = {'0'..'9', 'A'..'Z', 'a'..'z', '+', '-', '.'}
 
-func validAuthority(s: string): bool =
-  for ch in s:
-    if ch notin authorityChars: return false
-  s.len > 0
+func validAuthority*(s: openArray[char]): bool =
+  ## Is `s` a host with an optional port (RFC 3986 3.2.2 and 3.2.3), with no userinfo?
+  ## The one rule for `Host` (RFC 9112 3.2), `:authority` (RFC 9113 8.3.1 / RFC 9114
+  ## 4.3.1) and the authority of an absolute-form target. What is in the brackets of an
+  ## IP literal is checked for its characters only.
+  var i = 0
+  if s.len > 0 and s[0] == '[':
+    inc i
+    while i < s.len and (s[i] in regNameChars or s[i] == ':'): inc i
+    if i == 1 or i == s.len or s[i] != ']': return false
+    inc i
+  else:
+    while i < s.len and s[i] in regNameChars:
+      if s[i] == '%' and not (i + 2 < s.len and s[i + 1] in HexDigits and
+                              s[i + 2] in HexDigits): return false
+      inc i
+  if i < s.len:
+    if s[i] != ':': return false
+    inc i
+    while i < s.len and s[i] in {'0'..'9'}: inc i
+  i == s.len and i > 0
+
+func sameAuthority(a, b, scheme: string): bool =
+  ## Do two valid authorities name one origin? In any case, and with the default port
+  ## of the scheme or without it (RFC 9110 4.2.3).
+  func bare(s, scheme: string): string =
+    result = s.toLowerAscii
+    if eqIgnoreAsciiCase(scheme, "https"): result.removeSuffix(":443")
+    elif eqIgnoreAsciiCase(scheme, "http"): result.removeSuffix(":80")
+    result.removeSuffix(':')
+  a == b or bare(a, scheme) == bare(b, scheme)
 
 func validScheme(s: string): bool =
   for ch in s:
@@ -208,29 +237,64 @@ func validPath(path, meth: string): bool =
   if path == "*": return meth == "OPTIONS"
   path.len > 0 and path[0] == '/' and ' ' notin path and '\t' notin path
 
+func countCookies*(fields: openArray[(string, string)]): int =
+  ## For joinCookies, in a trailer section.
+  for (name, _) in fields:
+    if name == "cookie": inc result
+
+func joinCookies*(fields: var seq[(string, string)]) =
+  ## Make one field, where the first is, of all `cookie` fields: a client may send one
+  ## for each cookie, as browsers do, and an application is to see them as over
+  ## HTTP/1.1 (RFC 9113 8.2.3, RFC 9114 4.2.1). In a new list, as the old one stays as
+  ## large as it was.
+  var size, count = 0
+  for i in 0 ..< fields.len:
+    if fields[i][0] == "cookie":
+      inc count
+      size += fields[i][1].len + 2
+  if count < 2: return
+  var rest = newSeqOfCap[(string, string)](fields.len - count + 1)
+  var at = -1
+  var joined = newStringOfCap(size)
+  for field in fields.mitems:
+    if field[0] != "cookie": rest.add move field
+    elif at < 0:
+      at = rest.len
+      joined.add field[1]
+      rest.add (move field[0], "")
+    else:
+      joined.add "; "
+      joined.add field[1]
+  rest[at][1] = move joined
+  fields = move rest
+
 type RequestHeadClass* = enum
   rhInvalid    ## malformed: reject the request / reset the stream
   rhRequest    ## a normal request (:method/:path/:scheme present, authority ok)
   rhWebSocket  ## RFC 8441/9220 Extended CONNECT with :protocol == "websocket"
   rhProtocol   ## an Extended CONNECT for another protocol: well-formed, answer 501
+  rhMethod     ## a method that this server does not have: likewise
 
 proc classifyRequestHead*(headers: openArray[(string, string)];
-                          meth, path, scheme, authority,
-                          protocol: var string): RequestHeadClass =
+                          meth, path, scheme, authority, protocol: var string;
+                          cookies: var int): RequestHeadClass =
   ## Validate a decoded h2/h3 request field list (RFC 9113 8.3 / RFC 9114
   ## 4.3): pseudo-header dedup and ordering (none after a regular field),
   ## unknown pseudo names, field name/value byte validation, the
-  ## authority-or-Host rule (RFC 9113 8.3.1), connection-specific fields, and
+  ## authority-or-Host rule (RFC 9113 8.3.1), a Host that differs from the
+  ## `:authority` (two targets, of which an application may check one and a proxy
+  ## in front have checked the other), connection-specific fields, and
   ## Extended CONNECT classification. Extracts the pseudo-header values into
-  ## the out-params. Pure (no live connection), so it is unit-testable.
+  ## the out-params, and counts the `cookie` fields (joinCookies). Pure (no live
+  ## connection), so it is unit-testable.
   ##
   ## On HTTP/3 this runs ahead of nghttp3, to which a malformed request is an
   ## error of the whole connection. So it must refuse all that nghttp3 refuses
   ## (nghttp3_http.c), or one bad request ends its neighbours again (#465).
   var seenMethod, seenPath, seenScheme, seenAuthority, seenProtocol = false
-  var hasHost = false
+  var host = -1
   var pseudoDone = false
-  for (name, val) in headers:
+  for i, (name, val) in headers:
     if name.len == 0: return rhInvalid
     if not validFieldValue(val): return rhInvalid
     if name[0] == ':':
@@ -257,11 +321,14 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
       pseudoDone = true
       if not validFieldName(name): return rhInvalid
       if name == "host":
-        if hasHost or not validAuthority(val): return rhInvalid
-        hasHost = true
+        if host >= 0 or not validAuthority(val): return rhInvalid
+        host = i
+      elif name == "cookie": inc cookies
       # RFC 9113 8.2.2 / RFC 9114 4.2: connection-specific fields.
       if isConnectionField(name) or name == "te" and val != "trailers":
         return rhInvalid
+  if seenAuthority and host >= 0 and
+      not sameAuthority(authority, headers[host][1], scheme): return rhInvalid
   # An Extended CONNECT websocket carries :protocol plus a full
   # :scheme/:path/:authority (unlike a plain CONNECT, which omits them and
   # we do not support).
@@ -280,9 +347,104 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
     # old generic check rejected the legal form and let the malformed one through
     # (#240.5).
     return rhInvalid
-  if not isKnownMethod(meth): return rhInvalid  # no silent GET fallback (#240.4)
+  let known = isKnownMethod(meth)               # no silent GET fallback (#240.4)
+  if not known and not isToken(meth): return rhInvalid
   if not validPath(path, meth) or not validScheme(scheme): return rhInvalid
   # RFC 9113 8.3.1 / RFC 9110 7.2: a request needs a target authority, from
   # :authority or a Host field.
-  if not seenAuthority and not hasHost: return rhInvalid
-  rhRequest
+  if not seenAuthority and host < 0: return rhInvalid
+  if known: rhRequest else: rhMethod
+
+# --- values with quoted strings (RFC 9110 5.6.4) -----------------------------
+
+func closingQuote(s: string, open: int): int =
+  ## Where the quoted string that opens at `open` ends, or -1. A backslash takes the
+  ## character behind it along.
+  result = open + 1
+  while result < s.len:
+    case s[result]
+    of '"': return result
+    of '\\': result += 2
+    else: inc result
+  result = -1
+
+iterator splitOutsideQuotes*(s: string, sep: char): string =
+  ## Like `split`, but a `sep` in a quoted string is part of it. A quote that opens
+  ## behind something else than `=`, or that is never closed, is an ordinary character.
+  var first = 0
+  var i = 0
+  var closed = true               # once one is not, no later one is: look only once
+  var before = '\0'               # the last character that is not a space
+  while i < s.len:
+    let c = s[i]
+    if c == '"' and before == '=' and closed:
+      let e = closingQuote(s, i)
+      if e >= 0: i = e
+      else: closed = false
+    elif c == sep:
+      yield s[first ..< i]
+      first = i + 1
+    if c notin {' ', '\t'}: before = c
+    inc i
+  yield s[first ..< s.len]
+
+func splitFromEnd*(s: string, sep: char): seq[string] =
+  ## `splitOutsideQuotes`, in the same order, but the quotes are paired from the end.
+  ## For a list that each proxy adds to: with a quote that it leaves open, a client can
+  ## then spoil only what it sent itself, not what the proxies put behind it.
+  var last = s.high
+  var i = s.high
+  var opened = true
+  while i >= 0:
+    if s[i] == '"' and opened:
+      var o = i - 1
+      while o >= 0:
+        if s[o] == '"':
+          var slash = o - 1
+          while slash >= 0 and s[slash] == '\\': dec slash
+          if (o - slash) mod 2 == 1: break       # not escaped
+          o = slash
+        else: dec o
+      if o >= 0: i = o
+      else: opened = false
+    elif s[i] == sep:
+      result.add s[i + 1 .. last]
+      last = i - 1
+    dec i
+  result.add s[0 .. last]
+  for k in 0 ..< result.len div 2: swap result[k], result[^(k + 1)]
+
+func unquoted*(v: string): string =
+  ## A parameter's value without the quotes around it. Of the backslashes in them only
+  ## those in front of a quote or a backslash are escapes: clients send
+  ## `filename="C:\dir\a.txt"` too.
+  if v.len < 2 or v[0] != '"' or v[^1] != '"': return v
+  if v.find('\\') < 0: return v[1 ..< v.high]
+  var i = 1
+  while i < v.high:
+    if v[i] == '\\' and i + 1 < v.high and v[i + 1] in {'"', '\\'}: inc i
+    result.add v[i]
+    inc i
+
+iterator fieldParams*(hv: string): (string, string) =
+  ## The parameters of `form-data; name="a"; filename="b;c"`, names in lower case and
+  ## values unquoted.
+  for part in splitOutsideQuotes(hv, ';'):
+    let eq = part.find('=')
+    if eq > 0: yield (part[0 ..< eq].strip.toLowerAscii, part[eq + 1 .. ^1].strip.unquoted)
+
+proc isEventStream*(contentType: string,
+                    extraHeaders: openArray[(string, string)]): bool =
+  ## Is a response with this head a stream of server-sent events? Both schedulers
+  ## have it take turns with the other responses of its urgency, like a WebSocket:
+  ## its events are small and are wanted when they happen, and by RFC 9218 alone they
+  ## would wait until a download that came before, or one that is not incremental, is
+  ## over.
+  const kind = "text/event-stream"
+  template names(value: string): bool =
+    value.len >= kind.len and cmpIgnoreCase(value[0 ..< kind.len], kind) == 0 and
+      (value.len == kind.len or value[kind.len] in {';', ' ', '\t'})
+  if names(contentType): return true
+  if contentType.len == 0:
+    for (name, value) in extraHeaders:
+      if cmpIgnoreCase(name, "content-type") == 0: return names(value)

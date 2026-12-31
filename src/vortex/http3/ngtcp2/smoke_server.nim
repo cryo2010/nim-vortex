@@ -59,7 +59,7 @@ proc vqEngineRecv(e: ptr VqEngine, pkt: ptr uint8, len: csize_t, peer: pointer,
   peerLen: csize_t, local: pointer, localLen: csize_t, nowNs: uint64) {.importc: "vq_engine_recv".}
 proc vqEnginePump(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_pump".}
 proc vqEngineNextExpiry(e: ptr VqEngine, nowNs: uint64): uint64 {.importc: "vq_engine_next_expiry_ns".}
-proc vqEngineHandleExpiry(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_handle_expiry".}
+proc vqEngineHandleExpiry(e: ptr VqEngine, nowNs, readNs: uint64) {.importc: "vq_engine_handle_expiry".}
 proc vqSubmitResponse(conn: ptr VqConn, sid: int64, status: cint, hdrs: ptr VqHeader,
   n: csize_t, body: ptr uint8, bodyLen: csize_t, fin: cint) {.importc: "vq_submit_response".}
 {.pop.}
@@ -147,7 +147,7 @@ proc main() =
       if n <= 0: break
       vqEngineRecv(gEngine, addr buf[0], n.csize_t, addr peer, plen.csize_t,
                    addr local, locLen.csize_t, nowNs())
-    vqEngineHandleExpiry(gEngine, nowNs())
+    vqEngineHandleExpiry(gEngine, nowNs(), nowNs())
     vqEnginePump(gEngine, nowNs())
 
 main()

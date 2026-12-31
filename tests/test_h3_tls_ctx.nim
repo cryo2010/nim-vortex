@@ -3,7 +3,7 @@
 ## These cover invariants no HTTP/3 client can observe: how many times the
 ## ngtcp2 ossl backend was initialized (#357), how long the certificate chain a
 ## repeated load installs ends up being (#354), and what a certificate reload
-## installs or refuses (#352, #353 -- a reload that fails only on the QUIC side
+## installs or refuses (#352 -- a reload that fails only on the QUIC side
 ## is one server.reloadTls rejects before it ever signals the loops, so there is
 ## no way in from Nim). The harness tests/vq_h3_tls_ctx.cpp compiles the shim's
 ## own translation unit to reach its internals, so this suite must NOT import
@@ -35,11 +35,10 @@ when not defined(plainHttp):
     {.importc: "vq_test_engine_subject", cdecl.}
   proc vqTestEngineHostSubject(e: pointer, buf: cstring, len: csize_t)
     {.importc: "vq_test_engine_host_subject", cdecl.}
-  # The real reload ABI, driven directly.
-  proc vqEngineReloadCert(e: pointer, certFile, keyFile: cstring,
-                          sni: pointer, sniLen: csize_t,
-                          clientCaPem: cstring): cint
-    {.importc: "vq_engine_reload_cert", cdecl.}
+  # The real reload ABI.
+  proc vqTestReload(e: pointer, certFile, keyFile, h1, c1, k1, h2, p2, pk2,
+                    clientCaPem: cstring): cint
+    {.importc: "vq_test_reload", cdecl.}
   proc vqEngineLastError(e: pointer): cstring
     {.importc: "vq_engine_last_error", cdecl.}
   proc vqEngineFree(e: pointer) {.importc: "vq_engine_free", cdecl.}
@@ -55,9 +54,6 @@ when not defined(plainHttp):
     {.importc: "vq_test_ticket_key_cycle", cdecl.}
   proc vqTestTicketHandshake(a, b: pointer): cint
     {.importc: "vq_test_ticket_handshake", cdecl.}
-  proc vqTestReloadWithSni(e: pointer, certFile, keyFile, h1, c1, k1,
-                           h2, p2, pk2: cstring): cint
-    {.importc: "vq_test_reload_with_sni", cdecl.}
   proc vqTestEngineHostCount(e: pointer): cint
     {.importc: "vq_test_engine_host_count", cdecl.}
   proc vqTestSniSubject(e: pointer, name: cstring, buf: cstring, len: csize_t)
@@ -169,9 +165,15 @@ when not defined(plainHttp):
     vqTestEngineHostSubject(e, buf.cstring, csize_t(buf.len))
     $cast[cstring](addr buf[0])
 
-  proc reload(e: pointer, cert = "", key = "", clientCa = ""): bool =
-    vqEngineReloadCert(e, cert.cstring, key.cstring, nil, 0,
-                       clientCa.cstring) == 0
+  proc reload(e: pointer, cert = dir / "leaf.pem", key = dir / "leaf.key",
+              h1 = "", c1 = "", k1 = "", h2 = "", p2 = "", pk2 = "",
+              clientCa = ""): bool =
+    ## A reload to the default certificate `cert`, the one the engines start with
+    ## unless given, and the per-host ones `h1` from files and `h2` from in-memory
+    ## PEM.
+    vqTestReload(e, cert.cstring, key.cstring, h1.cstring, c1.cstring,
+                 k1.cstring, h2.cstring, p2.cstring, pk2.cstring,
+                 clientCa.cstring) == 0
 
   proc sniSubject(e: pointer, name: string): string =
     ## What an h3 client asking for `name` is served, per the shim's own
@@ -179,13 +181,6 @@ when not defined(plainHttp):
     var buf = newString(512)
     vqTestSniSubject(e, name.cstring, buf.cstring, csize_t(buf.len))
     $cast[cstring](addr buf[0])
-
-  proc reloadSni(e: pointer, cert = "", key = "", h1 = "", c1 = "", k1 = "",
-                 h2 = "", p2 = "", pk2 = ""): bool =
-    ## A reload carrying a replacement per-host set: `h1` from files, `h2` from
-    ## in-memory PEM.
-    vqTestReloadWithSni(e, cert.cstring, key.cstring, h1.cstring, c1.cstring,
-                        k1.cstring, h2.cstring, p2.cstring, pk2.cstring) == 0
 
   suite "QUIC certificate reload is all or nothing (#352)":
     ## The reload used to write into the live SSL_CTX, certificate first then
@@ -246,8 +241,7 @@ when not defined(plainHttp):
       check "localhost" in subject(e)
 
     test "a certificate rotated without its key is refused":
-      # An empty key means "keep the configured one", which cannot match the
-      # new certificate. The pre-fix reload reported this as a success.
+      # The pre-fix reload reported this as a success.
       let e = engineFromPem(startCert, startKey)
       check e != nil
       defer: vqEngineFree(e)
@@ -265,108 +259,26 @@ when not defined(plainHttp):
       check vqTestEngineUsable(e) == 1
 
     test "a per-host context that will not rebuild fails the whole reload":
-      # The per-host rebuild is part of the same transaction, so a per-host
-      # certificate file that went bad between reloads must not leave the
-      # default context half-swapped.
+      # The per-host contexts are part of the same transaction, so a per-host
+      # certificate that is bad must not leave the default context half-swapped.
       let e = engineFromPem(startCert, startKey, "api.example.com",
                             dir / "api.pem", dir / "api.key")
       check e != nil
       defer: vqEngineFree(e)
       check "api.example.com" in hostSubject(e)
-      writeFile(dir / "api.pem", "-----BEGIN CERTIFICATE-----\nzzzz\n")
-      check not reload(e, betaCert, betaKey)
+      writeFile(dir / "junk.pem", "-----BEGIN CERTIFICATE-----\nzzzz\n")
+      check not reload(e, betaCert, betaKey, h1 = "api.example.com",
+                       c1 = dir / "junk.pem", k1 = dir / "api.key")
       check "api.example.com" in $vqEngineLastError(e)
       check "localhost" in subject(e)            # default context untouched
       check "api.example.com" in hostSubject(e)  # and so is the per-host one
       check vqTestEngineUsable(e) == 1
-      must("openssl req -x509 -newkey rsa:2048 -nodes -keyout " & dir &
-           "/api.key -out " & dir & "/api.pem -days 2 -subj /CN=api.example.com")
 
-  suite "a bare QUIC reload re-reads the configured material (#353)":
-    ## The engine keeps the material it was configured from, so a reload with no
-    ## paths means the same thing on QUIC as on TCP. It used to mean nothing at
-    ## all: the loop called readFile("") and the reload failed, so the certbot
-    ## pattern the project documents rotated HTTP/1.1 and HTTP/2 and left h3 on
-    ## the certificate loaded at startup.
-    test "a file-configured engine picks up the files replaced on disk":
-      let cert = dir / "rot.pem"
-      let key = dir / "rot.key"
-      must("openssl req -x509 -newkey rsa:2048 -nodes -keyout " & key &
-           " -out " & cert & " -days 2 -subj /CN=before.vortex")
-      let e = engineFromFiles(cert, key)
-      check e != nil
-      defer: vqEngineFree(e)
-      check "before.vortex" in subject(e)
-      must("openssl req -x509 -newkey rsa:2048 -nodes -keyout " & key &
-           " -out " & cert & " -days 2 -subj /CN=after.vortex")
-      check reload(e)                              # no paths: certbot's form
-      check "after.vortex" in subject(e)
-
-    test "explicit paths become what the next bare reload re-reads":
-      let e = engineFromPem(startCert, startKey)
-      check e != nil
-      defer: vqEngineFree(e)
-      let cert = dir / "roll.pem"
-      let key = dir / "roll.key"
-      must("openssl req -x509 -newkey rsa:2048 -nodes -keyout " & key &
-           " -out " & cert & " -days 2 -subj /CN=roll-one.vortex")
-      check reload(e, cert, key)
-      check "roll-one.vortex" in subject(e)
-      must("openssl req -x509 -newkey rsa:2048 -nodes -keyout " & key &
-           " -out " & cert & " -days 2 -subj /CN=roll-two.vortex")
-      check reload(e)
-      check "roll-two.vortex" in subject(e)
-
-    test "a PEM-configured engine keeps serving its bytes":
-      # Nothing to re-read, so the rebuild is a no-op for the default
-      # certificate. It must still report success: the per-host files are
-      # re-read on the same call.
-      let e = engineFromPem(startCert, startKey, "api.example.com",
-                            dir / "api.pem", dir / "api.key")
-      check e != nil
-      defer: vqEngineFree(e)
-      must("openssl req -x509 -newkey rsa:2048 -nodes -keyout " & dir &
-           "/api.key -out " & dir & "/api.pem -days 2 -subj /CN=api2.example.com")
-      check reload(e)
-      check "localhost" in subject(e)
-      check "api2.example.com" in hostSubject(e)
-
-    test "a bare reload on a PKCS#12 engine is a no-op that succeeds":
+    test "PEM files replace a PKCS#12 bundle":
       let e = engineFromP12(dir / "bundle.p12")
       check e != nil
       defer: vqEngineFree(e)
       check "localhost" in subject(e)
-      check reload(e)
-      check "localhost" in subject(e)
-
-    test "a certificate-only reload against a PKCS#12 bundle is refused":
-      # The mirror image of the key-only case below. Clearing the bundle leaves
-      # the key half with nothing to load, so this used to come back as a bare
-      # "certificate/key mismatch" instead of naming the one thing the operator
-      # has to change.
-      let e = engineFromP12(dir / "bundle.p12")
-      check e != nil
-      defer: vqEngineFree(e)
-      check not reload(e, betaCert, "")
-      check "certificate-only reload cannot replace a PKCS#12 bundle" in
-        $vqEngineLastError(e)
-      check "localhost" in subject(e)
-      check vqTestEngineUsable(e) == 1
-
-    test "a key-only reload against a PKCS#12 certificate is refused":
-      # Mirrors reloadTlsConfig: the bundle carries both halves and takes
-      # precedence, so a lone key would never be opened.
-      let e = engineFromP12(dir / "bundle.p12")
-      check e != nil
-      defer: vqEngineFree(e)
-      check not reload(e, "", betaKey)
-      check "PKCS#12" in $vqEngineLastError(e)
-      check "localhost" in subject(e)
-
-    test "explicit paths replace a PKCS#12 bundle":
-      let e = engineFromP12(dir / "bundle.p12")
-      check e != nil
-      defer: vqEngineFree(e)
       check reload(e, betaCert, betaKey)
       check "beta.vortex" in subject(e)
 
@@ -400,9 +312,9 @@ when not defined(plainHttp):
       check e != nil
       defer: vqEngineFree(e)
       check "old.vortex" in sniSubject(e, "old.example.com")
-      check reloadSni(e, h1 = "web.example.com", c1 = dir / "web.pem",
-                      k1 = dir / "web.key", h2 = "mem.example.com",
-                      p2 = memHostCert, pk2 = memHostKey)
+      check reload(e, h1 = "web.example.com", c1 = dir / "web.pem",
+                   k1 = dir / "web.key", h2 = "mem.example.com",
+                   p2 = memHostCert, pk2 = memHostKey)
       check vqTestEngineHostCount(e) == 2
       check "web.vortex" in sniSubject(e, "web.example.com")
       check "memh.vortex" in sniSubject(e, "mem.example.com")   # in-memory PEM
@@ -421,8 +333,8 @@ when not defined(plainHttp):
       defer: vqEngineFree(e)
       check vqTestEngineHostCount(e) == 0
       check "localhost" in sniSubject(e, "web.example.com")
-      check reloadSni(e, h1 = "web.example.com", c1 = dir / "web.pem",
-                      k1 = dir / "web.key")
+      check reload(e, h1 = "web.example.com", c1 = dir / "web.pem",
+                   k1 = dir / "web.key")
       check vqTestEngineHostCount(e) == 1
       check "web.vortex" in sniSubject(e, "web.example.com")
 
@@ -430,27 +342,24 @@ when not defined(plainHttp):
       let e = engineWithOldHost()
       check e != nil
       defer: vqEngineFree(e)
-      check not reloadSni(e, cert = betaCert, key = betaKey,
-                          h1 = "web.example.com", c1 = dir / "web.pem",
-                          k1 = dir / "no-such.key")
+      check not reload(e, cert = betaCert, key = betaKey,
+                       h1 = "web.example.com", c1 = dir / "web.pem",
+                       k1 = dir / "no-such.key")
       check "web.example.com" in $vqEngineLastError(e)   # names the host
       check "no-such.key" in $vqEngineLastError(e)       # and the file (#377)
       check "localhost" in subject(e)                    # default untouched
       check vqTestEngineHostCount(e) == 1                # host set untouched
       check "old.vortex" in sniSubject(e, "old.example.com")
 
-    test "an empty replacement set still rebuilds the configured hosts":
-      # Nothing to replace means the bare-reload behaviour, so the per-host
-      # files are re-read: there is deliberately no spelling for "drop every
-      # host", matching the TCP path.
+    test "an empty set leaves no host":
+      # The engine keeps no material. That a bare reloadTls() keeps the hosts is
+      # up to its caller, which has theirs (tests/test_tls_reload_h3.nim).
       let e = engineWithOldHost()
       check e != nil
       defer: vqEngineFree(e)
-      must("openssl req -x509 -newkey rsa:2048 -nodes -keyout " & dir &
-           "/old.key -out " & dir & "/old.pem -days 2 -subj /CN=old2.vortex")
-      check reloadSni(e)
-      check vqTestEngineHostCount(e) == 1
-      check "old2.vortex" in sniSubject(e, "old.example.com")
+      check reload(e)
+      check vqTestEngineHostCount(e) == 0
+      check "localhost" in sniSubject(e, "old.example.com")
 
   # Certificates with an explicitly stated validity window, for #379. Needs
   # openssl's -not_before/-not_after (3.5+); without them those cases are
@@ -514,8 +423,8 @@ when not defined(plainHttp):
       defer: vqEngineFree(e)
       check vqTestEngineHostCount(e) == 1
       check vqTestEngineServerPref(e) == 1
-      check reloadSni(e, h1 = "web.example.com", c1 = dir / "web.pem",
-                      k1 = dir / "web.key")
+      check reload(e, h1 = "web.example.com", c1 = dir / "web.pem",
+                   k1 = dir / "web.key")
       check vqTestEngineHostCount(e) == 1
       check vqTestEngineServerPref(e) == 1
 
@@ -623,6 +532,9 @@ when not defined(plainHttp):
          "/" & ca & "-client.pem -days 2")
   let ca1 = readFile(dir / "cca1.pem")
   let ca2 = readFile(dir / "cca2.pem")
+  const web = "web.example.com"
+  let webCert = dir / "web.pem"
+  let webKey = dir / "web.key"
 
   proc mtlsEngine(verify: int, caFile = "", caPem = "", host = ""): pointer =
     vqTestEngineNewMtls(startCert.cstring, startKey.cstring, cint(verify),
@@ -647,7 +559,7 @@ when not defined(plainHttp):
       for sni in ["", "web.example.com"]:
         check connect(e, "cca1", sni).ok
         check not connect(e, "cca2", sni).ok
-      check reload(e, clientCa = ca2)
+      check reload(e, h1 = web, c1 = webCert, k1 = webKey, clientCa = ca2)
       for sni in ["", "web.example.com"]:
         check not connect(e, "cca1", sni).ok
         check connect(e, "cca2", sni).ok
@@ -664,14 +576,14 @@ when not defined(plainHttp):
         check e != nil
         defer: vqEngineFree(e)
         check connect(e, "cca1", sni) == (true, false)
-        check reload(e)                        # same CA: still resumes
+        check reload(e, h1 = web, c1 = webCert, k1 = webKey)   # the same CA
         check connect(e, "cca1", sni, resume = true) == (true, true)
         check connect(e, "cca1", sni) == (true, false)
-        check reload(e, clientCa = ca1 & ca2)
+        check reload(e, h1 = web, c1 = webCert, k1 = webKey, clientCa = ca1 & ca2)
         # Still trusted, but on its certificate and not on the old session.
         check connect(e, "cca1", sni, resume = true) == (true, false)
         check connect(e, "cca1", sni) == (true, false)
-        check reload(e, clientCa = ca2)
+        check reload(e, h1 = web, c1 = webCert, k1 = webKey, clientCa = ca2)
         check connect(e, "cca1", sni, resume = true) == (false, false)
 
     test "the same for a CA file replaced on disk and a bare reload":

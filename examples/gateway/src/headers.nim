@@ -167,7 +167,7 @@ func unescaped(path: string, only: set[char]): string =
     result.add path[i]
     inc i
 
-func routePath*(target: string): string =
+func matchPath*(target: string): string =
   ## The path to match prefixes with: `/%61dmin` and `//admin` must not get around the
   ## route for what the origin may take them for. The origin gets the target as it came.
   for c in target.pathOf.unescaped(Letters + Digits + {'-', '.', '_', '~', '/'}):

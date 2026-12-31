@@ -8,6 +8,7 @@ from std/os import sleep
 import vortex/[settings, request, server, routing]
 import vortex/asyncdispatch
 import ./helper
+import ./h2client
 
 var drainCount: Atomic[int]
 
@@ -52,7 +53,8 @@ proc onDrainEveryWrite(req: Request, res: Response) {.gcsafe.} =
 type BeforeHead = ref object
   ## State of a producer whose first drain registration precedes its head.
   n: int                                 # 8 KiB chunks written so far
-  resumed: bool                          # the first registration has fired
+  waiting: bool                          # no head yet: a drain says nothing
+  resumed: bool                          # the first registration has fired since
   done: Future[void]                     # completed after finish (async route)
 
 const beforeHeadChunks = 512             # 4 MiB in 8 KiB writes
@@ -62,6 +64,9 @@ type DrainCb = proc (r: Response) {.gcsafe.}
 proc beforeHeadPump(st: BeforeHead): DrainCb {.gcsafe.} =
   ## The drain callback: resume writing, re-registering on backpressure.
   result = proc (r: Response) {.gcsafe.} =
+    if st.waiting:
+      r.onDrain(beforeHeadPump(st))
+      return
     st.resumed = true
     let chunk = repeat('b', 8192)
     while st.n < beforeHeadChunks:
@@ -91,13 +96,14 @@ proc onDrainBeforeHead(req: Request, res: Response) {.gcsafe.} =
   beforeHeadWrite(st, res)
 
 proc onDrainBeforeHeadAsync(req: Request, res: Response) {.async.} =
-  ## The same, with a loop pass between the registration and the head, so the
-  ## kick runs while the response is not streaming yet and has nothing to fire.
+  ## The same, with loop passes between the registration and the head. Nothing is
+  ## queued, so the callback is called on each, and registers again.
   ## Awaits the producer's end: a future that completes mid-stream closes the
   ## connection (the response was left unfinished).
-  let st = BeforeHead(done: newFuture[void]("beforeHead"))
+  let st = BeforeHead(waiting: true, done: newFuture[void]("beforeHead"))
   res.onDrain(beforeHeadPump(st))
   await sleepAsync(20)
+  st.waiting = false
   res.sendHead(Http200, "application/octet-stream")
   beforeHeadWrite(st, res)
   await st.done
@@ -204,7 +210,28 @@ proc answeredWithParkedDrain(fromWorker: bool): RequestHandler =
     else:
       res.send(Http200, "answered")
 
+var firstFires: Atomic[int]
+
+proc drainFirst(req: Request, res: Response) {.gcsafe.} =
+  ## Nothing is begun: the onDrain does all of it (#574).
+  let how = req.param("how")
+  firstFires.store(0)
+  ansBuffered.store(res.bufferedAmount)
+  res.onDrain(proc (r: Response) {.gcsafe.} =
+    firstFires.atomicInc
+    case how
+    of "send": r.send(Http200, "drained")
+    of "raise": raise newException(ValueError, "as a test")
+    else:
+      r.sendHead(Http200, "text/plain")
+      discard r.write("drain".toOpenArray(0, 4))
+      r.onDrain(proc (r: Response) {.gcsafe.} =
+        firstFires.atomicInc
+        discard r.write("ed".toOpenArray(0, 1))
+        r.finish()))
+
 var rt = newRouter()
+rt.get("/first/:how", drainFirst)
 rt.get("/answered-big", answeredBig)
 rt.get("/answered", answeredWithParkedDrain(fromWorker = false))
 rt.get("/answered-worker", answeredWithParkedDrain(fromWorker = true))
@@ -400,5 +427,49 @@ withServer(rt.toHandler, initVortexConfig(numThreads = 1), srv):
         check resp.count("HTTP/1.1 200") == ahead + 1
         # Not `check body == ...`: no dump of them all.
         check resp.count("\r\n\r\n" & repeat('A', answeredBigLen) & "HTTP/1.1") == ahead
+
+    for how in ["send", "stream", "raise"]:
+      let status = if how == "raise": 500 else: 200
+      let fires = if how == "stream": 2 else: 1
+      test "res.onDrain registered first, with nothing queued: " & how & " (#574)":
+        let s = connectTimeout(port, 5000)
+        defer: s.close()
+        for _ in 0 ..< 3:                # the connection goes on
+          s.send("GET /first/" & how & " HTTP/1.1\r\nHost: x\r\n\r\n")
+          let r = s.readHttpResponse(5000)
+          check r.head.startsWith("HTTP/1.1 " & $status)
+          check r.body == "drained" or how == "raise"
+          check firstFires.load == fires
+        var c = newH2TestConn(port)
+        var ask = ""
+        ask.addRequest(1, {":method": "GET", ":scheme": "http", ":authority": "x",
+                           ":path": "/first/" & how})
+        c.sendAll(ask)
+        let frames = c.readFrames(maxFrames = 100, timeoutMs = 700)
+        check decodeHeaders(frames.headerPayload(1))[0] == (":status", $status)
+        check firstFires.load == fires
+        c.close()
+
+      test "the same behind a response that waits for the client: " & how:
+        let s = newSocket(buffered = false)
+        defer: s.close()
+        var rcvbuf: cint = 4096
+        discard setsockopt(s.getFd, SOL_SOCKET, SO_RCVBUF, addr rcvbuf,
+                           SockLen(sizeof(rcvbuf)))
+        s.connect("127.0.0.1", port)
+        let ahead = s.fillUnread("GET /answered-big HTTP/1.1\r\nHost: x\r\n\r\n",
+                                 ansServed, ansBacklog)
+        firstFires.store(-1)
+        s.send("GET /first/" & how & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        check eventually(firstFires.load == 0)
+        os.sleep(100)
+        check ansBuffered.load > 0
+        check firstFires.load == 0       # nothing has drained
+        s.send("GET /answered-big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        let resp = s.recvUntilClose(5000)
+        check firstFires.load == fires
+        check resp.count("HTTP/1.1 200") == ahead + 1 + ord(how != "raise")
+        check resp.count("HTTP/1.1 500") == ord(how == "raise")
+        check resp.endsWith("\r\n\r\n" & repeat('A', answeredBigLen))
 
 echo "server shut down cleanly"

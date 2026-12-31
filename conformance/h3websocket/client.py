@@ -547,14 +547,14 @@ async def run_unaccepted(host, port):
 async def run_malformed(host, port):
     """A request vortex finds malformed is reset with H3_MESSAGE_ERROR.
 
-    An unknown method passes nghttp3, which closes the connection itself for what
-    it finds malformed.
+    A method that is no token passes nghttp3 (one that is merely unknown is
+    answered 501).
     """
     async with client_ctx(host, port) as client:
         client._http = H3Connection(client._quic)
         sid = client._quic.get_next_available_stream_id()
         client._http.send_headers(sid, [
-            (b":method", b"BREW"), (b":scheme", b"https"),
+            (b":method", b"BR EW"), (b":scheme", b"https"),
             (b":authority", b"server"), (b":path", b"/")], end_stream=True)
         client.transmit()
         code = await client.reset_of(sid, 5)

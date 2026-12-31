@@ -12,7 +12,7 @@
 import std/[httpcore, strutils, sequtils, uri, tables, json, options, typetraits, macros, times,
             sets]
 import ./connection
-from ./fieldrules import wireValue
+from ./fieldrules import wireValue, fieldParams, splitFromEnd, splitOutsideQuotes, isEventStream
 import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
 from ./oplog import opLog
@@ -20,7 +20,8 @@ import ./multipart
 import ./clientjson
 import ./clientcert
 export clientcert
-export multipart          # MultipartForm/MultipartFile + field/file accessors
+export multipart except urlEncodedPairs, parseUrlEncoded
+                          # MultipartForm/MultipartFile + field/file accessors
 import ./blockingguard
 import ./conditional
 export blockingguard
@@ -32,7 +33,7 @@ export PathParams, ResponseHeaders, WorkerStats
 import ./workerpool
 import ./filesource
 import ./loops
-export loops except loopOfThread, installAsync
+export loops except loopOfThread, installAsync, asyncAdapters, dispatcherDescriptors
 import ./http1/parser as h1parser
 import ./http1/codec as h1codec
 import ./http2/codec as h2codec
@@ -207,7 +208,7 @@ proc isAlive*(req: Request): bool =
   if req.stream == 0: true
   else: h2StreamAlive(c, req.stream)
 
-proc reqStateOf(core: ptr LoopCore, fd: int32, gen: uint32,
+proc reqStateOf*(core: ptr LoopCore, fd: int32, gen: uint32,
                 stream: uint32, serial: uint32): ptr RequestState =
   ## Resolve a handle's shared per-request state (connection.RequestState) by
   ## discriminating the carrier once: the H3Stream (fd < 0 is an h3 slot), the
@@ -238,6 +239,11 @@ template reqState(req: Request): ptr RequestState =
 
 template reqState(res: Response): ptr RequestState =
   reqStateOf(res.core, res.fd, res.gen, res.stream, res.serial)
+
+proc leftToFile(res: Response): bool =
+  ## `sendFile` has this response: nothing else may touch it. Loop thread only.
+  let rs = reqState(res)
+  rs != nil and rs.fileAnswer
 
 type KeptRequest {.acyclic.} = ref object of KeptEntry
   ## See `keep`.
@@ -279,6 +285,7 @@ proc knownRoute(req: Request): string =
 
 var endingSink {.threadvar.}: bool          ## endSink is running, for the request
 var endingSinkKey {.threadvar.}: ReqKey     ## this names
+var sinksToEnd {.threadvar.}: seq[BodyCb]   ## registered for it meanwhile
 
 proc bodyComplete*(req: Request): bool {.raises: [].} =
   ## True once the whole request body has really arrived: the chunked
@@ -333,20 +340,58 @@ proc bodyComplete*(req: Request): bool {.raises: [].} =
   except Exception:
     false
 
-proc endSink(req: Request, cb: BodyCb) =
+proc ended*(res: Response): bool {.gcsafe, raises: [].}
+
+proc endSink(req: Request, cb: BodyCb, made = 0) {.gcsafe.} =
   ## End a sink that can no longer get the body (it was delivered to another one,
   ## or the request is gone): one empty `last` call, in which `req.bodyComplete`
-  ## is false. Never nested for one request, so a sink that registers another
-  ## from that call does not recurse.
+  ## is false. Never nested for one request: one registered in that call gets its
+  ## own when that has returned.
+  ##
+  ## A sink that registers another in every such call would keep the thread for
+  ## ever. So after `maxCallDepth` of them the next has to wait for the next pass of
+  ## the loop, which makes one, and the one after it for the pass after that. Of
+  ## several only the last is kept, or they could multiply, and none once the
+  ## request is over, or it would go on for nobody. An HTTP/1.1 client that has closed
+  ## its side may be gone, or may be reading: then they are made slowly (`runSlow`).
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
-  if endingSink and endingSinkKey == key: return
+  if endingSink and endingSinkKey == key:
+    sinksToEnd.add cb
+    return
   let (was, wasKey) = (endingSink, endingSinkKey)
+  var wasToEnd = move sinksToEnd
   endingSink = true
   endingSinkKey = key
-  try: cb(toOpenArray("", 0, -1), true)
+  try:
+    var next = cb
+    var made = made
+    while true:
+      next(toOpenArray("", 0, -1), true)
+      req.core.letGo next
+      if sinksToEnd.len == 0: break
+      inc made
+      if made >= maxCallDepth:
+        if not Response(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream,
+                        serial: req.serial).ended:
+          let last = sinksToEnd.pop
+          let call = LaterCall(call: proc () {.gcsafe, raises: [].} =
+            req.core.nested:
+              noteDrainFire(req.core)
+              try: req.endSink(last, maxCallDepth - 1)
+              except Exception: discard)      # attachSink's do not raise
+          let c = if req.fd >= 0 and req.stream == 0: liveConn(req) else: nil
+          if c != nil and c.peerHalfClosed:
+            req.core.noteSlow()
+            req.core.slowPass.add call
+          else: req.core.nextPass.add call
+        for dropped in sinksToEnd.mitems: req.core.letGo dropped
+        break
+      next = sinksToEnd[0]
+      sinksToEnd.delete 0
   finally:
     endingSink = was
     endingSinkKey = wasKey
+    sinksToEnd = move wasToEnd
 
 template offLoopNoSnap(req: Request): bool =
   ## The fail-closed rule of `withCarrier` (#413), for the accessors that read
@@ -395,6 +440,9 @@ proc beginWorkerTask(res: Response, release: PinRelease) {.inline.} =
   workerTaskRelease = release
   workerTaskSet = true
   workerTaskAnswered = false
+
+var servesFile {.threadvar.}: bool
+  ## This thread runs the task that a `sendFile` on the loop thread dispatched.
 
 proc endWorkerTask() {.inline.} =
   ## Worker task end: later sends from this thread latch nothing.
@@ -505,7 +553,8 @@ proc headers*(res: Response): var ResponseHeaders =
   ## Response headers to send with the eventual `res.send`. Set them from
   ## middleware or a handler, e.g. `res.headers["X-Request-Id"] = id` or
   ## `res.headers.add("Set-Cookie", c)`; the `send` call's own `headers`
-  ## argument overrides these per name, and `sendHead` takes them too.
+  ## argument overrides these per name, and `sendHead` takes them too. After
+  ## `res.sendFile` it is too late: what is set then is discarded.
   ## Loop-thread only: do not touch from inside `req.blocking`
   ## (pass headers to `send` there instead). Off the loop thread it fails
   ## closed (#420): it hands back a thread-local scratch table, cleared on
@@ -524,6 +573,7 @@ proc headers*(res: Response): var ResponseHeaders =
     return staleScratch()             # off the loop: a sink (#420)
   if res.fd >= 0 and res.stream == 0 and liveConn(res) == nil:
     return staleScratch()             # finished h1 request: a sink (#407)
+  if res.leftToFile: return staleScratch()     # sendFile took what was there
   res.core.respHeaders.mgetOrPut(reqKey(res.fd, res.gen, res.stream, res.serial),
                                  ResponseHeaders())
 
@@ -543,6 +593,7 @@ proc trailers*(res: Response): var ResponseHeaders =
     return staleScratch()             # off the loop: a sink (#420)
   if res.fd >= 0 and res.stream == 0 and liveConn(res) == nil:
     return staleScratch()             # finished h1 request: a sink (#407)
+  if res.leftToFile: return staleScratch()     # as above
   res.core.respTrailers.mgetOrPut(reqKey(res.fd, res.gen, res.stream, res.serial),
                                   ResponseHeaders())
 
@@ -591,6 +642,12 @@ proc path*(req: Request): string =
   do:
     result = c.rbuf.substr(int(c.parser.pathStart),
                            int(c.parser.pathStart + c.parser.pathLen) - 1)
+    if result.startsWith('?'): result.insert "/"      # http://host?query
+
+proc h1AddedHost(c: ptr Connection): string =
+  ## See RequestParser.addedHost.
+  let (start, len) = c.parser.addedHost
+  if len > 0: result = c.rbuf.substr(int(start), int(start + len) - 1)
 
 proc nextField(req: Request, trailers: bool, at: var int,
                field: var (string, string)): bool =
@@ -623,6 +680,10 @@ proc nextField(req: Request, trailers: bool, at: var int,
       field = (c.rbuf.substr(int(hs.nameStart), int(hs.nameStart + hs.nameLen) - 1),
                c.rbuf.substr(int(hs.valStart), int(hs.valStart + hs.valLen) - 1))
       return true
+    if not trailers and at == fields[].len:
+      inc at
+      field = ("host", h1AddedHost(c))
+      return field[1].len > 0
 
 iterator items*(h: RequestHeaders): (string, string) =
   ## Yields (name, value) pairs (`for (n, v) in req.headers`). HTTP/2 and /3
@@ -657,6 +718,7 @@ proc header*(req: Request, name: string): string =
       if h1NameMatches(c, h, name):
         return c.rbuf.substr(int(h.valStart),
                              int(h.valStart + h.valLen) - 1)
+    if cmpIgnoreCase(name, "host") == 0: return h1AddedHost(c)
 
 proc headers*(req: Request): RequestHeaders {.inline.} =
   ## A read-only, case-insensitive view of the request headers, matching the
@@ -690,6 +752,7 @@ proc contains*(h: RequestHeaders, name: string): bool =
   do:
     for hs in c.parser.headers:               # HTTP/1: compare against the read buffer
       if h1NameMatches(c, hs, name): return true
+    return cmpIgnoreCase(name, "host") == 0 and c.parser.addedHost.len > 0
 
 # --- request trailers -------------------------------------------------------
 
@@ -807,23 +870,49 @@ proc clientCert*(req: Request): ClientCert =
     if snap != nil: tlscodec.certIdentity(snap.clientCertDer)
     else: tlscodec.peerCertIdentity(req.clientSsl)
 
+proc fieldValue(req: Request, name: string): string =
+  ## Every line of the header `name`, as the one list that they are (RFC 9110 5.3).
+  ## A proxy may add its element to a list as a line of its own (HAProxy does), so
+  ## `header`, the first line, can be all the client's. `name` is lowercase.
+  var lines = 0
+  template line(value: untyped) =
+    if lines > 0: result.add ", "
+    result.add value
+    inc lines
+  withCarrier(req, c, h3c):
+    for (n, v) in snap.headers:
+      if cmpIgnoreCase(n, name) == 0: line(v)
+  do:
+    let st = h3StreamPtr(h3c, uint64(req.stream))
+    if st != nil:
+      for (n, v) in st.headers:
+        if n == name: line(v)
+  do:
+    let st = h2Stream(c, req.stream)
+    if st != nil:
+      for (n, v) in st.headers:
+        if n == name: line(v)
+  do:
+    for h in c.parser.headers:
+      if h1NameMatches(c, h, name):
+        line(c.rbuf.substr(int(h.valStart), int(h.valStart + h.valLen) - 1))
+
 proc forwardedFor*(req: Request): seq[string] =
   ## The X-Forwarded-For chain parsed left (origin client) to right (nearest
-  ## proxy), trimmed; empty if the header is absent. A client can forge this
-  ## header, so trust an entry only for the hops you actually control: combine
-  ## it with remoteAddress and a known-proxy policy before treating the leftmost
-  ## value as the client IP.
-  let xff = req.header("x-forwarded-for")
-  if xff.len == 0: return @[]
-  for part in xff.split(','):
+  ## proxy), trimmed, over all lines of the header; empty if it is absent. A
+  ## client can forge this header, so trust an entry only for the hops you
+  ## actually control: `clientIp` does that for the proxies in
+  ## `settings.trustedProxies`.
+  for part in req.fieldValue("x-forwarded-for").split(','):
     let p = part.strip
     if p.len > 0: result.add p
 
 proc fromTrustedProxy*(req: Request): bool =
   ## True when the direct peer is in `settings.trustedProxies` (which must be
-  ## non-empty). Forwarding headers (`X-Forwarded-*`, RFC 7239 Forwarded) are
-  ## believed only from such a peer -- a request straight from a client can forge
-  ## them, so with no trustedProxies configured this is always false (fail safe).
+  ## non-empty). Forwarding headers (`X-Forwarded-*` or RFC 7239 Forwarded, see
+  ## `settings.forwardedHeaders`) are believed only from such a peer -- a request
+  ## straight from a client can forge them, so with no trustedProxies configured
+  ## this is always false (fail safe).
   req.core != nil and req.core.config.trustedProxies.len > 0 and
     isTrustedProxy(req.remoteAddress, req.core.config.trustedProxies)
 
@@ -831,41 +920,42 @@ type ForwardedElem = tuple[forr, proto, host: string]
 
 proc parseForwarded(hdr: string): seq[ForwardedElem] =
   ## RFC 7239 Forwarded -> its elements (client-most first), each with the for /
-  ## proto / host params (surrounding quotes stripped, keys lowercased).
-  for elem in hdr.split(','):
+  ## proto / host params (surrounding quotes stripped, keys lowercased). One without
+  ## any of them counts as well: it is still what some proxy said. `hdr` may be of
+  ## several lines: a quote left open on the client's hides no later one, as the
+  ## quotes are paired from the end.
+  for elem in splitFromEnd(hdr, ','):
+    if elem.strip.len == 0: continue
     var e: ForwardedElem
-    for param in elem.split(';'):
-      let eq = param.find('=')
-      if eq < 0: continue
-      let k = param[0 ..< eq].strip.toLowerAscii
-      var v = param[eq+1 .. ^1].strip
-      if v.len >= 2 and v[0] == '"' and v[^1] == '"': v = v[1 ..< v.len-1]
+    for (k, v) in fieldParams(elem):
       case k
       of "for": e.forr = v
       of "proto": e.proto = v
       of "host": e.host = v
       else: discard
-    if e.forr.len > 0 or e.proto.len > 0 or e.host.len > 0: result.add e
+    result.add e
 
 proc forwardedElems(req: Request): seq[ForwardedElem] =
-  ## parseForwarded(req.header("forwarded")), cached once per request so a
+  ## The parsed Forwarded header, cached once per request so a
   ## handler reading several of forwardedProto / forwardedHost / clientIp /
   ## scheme / isSecure parses the header only once. On the worker path there is
   ## no live cache to reuse (the same rule as url/query), so parse directly.
-  ## Off the loop with no snapshot `header` reads "" (#413), so this is empty
+  ## Off the loop with no snapshot `fieldValue` reads "" (#413), so this is empty
   ## without touching the loop's request state (#420).
-  if req.snap != nil or req.offLoopNoSnap:
-    return parseForwarded(req.header("forwarded"))
+  template parsed(): seq[ForwardedElem] =
+    parseForwarded(req.fieldValue("forwarded"))
+  if req.snap != nil or req.offLoopNoSnap: return parsed()
   let rs = reqState(req)
-  if rs == nil: return parseForwarded(req.header("forwarded"))
+  if rs == nil: return parsed()
   if not rs.fwdCached:
-    rs.cachedForwarded = parseForwarded(req.header("forwarded"))
+    rs.cachedForwarded = parsed()
     rs.fwdCached = true
   rs.cachedForwarded
 
 proc fwdIp(s: string): string =
   ## Extract the bare IP from an RFC 7239 for= node (`ip`, `ip:port`,
   ## `"[v6]:port"`, `_obfuscated`); returns the token unchanged if it isn't one.
+  ## Some proxies write a port or brackets in X-Forwarded-For too.
   var v = s.strip(chars = {'"'})
   if v.startsWith("["):
     let rb = v.find(']')
@@ -873,52 +963,74 @@ proc fwdIp(s: string): string =
   if v.count(':') == 1: return v[0 ..< v.find(':')]   # ipv4:port
   v
 
+type ClientView = object
+  ## What the trusted proxies say about the client's request; "" = nothing.
+  ip, proto, host: string
+
+proc fromForwarded(req: Request): ClientView =
+  ## Each element was written by the hop that the one to its right names, and the
+  ## last one by the direct peer. So go left for as long as those are trusted: the
+  ## last element read is by the outermost trusted proxy, about the client. Of the
+  ## proto and host, the outermost that a trusted proxy gave counts.
+  result.ip = req.remoteAddress
+  let elems = req.forwardedElems
+  for i in countdown(elems.high, 0):
+    let e = elems[i]
+    if e.proto.len > 0: result.proto = e.proto
+    if e.host.len > 0: result.host = e.host
+    if e.forr.len == 0: break        # by whom the next one is, nobody says
+    result.ip = fwdIp(e.forr)
+    if not isTrustedProxy(result.ip, req.core.config.trustedProxies): break
+
+proc lastElement(list: string): string =
+  ## Even when it is empty: what is before it was there when the proxy came to it.
+  list[list.rfind(',') + 1 .. ^1].strip
+
+proc usesForwarded(req: Request): bool =
+  req.core.config.usesForwarded
+
 proc forwardedProto*(req: Request): string =
-  ## The client-facing scheme ("https"/"http") the outermost trusted proxy saw,
-  ## from RFC 7239 Forwarded (proto=) or X-Forwarded-Proto; "" when not behind a
-  ## trusted proxy or unset. Prefer `req.scheme` / `req.isSecure`, which fold it
-  ## in.
+  ## The client-facing scheme ("https"/"http") that a trusted proxy saw, from
+  ## X-Forwarded-Proto, or from RFC 7239 Forwarded (proto=) if
+  ## `settings.forwardedHeaders` says so; "" when not behind a trusted proxy or
+  ## unset. Prefer `req.scheme` / `req.isSecure`, which fold it in.
+  ##
+  ## Of several X-Forwarded-Proto values the last counts, the only one that is sure
+  ## to be from a proxy: nothing in the header tells whose the others are.
   if not req.fromTrustedProxy: return ""
-  let fwd = req.forwardedElems
-  if fwd.len > 0 and fwd[0].proto.len > 0: return fwd[0].proto.toLowerAscii
-  let xfp = req.header("x-forwarded-proto")
-  if xfp.len > 0: return xfp.split(',')[0].strip.toLowerAscii
+  if req.usesForwarded: req.fromForwarded.proto.toLowerAscii
+  else: req.fieldValue("x-forwarded-proto").lastElement.toLowerAscii
 
 proc forwardedHost*(req: Request): string =
-  ## The Host the client sent to a trusted proxy, from RFC 7239 Forwarded
-  ## (host=) or X-Forwarded-Host; "" when not behind a trusted proxy or unset.
-  ## Folded into `req.host`.
+  ## The Host the client sent to a trusted proxy, from X-Forwarded-Host, or from
+  ## RFC 7239 Forwarded (host=) if `settings.forwardedHeaders` says so; "" when not
+  ## behind a trusted proxy or unset. Of several X-Forwarded-Host values the last
+  ## counts, as for `forwardedProto`. Folded into `req.host`.
   if not req.fromTrustedProxy: return ""
-  let fwd = req.forwardedElems
-  if fwd.len > 0 and fwd[0].host.len > 0: return fwd[0].host
-  let xfh = req.header("x-forwarded-host")
-  if xfh.len > 0: return xfh.split(',')[0].strip
+  if req.usesForwarded: req.fromForwarded.host
+  else: req.fieldValue("x-forwarded-host").lastElement
 
 proc clientIp*(req: Request): string =
   ## The origin client's IP behind a trusted proxy chain. Walks the forwarded
-  ## chain (RFC 7239 for= elements, else X-Forwarded-For) from the nearest proxy
+  ## chain (X-Forwarded-For, or RFC 7239 for= elements if
+  ## `settings.forwardedHeaders` says so) from the nearest proxy
   ## outward and returns the first address that is NOT itself a trusted proxy --
   ## what the outermost trusted proxy actually saw. Only trusted hops are peeled,
   ## so a client-forged prefix can't move the result. Falls back to
   ## `remoteAddress` when not behind a trusted proxy.
-  if not req.fromTrustedProxy: return req.remoteAddress
-  var chain: seq[string]
-  let fwd = req.forwardedElems
-  if fwd.len > 0:
-    for e in fwd:
-      if e.forr.len > 0: chain.add fwdIp(e.forr)   # left = client-most
-  else:
-    chain = req.forwardedFor
+  result = req.remoteAddress
+  if not req.fromTrustedProxy: return
+  if req.usesForwarded: return req.fromForwarded.ip
+  let chain = req.forwardedFor
   for i in countdown(chain.high, 0):
-    if not isTrustedProxy(chain[i], req.core.config.trustedProxies): return chain[i]
-  if chain.len > 0: return chain[0]
-  req.remoteAddress
+    result = fwdIp(chain[i])
+    if not isTrustedProxy(result, req.core.config.trustedProxies): return
 
 proc isSecure*(req: Request): bool =
   ## True if the request arrived over TLS (HTTPS, or HTTP/2 over TLS) or QUIC
   ## (HTTP/3 is always encrypted). Use it to gate Secure cookies, HSTS, and a
   ## plaintext->HTTPS redirect. Behind a trusted proxy it reflects the forwarded
-  ## proto (X-Forwarded-Proto / Forwarded), so termination at the proxy is seen
+  ## proto (see `forwardedProto`), so termination at the proxy is seen
   ## as secure. Off the loop thread with no request snapshot it is false
   ## (#420), like the other accessors.
   let fp = req.forwardedProto
@@ -990,7 +1102,7 @@ proc originAllowed*(req: Request, allowed: openArray[string],
 
 proc host*(req: Request): string =
   ## The request's host: behind a trusted proxy the forwarded host
-  ## (X-Forwarded-Host / RFC 7239 Forwarded host=); otherwise the :authority
+  ## (see `forwardedHost`); otherwise the :authority
   ## pseudo-header for HTTP/2 and HTTP/3, or the Host header for HTTP/1.1 ("" if
   ## absent). Use it to build an absolute URL, e.g. a plaintext -> HTTPS redirect.
   let fwd = req.forwardedHost
@@ -1010,9 +1122,18 @@ proc contentLength*(req: Request): int =
   do:
     result = if c.parser.chunked: c.chunkBody.len else: c.parser.bodyLen
 
+proc targetUri(target: string): Uri =
+  ## The request target as a Uri. parseUri is for references: it takes the first
+  ## segment of `//admin/x` for a host, and what follows a `#`, which no target has,
+  ## for a fragment. A check of the path would then see another than the router does.
+  let q = target.find('?')
+  result = initUri()
+  result.path = if q < 0: target else: target[0 ..< q]
+  if q >= 0: result.query = target[q + 1 .. ^1]
+
 template lazyUrl(store: untyped, target: string): Uri =
   if not store.urlCached:
-    store.cachedUrl = parseUri(target)
+    store.cachedUrl = targetUri(target)
     store.urlCached = true
   store.cachedUrl
 
@@ -1020,16 +1141,18 @@ template lazyQuery(store: untyped, rawQuery: string):
     Table[string, string] =
   if not store.queryCached:
     store.cachedQuery.clear()          # storage is reused across requests
-    for (key, value) in decodeQuery(rawQuery):
+    for (key, value) in urlEncodedPairs(rawQuery):
       store.cachedQuery[key] = value   # duplicate keys: last one wins
     store.queryCached = true
   store.cachedQuery
 
 proc url*(req: Request): Uri =
   ## The request target parsed as a Uri (so `req.url.path` excludes the
-  ## query string). Parsed lazily on first access, cached per request.
+  ## query string). Only `path` and `query` are ever set, both as they were sent.
+  ## Parsed lazily on first access, cached per request. To guard a part of the site
+  ## by its path, see `routePath`.
   let snap = snapOf(req)
-  if snap != nil: return parseUri(snap.target)  # no live cache to reuse
+  if snap != nil: return targetUri(snap.target)  # no live cache to reuse
   if req.offLoopNoSnap: return        # fail closed off the loop (#420)
   let rs = reqState(req)
   if rs == nil: return
@@ -1038,10 +1161,12 @@ proc url*(req: Request): Uri =
 proc query*(req: Request): Table[string, string] =
   ## Decoded query parameters, built lazily on first access and cached
   ## per request. Duplicate keys keep the last value; use
-  ## `decodeQuery(req.url.query)` directly if you need every occurrence.
+  ## `decodeQuery(req.url.query)` of std/uri directly if you need every occurrence.
+  ## Other than this it also yields a pair of two empty strings for nothing between
+  ## two `&`, as in `a=1&&b=2`; skip those.
   let snap = snapOf(req)
   if snap != nil:
-    for (k, v) in decodeQuery(parseUri(snap.target).query): result[k] = v
+    for (k, v) in urlEncodedPairs(targetUri(snap.target).query): result[k] = v
     return
   if req.offLoopNoSnap: return        # fail closed off the loop (#420)
   let rs = reqState(req)
@@ -1089,9 +1214,13 @@ proc form*(req: Request): FormFields =
   ## are on `req.files`. Reads `req.body` (bounded by `maxBodySize`) and parses on
   ## each call, so bind it once (`let f = req.form`) rather than indexing
   ## repeatedly; loop thread only (not inside `blocking:`).
+  ##
+  ## Raises `FormLimitError` for an urlencoded body with over 10,000 fields and one
+  ## more for every 16 bytes: so many tiny ones would take many times its size in
+  ## memory. Catch it to answer 413.
   case req.mediaType
   of "application/x-www-form-urlencoded":
-    for (k, v) in decodeQuery(req.body): result.s.add (k, v)
+    result.s = parseUrlEncoded(req.body)
   of "multipart/form-data":
     let boundary = multipartBoundary(req.header("content-type"))
     if boundary.len > 0: result.s = parseMultipart(req.body, boundary).fields
@@ -1115,7 +1244,7 @@ proc files*(req: Request): UploadedFiles =
 proc parseAcceptHeader(h: string): seq[tuple[tok: string, q: float]] =
   ## Split an Accept-style header into (token, q) pairs, lowercased. A missing
   ## q defaults to 1.0; an unparseable q means 0.0 (the entry is not acceptable).
-  for part in h.split(','):
+  for part in splitOutsideQuotes(h, ','):
     let s = part.strip
     if s.len == 0: continue
     var tok = s
@@ -1123,7 +1252,7 @@ proc parseAcceptHeader(h: string): seq[tuple[tok: string, q: float]] =
     let semi = s.find(';')
     if semi >= 0:
       tok = s[0 ..< semi].strip
-      for p in s[semi + 1 .. ^1].split(';'):     # parameters after the token
+      for p in splitOutsideQuotes(s[semi + 1 .. ^1], ';'):     # parameters after the token
         let eq = p.find('=')
         if eq > 0 and p[0 ..< eq].strip.toLowerAscii == "q":
           try: q = parseFloat(p[eq + 1 .. ^1].strip)
@@ -1327,8 +1456,26 @@ proc withSecHeaders*(core: ptr LoopCore,
         break
     if not present: result.add (bn, bv)
 
+proc varyBeyond(have, more: string): string =
+  ## The names in the `Vary` value `more` that `have` does not list.
+  for part in more.split(','):
+    let name = part.strip
+    var listed = name.len == 0
+    for known in have.split(','):
+      if cmpIgnoreCase(known.strip, name) == 0: listed = true
+    if not listed: result.add (if result.len > 0: ", " else: "") & name
+
 proc `[]=`*(h: var ResponseHeaders, name, value: string) =
-  ## Set `name` to `value`, replacing any existing value(s) for that name.
+  ## Set `name` to `value`, replacing any existing value(s) for that name. `Vary` is
+  ## added to: each layer knows only what its own part of the response depends on, and
+  ## with one of them missing a cache answers wrongly. `del` it to start anew.
+  var value = value
+  if cmpIgnoreCase(name, "vary") == 0:
+    var all = ""
+    for (n, v) in h.s:
+      if cmpIgnoreCase(n, name) == 0: all.add (if all.len > 0: ", " else: "") & v
+    let new = varyBeyond(all, value)
+    if all.len > 0: value = all & (if new.len > 0: ", " else: "") & new
   for i in 0 ..< h.s.len:
     if cmpIgnoreCase(h.s[i][0], name) == 0:
       h.s[i] = (name, value)
@@ -1370,12 +1517,18 @@ proc mergedWith*(h: ResponseHeaders,
                  sendArg: openArray[(string, string)]): seq[(string, string)] =
   ## Combine pending `res.headers` with a `send` call's `headers`: the send
   ## argument wins per name (its own duplicates preserved), while pending
-  ## headers whose name the send argument does not set are kept.
+  ## headers whose name the send argument does not set are kept, and so is what a
+  ## pending `Vary` lists beyond the argument's (see `[]=`).
   for (pn, pv) in h.s:
     var overridden = false
-    for (sn, _) in sendArg:
-      if cmpIgnoreCase(pn, sn) == 0: overridden = true; break
+    var rest = ""
+    for (sn, sv) in sendArg:
+      if cmpIgnoreCase(pn, sn) == 0:
+        if cmpIgnoreCase(pn, "vary") != 0: (overridden = true; break)
+        rest = varyBeyond(sv, if overridden: rest else: pv)
+        overridden = true
     if not overridden: result.add (pn, pv)
+    elif rest.len > 0: result.add (pn, rest)
   for pair in sendArg: result.add pair
 
 proc dropRanges*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
@@ -1407,7 +1560,7 @@ proc fireAnsweredDrain(core: ptr LoopCore, c: ptr Connection) {.raises: [].} =
   ## the response is over (#408). On HTTP/1.1 `bufferedAmount` is the whole
   ## connection's pending output, so `await res.drained()` (or `res.onDrain`)
   ## can register before any head while an earlier pipelined response is still
-  ## queued; only sendHead arms such a registration, and a buffered `send`
+  ## queued, and a buffered `send`
   ## used to go straight on to the keep-alive reset, which dropped the callback
   ## with the rest of the request state, so the coroutine stayed parked for
   ## good. Fired after `responded` is set, so the callback observes
@@ -1436,7 +1589,7 @@ proc applyResponse*(core: ptr LoopCore, c: ptr Connection, stream: uint32,
       result = h2Respond(c, code, stream, core.dateStr, core.serverHeader,
                          ct, h, body, core.altSvc, core.secHeaders)
     else:
-      if c.rs.responded: return false
+      if c.rs.responded or c.rs.fileAnswer: return false
       result = true
       c.rs.responded = true
       # Answered before the body arrived: the connection closes after this
@@ -1658,12 +1811,15 @@ proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
     push(res.core.outbox, OutMsg(
       fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
       code: int32(code), data: packResponse(contentType, headers, body),
-      answer: answer, release: res.pinRelease))
+      answer: answer, forFile: servesFile, release: res.pinRelease))
     res.markWorkerAnswered()
     return
   # On HTTP/1.1 and HTTP/2 the request is looked up once: whether there is a response
   # to cut need only be asked if this one was not taken (#478).
   if res.fd < 0 and res.cutStreamed(): return
+  # Below, a send after sendFile is dropped where the state is at hand. It must not
+  # use up the headers, though: those are the file's.
+  if res.core.respHeaders.len > 0 and res.leftToFile: return
   if answer == akCompressed:
     res.core.dropRanges(reqKey(res.fd, res.gen, res.stream, res.serial))
   if not applyOnLoop(res, int(code), contentType, headers, body):
@@ -1679,7 +1835,7 @@ proc failTask(res: Response) =
     push(res.core.outbox, OutMsg(
       fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
       code: 500, data: packResponse("text/plain", [], msg), answer: akFailed,
-      release: res.pinRelease))
+      forFile: servesFile, release: res.pinRelease))
     res.markWorkerAnswered()
 
 when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
@@ -1763,17 +1919,27 @@ proc withPending*(res: Response,
   @headers
 
 proc codingFor*(res: Response, code: int, contentType: string, length: int64,
-                headers: openArray[(string, string)]): string =
+                headers: openArray[(string, string)]):
+               tuple[varies: bool, coding: string] =
   ## Internal: the content coding the server applies to this response, or "" if it
-  ## goes out as it is. `length` is -1 for a body of unknown length. `headers` are
-  ## all of the response (see withPending).
+  ## goes out as it is. `varies` if the client's Accept-Encoding decided that, which
+  ## the response then has to say (varyByCoding). `length` is -1 for a body of unknown
+  ## length. `headers` are all of the response (see withPending).
   when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
     # A 206 of several ranges has its Content-Range fields in the body (#490).
     if not res.core.config.compress or code == 206 or
         length in 0'i64 ..< compressMinSize or
         not compressibleType(contentType) or encodingSettled(headers):
-      return ""
-    result = chooseEncoding(res.request)
+      return
+    result = (true, chooseEncoding(res.request))
+
+proc varyByCoding*(headers: openArray[(string, string)]): seq[(string, string)] =
+  ## Internal: `headers` for a response whose coding goes by the client's
+  ## Accept-Encoding, compressed or not: without the `Vary`, a cache may give the copy
+  ## of one client to another.
+  var all = ResponseHeaders(s: @headers)
+  all["vary"] = "accept-encoding"             # joins one that is there
+  all.s
 
 proc codedHeaders*(headers: openArray[(string, string)],
                    coding: string): seq[(string, string)] =
@@ -1782,17 +1948,13 @@ proc codedHeaders*(headers: openArray[(string, string)],
   ## application's entity tag names, so the tag becomes a weak one (RFC 9110
   ## 8.8.3): it still answers If-None-Match with a 304, and no longer lets
   ## If-Range join parts of two codings. Ranges are not offered (#490).
-  var vary = ""
   for (n, v) in headers:
     case n.toLowerAscii
     of "accept-ranges": discard
     of "etag": result.add (n, if v.startsWith("W/"): v else: "W/" & v)
-    of "vary": vary.add (if vary.len > 0: ", " else: "") & v
     else: result.add (n, v)
   if coding.len > 0: result.add ("content-encoding", coding)
-  if "accept-encoding" notin vary.toLowerAscii:
-    vary.add (if vary.len > 0: ", " else: "") & "accept-encoding"
-  result.add ("vary", vary)
+  result = varyByCoding(result)
 
 proc toHeaderPairs(j: JsonNode): seq[(string, string)] =
   ## Header pairs from a JSON object: string values pass through, others are
@@ -1811,8 +1973,8 @@ proc sendBody(res: Response, code: HttpCode, body: openArray[char],
     if res.core.config.compress and body.len >= compressMinSize:
       let all = res.withPending(headers)
       let allCt = contentTypeOf(all)
-      let enc = res.codingFor(int(code), if allCt.len > 0: allCt else: defaultCt,
-                              body.len, all)
+      let (varies, enc) = res.codingFor(
+        int(code), if allCt.len > 0: allCt else: defaultCt, body.len, all)
       var packed = ""
       when defined(httpBrotli):
         if enc == "br": packed = brotli(body)
@@ -1824,6 +1986,9 @@ proc sendBody(res: Response, code: HttpCode, body: openArray[char],
         # A Content-Type set in res.headers wins over `writeCt`, as ever.
         sendRaw(res, code, packed, if allCt.len > 0: "" else: writeCt,
                 codedHeaders(all, enc), akCompressed)
+        return
+      if varies:
+        sendRaw(res, code, body, writeCt, varyByCoding(headers))
         return
   sendRaw(res, code, body, writeCt, headers)
 
@@ -1961,6 +2126,8 @@ when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
       else:
         res.send(HttpCode(400), "400 Bad Request")
       return false
+    if req.fd < 0 or req.stream != 0:
+      req.core.holdBody(reqKey(req.fd, req.gen, req.stream, req.serial), r.data.len)
     # Store the decoded body so req.body returns it (h2/h3 overwrite st.body;
     # h1 uses a dedicated field since its body is a slice of the read buffer).
     if req.fd < 0:
@@ -1981,7 +2148,8 @@ proc informational*(res: Response, code: HttpCode,
   ## Send a 1xx informational response (e.g. 103 Early Hints) NOW, ahead of the
   ## final response; the handler then continues and later calls `send`. May be
   ## called several times. Loop-thread only (a sync or async handler, before any
-  ## `blocking:`); a no-op once the final response is sent. Implemented for
+  ## `blocking:`); a no-op once the final response is sent, or left to `sendFile`.
+  ## Implemented for
   ## HTTP/1.1 and HTTP/2; over HTTP/3 it is currently a no-op (pending an nghttp3
   ## submit_info binding), so treat early hints as best-effort. Also a no-op for
   ## an HTTP/1.0 client, which would take the first head for the response, and for
@@ -1989,7 +2157,7 @@ proc informational*(res: Response, code: HttpCode,
   let ci = int(code)
   if ci < 100 or ci > 199 or ci == 101: return
   if currentThreadId() != res.core.threadId: return   # loop-thread only
-  if res.fd < 0: return                                # h3: not yet supported
+  if res.fd < 0 or res.leftToFile: return              # h3: not yet supported
   let c = liveConn(res)
   if c == nil: return
   if res.stream != 0:
@@ -2027,6 +2195,7 @@ proc redirect*(res: Response, location: string, permanent = false,
   ## body (RFC 9110 15.4) -- use these to redirect a POST/PUT/PATCH so it is not
   ## silently downgraded to GET. For a plaintext-listener -> HTTPS redirect:
   ## `res.redirect("https://" & req.host & req.url.path, permanent = true)`.
+  ## Not to a path from the request alone: `//evil.example` there is another site.
   ## Serve HTTPS with HSTS (securityHeaders) so subsequent requests skip the
   ## plaintext hop entirely.
   let code =
@@ -2072,7 +2241,9 @@ proc serveContent*(req: Request, res: Response, body: openArray[char],
   # Whether the whole body would go out compressed (#490): then its 304 has the
   # headers of that response, and a date in If-Range is no proof that the client's
   # part is of the uncompressed one, as both have the same Last-Modified.
-  let coded = res.codingFor(200, contentType, size, res.withPending(hdrs)).len > 0
+  let (varies, coding) = res.codingFor(200, contentType, size, res.withPending(hdrs))
+  let coded = coding.len > 0
+  if varies: hdrs = varyByCoding(hdrs)          # a 304 and a 206 too
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       etag, lastModified, isGetHead)
@@ -2321,7 +2492,10 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## the first sink was given any of it, no sink sees all of it and
   ## `req.bodyComplete` is false. One made after the body was delivered, or after
   ## the request is gone, gets a single empty `last` call with
-  ## `req.bodyComplete` false. What a replaced `manualAck` sink had not
+  ## `req.bodyComplete` false (one made in such a call, once that has returned, or
+  ## on a later pass of the loop if there is no end to them, and then not at all once
+  ## the request is over).
+  ## What a replaced `manualAck` sink had not
   ## acknowledged is credited to the peer then; its later acks count for nothing
   ## over HTTP/2 and HTTP/3.
   ##
@@ -2472,19 +2646,8 @@ proc ackBody*(req: Request, n: int) =
 
 # --- streaming responses ----------------------------------------------------
 
-proc ended*(res: Response): bool {.raises: [].} =
-  ## True once this response can carry no more body: `finish` or `abort` ran
-  ## (including the internal abort of a body that missed its declared
-  ## Content-Length), a buffered `send` answered it, or its stream or
-  ## connection is gone. False before any response and while a streamed body
-  ## is open. On an ended response `write` returns false and is a no-op,
-  ## `drained()` completes on the next turn of the event loop and `onDrain` is
-  ## a no-op (#408); a drain callback or `drained()` wait still parked when
-  ## any of those events ends the response is fired once. This is the check a
-  ## producer loop must make (or stop on a false `write`): one that ignores
-  ## both never finishes its source. A WebSocket carrier is not "ended" here
-  ## (its drain is its own). Loop-thread only: true from any other thread,
-  ## like `req.isAlive` reporting false there.
+proc over(res: Response): bool {.raises: [].} =
+  ## `ended`, but for a file that is still on its way.
   if currentThreadId() != res.core.threadId: return true
   try:
     let rs = reqState(res)
@@ -2504,6 +2667,23 @@ proc ended*(res: Response): bool {.raises: [].} =
     c.ws == nil and rs.responded and not rs.respStreaming
   except Exception:
     true   # the lookups only raise on a table they just checked
+
+proc ended*(res: Response): bool {.raises: [].} =
+  ## True once this response can carry no more body: `finish` or `abort` ran
+  ## (including the internal abort of a body that missed its declared
+  ## Content-Length), a buffered `send` answered it, `sendFile` has it, or its
+  ## stream or connection is gone. False before any response and while a streamed body
+  ## is open. On an ended response `write` returns false and is a no-op,
+  ## `drained()` completes on the next turn of the event loop and `onDrain` is
+  ## a no-op (#408); a drain callback or `drained()` wait still parked when
+  ## any of those events ends the response is fired once. This is the check a
+  ## producer loop must make (or stop on a false `write`): one that ignores
+  ## both never finishes its source. A WebSocket carrier is not "ended" here
+  ## (its drain is its own). Loop-thread only: true from any other thread,
+  ## like `req.isAlive` reporting false there.
+  if res.over: return true
+  try: res.leftToFile
+  except Exception: true
 
 proc fireEndedDrain(res: Response, cb: var RespDrain) {.raises: [].} =
   ## HTTP/1.1 half of #408 (the h2/h3 codecs carry their own): deliver the drain
@@ -2584,15 +2764,18 @@ proc queueDrainKick(core: ptr LoopCore, rs: ptr RequestState,
 
 proc h1ArmHeadDrain(res: Response) {.raises: [].} =
   ## HTTP/1.1 half of onDrain's arming for a registration made BEFORE the head
-  ## (#403): onDrain marks c.respBackedUp only on a streaming response, so a
-  ## callback registered first sat unmarked, and flushOut never fired it once
-  ## the body backed up. Mark it now that the response streams, AFTER the head's
-  ## own flush so it is not fired inside sendHead, and owe it a loop pass in
-  ## case the buffer is already empty and no drain event will come.
+  ## (#403) and not fired yet. Mark it AFTER the head's own flush, before which
+  ## openHead cleared the mark, so that it is not fired inside sendHead, and owe
+  ## it a loop pass in case the buffer is already empty and no drain event will
+  ## come.
   let c = liveConn(res)
   if c == nil or c.rs.onRespDrain == nil or not c.rs.respStreaming: return
   c.respBackedUp = true
   queueDrainKick(res.core, addr c.rs, reqKey(res.fd, res.gen, 0, res.serial))
+
+proc openHead(res: Response, code: HttpCode, contentType: string,
+              headers: openArray[(string, string)],
+              contentLength: int, forFile: bool) {.raises: [], gcsafe.}
 
 proc sendHead*(res: Response, code: HttpCode, contentType = "",
                headers: openArray[(string, string)] = [],
@@ -2607,8 +2790,15 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
   ##
   ## A 204 or 304 has no body, so its head is the whole response: it carries no
   ## framing, `contentLength` is ignored, and `write` and `finish` do nothing.
+  openHead(res, code, contentType, headers, contentLength, forFile = false)
+
+proc openHead(res: Response, code: HttpCode, contentType: string,
+              headers: openArray[(string, string)],
+              contentLength: int, forFile: bool) =
+  ## `sendHead`, also for sendFile, whose response no one else may open.
   try:
     if currentThreadId() != res.core.threadId: return
+    if not forFile and res.leftToFile: return
     let code = finalCode(code)
     if bodilessStatus(int(code)):
       sendRaw(res, code, "", "", headers)
@@ -2630,8 +2820,9 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
     # Negotiate streaming compression up front: it drops Content-Length (the
     # compressed size is unknown -> chunked) and adds Content-Encoding + Vary.
     let wireCt = if ct.len > 0: ct else: contentTypeOf(userHeaders)
-    let enc = res.codingFor(int(code), wireCt, contentLength, userHeaders)
+    let (varies, enc) = res.codingFor(int(code), wireCt, contentLength, userHeaders)
     if enc.len > 0: userHeaders = codedHeaders(userHeaders, enc)
+    elif varies: userHeaders = varyByCoding(userHeaders)
     # Inject the security-headers baseline here too (a streaming response's head;
     # merged once, not per chunk).
     let hdrs = withSecHeaders(res.core, userHeaders)
@@ -2722,6 +2913,8 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
       kickConn(res)
       return
     c.rs.noteStatus(int(code))
+    c.eventStream = isEventStream(ct, hdrs)
+    c.respBackedUp = false              # see h1ArmHeadDrain
     if c.parser.httpMethod == HttpHead:
       # HEAD carries no body. The caller declared a length (file serving):
       # report it as the Content-Length a GET would return -- length-delimited
@@ -2785,9 +2978,10 @@ proc h1AppendBody(c: ptr Connection, framing: RespFraming,
     c.wbuf.setLen(oldLen + data.len)
     copyMem(addr c.wbuf[oldLen], unsafeAddr data[0], data.len)
 
-proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
-  ## `write` without a share of the loop's time, for sendFile, which writes one
-  ## chunk for each that a worker has read.
+proc writeChunk(res: Response, data: openArray[char],
+                forFile: bool): bool {.raises: [].} =
+  ## `write` without a share of the loop's time, also for sendFile, which writes one
+  ## chunk for each that a worker has read, and into whose body nobody else may.
   try:
     if currentThreadId() != res.core.threadId: return false
     if res.fd < 0:
@@ -2799,6 +2993,7 @@ proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
           # so a producer resumed on an ended response stops (#408).
           let st = h3StreamPtr(h3c, uint64(res.stream))
           if st == nil or not st.rs.respStreaming or
+              st.rs.fileAnswer != forFile or
               not h3c.live(uint64(res.stream)): return false
           when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
             let comp = h3RespComp(h3c, uint64(res.stream))
@@ -2819,7 +3014,8 @@ proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
       # peer, a HEAD closed at its head) or past rpStreaming used to report
       # writable whenever the connection buffer had room.
       let st = h2Stream(c, res.stream)
-      if st == nil or st.respPhase != rpStreaming: return false
+      if st == nil or st.respPhase != rpStreaming or
+          st.rs.fileAnswer != forFile: return false
       when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
         if st.rs.respComp != nil:
           let z = compChunk(st.rs.respComp, data, false)
@@ -2830,7 +3026,7 @@ proc writeChunk(res: Response, data: openArray[char]): bool {.raises: [].} =
       discard h2StreamWrite(c, res.stream, data)
       flushConn(res)
       return h2Writable(res)
-    if not c.rs.respStreaming: return false
+    if not c.rs.respStreaming or c.rs.fileAnswer != forFile: return false
     if c.parser.httpMethod == HttpHead: return true   # no body on HEAD
     c.respBodyWritten += data.len   # reconciled vs respContentLength at finish() (#248)
     when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
@@ -2881,21 +3077,21 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
   ## `{.raises: [].}` (the body is contained) so it composes in strict-effect
   ## async bodies -- a producer's `if not res.write(chunk): await res.drained()`.
   if currentThreadId() != res.core.threadId: return false
-  result = writeChunk(res, data)
+  result = writeChunk(res, data, forFile = false)
   noteWrite(res, data.len)
   if result and res.turnSpent: result = false
 
 proc answerDue*(res: Response): bool {.raises: [].} =
   ## Internal, for the adapters: the response has ended, or will without the
   ## handler, as it is a file that workers read. Loop thread only.
-  if res.ended: return true
-  let rs = try: reqState(res) except Exception: nil
-  rs != nil and rs.fileAnswer
+  res.ended
 
 proc endedByApp(res: Response) =
   ## `finish` or `abort` of a response under way: no onDisconnect after it.
   let rs = reqState(res)
   if rs != nil and rs.responded: dropGone(res.core, rs[])
+
+proc finishBody(res: Response, forFile: bool) {.raises: [], gcsafe.}
 
 proc finish*(res: Response) {.raises: [].} =
   ## Terminate a streaming response: the chunked 0-chunk plus any `res.trailers`
@@ -2910,8 +3106,13 @@ proc finish*(res: Response) {.raises: [].} =
   ## false, `drained()` completes on the next loop turn, `onDrain` is a no-op.
   ## So does the abort `finish` turns into when a declared Content-Length was
   ## missed.
+  finishBody(res, forFile = false)
+
+proc finishBody(res: Response, forFile: bool) =
+  ## `finish`, also for sendFile, whose body only its last chunk ends.
   try:
     if currentThreadId() != res.core.threadId: return
+    if not forFile and res.leftToFile: return
     res.endedByApp()
     # Pull any pending res.trailers (loop-thread only, so no lock needed).
     var trailers: seq[(string, string)]
@@ -2930,7 +3131,7 @@ proc finish*(res: Response) {.raises: [].} =
               if z.len > 0: discard h3StreamWrite(h3c, uint64(res.stream), z)
               h3SetRespComp(h3c, uint64(res.stream), nil, "")
           h3StreamFinish(h3c, uint64(res.stream), trailers)
-          if ended(res): dropEndedFields(res)
+          if over(res): dropEndedFields(res)
           flushConn(res)                      # as in sendHead
       return
     let c = liveConn(res)
@@ -2951,7 +3152,7 @@ proc finish*(res: Response) {.raises: [].} =
             st.rs.respComp = nil
             st.rs.respEnc = ""
       h2StreamFinish(c, res.stream, trailers)   # fires a parked drain (#408)
-      if ended(res): dropEndedFields(res)
+      if over(res): dropEndedFields(res)
       flushConn(res)
       return
     if not c.rs.respStreaming: return
@@ -3002,14 +3203,36 @@ proc armDrain(res: Response, rs: ptr RequestState) =
   ## delivers it, and queue one loop pass (runDrainKicks) that fires it if the
   ## response is already fully drained, for when no event is owed at all.
   ## h3 needs no mark (its writable callback checks the backlog, not a flag), only
-  ## the loop pass. An h1 registration made before the head is marked by sendHead
-  ## (h1ArmHeadDrain).
+  ## the loop pass.
   if res.fd >= 0:
     let c = liveConn(res)
     if c != nil:
       if res.stream != 0: h2ArmDrain(c, res.stream)
       elif c.rs.respStreaming: c.respBackedUp = true
+      # else runDrainKicks marks it, so that sendHead does not call it.
   queueDrainKick(res.core, rs, reqKey(res.fd, res.gen, res.stream, res.serial))
+
+proc setDrain(res: Response, cb: proc(res: Response) {.gcsafe.}) =
+  let captured = cb
+  # The h3 reflush path cannot pass the handle words, so the callback closes
+  # over the Response itself; the h1/h2 invocations pass words equal to
+  # `held`'s, so one closure shape serves all three carriers.
+  let held = res
+  let rs = reqState(res)
+  if rs == nil: return
+  if rs.onRespDrain == nil: rs.onRespDrain = RespDrain()
+  let replaced = move rs.onRespDrain.app     # freed last (as in dropGone)
+  rs.onRespDrain.app = proc(core: ptr LoopCore, fd: int32, gen: uint32,
+                            stream: uint32) {.gcsafe.} =
+    forgetReported()
+    try: captured(held)
+    except Exception as e:
+      let req = Request(core: held.core, fd: held.fd, gen: held.gen,
+                        stream: held.stream, serial: held.serial)
+      req.reportError(e)
+      if not held.responded: req.failRequest()   # there is nothing to cut
+      raise
+  armDrain(res, rs)
 
 proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## Register a one-shot callback fired (loop thread) once the streaming
@@ -3025,7 +3248,9 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## its own callback without recursing; but it can fire synchronously inside a
   ## LATER `res.write` on the same response, whose flush runs the drain path. A
   ## producer that re-registers from its callback without writing is fired
-  ## again on every loop pass while drained (effectively a setImmediate). A
+  ## again on every loop pass while drained (effectively a setImmediate). Over
+  ## HTTP/1.1, once the client has closed its side, one that writes nothing is called
+  ## every 10 ms only, and after `writeTimeout` without output the request is ended. A
   ## later registration replaces an unfired one, but no `await res.drained()`.
   ##
   ## Ending the response fires one still pending, on every protocol (#408):
@@ -3055,27 +3280,9 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## this one, up to a fixed depth; past that they run once it has returned. So do not
   ## poll the async dispatcher (`waitFor`) in a callback until another was made.
   if currentThreadId() != res.core.threadId: return
-  let captured = cb
-  # The h3 reflush path cannot pass the handle words, so the callback closes
-  # over the Response itself; the h1/h2 invocations pass words equal to
-  # `held`'s, so one closure shape serves all three carriers.
-  let held = res
-  let rs = reqState(res)
-  if rs == nil: return
   # An ended response has no drain left to report, and its state may already
   # be the next request's (h1 keep-alive): never store a callback on it (#408).
-  if ended(res): return
-  if rs.onRespDrain == nil: rs.onRespDrain = RespDrain()
-  let replaced = move rs.onRespDrain.app     # freed last (as in dropGone)
-  rs.onRespDrain.app = proc(core: ptr LoopCore, fd: int32, gen: uint32,
-                            stream: uint32) {.gcsafe.} =
-    forgetReported()
-    try: captured(held)
-    except Exception as e:
-      Request(core: held.core, fd: held.fd, gen: held.gen, stream: held.stream,
-              serial: held.serial).reportError(e)
-      raise
-  armDrain(res, rs)
+  if not ended(res): setDrain(res, cb)
 
 proc addDrainWaiter*(res: Response, waiter: DrainWaiter) =
   ## Internal, for the adapters: resume `waiter` when an onDrain registered now would
@@ -3153,15 +3360,27 @@ proc runDrainKicks*(core: ptr LoopCore): int {.discardable, raises: [].} =
           core.hooks.flushHook(core.loopPtr, fd, gen)
         if not core.callDrain(cb, fd, gen, stream): cut()
         continue
-      # h1: drained means the write buffer is empty. With bytes still queued,
-      # mark the response (a registration made before sendHead, or one the
-      # flag missed) so the write interest flushOut armed delivers it. Before
-      # the head, sendHead marks it (h1ArmHeadDrain).
-      if not c.rs.respStreaming: continue
+      # h1: drained means the write buffer is empty. With bytes still queued, of
+      # an earlier response if this one has no head yet, mark the response so
+      # that the write interest flushOut armed delivers it. A WebSocket's is left
+      # to the teardown, as over HTTP/2.
+      if c.ws != nil: continue
       if pendingOut(c) > 0:
         c.respBackedUp = true
         continue
       c.respBackedUp = false
+      if c.peerHalfClosed and not core.inSlow:
+        # One that registers itself again each time and writes nothing would keep the
+        # thread busy for a client that may be gone. It may also be reading, so it is
+        # called on, but slowly, until eventloop.leftOver ends the request.
+        if c.stall.taken != c.rs.idleAt: c.rs.idleKicks = 0
+        c.rs.idleAt = c.stall.taken
+        inc c.rs.idleKicks
+        if c.rs.idleKicks > maxCallDepth:
+          core.noteSlow()
+          core.slowKicks.add (fd, gen, stream, serial)
+          c.rs.drainKickQueued = true
+          continue
       if not core.callDrain(c.rs.onRespDrain, fd, gen, 0): cut()
     except Exception: cut()
   int(core.drainFires - fires)
@@ -3231,14 +3450,14 @@ proc abort*(res: Response) {.raises: [].} =
         let h3c = h3ConnOf(res.core, res.fd, res.gen)
         if h3c != nil:
           h3StreamAbort(h3c, uint64(res.stream))   # fires a parked drain
-          if ended(res): dropEndedFields(res)
+          if over(res): dropEndedFields(res)
           flushConn(res)                      # the reset, as in sendHead
       return
     let c = liveConn(res)
     if c == nil: return
     if res.stream != 0:
       h2StreamAbort(c, res.stream)                 # fires a parked drain
-      if ended(res): dropEndedFields(res)
+      if over(res): dropEndedFields(res)
       flushConn(res)
       return
     if not (c.rs.respStreaming or c.rs.fileDue): return
@@ -3258,11 +3477,74 @@ proc abort*(res: Response) {.raises: [].} =
   except Exception:
     discard
 
+macro notesJumps*(left, handled, body: untyped): untyped =
+  ## Internal, for `runBlock`: `body`, with `left` set right before each `return`,
+  ## `break` and `continue` that leaves it, and `handled` to the exception that is
+  ## being handled there. Not before one that only may leave it: an unlabelled `break`
+  ## in the block of some other template, which can be a loop.
+  let flag = left                      # `walk` cannot capture a parameter
+  let note = newStmtList(newAssignment(left, ident"true"),
+                         newAssignment(handled, newCall(bindSym"getCurrentException")))
+  proc walk(n: NimNode, inLoop, inBlock, inCall: bool, labels: seq[string]): NimNode =
+    var (inLoop, inBlock, inCall, labels) = (inLoop, inBlock, inCall, labels)
+    case n.kind
+    of RoutineNodes: return n          # what returns there is another proc
+    of nnkReturnStmt:
+      result = newStmtList()
+      if n[0].kind in {nnkEmpty, nnkIdent, nnkSym} + nnkLiterals:
+        result.add copyNimTree(note), n
+      else:                            # the value may raise, and is no part of the jump
+        let value = if n[0].kind == nnkAsgn: n[0]        # the compiler was here
+                    else: newAssignment(ident"result", n[0])
+        result.add value, copyNimTree(note), newTree(nnkReturnStmt, newEmptyNode())
+      return
+    of nnkBreakStmt, nnkContinueStmt:
+      let stays =
+        if n[0].kind != nnkEmpty: $n[0] in labels
+        else: inLoop or inCall or (inBlock and n.kind == nnkBreakStmt)
+      return if stays: n else: newStmtList(copyNimTree(note), n)
+    of nnkForStmt, nnkWhileStmt: inLoop = true
+    of nnkBlockStmt, nnkBlockExpr:
+      inBlock = true
+      if n[0].kind != nnkEmpty: labels.add $n[0]
+    of nnkCallKinds: inCall = true
+    else: discard
+    result = n
+    for i in 0 ..< n.len: result[i] = walk(n[i], inLoop, inBlock, inCall, labels)
+    if n.kind in {nnkFinally, nnkDefer}:
+      # It runs after the jump, and may raise yet.
+      let was = genSym(nskLet, "was")
+      result[0] = newStmtList(newLetStmt(was, flag), newAssignment(flag, ident"false"),
+                              result[0], newAssignment(flag, was))
+  walk(body, false, false, false, @[])
+
+template runBlock*(body, finished, raised: untyped) =
+  ## Internal: `body`, then `finished`, also if it is left by a `return`, `break` or
+  ## `continue`, or `raised` if an exception leaves it. Not an `except`, whose raise
+  ## would tell the compiler that any exception can come out of the caller, which
+  ## chronos refuses. `finally` knows only the current exception, and that can be one
+  ## that code around the block, or in it, is handling: with that, only a jump that is
+  ## noted is one. Another, hidden in a template, counts as raised, so that a failure
+  ## never looks like a success.
+  let outer = getCurrentException()
+  var left, atEnd = false
+  var handled = outer
+  # `atEnd = true` is unreachable when `body` ends in a `return`: silence that.
+  {.push warning[UnreachableCode]: off.}
+  try:
+    notesJumps(left, handled, body)
+    atEnd = true
+  finally:
+    let current = getCurrentException()
+    if atEnd or current == nil or (left and current in [outer, handled]): finished
+    else: raised
+  {.pop.}
+
 template stream*(res: Response, code: HttpCode, contentType: string,
                  headers: openArray[(string, string)], body: untyped) =
   ## Block form of a streamed response: send the head, run `body`, then
-  ## `finish()` on clean exit -- or `abort()` if `body` raises, so the client
-  ## sees an incomplete transfer rather than a well-formed truncation (the
+  ## `finish()` on clean exit, a `return` too -- or `abort()` if `body` raises, so
+  ## the client sees an incomplete transfer rather than a well-formed truncation (the
   ## exception propagates). The body emits chunks with `res.write(chunk)`
   ## (sync, returns false under backpressure) or, in an `{.async.}` handler with
   ## an async adapter, `await res.write(chunk)` (write + await the drain):
@@ -3275,17 +3557,7 @@ template stream*(res: Response, code: HttpCode, contentType: string,
   ## application/octet-stream -- pass a text/* content-type to enable
   ## compression).
   sendHead(res, code, contentType, headers)
-  var streamCompleted = false
-  # `streamCompleted = true` is unreachable when the caller's `body` ends in a
-  # `return` (a legitimate way to end a stream), so silence that here.
-  {.push warning[UnreachableCode]: off.}
-  try:
-    body
-    streamCompleted = true
-  finally:
-    if streamCompleted: finish(res)
-    else: abort(res)
-  {.pop.}
+  runBlock(body, finish(res), abort(res))
 
 template stream*(res: Response, code: HttpCode, contentType: string,
                  body: untyped) =
@@ -3307,6 +3579,7 @@ proc failRequest*(req: Request) =
     let ws = WebSocket(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream)
     if ws.isAlive: ws.close(1011)
   let res = response(req)
+  if res.leftToFile: return
   if res.responded: res.abort()
   else: res.send(Http500, "500 Internal Server Error")
 
@@ -3370,7 +3643,8 @@ proc onDisconnect*(req: Request, cb: proc(req: Request) {.gcsafe.}) {.raises: []
   ## On HTTP/1.1 a client that closes only its sending side looks the same as one
   ## that left, so `cb` runs for it as well. The response can still be sent, and
   ## such a client receives it. Until it is, the connection stays open, also for a
-  ## client that did leave: end the request, in `cb` or soon after.
+  ## client that did leave: end the request, in `cb` or soon after. If nothing of the
+  ## request is at work any more, `writeTimeout` ends it.
   ##
   ## Loop thread only, asserted: in a `blocking:` body it fails. Register before
   ## the block; `cb` can run while the body does.
@@ -3600,17 +3874,12 @@ template withSseScope(res: Response, s, sseHeaders, sseRetry, body: untyped) =
   ## definition scope, instead of wherever the block is written.
   block:
     var s = res.sse(sseHeaders, sseRetry)
-    var sseCompleted = false
-    try:
-      body
-      sseCompleted = true
-    finally:
-      if sseCompleted: s.close()
-      else: s.abort()
+    runBlock(body, s.close(), s.abort())
 
 macro withSse*(res: Response, args: varargs[untyped]): untyped =
   ## Block form for a finite stream: opens an SSE stream bound to `s`, runs
-  ## `body`, then closes it (aborting on exception, like `res.stream`). Named
+  ## `body`, then closes it, after a `return` too (aborting on exception, like
+  ## `res.stream`). Named
   ## `withSse` (not `sse`) to avoid clashing with the `res.sse(...)` handle
   ## constructor, following the `withLock`/`withFile` scoped-resource idiom.
   ##
@@ -3757,6 +4026,29 @@ keepRequest = proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
         kept.left = left(c.rs.responded and not c.rs.respStreaming)
         kept.snap = snapshotRequest(req, body = not kept.left)
     core.putKept(key, kept)
+  except Exception: discard
+
+dropBody = proc (core: ptr LoopCore, key: ReqKey): bool {.nimcall, gcsafe,
+                                                           raises: [].} =
+  ## A file that a worker sends is a whole response too: its handler can add nothing.
+  let req = Request(core: core, fd: key[0], gen: key[1], stream: key[2],
+                    serial: key[3])
+  template drop(st, streaming: untyped) =
+    result = st.rs.fileAnswer or (st.rs.responded and not streaming)
+    if result:
+      st.body = ""
+      st.rs.jsonCached = false
+      st.rs.cachedJson = nil
+  try:
+    if req.fd < 0:
+      when not defined(plainHttp):
+        let h3c = h3ConnOf(core, req.fd, req.gen)
+        let st = if h3c != nil: h3StreamPtr(h3c, uint64(req.stream)) else: nil
+        if st != nil: drop(st, st.rs.respStreaming)
+    else:
+      let c = liveConn(req)
+      let st = if c != nil: h2Stream(c, req.stream) else: nil
+      if st != nil: drop(st, st.respPhase == rpStreaming)
   except Exception: discard
 
 type PoolSaturatedError* = object of CatchableError
@@ -3914,7 +4206,7 @@ proc acquireDispatchPin(req: Request, kind: PinKind): bool =
       if kind != pkFileChunk:
         let h3c = h3ConnOf(req.core, req.fd, req.gen)
         let st = if h3c != nil: h3StreamPtr(h3c, uint64(req.stream)) else: nil
-        if st != nil: req.core.h3slots[idx].held.hold(req.stream, st.body.len)
+        if st != nil: req.core.h3slots[idx].held.hold(req.stream, st.body.len + st.headHeld)
         h3SyncHold(req.core, idx)
   else:
     let c = liveConn(req)
@@ -3929,7 +4221,7 @@ proc acquireDispatchPin(req: Request, kind: PinKind): bool =
     acquirePin(req.core, c, kind)
     if req.stream != 0 and kind != pkFileChunk:
       let st = h2Stream(c, req.stream)
-      if st != nil: c.h2Held.hold(req.stream, st.body.len)
+      if st != nil: c.h2Held.hold(req.stream, st.body.len + st.headHeld)
   true
 
 proc dispatchBlocking*(req: Request, fn: BlockingProc) {.raises: [].} =
@@ -3975,6 +4267,8 @@ proc blockingDataTrampoline(user, core: pointer, fd: int32, gen: uint32,
   let lc = cast[ptr LoopCore](core)
   let req = workerReq(lc, fd, gen, stream, serial)
   let res = response(req)
+  servesFile = true
+  defer: servesFile = false
   runWorkerBody(lc, req, res):
     fn(req, res, data)
 
@@ -3992,6 +4286,9 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
   ## where it is: it has the request's snapshot, and `fn` emits the one message
   ## that releases the task's pin. For any other handle neither exists, so the
   ## loop is asked to dispatch.
+  ##
+  ## From the call on the response is the file's: a second `sendFile` does nothing,
+  ## and whoever waits for the response to drain is told that it has ended.
   try:
     if currentThreadId() != req.core.threadId:
       let res = response(req)
@@ -4007,6 +4304,7 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
           kind: omSendFile, fd: req.fd, gen: req.gen, stream: req.stream,
           serial: req.serial, user: cast[pointer](fn), data: data))
       return
+    if response(req).leftToFile: return
     if req.core.pool == nil:
       blockingDataTrampoline(cast[pointer](fn), cast[pointer](req.core),
                              req.fd, req.gen, req.stream, req.serial,
@@ -4023,7 +4321,10 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
         return
     # The worker's answer comes back through the outbox, so it is not in yet.
     let rs = reqState(req)
-    if rs != nil and not rs.responded: rs.fileAnswer = true
+    if rs != nil and not rs.responded:
+      rs.fileAnswer = true
+      var drain = move rs.onRespDrain
+      req.core.endDrain(drain, req.fd, req.gen, req.stream)
   except Exception:
     discard
 
@@ -4186,7 +4487,7 @@ proc requestGone(req: Request): GoneWhy =
     raise newException(ValueError,
       "an awaited req.blocking belongs on the request's own loop thread")
   let rs = reqState(req)
-  if rs != nil and not rs.fileAnswer and not response(req).ended: return gwOpen
+  if rs != nil and not response(req).ended: return gwOpen
   # Asked while the state exists as well: an h3 stream whose WebSocket the client
   # closed stays until the client has ended its side.
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
@@ -4282,7 +4583,7 @@ proc emitFileStart*(res: Response, status: int, contentType: string,
     kind: omFileStart, fd: res.fd, gen: res.gen, stream: res.stream,
     serial: res.serial,
     code: int32(status), data: packResponse(contentType, headers, firstChunk),
-    file: file, n64: totalLen,
+    file: file, n64: totalLen, forFile: servesFile,
     release: res.pinRelease))
   res.markWorkerAnswered()
 
@@ -4333,7 +4634,7 @@ proc dispatchNextRead(res: Response, file: sink FileSource) =
   ## the file used to be read, hop by hop, into a stream that drops it. This
   ## also covers the drain callback teardownStream fires for a parked read
   ## (parkNextRead). Dropping `file` closes it.
-  if res.ended or res.core.pool == nil: return
+  if res.over or res.core.pool == nil: return
   let req = res.request
   try:
     if acquireDispatchPin(req, pkFileChunk):
@@ -4356,8 +4657,9 @@ proc dispatchNextRead(res: Response, file: sink FileSource) =
 proc parkNextRead(res: Response, file: FileSource) =
   ## Hang the next disk read off the response's drain callback.
   let held = file
-  res.onDrain(proc(res2: Response) {.gcsafe.} =
-    dispatchNextRead(res2, held))
+  if not res.over:
+    res.setDrain(proc(res2: Response) {.gcsafe.} =
+      dispatchNextRead(res2, held))
 
 proc pullNext(res: Response, file: FileSource): bool =
   ## Prefetch the next chunk to overlap its disk read with the current chunk's
@@ -4407,13 +4709,14 @@ proc applyFileChunk*(res: Response, buf: pointer, n: int, file: FileSource) =
   # still goes back to the pool with the batch, as for any other chunk, and on
   # HTTP/1.1 the outbox's final-chunk resume runs as before (a reset h1
   # response is closing anyway).
-  if res.ended: return
+  if res.over: return
   let last = file.isNil
   let deferred = not last and not pullNext(res, file)
   let writable =
-    res.writeChunk(toOpenArray(cast[ptr UncheckedArray[char]](buf), 0, n - 1))
+    res.writeChunk(toOpenArray(cast[ptr UncheckedArray[char]](buf), 0, n - 1),
+                   forFile = true)
   if deferred: pullAfterWrite(res, file, writable)
-  if last: res.finish()
+  if last: res.finishBody(forFile = true)
 
 proc applyFileStart*(res: Response, status: int, contentType: string,
                      headers: openArray[(string, string)], totalLen: int64,
@@ -4427,10 +4730,10 @@ proc applyFileStart*(res: Response, status: int, contentType: string,
     discard res.cutStreamed()
     return
   rs.fileAnswer = true                      # not set yet if a worker sent this
-  res.sendHead(HttpCode(status), contentType, headers,
-               contentLength = int(totalLen))
-  let writable = res.writeChunk(firstChunk)
-  if file.isNil: res.finish()
+  res.openHead(HttpCode(status), contentType, headers, int(totalLen),
+               forFile = true)
+  let writable = res.writeChunk(firstChunk, forFile = true)
+  if file.isNil: res.finishBody(forFile = true)
   else: pullAfterWrite(res, file, writable)
 
 macro blocking*(request: Request, args: varargs[untyped]): untyped =
@@ -4620,6 +4923,7 @@ proc acceptWebSocket*(req: Request,
   # isWebSocketUpgrade answer true) nothing is upgraded either (#420).
   if currentThreadId() != req.core.threadId: return
   if not req.isWebSocketUpgrade: return
+  if response(req).leftToFile: return
   if req.fd < 0:
     # HTTP/3 (RFC 9220): reply 200 on the QUIC stream and attach a WsConn.
     when not defined(plainHttp):

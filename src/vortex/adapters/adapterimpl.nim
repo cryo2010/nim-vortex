@@ -10,13 +10,13 @@
 # - the runtime import/export itself (Future[T], newFuture, complete,
 #   fail, addCallback, the `{.async.}` macro, `await`)
 # - `pump` / `teardown` procs (the loop hooks wired by `ensurePump`)
-# - `ioFd` / `onIoReady` procs: the dispatcher's selector fd (-1 while there is
+# - `ioFd` / `onIoReady` procs: the dispatcher's selector fd (-1 if it has
 #   none) and its readiness callback, which the loop registers and calls so the
 #   dispatcher's I/O wakes it (#419)
-# - `noteDispatcher()`: vortex is handing this thread's dispatcher work, so the
-#   pump, the fd registration and the teardown may use (and create) it from now
-#   on; neither runtime can say whether a thread already has a dispatcher
-#   without creating one (#422)
+# - `noteDispatcher()`: the pump, the fd registration and the teardown may use
+#   this thread's dispatcher from now on; neither runtime can say whether a
+#   thread already has one without creating it (#422)
+# - `descriptorsTaken`: how many descriptors that dispatcher takes
 # - `template onCompleted(fut, body)`: run `body` when `fut` completes,
 #   absorbing the backend's addCallback callback signature (and, for
 #   chronos, the pendingOps bookkeeping that drives its pump)
@@ -53,11 +53,10 @@ proc takeUnread(key: ReqKey, data: var string): bool {.nimcall, gcsafe.}
   ## LoopCore.hooks.takeUnreadHook (likewise).
 
 proc ensurePump*(core: ptr LoopCore) {.inline.} =
-  ## Idempotent; called automatically by the entry points below, each of which
-  ## is about to hand the dispatcher work: a watched future, or a handler that
-  ## may have detached a task onto it (#412). That is where this loop thread's
-  ## dispatcher starts to count as live (noteDispatcher, #422); before it no
-  ## adapter hook creates one.
+  ## Have this loop thread's dispatcher driven. Idempotent. Each loop calls it
+  ## before its first event (installAsync), so that whatever the application runs
+  ## there finds it done; the entry points below do so too, for a program with both
+  ## adapters.
   noteDispatcher()
   if core.hooks.pumpHook == nil:
     core.hooks.pumpHook = pump
@@ -69,8 +68,10 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
     core.hooks.ioReadyHook = onIoReady
 
 installAsync = proc (core: ptr LoopCore) {.nimcall, gcsafe.} = ensurePump(core)
-  # For what the application runs on a loop outside any request: the loop hooks
-  # and the tasks posted to it.
+dispatcherDescriptors = descriptorsTaken
+inc asyncAdapters
+
+proc handlerLeft(ws: WebSocket) {.gcsafe, raises: [].}
 
 proc complete(req: Request, failed: bool) {.gcsafe.} =
   ## 500 on failure, or the end of a response left open by it, which nobody else
@@ -107,7 +108,7 @@ proc brokeOff(req: Request, fut: Future[void], counted: int): bool =
     if fut.cancelled:
       let key = reqKey(req.fd, req.gen, req.stream, req.serial)
       if req.ownsConnection and WebSocket(core: req.core, fd: req.fd, gen: req.gen,
-                                          stream: req.stream).isAlive: return false
+                                          stream: req.stream).isAttached: return false
       return req.core.futuresOf(key) == counted and not response(req).answerDue
   fut.failed
 
@@ -138,6 +139,8 @@ proc watch(req: Request, fut: Future[void]) =
       forgetReported()
       target.reportFailure(watched)
     target.core.handlerDone key
+    handlerLeft WebSocket(core: target.core, fd: target.fd, gen: target.gen,
+                          stream: target.stream)
     complete(target, failed)
 
 template doAsync*(req: Request, body: untyped) =
@@ -166,8 +169,11 @@ proc watchWs(ws: WebSocket, fut: Future[void], accepts = Request()) =
                                            accepts.stream, accepts.serial)
             else: reqKey(ws.fd, ws.gen, ws.stream, 0)
   ws.core.handlerWaits key
+  let answers = accepts.core == nil and ws.beginAnswer
   onCompleted(watched):
     target.core.handlerDone key
+    if answers: target.endAnswer
+    handlerLeft target
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)
@@ -207,6 +213,16 @@ proc failSoon[T](fut: Future[T], err: ref CatchableError) =
   try: completeSoon(turn)
   except CatchableError, Defect:
     if not turn.finished: turn.complete()   # no dispatcher (fd exhaustion)
+
+proc completeSoon[T](fut: Future[T], val: T) =
+  ## The same for an answer that is always there, such as the end of a body that is
+  ## read again: a loop that never looks for it must not freeze the thread.
+  let turn = newFuture[void]("vortex.again")
+  onCompleted(turn):
+    if not fut.finished: fut.complete(val)
+  try: completeSoon(turn)
+  except CatchableError, Defect:
+    if not turn.finished: turn.complete()
 
 proc cutOffError(): ref RequestGoneError =
   (ref RequestGoneError)(msg: cutOffMsg)
@@ -325,6 +341,7 @@ type
     queue: Deque[T]
     closed: bool
     eofVal: T                      ## value handed out on/after end of stream
+    eofTaken: bool                 ## take() has done so
     waiter: Future[T]              ## a take() suspended on an empty queue
     parked: bool                   ## `waiter` is counted in the backend's
                                    ## parked-op tally (see park / unpark)
@@ -332,6 +349,7 @@ type
     whole: bool                    ## body reader: the body ended for real, not
                                    ## at a teardown (req.bodyComplete, #434)
     touched: bool                  ## take() was called
+    reading: WsReading             ## of a WebSocket's
 
 proc park[T](r: AwaitableReader[T], fut: Future[T]) =
   ## Suspend a take() on this reader. Only a core callback running on the loop
@@ -378,6 +396,7 @@ proc markEof[T](r: AwaitableReader[T], eofVal: T) =
   if r.waiter != nil and not r.waiter.finished:
     let w = r.waiter
     r.unpark()
+    r.eofTaken = true
     w.complete(eofVal)
 
 proc drained[T](r: AwaitableReader[T]): bool {.inline.} =
@@ -393,8 +412,10 @@ proc take[T](r: AwaitableReader[T]): Future[T] =
   r.touched = true
   if r.queue.len > 0:
     result.complete(r.dequeue())
-  elif r.closed:
+  elif r.closed and not r.eofTaken:
+    r.eofTaken = true
     result.complete(r.eofVal)
+  elif r.closed: completeSoon(result, r.eofVal)
   elif r.waiter != nil and not r.waiter.finished:
     result.fail(newException(ValueError, "concurrent read on one reader is unsupported"))
   else:
@@ -475,7 +496,7 @@ proc read*(req: Request): Future[string] =
         "req.read() has no body stream to read: the route is not streaming " &
         "(register it with streaming = true, pass newVortex a streamRoute, or " &
         "use req.body)"))
-    else: result.complete("")
+    else: completeSoon(result, "")
   else:
     result = r.take()
     if not result.finished:                    # it has to come from the client
@@ -657,8 +678,8 @@ proc options*(r: Router, path: string, h: AsyncRequestHandler, streaming = false
 
 template stream*(req: Request, chunk, body: untyped) =
   ## Consume a streaming request body with a pull loop: `body` runs once with
-  ## `chunk: string` rebound each iteration, until end of body. On a clean exit
-  ## it auto-acks with an empty `200` **unless the handler already responded
+  ## `chunk: string` rebound each iteration, until end of body. On a clean exit,
+  ## a `break` or `return` too, it auto-acks with an empty `200` **unless the handler already responded
   ## from inside the block** (so a `res.send(Http201, id)` / 4xx *inside* the
   ## loop wins). A response *after* the block is too late -- the 200 already
   ## went out on block exit -- so to reply once you've consumed the whole body,
@@ -677,26 +698,23 @@ template stream*(req: Request, chunk, body: untyped) =
   ##     if not req.bodyComplete: await discardPartial()
   block:
     let capturedReq = req
-    var streamOk = false
     var truncated = false            # a `break` in body is the app's choice,
-    try:                             # only an end of input can be a cut (#434)
+    runBlock do:                     # only an end of input can be a cut (#434)
       while true:
         let chunk = await read(capturedReq)
         if chunk.len == 0:
           truncated = not capturedReq.bodyComplete
           break
         body
-      streamOk = true
-    finally:
+    do:
       let res = response(capturedReq)
-      if streamOk:
-        if not res.responded:
-          # Truncated and still answerable is rare (a dead stream reads as
-          # responded): a route that is not streaming-registered, say.
-          if truncated: res.send(Http400, "incomplete request body")
-          else: res.send(Http200)
-      else:
-        res.abort()
+      if not res.responded:
+        # Truncated and still answerable is rare (a dead stream reads as
+        # responded): a route that is not streaming-registered, say.
+        if truncated: res.send(Http400, "incomplete request body")
+        else: res.send(Http200)
+    do:
+      response(capturedReq).abort()
 
 proc drained*(s: SseStream): Future[void] = s.response.drained()
   ## Await until the SSE stream's write backlog empties, so a producer can
@@ -729,6 +747,13 @@ var unclaimed {.threadvar.}: Deque[(int32, uint32, uint32)]
   ## Readers whose close nobody was waiting for, oldest first.
 const maxUnclaimed = 1024
 
+proc noteBusy(r: AwaitableReader[WsMessage], ws: WebSocket, busy: bool) =
+  ## `busy`: the loop has something to handle. Else it asks for more and there is
+  ## none, or it has ended.
+  if r.reading == nil: return
+  r.reading.busy = busy
+  if r.reading.held: ws.noteReading()
+
 proc installWsReader*(ws: WebSocket) {.raises: [].} =
   ## Install ws.onMessage/onClose feeding a per-handle reader, so `receive` can
   ## pull messages. Called by `messages`; call it yourself before a manual
@@ -740,7 +765,8 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
     # accepted or since. Nothing would ever feed a reader then, and the handler
     # waited in `receive` for good (#520). `receive` without a reader is `closed`.
     if not ws.closeDue: return
-    let r = AwaitableReader[WsMessage](queue: initDeque[WsMessage]())
+    let r = AwaitableReader[WsMessage](queue: initDeque[WsMessage](),
+                                       reading: ws.beginReading)
     wsReaders[key] = r
     # Reading pauses while the queue is over the limit. That cannot lock up: only
     # taking a message lifts the pause, a handler that takes none has no use for
@@ -753,6 +779,8 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
         ws.resumeReading()               # does nothing unless it is paused
     ws.onMessage = proc(s: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       let m = WsMessage(data: data, kind: kind)
+      if r.reading == nil or not r.reading.left:
+        r.noteBusy(s, true)              # before the feed, which may go on in the loop
       queued[] += m.queueCost
       r.feed(m)
       if limit > 0 and queued[] >= limit: s.pauseReading()
@@ -779,13 +807,27 @@ proc clearWsReader*(ws: WebSocket) {.raises: [].} =
   try:
     let key = (ws.fd, ws.gen, ws.stream)
     let r = wsReaders.getOrDefault(key)
-    if r != nil: r.unpark()     # never leave a dropped reader in the parked tally
+    if r != nil:
+      r.unpark()                # never leave a dropped reader in the parked tally
+      r.noteBusy(ws, false)
     wsReaders.del(key)
     ws.onMessage = nil
     ws.onClose = nil
     ws.resumeReading()          # the client's close is still to be read
   except Exception:
     discard
+
+proc handlerLeft(ws: WebSocket) =
+  ## An async handler has ended. If it was the last one of a WebSocket, and nobody
+  ## waits in `receive`, the message taken last is dealt with, and those to come are
+  ## nobody's: a close of the client's does not wait for them. Costs nothing to those
+  ## that read no WebSocket.
+  if wsReaders.len == 0: return
+  let r = wsReaders.getOrDefault((ws.fd, ws.gen, ws.stream))
+  if r == nil or r.reading == nil or not ws.handlersEnded: return
+  if r.waiter != nil and not r.waiter.finished: return    # a task of its own reads
+  r.reading.left = true
+  r.noteBusy(ws, false)
 
 proc receive*(ws: WebSocket): Future[WsMessage] =
   ## Await the next WebSocket message; the result's `closed` is true (carrying
@@ -795,13 +837,15 @@ proc receive*(ws: WebSocket): Future[WsMessage] =
   let r = wsReaders.getOrDefault(key)
   if r == nil:
     result = newFuture[WsMessage]("ws.receive")
-    result.complete(WsMessage(closed: true))
+    completeSoon(result, WsMessage(closed: true))
   else:
     # Reap the entry once the terminal (closed) message is the thing being handed
     # out -- i.e. the queue was already drained and the reader closed. A pull that
     # merely dequeues the last data message must NOT delete yet: the next receive
     # still owes the closed message (with code/reason).
     let handingOutEof = r.drained
+    if r.reading != nil: r.reading.left = false
+    r.noteBusy(ws, r.queue.len > 0)      # it is done with the one before
     result = r.take()
     if handingOutEof: wsReaders.del(key)
 
@@ -827,9 +871,9 @@ template messages*(ws: WebSocket, msg, body: untyped) =
     finally:
       clearWsReader(ws)
 
-template messages*(ws: WebSocket, msg, kind, body: untyped) =
-  ## Two-variable form of `messages`: `msg: string` plus `kind: WsKind`
-  ## (`WsKind.Text` / `WsKind.Binary`).
+template messages*(ws: WebSocket, msg, kindName, body: untyped) =
+  ## Two-variable form of `messages`, `ws.messages(msg, kind): body`: `msg: string`
+  ## plus `kind: WsKind` (`WsKind.Text` / `WsKind.Binary`), under names of your own.
   block:
     installWsReader(ws)
     try:
@@ -837,7 +881,7 @@ template messages*(ws: WebSocket, msg, kind, body: untyped) =
         let m = await ws.receive()
         if m.closed: break
         let msg {.inject.} = m.data
-        let kind {.inject.} = m.kind
+        let kindName {.inject.} = m.kind       # not `kind`, which would name the field
         body
     finally:
       clearWsReader(ws)

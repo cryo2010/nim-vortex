@@ -6,7 +6,12 @@
 ## On a request whose Origin is allowed it adds the `Access-Control-Allow-*`
 ## response headers; a CORS preflight (an `OPTIONS` carrying
 ## `Access-Control-Request-Method`) is answered directly with 204 and does not
-## reach the route. Non-CORS requests pass through untouched.
+## reach the route.
+##
+## What it adds must not mislead a cache, which may give one client's copy to another.
+## With a plain `*` every response gets the same headers, one to a request with no
+## Origin too. Otherwise they depend on the Origin, and every response says so
+## (`Vary: Origin`), also one that gets no CORS headers.
 
 import std/[strutils, httpcore]
 import ./request
@@ -53,7 +58,7 @@ proc cors*(opts = initCorsOptions()): Middleware =
   # re-joined the methods/headers lists for each CORS request.
   let anyOrigin = "*" in opts.origins
   # Only anonymous any-origin may emit the literal "*"; a credentialed or
-  # allowlisted config must echo the request Origin (and Vary on it).
+  # allowlisted config must echo the request Origin.
   let emitWildcard = anyOrigin and not opts.allowCredentials
   let methodsJoined = opts.methods.join(", ")
   let exposeJoined = opts.exposeHeaders.join(", ")
@@ -63,12 +68,9 @@ proc cors*(opts = initCorsOptions()): Middleware =
     proc (req: Request, res: Response) {.gcsafe.} =
       let origin = req.origin
       let allowed = origin.len > 0 and (anyOrigin or opts.originAllowed(origin))
-      if allowed:
-        if emitWildcard:
-          res.headers["Access-Control-Allow-Origin"] = "*"
-        else:
-          res.headers["Access-Control-Allow-Origin"] = origin
-          res.headers.add("Vary", "Origin")
+      if not emitWildcard: res.headers["Vary"] = "Origin"    # joins one that is there
+      if allowed or emitWildcard:
+        res.headers["Access-Control-Allow-Origin"] = if emitWildcard: "*" else: origin
         if opts.allowCredentials:
           res.headers["Access-Control-Allow-Credentials"] = "true"
         if opts.exposeHeaders.len > 0:

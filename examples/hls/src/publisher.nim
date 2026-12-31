@@ -6,7 +6,7 @@
 ## for a client that is gone: ffmpeg closes its connection right after the last
 ## byte of an upload unless `-http_persistent 1` is set.
 
-import std/[atomics, deques, json, locks, monotimes, os, posix, strutils, tables, times]
+import std/[atomics, deques, json, locks, monotimes, os, strutils, tables, times]
 import vortex/asyncdispatch
 import nimcrypto/sha2
 import ./config, ./m3u8, ./metrics, ./store, ./timeline, ./tokens
@@ -80,15 +80,11 @@ proc save(s: ptr Stream, t: Timeline) =
   doc["variants"] = variants
   let path = timelinePath(s.name)
   try:
-    let f = open(path & ".new", fmWrite)
-    try:
-      f.write $doc
-      f.flushFile()
-      if fsync(f.getFileHandle) != 0: raiseOSError(osLastError())
-    finally: f.close()
+    writeOut(path & ".new", $doc, fmWrite, sync = true)
     moveFile(path & ".new", path)
   except CatchableError as e:     # a full disk: the stream goes on in memory
     note "cannot save", path, e.msg
+    discard tryRemoveFile(path & ".new")
 
 proc load(stream: string): Timeline =
   let doc = parseFile(timelinePath(stream))
@@ -177,9 +173,7 @@ proc store(s: ptr Stream, t: var Timeline, job: var Job) =
   let obj = randomHex(12) & job.name.mediaExt
   var stored = false
   try:
-    let f = open(part, fmAppend)
-    try: f.write job.tail
-    finally: f.close()
+    writeOut(part, job.tail, fmAppend)
     job.digest.update job.tail
     if t.channels[job.variant].timeline.finish(job.name, job.start, obj):
       moveFile(part, objectPath(s.name, obj))

@@ -19,6 +19,22 @@ proc decodeSegment(s: string): string =
   try: decodeUrl(s, decodePlus = false)
   except CatchableError: s
 
+proc routePath*(req: Request): string =
+  ## The path of the request as the router reads it, for a middleware that decides by
+  ## path: no query, no empty segments and none at the end, and percent-escapes decoded.
+  ## `//%61dmin/x/` is `/admin/x`. Only an escaped `/` or `%` in a segment stays one
+  ## (`%2F`, `%25`), as it does not separate segments. Dot segments stay too: they match
+  ## no route but a capture, and `staticHandler` refuses them.
+  ##
+  ## Compare whole segments: `p == "/admin" or p.startsWith("/admin/")`. Guarding a
+  ## mounted router with a middleware of its own needs no such check.
+  for raw in req.url.path.split('/'):
+    if raw.len == 0: continue
+    result.add '/'
+    if '%' notin raw: result.add raw
+    else: result.add decodeSegment(raw).multiReplace(("%", "%25"), ("/", "%2F"))
+  if result.len == 0: result = "/"
+
 type
   Route = object
     handler: RequestHandler
@@ -363,6 +379,11 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   ## parameters become req.params.
   var m: Matcher
   let node = router.matchPath(req, m)        # ptr into the shared trie
+  if m.path == "*" and req.method == HttpOptions:
+    # The server as a whole, not a path (RFC 9110 9.3.7): a ping. A route like `/*` or
+    # `/:id` may have matched, which would take it for one.
+    res.send(HttpCode(204), "")
+    return
   if node == nil:
     router.notFound(req, res)
     return

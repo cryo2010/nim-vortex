@@ -32,7 +32,9 @@ export json                 ## so req.json / res.send(json) are usable without a
 export lifecycle except RequestLife, newRequestLife, setTarget, setHead,
                         conclude    # internal
 export settings
-export request except closeDue, dispatchBlockingData, dispatchBlockingResult,
+export request except closeDue, isAttached, WsReading, beginReading, noteReading,
+                      beginAnswer, endAnswer, handlersEnded,
+                      dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
                       clientLeftMsg, answeredMsg, cutOffMsg, cutOff,  # internal
                       isStreamed, bodyUnclaimed, noteBodyDropped,  # internal
@@ -41,7 +43,7 @@ export request except closeDue, dispatchBlockingData, dispatchBlockingResult,
                       failRequest, addDrainWaiter, turnSpent, attachSink,
                       promptBody, BodySink, noteRoute, reportError,
                       handlerRaised, setBodyLimit,
-                      withPending, codingFor, codedHeaders,
+                      withPending, codingFor, codedHeaders, varyByCoding,
                       cutStreamed, ownsConnection, dropRanges
 export clientjson
 export server

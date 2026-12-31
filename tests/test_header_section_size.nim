@@ -1,11 +1,13 @@
 ## A field section larger than maxHeaderSize refuses its own request, at once, on
-## HTTP/2 and HTTP/3; the connection and its other requests go on (#466).
+## HTTP/2 and HTTP/3; the connection and its other requests go on (#466). So does the
+## request with which a connection has more header fields open than headsMax allows,
+## which a client can come to with little (#569).
 
 import std/[unittest, httpcore, os, strutils]
 import vortex
 import ./helper
 import ./h2client except request
-import vortex/http2/frames
+import vortex/http2/[frames, hpack]
 
 let certs = makeCertPair("vortex_section_size_")
 
@@ -18,6 +20,19 @@ app.get("/slow", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, "slow"))
 app.post("/echo", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, req.body & $req.trailers.len))
+app.post("/fields", proc (req: Request, res: Response) {.gcsafe.} =
+  proc told(fields: openArray[(string, string)]): string =
+    for (n, v) in fields:
+      if n[0] in {'c', 'z'}: result.add n & "=" & v & "|"
+  var head, trailers: seq[(string, string)]
+  for (n, v) in req.headers: head.add (n, v)
+  for (n, v) in req.trailers: trailers.add (n, v)
+  var ids = ""
+  for v in req.cookies.all("id"): ids.add v
+  res.send(Http200, told(head) & told(trailers) & req.header("cookie") & "|" &
+           req.cookies["last"] & "|" & ids))
+app.get("/mem", proc (req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, $getOccupiedMem()))           # of the loop thread
 
 proc cfg(tls: bool): VortexConfig =
   result = initVortexConfig(numThreads = 1, workerThreads = 1)
@@ -25,7 +40,19 @@ proc cfg(tls: bool): VortexConfig =
     result.certFile = certs.cert
     result.keyFile = certs.key
 
+const
+  streams = 256              # maxConcurrentStreams
+  entry = 3900               # one field in the client's table
+  admitted = 12 * 1024 * streams div (4 * (entry + 97) + 440)
+    ## Of the requests that name it four times, at most so many are open.
+
 proc big(n: int): (string, string) = ("a", repeat('x', n))
+
+let
+  split = @[("cookie", "id=1"), ("z", "9"), ("cookie", "id=2"), ("cookie", "last=3")]
+  splitTold = "cookie=id=1; id=2; last=3|z=9|".repeat(2) & "id=1; id=2; last=3|3|12"
+var jar: seq[(string, string)]             ## a hundred of 80 bytes, as browsers send
+for i in 100 .. 199: jar.add ("cookie", "c" & $i & "=" & repeat('v', 75))
 
 suite "maxHeaderSize on HTTP/2":
   var srv = app.start(0, config = cfg(false))
@@ -54,6 +81,103 @@ suite "maxHeaderSize on HTTP/2":
     check fs.hasResponse(7)
     check fs.goawayError() < 0
     c.close()
+
+  proc naming(path: string, times: int): string =
+    for (n, v) in head("POST", path): result.encodeHeader(n, v)
+    for _ in 1 .. times: result.addDynamicIndex()
+
+  proc filled(srv: Vortex): H2TestConn =
+    ## Its table on the server has the entry.
+    result = newH2TestConn(srv.port)
+    var f, hb = ""
+    for (n, v) in head("GET", "/"): hb.encodeHeader(n, v)
+    hb.addIndexedLiteral("a", repeat('x', entry))
+    f.addRawHeaders(1, hb, flagEndHeaders or flagEndStream)
+    result.sendAll(f)
+    check result.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+      fs.hasResponse(1)).hasResponse(1)
+
+  test "many heads that take little to send (#569)":
+    var c = filled(srv)
+    for round in 1 .. 3:                   # each finds the room of the last
+      let first = uint32(1 + 2 * streams * round)
+      var f = ""
+      for i in 0'u32 ..< streams - 1:
+        f.addRawHeaders(first + 2 * i, naming("/echo", 4), flagEndHeaders)
+      f.addPing()
+      c.sendAll(f)
+      var fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftPing) > 0)
+      let refused = fs.count(ftRstStream)
+      check streams - 1 - refused in admitted - 2 .. admitted + 2
+      for x in fs:
+        if x.typ == uint8(ftRstStream):
+          check get32(x.payload, 0) == errRefusedStream
+      f = ""
+      for i in 0'u32 ..< uint32(streams - 1 - refused): f.addData(first + 2 * i, "", true)
+      c.sendAll(f)
+      fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftHeaders) == streams - 1 - refused or fs.goawayError() >= 0)
+      check fs.count(ftHeaders) == streams - 1 - refused
+      check fs.goawayError() < 0
+    c.close()
+
+  test "8 KB of cookies in each of 250 requests":
+    var c = filled(srv)
+    var f = ""
+    for i in 1'u32 .. 250: f.addRawHeaders(1 + 2 * i, naming("/echo", 2), flagEndHeaders)
+    for i in 1'u32 .. 250: f.addData(1 + 2 * i, "", true)
+    c.sendAll(f)
+    let fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftHeaders) == 250 or fs.goawayError() >= 0)
+    check fs.count(ftHeaders) == 250
+    check fs.count(ftRstStream) == 0
+    c.close()
+
+  test "a field for each cookie, as browsers send them (#548)":
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, head("POST", "/fields") & split, endStream = false)
+    f.addRequest(1, split, endStream = true)
+    for i in 1'u32 .. 250:
+      f.addRequest(1 + 2 * i, head("POST", "/echo") & jar, endStream = false)
+    for i in 1'u32 .. 250: f.addData(1 + 2 * i, "", true)
+    c.sendAll(f)
+    let fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftHeaders) == 251 or fs.goawayError() >= 0)
+    check fs.count(ftHeaders) == 251
+    check fs.count(ftRstStream) == 0
+    var told = ""
+    for x in fs:
+      if x.typ == uint8(ftData) and x.streamId == 1: told.add x.payload
+    check told == splitTold
+    c.close()
+
+  when not defined(useMalloc):             # or there is no telling
+    test "an open request holds its head once, with an onComplete too":
+      var config = cfg(false)
+      config.onComplete = proc (info: RequestInfo) {.gcsafe.} =
+        doAssert info.header(":path").len > 0
+      var told = app.start(0, config = config)
+      var c = filled(told)
+      proc mem(c: var H2TestConn, sid: uint32): int =
+        var f = ""
+        f.addRequest(sid, head("GET", "/mem"), endStream = true)
+        c.sendAll(f)
+        let fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+          for x in fs:
+            if x.typ == uint8(ftData) and x.payload.len > 0: return true)
+        for x in fs:
+          if x.typ == uint8(ftData): result = parseInt(x.payload)
+      let before = c.mem(3)
+      var f = ""
+      for i in 0'u32 ..< 100: f.addRawHeaders(5 + 2 * i, naming("/echo", 4), flagEndHeaders)
+      c.sendAll(f)
+      let held = c.mem(501) - before
+      checkpoint $held
+      check held in 100 * 4 * entry .. 150 * 4 * entry
+      c.close()
+      told.close()
 
   srv.close()
 
@@ -130,6 +254,45 @@ when not defined(plainHttp):
       check c.finish(c.start(frame(1, "\x02\x00" &
         section(request("GET", "/"))[2 .. ^1] & "\x80"))).body == "ok"
       check c.closed == -1
+      c.close()
+
+    test "many heads that take little to send (#569)":
+      let c = h3Connect(port)
+      check c.get("/").body == "ok"
+      c.send(c.openUni(), "\x02" & "\x3f\xe1\x1f" &                 # capacity 4096
+                "\x41a" & "\x7f\xbd\x1d" & repeat('x', entry))
+      c.settle(200)
+      proc naming(times: int): string =
+        frame(1, "\x02\x00" & section(request("POST", "/echo"))[2 .. ^1] &
+                 repeat('\x80', times))
+      for (times, all) in {4: false, 2: true, 4: false}:
+        var ids: seq[int64]
+        for _ in 1 .. 250: ids.add c.start(naming(times), fin = false)
+        c.settle(500)
+        var open: seq[int64]
+        for id in ids:
+          let got = c.answer(id)
+          if got.reset == -1: open.add id
+          else: check got.reset == 0x010b        # H3_REQUEST_REJECTED
+        if all: check open.len == 250
+        else: check open.len in admitted - 2 .. admitted + 2
+        for id in open: c.send(id, "", fin = true)
+        for id in open: check c.finish(id).body == "0"
+        c.settle(100)
+        check c.closed == -1
+      c.close()
+
+    test "a field for each cookie, as browsers send them (#548)":
+      let c = h3Connect(port)
+      check c.finish(c.start(headers(request("POST", "/fields", split)) &
+                             headers(split))).body == splitTold
+      var ids: seq[int64]
+      for _ in 1 .. 250:
+        ids.add c.start(headers(request("POST", "/echo", jar)), fin = false)
+        c.poll(0)
+      c.settle(300)
+      for id in ids: c.send(id, "", fin = true)
+      for id in ids: check c.finish(id).body == "0"
       c.close()
 
     srv.close()

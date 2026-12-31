@@ -120,22 +120,18 @@ proc headerTag(tag: string): string =
 # --- path safety -----------------------------------------------------------
 
 proc resolveTail(raw: string): (bool, string) =
-  ## Decode + normalize the wildcard tail into a relative path with no `.`/`..`
-  ## segments. Returns (false, "") on any escape above the root, NUL byte, or
-  ## bad percent-encoding. The router captures `*` raw (undecoded) precisely so
-  ## an encoded `%2e%2e`/`%2f` is normalized here, not silently turned into path
-  ## structure before we can reject it.
-  let dec = try: decodeUrl(raw, decodePlus = false)
-            except CatchableError: return (false, "")
-  if '\0' in dec: return (false, "")
+  ## Decode the wildcard tail, which the router captures raw, into a relative path.
+  ## Returns (false, "") for a segment that is `.` or `..`, or has a `/` or NUL in it,
+  ## however they are written. Clients resolve dot segments themselves (RFC 3986
+  ## 5.2.4). Followed here, `x/../private/f` and `private%2Ff` would get a file past a
+  ## middleware that guards `private/`: see `routePath`.
   var parts: seq[string]
-  for seg in dec.split('/'):
-    if seg.len == 0 or seg == ".": continue
-    if seg == "..":
-      if parts.len == 0: return (false, "")   # would escape above the root
-      parts.setLen(parts.len - 1)
-    else:
-      parts.add seg
+  for seg in raw.split('/'):
+    if seg.len == 0: continue
+    let name = try: decodeUrl(seg, decodePlus = false)
+               except CatchableError: return (false, "")
+    if name in [".", ".."] or '/' in name or '\0' in name: return (false, "")
+    parts.add name
   (true, parts.join("/"))
 
 proc within(real, root: string): bool =
@@ -143,6 +139,55 @@ proc within(real, root: string): bool =
   ## isRelativeTo, which takes a file named `..x` in the root for one outside.
   real == root or root == "/" or
     (real.len > root.len and real[root.len] == '/' and real.startsWith(root))
+
+when defined(macosx):
+  type AttrList {.importc: "struct attrlist", header: "<sys/attr.h>".} = object
+    bitmapcount: cushort
+    commonattr: uint32
+  let
+    attrBitMapCount {.importc: "ATTR_BIT_MAP_COUNT", header: "<sys/attr.h>".}: cushort
+    attrCmnName {.importc: "ATTR_CMN_NAME", header: "<sys/attr.h>".}: uint32
+    fsoptNofollow {.importc: "FSOPT_NOFOLLOW", header: "<sys/attr.h>".}: cuint
+  proc getattrlist(path: cstring, list: ptr AttrList, buf: pointer, size: csize_t,
+                   options: cuint): cint {.importc, header: "<unistd.h>".}
+
+  proc entryName(path: string): string =
+    ## The name of the last component of `path` as its directory has it, of a symlink
+    ## the link's own; "" on an error.
+    type Answer = object       # length, attrreference_t, and the name with a NUL
+      size: uint32
+      offset: int32            # from this field
+      length: uint32
+      text: array[1024, char]  # 255 characters of up to 3 bytes at most
+    var list {.noinit.}: AttrList
+    zeroMem(addr list, sizeof(list))
+    list.bitmapcount = attrBitMapCount
+    list.commonattr = attrCmnName
+    var answer: Answer
+    if getattrlist(cstring(path), addr list, addr answer, csize_t(sizeof(answer)),
+                   fsoptNofollow) != 0 or answer.length < 2 or answer.offset < 8 or
+        int(answer.offset) + int(answer.length) > sizeof(answer) - 4: return
+    result = newString(int(answer.length) - 1)
+    copyMem(addr result[0], cast[pointer](cast[int](addr answer.offset) + answer.offset),
+            result.len)
+
+proc namedExactly(candidate, real, root: string): bool =
+  ## Whether every component of `candidate` below `root` is spelt as in the file system.
+  ## A macOS volume finds `private` as `PRIVATE` too, and `é` in either Unicode form: a
+  ## middleware that guards `private/` would not see it. `real` is what candidate
+  ## resolves to, which macOS gives in the names on disk. So only a symlink, or a wrong
+  ## name, costs more than the comparison.
+  ##
+  ## Not known elsewhere: Linux has such directories as well (vfat, SMB, casefold), but
+  ## resolves a path to the names in it.
+  when defined(macosx):
+    if candidate == real: return true
+    var at = if root == "/": 0 else: root.len
+    while at < candidate.len:
+      let stop = (let e = candidate.find('/', at + 1); if e < 0: candidate.len else: e)
+      if entryName(candidate[0 ..< stop]) != candidate[at + 1 ..< stop]: return false
+      at = stop
+  true
 
 # --- worker: stat, validate, range, read, send -----------------------------
 
@@ -177,7 +222,8 @@ proc serveResolved(req: Request, res: Response, data: string)
   var real: string
   try: real = expandFilename(candidate)
   except CatchableError: notFound(res); return
-  if rootReal.len > 0 and not real.within(rootReal):
+  if rootReal.len > 0 and
+      not (real.within(rootReal) and candidate.namedExactly(real, rootReal)):
     notFound(res); return
 
   # From here on everything is said of, and read from, this one open file. It is
@@ -226,7 +272,9 @@ proc serveResolved(req: Request, res: Response, data: string)
   let condLastMod = if useLastMod: some(mtime) else: none(Time)
   let mime = if contentType.len > 0: contentType else: mimeType(real)
   # Whether the whole file would go out compressed, see serveContent (#490).
-  let coded = res.codingFor(200, mime, size, res.withPending(hdrs)).len > 0
+  let (varies, coding) = res.codingFor(200, mime, size, res.withPending(hdrs))
+  let coded = coding.len > 0
+  if varies: hdrs = varyByCoding(hdrs)          # a 304 and a 206 too
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       condEtag, condLastMod, req.method in {HttpGet, HttpHead})
@@ -304,6 +352,9 @@ proc sendFile*(res: Response, path: string, opts = staticOptions()) =
   ## (router-free): `res.sendFile("public/index.html")`. Request and Response
   ## are the same handle; the worker rebuilds both from it.
   ##
+  ## From the call on the response is the file's: later calls on it do nothing, but
+  ## for `res.abort()`, `res.ended` is true, and an exception leaves it as it is.
+  ##
   ## In a `blocking:` body (or on any other thread) it may be called too: the
   ## body's own request is answered by its worker, once, like a `send` there.
   ##
@@ -326,7 +377,8 @@ proc staticHandler*(rootDir: string, opts = staticOptions()): RequestHandler =
   ## ```
   ##
   ## `rootDir` is resolved once here (at setup), and the resolved path bounds
-  ## every request (symlinks included), so traversal cannot escape it. "" is the
+  ## every request (symlinks included), so traversal cannot escape it. On macOS a
+  ## name in another case than on the disk is a 404, see `namedExactly`. "" is the
   ## current directory, like ".". Raises
   ## ValueError for `opts.entityTag`, which one file has and a directory has not.
   if opts.entityTag.len > 0:

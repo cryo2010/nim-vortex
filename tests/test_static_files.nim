@@ -111,6 +111,37 @@ suite "static file serving":
     # encoded traversal too
     check "404" in raw("/assets/%2e%2e/etc/passwd").status
 
+  test "one file has one path, but for empty segments and escaped letters":
+    # A middleware that compares req.routePath must see the path of the file served.
+    for path in ["/assets/sub/index.html", "/assets//sub/index.html", "/assets/s%75b/index%2ehtml"]:
+      checkpoint path
+      check raw(path).bodyOf == "<h1>sub index</h1>"
+    for path in ["/assets/./sub/index.html", "/assets/x/../sub/index.html",
+                 "/assets/sub/../sub/index.html", "/assets/%2e/sub/index.html",
+                 "/assets/x/%2E./sub/index.html", "/assets/sub%2Findex.html",
+                 "/assets/x%2f..%2fsub%2findex.html", "/assets/sub/..", "/assets/sub%00/index.html"]:
+      checkpoint path
+      check "404" in raw(path).status
+
+  test "a name in another case or Unicode form is another name":
+    # A case-insensitive volume (macOS) finds the file, past a guard that compares names.
+    createDir(dir / "private")
+    writeFile(dir / "private" / "caf\u00e9.txt", "composed")
+    writeFile(dir / "private" / "e\u0301.txt", "decomposed")
+    createSymlink("private", dir / "inside")
+    for (path, body) in {"/assets/private/caf%C3%A9.txt": "composed",
+                         "/assets/private/e%CC%81.txt": "decomposed",
+                         "/assets/inside/caf%C3%A9.txt": "composed",
+                         "/assets//inside//e%CC%81.txt": "decomposed"}:
+      checkpoint path
+      check raw(path).bodyOf == body
+    for path in ["/assets/PRIVATE/caf%C3%A9.txt", "/assets/private/Caf%C3%A9.txt",
+                 "/assets/private/cafe%CC%81.txt", "/assets/private/%C3%A9.txt",
+                 "/assets/Inside/caf%C3%A9.txt", "/assets/inside/CAF%C3%A9.txt",
+                 "/assets/SUB/", "/assets/SUB"]:
+      checkpoint path
+      check "404" in raw(path).status
+
   test "a directory index that is a symlink out of the root is refused (R8)":
     # Requesting the directory appends the index (index.html), which is a symlink
     # to a secret outside the root. Containment must be re-checked after the

@@ -66,10 +66,10 @@ when not defined(plainHttp):
         [(":method", "CONNECT"), (":scheme", "https"), (":path", "/"),
          (":authority", "example.com")]) == rhInvalid
 
-    test "an unknown method is invalid, never a silent GET (#240.4)":
+    test "an unknown method is for a 501, never a silent GET (#240.4, #572)":
       check classifyH3Headers(
         [(":method", "PURGE"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x")]) == rhInvalid
+         (":authority", "x")]) == rhMethod
       check classifyH3Headers(
         [(":method", "GET X"), (":scheme", "https"), (":path", "/"),
          (":authority", "x")]) == rhInvalid
@@ -174,12 +174,16 @@ when not defined(plainHttp):
         st.rs.onRespDrain = RespDrain(app: proc (core: ptr LoopCore, fd: int32,
           gen, stream: uint32) {.gcsafe.} = inc drains)
         if how == "bad trailers, accepted":
-          st.ws = WsConn(onClose: proc (ws: WebSocket, code: uint16,
+          st.ws = WsConn(fd: -1, onClose: proc (ws: WebSocket, code: uint16,
                                         reason: string) {.gcsafe.} = inc closes)
         var h = VqHeader(name: ":path", name_len: 5, value: "/", value_len: 1)
         cbHeaders(nil, cast[pointer](conn), 0, addr h, 1)
         check conn.streams.len == 0
         check drains == 1
+        check closes == 0                      # the loop calls it, afterwards
+        for life in core.events:
+          for call in life.onGone: call()
+        core.events.setLen 0
         check closes == (if how == "bad trailers, accepted": 1 else: 0)
 
     test "a replaced sink whose destructor ends the request":

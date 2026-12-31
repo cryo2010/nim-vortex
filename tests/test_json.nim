@@ -1,10 +1,10 @@
 ## JSON helpers: req.json (lazy-parsed + cached, empty body -> {}, raises on
 ## malformed) and res.send(json) (stringified, Content-Type application/json).
 
-import std/[unittest, json, tables, strutils, osproc, os, net]
+import std/[unittest, hashes, json, tables, strutils, osproc, os, net]
 import std/httpclient except Response
 import vortex/[settings, request, server, routing, clientjson]
-import ./[helper, collide]
+import ./helper
 
 proc echoJson(req: Request, res: Response) {.gcsafe.} =
   # Repeated req.json access exercises the per-request cache (one parse).
@@ -122,10 +122,19 @@ proc members(keys: seq[string]): string =
     result.add '"' & key & "\":" & $i
   result.add '}'
 
+proc sameSlotKeys(n: int): seq[string] =
+  ## Keys that belong in one slot of a table of up to 8192. The hashes need no more in
+  ## common, so plain text will do, where the keys of collide.nim are not UTF-8.
+  var i = 0
+  while result.len < n:
+    let key = "k" & $i
+    if (hash(key) and 8191) == 1234: result.add key
+    inc i
+
 suite "keys that a client made to collide (#522)":
   # The refusal is what shows that the work is bounded: it comes after some hundred
   # keys, whatever the number that follows.
-  let crafted = collidingKeys(1000)
+  let crafted = sameSlotKeys(1000)
 
   test "req.json refuses them, on the loop and in blocking:":
     var c = newHttpClient()
@@ -144,7 +153,10 @@ suite "keys that a client made to collide (#522)":
     for text in [members(plain & crafted), "[1,{\"a\":" & members(crafted) & "}]",
                  # one key, far from its slot, over and over
                  members(crafted[0 ..< 200] & crafted[199].repeat(20_000))]:
-      expect JsonParsingError: discard parseClientJson(text)
+      try:
+        discard parseClientJson(text)
+        check false
+      except JsonParsingError as e: check "too many keys with the same hash" in e.msg
 
   test "no object with keys of another making is refused":
     const n = 300_000
@@ -172,26 +184,73 @@ suite "keys that a client made to collide (#522)":
     check parseClientJson(members("same".repeat(1000).splitLines)).len == 1
 
 suite "parseClientJson":
-  test "reads and refuses what parseJson does":
-    proc outcome(parse: proc (s: string): JsonNode, text: string): string =
-      try:
-        let node = parse(text)
-        $node.kind & " " & $node
-      except JsonParsingError as e: e.msg
-    proc std(s: string): JsonNode = parseJson(s)
-    for text in ["", " ", "{}", "[]", "null", "true", "false", "\"\"", "0", "-1", "1.5e3",
-                 "9223372036854775807", "9223372036854775808", "-9223372036854775809",
-                 "123456789012345678901234567890", "1e999", "-0.0", "1.", "01", "+1",
-                 "{\"a\":1,\"a\":2}", "{\"a\":1,\"b\":{\"c\":[1,[2,{}],null]}}",
-                 "{\"b\":1,\"a\":2,}", "[1,2,]", "[1 2]", "[,]", "{,}", "{\"a\"}",
-                 "{\"a\" 1}", "{1:2}", "{a:1}", "{\"a\":}", "{\"a\":1", "[1", "[", "{",
-                 "}", "]", ":", ",", "{} {}", "[] x", "nul", "\"abc", "\"\\u00e9\\n\\/\"",
-                 "\"\\ud83d\\ude00\"", "\"\\x\"", "// note\n[1 /* two */, 2]",
-                 "{\"\":0}", "\n\n [1,\n  }", "[".repeat(1001) & "]".repeat(1001),
+  test "reads JSON as parseJson does":
+    for text in ["{}", "[]", " [ ] ", "null", "true", "false", "\"\"", "0", "-1", "-0", "0.5",
+                 "1.5e3", "0e0", "-1.25E-3", "1E+2", "9223372036854775807",
+                 "9223372036854775808", "-9223372036854775809",
+                 "123456789012345678901234567890", "1e999", "-0.0", "{\"a\":1,\"a\":2}",
+                 "\t{\"a\" : 1,\r\n\"b\":{\"c\":[1,[2,{}],null]} }\n",
+                 "\"\\u00e9\\n\\/\\\"\\\\\\b\\f\\r\\t\\u0000\"", "\"\\uD83d\\ude00\"",
+                 "\"h\xc3\xa9 \xe6\x97\xa5 \xf0\x9f\x98\x80 \x7f\"", "{\"\":0}", "\xef\xbb\xbf[1]",
+                 "[".repeat(1001) & "]".repeat(1001)]:
+      checkpoint text[0 ..< min(text.len, 60)]
+      let node = parseClientJson(text)
+      check node.kind == parseJson(text).kind
+      check $node == $parseJson(text)
+
+  test "a number of any length is the double next to it":
+    proc num(text: string): float =
+      let node = parseClientJson(text)
+      check node.kind == JFloat
+      node.getFloat
+    let zeros = repeat('0', 500)
+    check num("1." & zeros & "1") == 1.0
+    check num("-1." & zeros & "1") == -1.0
+    check num(repeat('1', 300) & ".5") == 1.1111111111111112e299
+    check num(repeat('1', 600) & ".5") == Inf
+    check num(repeat('1', 600) & ".5e-599") == 1.1111111111111112
+    check num("0." & zeros & "123e501") == 1.23
+    check num("1" & zeros & "e-500") == 1.0
+    check num("0." & zeros & "e9") == 0.0
+    # 2^53 + 1 lies in the middle of two: only the last digit tells which is next.
+    check num("9007199254740993." & zeros) == 9007199254740992.0
+    check num("9007199254740993." & zeros & "1") == 9007199254740994.0
+    check num("9007199254740993." & zeros & zeros & "1") == 9007199254740994.0
+    for e in ["99999999999999999999", "9223372036854775808", zeros & "400"]:
+      check num("1e" & e) == Inf
+      check num("-1E+" & e) == -Inf
+      check num("1e-" & e) == 0.0
+      check num("0e" & e) == 0.0
+    check num("1e" & zeros & "2") == 100.0
+    check num("18446744073709551616e1000") == Inf        # 2^64
+    check $num("-0.0e99999999999999999999") == "-0.0"
+
+  test "half a surrogate pair is within the grammar":
+    check parseClientJson("\"a\\ud800b\\udc00\"").getStr == "a\uFFFDb\uFFFD"
+    check parseClientJson("\"\\ud800\\ud83d\\ude00\"").getStr == "\uFFFD\u{1F600}"
+
+  test "refuses all that is not (#571)":
+    for text in ["", " ", "{\"a\":1}\0{\"a\":2} anything", "1\0", "\0", "[1\0]", "-", ".", "-.5",
+                 ".5", "1.", "1.e2", "1e", "1e+", "01", "-01", "00", "+1", "0x10", "1_000",
+                 "NaN", "Infinity", "-Infinity", "nul", "nulll", "True", "truefalse",
+                 "[1,2,]", "[,]", "[1,,2]", "[1 2]", "{\"b\":1,\"a\":2,}", "{,}", "{\"a\"}",
+                 "{\"a\" 1}", "{1:2}", "{a:1}", "{\"a\":}", "{\"a\":1 \"b\":2}", "{\"a\":1", "{\"a\"",
+                 "[1", "[1,", "[", "{", "}", "]", ":", ",", "{} {}", "[] x", "[1}", "{\"a\":1]",
+                 "/*c*/1", "1//", "// note\n[1]", "[1 /* two */, 2]",
+                 "\"abc", "\"abc\\", "\"abc\\\"", "'a'", "\"\\x\"", "\"\\'\"", "\"\\v\"", "\"\\u12\"",
+                 "\"\\u12g4\"", "\"\\ud800\\u12\"", "\"a\tb\"", "\"a\nb\"", "\"\0\"", "\"\x1f\"",
+                 "\"\xff\"", "\"\xc3\"", "\"\xc0\x80\"", "\"\xed\xa0\x80\"", "\"\xf4\x90\x80\x80\"",
+                 "\x0b1", "\xc2\xa01", "[1]\xef\xbb\xbf",
                  "[".repeat(1002) & "]".repeat(1002),
                  "{\"a\":".repeat(1002) & "1" & "}".repeat(1002)]:
-      checkpoint text[0 ..< min(text.len, 60)]
-      check outcome(parseClientJson, text) == outcome(std, text)
+      checkpoint escape(text[0 ..< min(text.len, 60)])
+      expect JsonParsingError: discard parseClientJson(text)
+
+  test "says where":
+    try:
+      discard parseClientJson("[1,\n 01]")
+      check false
+    except JsonParsingError as e: check e.msg == "input(2, 3) Error: ] expected"
 
 srv.close()
 echo "json helpers ok"

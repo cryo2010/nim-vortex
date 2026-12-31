@@ -18,6 +18,7 @@ else:
   import ../hwcrypto
 when defined(wsDeflate):
   import ./deflate
+  from ../fieldrules import splitOutsideQuotes
 
 type
   WsKind* {.pure.} = enum
@@ -48,6 +49,14 @@ type
     ## transport tag: `wsOut` writes h1 frames straight into `c.wbuf` and only
     ## h2/h3 stage them in `outBuf` (#337).
 
+  WsReading* = ref object
+    ## Shared with the async adapters, which touch it for each message, without a
+    ## lookup of the WebSocket.
+    busy*: bool              ## the loop has a message to handle, or more queued
+    held*: bool              ## the peer has closed and waits for that: noteReading
+    left*: bool              ## who read has ended: `busy` stays false until somebody
+                             ## calls `receive` again
+
   WsConn* = ref object of RootObj
     ## The per-WebSocket state: on `Connection.ws` for HTTP/1.1, or on an
     ## `H2Stream.ws` for an HTTP/2 (RFC 8441) stream. Loop-thread only, so
@@ -64,7 +73,9 @@ type
     fragging: bool
     maxMessage: int
     closeSent: bool          ## a close frame has been queued
-    closeNotified*: bool     ## onClose has been delivered (the ws is finished)
+    closeNotified*: bool     ## onClose is due, or was called (the ws is finished)
+    closeTold: bool          ## it was called
+    serial: uint32           ## of the HTTP/1.1 request it was made from
     appClosed*: bool         ## the application closed it (`ws.close`), not the
                              ## peer: the client did not leave (#433)
     ended*: bool             ## its transport is done with it (wsStreamClosed)
@@ -99,6 +110,26 @@ type
     flushDue*: bool          ## the loop writes the handshake out
     failDue*: bool           ## onDrain raised: the loop closes it (wsFail)
     peerFin: bool            ## the peer ended its side while frames were held
+    # Messages that came before an async handler, which awaits something else first,
+    # had set onMessage or begun its `ws.messages` (#586):
+    early: Deque[(string, WsKind)]
+    earlySize: int           ## what they count for against maxWsReceiveQueue
+    earlyAt: int64           ## nowSec when the first came
+    earlyPaused: bool        ## `readPaused` is for them, not the application's
+    heard: bool              ## no more are kept: onMessage was set, or it is too late
+    waits: bool              ## in LoopCore.wsWaits
+    # The peer has closed, or ended its side, and what it sent before is still being
+    # handled: the answers go out ahead of our close frame (#585).
+    peerEnd: bool            ## it has; nothing of what comes behind that counts
+    peerCode: uint16         ## for onClose
+    peerReason: string
+    replyCode: uint16        ## for our close frame
+    settleAt: int64          ## nowSec when the handling last got on
+    settleDue: bool          ## the loop looks whether it is done (wsSettle)
+    settleNow: bool          ## and does not wait any longer
+    reading: WsReading       ## of its `ws.messages` loop, nil without one
+    inMessage: bool          ## onMessage runs
+    answering: int           ## `ws.doAsync` bodies begun for a message, not done yet
     uncredited*: int         ## h2/h3: bytes received while frames were held or
                              ## the application was behind, not yet returned to
                              ## the stream's window (wsTakeCredit)
@@ -163,16 +194,23 @@ proc negotiateProtocol(offer: string, serverProtocols: openArray[string]): strin
   ""
 
 proc isClosing*(w: WsConn): bool {.inline.} =
-  ## A close frame is queued or sent, or onClose was delivered: nothing more may
-  ## be sent on this WebSocket.
-  w.closeSent or w.closeNotified
+  ## A close frame is queued or sent, or the transport is gone.
+  w.closeSent or w.ended
+
+proc isMute*(w: WsConn): bool {.inline.} =
+  ## Nothing the application sends is queued any more.
+  w.closeSent or w.overflow or w.ended
 
 proc isOver*(w: WsConn): bool {.inline.} =
-  ## The WebSocket has ended, or is on its way out: from here no message of it is
-  ## dispatched, nothing the peer sends is kept, and nothing the application sends
-  ## is queued. The one question every path asks. One that asked for some of the
-  ## states only went on buffering for a WebSocket whose onClose had run (#483).
-  w.isClosing or w.overflow or w.ended
+  ## The WebSocket has ended, or is on its way out: from here nothing the peer sends
+  ## is looked at or kept. The one question every path of input asks. One that asked
+  ## for some of the states only went on buffering for a WebSocket whose onClose had
+  ## run (#483).
+  w.peerEnd or w.isMute
+
+proc isHeld*(w: WsConn): bool {.inline.} =
+  ## The peer has closed, and our close frame waits for the answers (wsSettle).
+  w.peerEnd and not w.isMute
 
 proc armWsPing*(core: ptr LoopCore, c: ptr Connection) =
   ## (Re)start the WebSocket idle timer: after wsPingInterval seconds with
@@ -184,7 +222,8 @@ proc armWsPing*(core: ptr LoopCore, c: ptr Connection) =
   ## run for a peer that has ended its side, or behind our close frame, which no
   ## ping may follow.
   if core.config.wsPingInterval > 0 and not c.readParked and
-      not c.peerHalfClosed and not c.closeAfterFlush:
+      not c.peerHalfClosed and not c.closeAfterFlush and
+      not (c.ws != nil and WsConn(c.ws).peerEnd):
     c.dlKind = dkWsPing
     c.deadline = deadlineIn(core.config.wsPingInterval)
   else:
@@ -220,7 +259,7 @@ when defined(wsDeflate):
     ## most. It held every one of thousands, each compared with all before it (#521).
     result.serverWindow = 15
     var offers = 0
-    for ext in offer.split(','):
+    for ext in splitOutsideQuotes(offer, ','):
       inc offers
       if offers > pmdOffers: return
       var srvNoCtx, cliNoCtx = false
@@ -228,7 +267,7 @@ when defined(wsDeflate):
       var ok = true
       var named = false                  # the extension's name comes first
       var seen: seq[string]
-      for part in ext.split(';'):
+      for part in splitOutsideQuotes(ext, ';'):
         if not ok: break
         let p = part.strip
         if not named:
@@ -445,7 +484,7 @@ proc wsRefused(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                size: int): bool =
   ## Asked before a frame is queued: true when it must be dropped, because the
   ## WebSocket is being dropped for its backlog or this frame takes it there.
-  if w.isOver: return true
+  if w.isMute: return true
   let limit = core.config.maxWsSendBacklog
   if limit > 0 and w.backedUp and size > limit - wsOwnBacklog(c, w):
     w.overflow = true
@@ -529,6 +568,7 @@ proc wsAccept*(core: ptr LoopCore, c: ptr Connection, clientKey: string,
   let (w, proto, ext) = wsSetup(core, c.fd, c.gen, maxMessage, 0,
                                 extensionsOffer, protocolsOffer,
                                 serverProtocols)
+  w.serial = c.reqSerial
   w.flush = wsFlushH1
   c.wbuf.add "HTTP/1.1 101 Switching Protocols\r\n"
   if core.serverHeader.len > 0:
@@ -567,31 +607,44 @@ proc wsAccept*(core: ptr LoopCore, c: ptr Connection, clientKey: string,
 
 # --- output helpers (loop thread) -------------------------------------------
 
-proc notifyClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
-                 code: uint16, reason: string) =
-  ## Deliver onClose, once. A raise is contained: the WebSocket is over, and its
-  ## teardown (its connection's, its siblings') must not depend on the callback.
+proc tellClose(core: ptr LoopCore, w: WsConn, code: uint16, reason: string) =
+  ## Call onClose. A raise is contained: the WebSocket is over.
+  w.closeTold = true
+  if w.onClose == nil: return
+  forgetReported()
+  var cb = w.onClose              # it may set another in its own place
+  try:
+    cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream), code, reason)
+  except Exception as e: reportWsError(core, w.fd, w.stream, e)
+  core.letGo cb
+
+proc notifyClose(core: ptr LoopCore, w: WsConn, code: uint16, reason: string) =
+  ## The WebSocket is over: have the loop call onClose, once, at the end of its pass.
+  ## Not in here, as that may be a `send` of the application's that found the client
+  ## gone, in the middle of its list of clients or with its lock taken
+  ## (#588).
   if w.closeNotified: return
   w.closeNotified = true
-  if w.onClose != nil:
-    noteDrainFire(core)           # a teardown callback runs (#421)
-    var cb = w.onClose            # it may set another in its own place
-    try:
-      cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
-         code, reason)
-    except Exception as e: reportWsError(core, w.fd, w.stream, e)
-    core.letGo cb
+  # If the peer closed first, that is how it ended, whatever came of the rest.
+  let (code, reason) = if w.peerEnd: (w.peerCode, w.peerReason) else: (code, reason)
+  let key = reqKey(w.fd, w.gen, w.stream, w.serial)
+  # Until then it counts as a handler of the request, which stays readable for it.
+  let reads = w.onClose != nil
+  if reads: core.handlerWaits key
+  core.afterPass proc () {.gcsafe.} =
+    tellClose(core, w, code, reason)
+    if reads: core.handlerDone key
 
 proc failClose(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                code: uint16) =
-  ## Queue a close frame with `code`, deliver onClose, and close the
+  ## Queue a close frame with `code`, make onClose due, and close the
   ## transport (connection for HTTP/1, stream for HTTP/2) once it flushes.
   if w.overflow or w.ended: return       # goes without a close frame (dropSlowWs)
   if not w.closeSent:
     w.closeSent = true
     put(c, w, dst): dst.appendClose(code)
   w.wantClose = true
-  notifyClose(core, c, w, code, "")
+  notifyClose(core, w, code, "")
 
 proc wsFail*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## A callback of this WebSocket raised: it will not go on with what it was doing,
@@ -644,6 +697,139 @@ proc validCloseCode(code: uint16): bool =
   code in {1000'u16, 1001, 1002, 1003, 1007 .. 1014} or
   (code >= 3000 and code <= 4999)
 
+const earlyHoldSec = 30
+  ## How long messages are kept for a handler that has not asked for any. One that only
+  ## sends never does, and must not hold up a client that talks to it all the same.
+
+proc wsQueueSettle(core: ptr LoopCore, w: WsConn) =
+  w.settleDue = true
+  wsQueueDue(core, w)
+
+proc wsWaitLater(core: ptr LoopCore, w: WsConn) =
+  if w.waits: return
+  w.waits = true
+  core.wsWaits.add w
+
+proc handlerRuns(core: ptr LoopCore, w: WsConn): bool =
+  ## Is an async handler, or a `doAsync` body, of this WebSocket's still running?
+  core.futuresOf(reqKey(w.fd, w.gen, w.stream, w.serial)) > 0 or
+    (w.serial != 0 and core.futuresOf(reqKey(w.fd, w.gen, w.stream, 0)) > 0)
+
+proc holdEarly(core: ptr LoopCore, w: WsConn, payload: string, kind: WsKind) =
+  ## Nobody has asked for messages yet. Keep this one if somebody still may: within
+  ## the bound of `ws.messages`, past which the client is held up in the same way.
+  ## Pings and a close are seen meanwhile.
+  if w.heard or not handlerRuns(core, w): return
+  if w.earlyAt == 0:
+    w.earlyAt = core.nowSec
+    wsWaitLater(core, w)
+  w.early.addLast (payload, kind)
+  w.earlySize += payload.len + sizeof((string, WsKind))      # an empty one, too
+  let limit = core.config.maxWsReceiveQueue
+  if limit > 0 and w.earlySize >= limit and not w.readPaused:
+    w.readPaused = true
+    w.earlyPaused = true
+
+proc endEarly(core: ptr LoopCore, w: WsConn, keep: bool) =
+  ## From here messages go to onMessage, or are dropped without one. With `keep` the
+  ## loop hands on those that came before.
+  w.heard = true
+  if not keep and w.early.len > 0:
+    w.early = default(Deque[(string, WsKind)])
+    w.earlySize = 0
+  if w.earlyPaused:
+    w.earlyPaused = false
+    w.readPaused = false
+    wsQueuePump(core, w)
+  elif w.early.len > 0: wsQueuePump(core, w)
+
+proc pinned(c: ptr Connection, w: WsConn): bool {.inline.} =
+  ## Does a ws.blocking body run for it? Then messages wait, so that they are handled
+  ## one at a time, in order. An upgraded HTTP/1 connection holds a pkWsBlocking
+  ## connection pin -- the only pin kind that can be live on an upgraded conn, since no
+  ## HTTP request can dispatch after the 101 (so this deliberately narrows the former
+  ## totalPins gate to the ws kind). h2 and h3 use the per-stream pinnedByWorker
+  ## instead, so one pinned stream never stalls its siblings' frames; on an h2 conn
+  ## pins[pkWsBlocking] is always 0, and `c != nil` is only deref-safety for h3 (which
+  ## has no Connection -- note QUIC stream ids start at 0, so w.stream alone cannot
+  ## discriminate h1 from h3 here).
+  (c != nil and c.pins[pkWsBlocking] > 0) or w.pinnedByWorker
+
+proc wsWaitOver*(core: ptr LoopCore, w: WsConn): bool =
+  ## Asked once a second: is there nothing left to wait for?
+  if w.isHeld:
+    # A handler that is stuck, or takes long over one message, does not hold the
+    # WebSocket for ever. Only a worker is waited for, as before a close.
+    let c = if w.fd >= 0: conn(core, w.fd, w.gen) else: nil
+    if pinned(c, w): w.settleAt = core.nowSec
+    result = core.nowSec - w.settleAt > int64(max(1, core.config.wsPongTimeout)) or
+      (w.early.len > 0 and not w.heard and not handlerRuns(core, w))
+    if result:
+      w.settleNow = true
+      wsQueueSettle(core, w)
+      w.waits = false
+    return
+  result = w.isOver or w.heard
+  if not result and
+      (core.nowSec - w.earlyAt > earlyHoldSec or not handlerRuns(core, w)):
+    endEarly(core, w, keep = false)
+    result = true
+  if result: w.waits = false
+
+proc handOver(core: ptr LoopCore, c: ptr Connection, w: WsConn,
+              payload: string, kind: WsKind): bool =
+  ## Call onMessage. Returns false if it raised, and the WebSocket is closing.
+  var cb = w.onMessage            # as in tellClose
+  defer: core.letGo cb
+  forgetReported()
+  if w.peerEnd: w.settleAt = core.nowSec
+  w.inMessage = true
+  defer: w.inMessage = false
+  try:
+    cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
+       payload, kind)
+  except Exception as e:
+    reportWsError(core, w.fd, w.stream, e)
+    wsFail(core, c, w)
+    return false
+  true
+
+proc wsSettle*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
+  ## The peer has closed: go on with that as far as what it sent before is handled.
+  ## First its messages, which onClose must not overtake, then the answers to them that
+  ## are still being made, then our close frame. Nothing waits in the usual case, and it
+  ## is all done at once. Loop only; the caller flushes. Called again, by way of
+  ## wsQueueSettle, whenever some of it is done (#585).
+  w.settleDue = false
+  if not w.isHeld: return
+  if not w.settleNow:
+    if w.early.len > 0 or (w.reading != nil and w.reading.busy) or pinned(c, w):
+      wsWaitLater(core, w)
+      return
+  w.early = default(Deque[(string, WsKind)])
+  notifyClose(core, w, w.peerCode, w.peerReason)
+  if w.answering > 0 and not w.settleNow:
+    wsWaitLater(core, w)
+    return
+  w.closeSent = true
+  put(c, w, dst): dst.appendClose(w.replyCode)
+  w.wantClose = true
+
+proc peerEnds(core: ptr LoopCore, c: ptr Connection, w: WsConn, code: uint16,
+              reason: string, reply: uint16) =
+  ## The peer closed the WebSocket, or its side of the transport: `code` is for onClose
+  ## and `reply` for the close frame it gets.
+  w.peerEnd = true
+  w.peerCode = code
+  w.peerReason = reason
+  w.replyCode = reply
+  w.settleAt = core.nowSec
+  if w.reading != nil: w.reading.held = true
+  if c != nil and c.ws != nil:         # HTTP/1: no pong is to be read any more
+    c.deadline = 0
+    c.dlKind = dkNone
+  wsSettle(core, c, w)
+
 proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                     op: WsOpcode, payload: string): bool =
   ## Validate and hand one complete, already-decompressed message to onMessage.
@@ -651,18 +837,9 @@ proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   if op == opText and not validUtf8(payload):
     failClose(core, c, w, 1007)          # not valid UTF-8
     return false
-  if w.onMessage != nil:
-    let kind = if op == opBinary: WsKind.Binary else: WsKind.Text
-    var cb = w.onMessage          # as in notifyClose
-    defer: core.letGo cb
-    forgetReported()
-    try:
-      cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
-         payload, kind)
-    except Exception as e:
-      reportWsError(core, w.fd, w.stream, e)
-      wsFail(core, c, w)
-      return false
+  let kind = if op == opBinary: WsKind.Binary else: WsKind.Text
+  if w.onMessage != nil: return handOver(core, c, w, payload, kind)
+  holdEarly(core, w, payload, kind)
   true
 
 proc dispatchMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
@@ -727,11 +904,7 @@ proc handleFrame(core: ptr LoopCore, c: ptr Connection, w: WsConn,
       if not validUtf8(reason):
         failClose(core, c, w, 1007)        # reason must be valid UTF-8
         return false
-    if not w.closeSent:
-      w.closeSent = true
-      put(c, w, dst): dst.appendClose(code)   # echo the (valid) code, or its absence
-    w.wantClose = true
-    notifyClose(core, c, w, code, reason)
+    peerEnds(core, c, w, code, reason, code)   # echo the (valid) code, or its absence
     result = false
   of opText, opBinary:
     if w.fragging:
@@ -804,6 +977,20 @@ proc wsReleasePumpBuffer*() =
   ## block (valgrind memcheck reports it definitely lost in the ws scenario).
   reset(pumpFrame)
 
+proc pumpEarly(core: ptr LoopCore, c: ptr Connection, w: WsConn): bool =
+  ## Hand on the messages that came before onMessage was set. False: not all of them,
+  ## and what came later has to wait.
+  while w.early.len > 0:
+    if w.isMute or w.readPaused or pinned(c, w) or w.onMessage == nil: return false
+    let (payload, kind) = w.early.popFirst()
+    w.earlySize -= payload.len + sizeof((string, WsKind))
+    if not handOver(core, c, w, payload, kind): return false
+    if core.turnOver and w.early.len > 0:
+      w.cut = true
+      return false
+  # The last one may have gone to a worker.
+  not pinned(c, w)
+
 proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
             buf: string, avail: int, start = 0): int =
   ## Parse and dispatch complete frames from buf[start ..< avail]; return the
@@ -812,7 +999,7 @@ proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   ## `w.cut`: it stopped as the turn was over, and has to be called again.
   w.cut = false
   var pos = start
-  var open = true
+  var open = not w.heard or w.early.len == 0 or pumpEarly(core, c, w)
   var peak = 0
   while open:
     # Once onClose has been delivered (peer close, error, or teardown) the ws is
@@ -830,19 +1017,7 @@ proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     of wpFrame:
       if pumpFrame.payload.len > peak: peak = pumpFrame.payload.len
       open = handleFrame(core, c, w, pumpFrame)
-      # A ws.blocking dispatch paused this WebSocket: stop and leave the rest
-      # buffered so messages run one at a time, in order. An upgraded HTTP/1
-      # connection holds a pkWsBlocking connection pin -- the only pin kind
-      # that can be live on an upgraded conn, since no HTTP request can
-      # dispatch after the 101 (so this deliberately narrows the former
-      # totalPins gate to the ws kind). h2 and h3 use the per-stream
-      # pinnedByWorker instead, so one pinned stream never stalls its
-      # siblings' frames; on an h2 conn pins[pkWsBlocking] is always 0, and
-      # `c != nil` is only deref-safety for h3 (which has no Connection --
-      # note QUIC stream ids start at 0, so w.stream alone cannot
-      # discriminate h1 from h3 here).
-      if (c != nil and c.pins[pkWsBlocking] > 0) or w.pinnedByWorker:
-        break
+      if pinned(c, w): break           # it went to a worker: the rest waits
       if pos < avail and core.turnOver:
         w.cut = true
         break
@@ -863,6 +1038,7 @@ proc wsInput*(core: ptr LoopCore, c: ptr Connection) =
   let w = WsConn(c.ws)
   let had = c.rlen
   let consumed = wsPump(core, c, w, c.rbuf, c.rlen)
+  if w.peerEnd: wsSettle(core, c, w)
   wsFlushH1(core, c, w)                     # may set close
   if w.isOver:
     c.rlen = 0
@@ -878,12 +1054,9 @@ proc wsInput*(core: ptr LoopCore, c: ptr Connection) =
   # (wsFeed): a pong cannot come before the end of a large one (#510).
   if had > 0 and c.ws != nil: armWsPing(core, c)
 
-proc concludePeer(c: ptr Connection, w: WsConn) =
-  ## The peer ended its side: queue a normal close.
-  if w.isOver: return
-  w.closeSent = true
-  put(c, w, dst): dst.appendClose(1000)
-  w.wantClose = true
+proc concludePeer(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
+  ## The peer ended its side: a normal close.
+  if not w.isOver: peerEnds(core, c, w, 1006, "", 1000)
 
 proc wsFeed*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                data: openArray[char]) =
@@ -917,7 +1090,8 @@ proc wsFeed*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     wsQueuePump(core, w)
   if w.peerFin and not w.readPaused and not w.cut and not w.pinnedByWorker:
     w.peerFin = false
-    concludePeer(c, w)
+    concludePeer(core, c, w)
+  if w.peerEnd: wsSettle(core, c, w)
   freeInput(w)
   if w.flush != nil:
     w.flush(core, c, w)
@@ -954,15 +1128,6 @@ when defined(wsDeflate):
     w.deflate.close()
     w.inflate.close()
 
-proc wsEnded(core: ptr LoopCore, c: ptr Connection, w: WsConn) {.raises: [].} =
-  core.nested:
-    notifyClose(core, c, w, 1006, w.abortReason)
-    core.letGo w.onMessage
-    core.letGo w.onClose
-    core.letGo w.onDrain
-  when defined(wsDeflate):
-    wsClosePmd(w)
-
 proc wsDropBacklog*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## What waits to be sent never will be, as the connection is gone: let go of it,
   ## and of a worker that waits for it (#515).
@@ -970,20 +1135,34 @@ proc wsDropBacklog*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   w.h2Pending = 0
   wsNoteBacklog(core, c, w)
 
+proc callWsDrain(core: ptr LoopCore, w: WsConn) {.gcsafe, raises: [].}
+
 proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection,
                      w: WsConn) {.raises: [].} =
-  ## Tear down one WebSocket's WsConn: deliver an abnormal onClose (1006) if
-  ## the peer never closed cleanly, and free zlib state. Used for an h2
-  ## stream reset and for every WS stream when the connection dies. Idempotent
-  ## in both halves, so a second call on the same WsConn is a no-op.
+  ## Tear down one WebSocket's WsConn: an abnormal onClose (1006) is due if
+  ## the peer never closed cleanly, and zlib state is freed. Used for an h2
+  ## stream reset and for every WS stream when the connection dies. Idempotent,
+  ## so a second call on the same WsConn is a no-op. No code of the application's
+  ## runs in here, the destructors of what its callbacks captured included.
   ##
-  ## An h2/h3 caller detaches the WsConn from its stream first: onClose is user
-  ## code, and must find the stream already gone.
+  ## A caller that is about to `keep` the request does so after this, which may add
+  ## to those that have to stay readable (notifyClose).
+  if w.ended: return
   w.ended = true
   dropOutput(w)
+  w.early = default(Deque[(string, WsKind)])
   wsNoteBacklog(core, c, w)
-  if core.deep: core.later(proc () {.gcsafe, raises: [].} = wsEnded(core, nil, w))
-  else: wsEnded(core, c, w)
+  notifyClose(core, w, 1006, w.abortReason)
+  if w.onMessage != nil or w.onClose != nil or w.onDrain != nil:
+    core.afterPass proc () {.gcsafe.} =
+      # A body parked on onDrain would never go on, and keep its place among the
+      # running handlers: like those of a response that ended, it is woken.
+      if handlerRuns(core, w): callWsDrain(core, w)
+      core.letGo w.onMessage
+      core.letGo w.onClose
+      core.letGo w.onDrain
+  when defined(wsDeflate):
+    wsClosePmd(w)
 
 proc wsPeerClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   ## The transport reports the peer closed without a WebSocket close frame
@@ -996,7 +1175,7 @@ proc wsPeerClosed*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
     # `resumeDue`: the loop has yet to come to frames it was handed (#508).
     w.peerFin = true
     return
-  concludePeer(c, w)
+  concludePeer(core, c, w)
   if w.flush != nil:
     w.flush(core, c, w)
 
@@ -1037,7 +1216,7 @@ proc wsSweepIdle*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     if core.nowSec - w.closeAt > int64(max(1, core.config.wsPongTimeout)):
       return wsCloseStalled
     return wsKeep
-  if w.readPaused or w.uncredited > 0 or w.peerFin:
+  if w.readPaused or w.uncredited > 0 or w.peerFin or w.peerEnd:
     # An answer would lie unread, or the peer has no window left to send it, or it
     # has ended its side and waits for what is left to be handled (#507).
     wsRestartIdle(core, w)
@@ -1067,12 +1246,19 @@ proc wsCreditStall*(w: WsConn, gap: int64) =
   if w.pingAt != 0: w.pingAt += gap
   if w.closeAt != 0: w.closeAt += gap
 
+proc wsCreditWait*(w: WsConn, gap: int64) =
+  ## The same for what wsWaitOver bounds.
+  w.earlyAt += gap
+  w.settleAt += gap
+
 proc wsClosed*(core: ptr LoopCore, c: ptr Connection) =
   ## Called by the loop when an HTTP/1 connection is torn down.
   if c.ws == nil: return
   wsStreamClosed(core, c, WsConn(c.ws))
   c.ws = nil
-  c.upgraded = nil
+  if c.upgraded != nil:
+    core.keepAs(reqKey(c.fd, c.gen, 0, c.reqSerial), c.upgraded)    # for its onClose
+    c.upgraded = nil
 
 proc wsBackpressure*(core: ptr LoopCore, c: ptr Connection) =
   ## The socket refused the last write, so bytes are parked in the write
@@ -1088,10 +1274,11 @@ proc wsMarkAborted*(w: WsConn) =
 
 proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
   ## One that raises has its WebSocket closed, by the loop (wsFail).
-  if w.onDrain == nil or w.isOver: return
+  if w.onDrain == nil: return
+  if w.isHeld: w.settleAt = core.nowSec      # an answer paced by it gets on
   noteDrainFire(core)             # #421
   forgetReported()
-  var cb = w.onDrain              # as in notifyClose
+  var cb = w.onDrain              # as in tellClose
   core.nested:
     try: cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream))
     except Exception as e:
@@ -1121,7 +1308,7 @@ proc wsNextTurn*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   w.late = 0
   if w.told and wsOwnBacklog(c, w) == 0:
     w.told = false
-    callWsDrain(core, w)
+    if not w.isMute: callWsDrain(core, w)
 
 proc wsDrained*(core: ptr LoopCore, c: ptr Connection) =
   ## The write buffer just emptied. Loop thread only; called from the event loop's
@@ -1179,7 +1366,7 @@ proc wsFlushRaw*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                  data: string, close: bool) =
   ## Enqueue an already-serialized frame from an off-loop sender and flush it
   ## through the transport; `close` marks the WebSocket closing afterward.
-  if w.isOver or (not close and wsRefused(core, c, w, data.len)):
+  if w.isMute or (not close and wsRefused(core, c, w, data.len)):
     # Nothing may follow a close frame (RFC 6455 5.5.1): a send after the close, or
     # a second close racing the peer's. Flush what is buffered, no more.
     if w.flush != nil: w.flush(core, c, w)
@@ -1187,7 +1374,7 @@ proc wsFlushRaw*(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   put(c, w, dst): dst.add data
   if close:
     w.closeSent = true
-    w.appClosed = true
+    w.appClosed = not w.peerEnd
     w.wantClose = true
   if w.flush != nil:
     w.flush(core, c, w)
@@ -1302,9 +1489,9 @@ proc close*(ws: WebSocket, code: uint16 = 1000, reason = "") {.gcsafe, raises: [
        frame.appendClose(code, reason);
        push(ws.core.outbox, OutMsg(kind: omWsClose, fd: ws.fd, gen: ws.gen,
                                    stream: ws.stream, data: frame)))):
-      if w.isOver: return
+      if w.isMute: return
       w.closeSent = true
-      w.appClosed = true
+      w.appClosed = not w.peerEnd
       put(c, w, dst): dst.appendClose(code, reason)
       w.wantClose = true
       w.flush(ws.core, c, w)
@@ -1333,11 +1520,27 @@ proc `onMessage=`*(ws: WebSocket, cb: WsMessageCb) =
   ## resolving and mutating the WsConn ref from a worker would race the loop's
   ## non-atomic ORC refcount. Cross-thread output uses send/close, which route
   ## through the outbox.
+  ##
+  ## An async handler may await something between `acceptWebSocket` and this: messages
+  ## that arrive meanwhile are kept, up to `maxWsReceiveQueue` bytes and for 30
+  ## seconds, and delivered soon after, never inside this call. Without such a handler
+  ## running, set it before returning to the event loop.
   withWsConn(ws, _, w):
     w.onMessage = cb
+    endEarly(ws.core, w, keep = cb != nil)
 
 proc `onClose=`*(ws: WebSocket, cb: WsCloseCb) =
   ## Loop-thread only (see onMessage=).
+  ##
+  ## Called once, whoever ended the WebSocket, by the event loop at the end of its
+  ## current pass: never inside a `ws.send`, a `ws.close` or another call of the
+  ## application's. So a loop over a list of clients may send to each of them though
+  ## this removes one from the list. A send that found the client gone shows in
+  ## `ws.isAlive` at once.
+  ##
+  ## If the client closed, this comes after its last message, but does not wait for the
+  ## `ws.doAsync` bodies begun for them, which may wait for this in turn: what they send
+  ## goes out all the same, behind anything that is sent in here.
   ##
   ## Callbacks may end or write to other requests, whose callbacks then run inside
   ## this one, up to a fixed depth; past that they run once it has returned. So do not
@@ -1349,8 +1552,11 @@ proc `onDrain=`*(ws: WebSocket, cb: WsDrainCb) =
   ## Set a callback fired (on the loop thread) when the write backlog drains
   ## back to zero after a slow peer throttled send(), or after `bufferedAmount`
   ## reported one. Pair it with that to stop sending while the backlog is high and
-  ## resume from here. No-op if the connection is gone. Loop-thread only (see
-  ## onMessage=).
+  ## resume from here. It is called after `onClose` too, while a `ws.doAsync` body
+  ## begun for a message still sends its answer to a client that has closed. And once
+  ## more when the WebSocket is gone, if an async handler or `ws.doAsync` body of it
+  ## still runs, which may wait for it: `bufferedAmount` is 0 then, and what is sent is
+  ## dropped. No-op if the connection is gone. Loop-thread only (see onMessage=).
   withWsConn(ws, _, w):
     w.onDrain = cb
 
@@ -1393,6 +1599,7 @@ proc pauseReading*(ws: WebSocket) {.raises: [].} =
   ## Loop-thread only (see onMessage=); elsewhere, `ws.loop.post` a task.
   withWsConn(ws, _, w):
     w.readPaused = true
+    w.earlyPaused = false
 
 proc resumeReading*(ws: WebSocket) {.raises: [].} =
   ## Undo `pauseReading`. The messages held back are delivered soon after, never
@@ -1401,6 +1608,10 @@ proc resumeReading*(ws: WebSocket) {.raises: [].} =
     if w.readPaused:
       w.readPaused = false
       wsQueuePump(ws.core, w)
+
+proc wsMoreEarly*(c: ptr Connection): bool {.inline.} =
+  ## Has `c`, an HTTP/1.1 WebSocket, something to go on with that is not in rbuf?
+  c.ws != nil and (WsConn(c.ws).early.len > 0 or WsConn(c.ws).isHeld)
 
 proc wsReadHeld*(c: ptr Connection): bool {.inline.} =
   ## Is `c` an HTTP/1.1 WebSocket whose reading is paused, or that is over?
@@ -1432,8 +1643,17 @@ proc wsGiveUp*(w: WsConn) =
                   else: "send backlog over maxWsSendBacklog"
 
 proc isAlive*(ws: WebSocket): bool {.raises: [].} =
-  ## Loop-thread only; off-loop it conservatively reports false rather than
-  ## resolving the WsConn ref across threads.
+  ## Is it open? False as soon as it has ended or is closing, by either side or for
+  ## its backlog (`maxWsSendBacklog`), also before `onClose` was called. What a body
+  ## that handles a message sends goes out all the same if it is the client that has
+  ## closed: use this to end what goes on for as long as the client is there.
+  ## Loop-thread only; off-loop it conservatively reports false rather than resolving
+  ## the WsConn ref across threads.
+  withWsConn(ws, _, w):
+    result = not w.isOver
+
+proc isAttached*(ws: WebSocket): bool {.raises: [].} =
+  ## Internal, loop thread only: `isAlive`, or closing.
   withWsConn(ws, _, w):
     result = true
 
@@ -1441,7 +1661,41 @@ proc closeDue*(ws: WebSocket): bool {.raises: [].} =
   ## Internal, loop thread only: will an `onClose` set now run some day? Not on a
   ## handle that was dead when it was accepted, nor once the close has been told.
   withWsConn(ws, _, w):
-    result = not w.closeNotified
+    result = not w.closeTold
+
+proc beginReading*(ws: WebSocket): WsReading {.raises: [].} =
+  ## Internal, for the async adapters: a `ws.messages` loop begins.
+  withWsConn(ws, _, w):
+    result = WsReading(held: w.peerEnd)
+    w.reading = result
+
+proc noteReading*(ws: WebSocket) {.raises: [].} =
+  ## Internal, for the async adapters: a loop that is `held` got on, or has ended.
+  withWsConn(ws, _, w):
+    w.settleAt = ws.core.nowSec
+    if w.isHeld and not w.reading.busy: wsQueueSettle(ws.core, w)
+
+proc handlersEnded*(ws: WebSocket): bool {.raises: [].} =
+  ## Internal, for the async adapters: does no async handler or `doAsync` body of this
+  ## WebSocket run any more?
+  withWsConn(ws, _, w):
+    result = not handlerRuns(ws.core, w)
+
+proc beginAnswer*(ws: WebSocket): bool {.raises: [].} =
+  ## Internal, for the async adapters: a `ws.doAsync` body goes on after its first
+  ## await. If that was begun for a message, the close frame waits for `endAnswer`.
+  withWsConn(ws, _, w):
+    result = w.inMessage or (w.reading != nil and w.reading.busy)
+    if result: inc w.answering
+
+proc endAnswer*(ws: WebSocket) {.raises: [].} =
+  withWsConn(ws, _, w):
+    dec w.answering
+    w.settleAt = ws.core.nowSec
+    if w.isHeld: wsQueueSettle(ws.core, w)
+
+proc wsSettles*(w: WsConn): bool {.inline.} = w.settleDue
+  ## Is the loop to call wsSettle?
 
 proc subprotocol*(ws: WebSocket): string =
   ## The negotiated subprotocol, or "" if none was agreed. Loop-thread only

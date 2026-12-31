@@ -6,15 +6,40 @@
 import std/[strutils, times, options]
 
 const httpDateFmt* = "ddd, dd MMM yyyy HH:mm:ss 'GMT'"
-  ## RFC 7231 IMF-fixdate; the only format we emit and the primary one we parse.
+  ## RFC 9110 5.6.7 IMF-fixdate; the only format we emit and the primary one we parse.
   ## http1/codec.httpDate renders the same format std/times-free; keep in sync.
 
 proc httpDate*(t: Time): string = t.utc.format(httpDateFmt)
 
-proc parseHttpDate*(s: string): Option[Time] =
-  ## Parse an IMF-fixdate (the form a well-behaved client echoes back from our
-  ## Last-Modified). Returns none on anything unparseable.
-  try: some(s.strip().parse(httpDateFmt, utc()).toTime)
+proc parseHttpDate*(s: string, now = getTime()): Option[Time] =
+  ## Parse an HTTP date in any of the three forms of RFC 9110 5.6.7: IMF-fixdate
+  ## (`Sun, 06 Nov 1994 08:49:37 GMT`, which clients echo back from our Last-Modified),
+  ## and the obsolete RFC 850 (`Sunday, 06-Nov-94 08:49:37 GMT`) and asctime
+  ## (`Sun Nov  6 08:49:37 1994`) ones. Returns none on anything unparseable.
+  ## `now` tells which century a year of two digits is in.
+  let date = s.strip()
+  let comma = date.find(',')
+  try:
+    if comma == 3: return some(date.parse(httpDateFmt, utc()).toTime)
+    if comma < 0:
+      # A day below 10 has a space in front.
+      if date.len != 24: return none(Time)
+      return some(date.parse(if date[8] == ' ': "ddd MMM  d HH:mm:ss yyyy"
+                             else: "ddd MMM dd HH:mm:ss yyyy", utc()).toTime)
+    # The year in full, so that a 29 February is judged by the right one. More than 50
+    # years ahead means the last such year that has passed.
+    const yearAt = len(", dd-MMM-")
+    if date.len != comma + len(", dd-MMM-yy HH:mm:ss GMT"): return none(Time)
+    let digits = date[comma + yearAt .. comma + yearAt + 1]
+    if not digits.allCharsInSet({'0' .. '9'}): return none(Time)
+    let today = now.utc
+    var year = today.year div 100 * 100 + parseInt(digits)
+    template inYear(y: int): Time =
+      (date[0 ..< comma + yearAt] & intToStr(y, 4) & date[comma + yearAt + 2 .. ^1]).parse(
+        "dddd, dd-MMM-yyyy HH:mm:ss 'GMT'", utc()).toTime
+    if year > today.year + 50: year -= 100
+    elif year == today.year + 50 and year.inYear > now + 50.years: year -= 100
+    some(year.inYear)
   except CatchableError: none(Time)
 
 proc etagIn*(headerVal, etag: string, strong: bool): bool =

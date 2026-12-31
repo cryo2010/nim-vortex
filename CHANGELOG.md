@@ -9,9 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `parseClientJson(text)` is new public API: `parseJson` for text from clients that does
-  not come through `req.json`, such as WebSocket messages. It refuses an object whose
-  keys were picked to collide in a hash table. (#522)
+- `req.routePath` is new public API: the path as the router reads it, without empty
+  segments and with percent-escapes decoded, for a middleware that decides by path.
+  `//admin/x` and `/%61dmin/x` reach the route `/admin/x`, which a check of `req.path`
+  misses. (#550)
+- `parseClientJson(text)` is new public API: it reads JSON from clients that does not come
+  through `req.json`, such as WebSocket messages. Unlike `parseJson` it refuses all that
+  is not JSON as RFC 8259 has it, and an object whose keys were picked to collide in a
+  hash table. (#522)
 - `ws.abort()` is new public API: it ends a WebSocket without waiting for a client
   that is behind, by dropping what is queued, before or after `ws.close`. `onClose`
   gets code 1006. (#431)
@@ -357,6 +362,164 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An async handler or `ws.doAsync` body that waits for `ws.onDrain` ends when its client
+  goes or never reads. Nobody called it then, so the body stayed for good and kept its
+  place among the running handlers: a few of them on one HTTP/2 connection could use up
+  `maxConcurrentStreams`, and its next requests got no answer. (#585)
+- After `res.sendFile`, changes to `res.headers` and `res.trailers` and a call of
+  `res.informational` or `res.earlyHints` still took effect, or not, depending on how
+  fast the file was read. They do nothing, like the other calls (#578).
+- A trusted proxy that uses the PROXY protocol got 421 for an `https://` target over
+  plaintext HTTP/1.1: it was the client's address that was looked up in `trustedProxies`
+  (#570).
+- Over HTTP/1.1 a streamed response that an async handler left without `finish` kept its
+  connection for good after the client had closed. It ends once nothing has been written
+  for `writeTimeout`. So does a request that is not answered at all, with a `503`
+  (#582).
+- An exception that was handled inside a `res.stream`, `res.withSse` or async `req.stream`
+  block, or around it, and then raised again out of the block, ended the response as if it
+  were complete. It cuts the response like any other (#577).
+- An HTTP/2 response written from `res.onDrain` could stop short of its end until the
+  client sent something, if the client read on while the callback ran. What the callback
+  leaves in the buffer now always gets a flush of its own (#556).
+- `ws.messages(msg, k)` compiles whatever the second name is. Only `kind` did.
+  (#587)
+- Server-sent events (`res.sse`, or any streamed `text/event-stream` response) take turns
+  with the other responses of their connection, over HTTP/2 and HTTP/3, as WebSockets
+  do. Beside a download of the same urgency none arrived until that was over, over HTTP/3
+  not even the response head. That is still so over HTTP/3 if the client asks for both at
+  the highest urgency, 0. (#564)
+- HTTP/3: a new process that takes the port over from an old one tells the old one's
+  clients that their connections are gone, if both have the same new `h3ResetKey`. The
+  kernel gives the new process the packets of half of the connections that are open, if
+  both have as many threads, and those clients heard nothing until their idle timeout.
+  The key is not to be used on more than one host, see HARDENING.md. (#565)
+- `reloadTls()`: HTTP/3 serves the same certificates as TCP. It opened the files again up
+  to a second after the reload had returned, and so got other ones, or none, if they had
+  been replaced in the meantime. Now a reload reads each file once, and wipes the private
+  keys and passwords it has read when they are loaded. (#562)
+- HTTP/3: IP never fragments the server's packets, as RFC 9000 requires. Linux did once it
+  had been told of a smaller path MTU, so that a big response could not find out what the
+  path takes and lost a whole packet with each fragment. (#558)
+- HTTP/3: a connection whose path takes smaller packets than before, over a VPN that was
+  just turned on, say, goes on with packets of 1200 bytes after a pause of about a
+  second. The same big packets were sent again and again, and nothing longer arrived for
+  the rest of the connection. Bigger ones are tried again after half a minute, then twice
+  as long each time, up to ten minutes, or once the client has another address.
+  (#557)
+- HTTP/3: connections refused at `maxConnections` are counted in `acceptDrops().cap` and
+  logged, as the documentation says, and the client gets `CONNECTION_REFUSED` instead of
+  silence. The count is of attempts: a client may try again several times a second.
+  (#559)
+- HTTP/3: a client has `headerTimeout` to complete the handshake. One that did not was
+  kept for `keepAliveTimeout`, 60 seconds, so few packets, whose sender address may be
+  made up, could keep `maxConnections` full. (#560)
+- HTTP/3: a client that resets its side of a stream in the middle of a request, without
+  STOP_SENDING, ends the request, as over HTTP/2: `onDisconnect` runs, `req.read` and
+  `onBody` get the end, and the server's side is reset too (`H3_REQUEST_INCOMPLETE`).
+  Handlers heard nothing, and the stream kept its place until `bodyTimeout`: after
+  `maxConcurrentStreams` of them the connection took no more requests. An answer that has
+  begun goes on. (#563)
+- HTTP/3: a client that resets a request before the end of it, or whose request the server
+  resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
+  could not drop the QPACK table entries they refer to, and with enough of them could add
+  none for the life of the connection. (#561)
+- An HTTP/1.1 request for an `https://` target that comes over plaintext is answered 421,
+  as RFC 9110 requires, and does not reach the handler. One from a peer in
+  `trustedProxies` is served (#570).
+- `onComplete` and `onError` get the host of an HTTP/1.0 request in absolute form without
+  a `Host` among the headers, as `req.headers` has it (#555).
+- With `securityHeaders = true` the HTTP/1.1 answers that no handler makes (`400`, `413`,
+  `414`, `431`, `501`, `503`, `505`) have the security headers too, as over HTTP/2 and
+  HTTP/3, and `Alt-Svc` (#554).
+- A `return` in a `res.stream` or `res.withSse` block cut the response, and one in an
+  async `req.stream` block, whose `break` was fine, left the request unanswered, with
+  nothing in the log. Leaving a block by `return`, `break` or `continue` now ends it as
+  running to its end does; only an exception that leaves it cuts the response
+  (#577).
+- A `req.onBody` sink registered inside the empty last call of another was never called,
+  so a request that it was to answer stayed open. It gets its own empty last call once
+  the other has returned (#580).
+- A sink that registers itself again in each empty last call, and a loop that goes on
+  reading the end of a body (`await req.read()`) or of a WebSocket (`await
+  ws.receive()`), held the event loop's thread, and with it every other connection and
+  the shutdown. After 16 calls in a row a sink gets one on each pass of the loop, only
+  the newest if it registers several, and none once the request is over. A read after
+  the one that told the end completes on the next turn (#580).
+- A Defect in the destructor of something that such a sink captured ended the event
+  loop's thread. It is reported to `config.onError` (#580).
+- Over HTTP/1.1 a `res.onDrain` callback that was registered while nothing was queued,
+  before `sendHead`, was never called, so a response that the callback begins never
+  came. It is called on the next pass of the loop, as over HTTP/2 and HTTP/3, or once
+  the responses before it have left. If it raises before there is a head, the request
+  is answered `500` instead of never (#574).
+- Over HTTP/1.1 a `res.onDrain` callback that registers itself again before `sendHead`
+  went on for ever, at full speed, after its client had left. Once the client has closed
+  its side of the connection, which is all that HTTP/1.1 shows of a client that leaves,
+  it is called every 10 ms, until `writeTimeout` ends the request (#574).
+- An HTTP/1.1 response that is cut (`res.abort`, a handler that raises after the
+  head, a file that ends early) no longer takes the end of the responses before it
+  along, when the client is slow to read a pipeline: those arrive whole, and then
+  the connection ends (#544).
+- After `res.sendFile` the response belongs to the file, as documented. A later
+  `res.write`, `res.sse` or `res.stream`, or an `onDrain` callback, put its bytes inside
+  the file, and `res.finish`, a second `sendFile`, an exception or a `res.send` from
+  another thread cut it. Now all of them do nothing, on every protocol, and `res.ended`
+  is true at once; only `res.abort()` still ends it. (#578)
+- Over HTTP/1.1 with an async adapter, a response that something else still writes is no
+  longer cut when the handler returns after an `await`: a detached task, an `onDrain`
+  callback, an `SseStream` kept for later, or an ordinary async handler behind an async
+  middleware. It goes on until `finish` or `abort`, as over HTTP/2 and HTTP/3 and as
+  without the `await`. (#581)
+- A client that sends messages and then at once a close frame, or ends its side, gets the
+  answers of a `ws.messages` loop, of `ws.doAsync` and of an awaited `req.blocking` in
+  them, as it got those of `onMessage` and `ws.blocking`. The close frame went out ahead
+  of them, and they were dropped. It now waits for them, up to `wsPongTimeout` seconds
+  without progress, so that a stuck handler does not hold the WebSocket. Messages that
+  came before the handler asked for any are not lost to the close either.
+  (#585)
+- WebSocket messages that arrive before an async handler has asked for any are kept for
+  it. One that awaited something between `acceptWebSocket` and `ws.messages`, or before
+  it set `ws.onMessage`, never got them, and was not told. They count towards
+  `maxWsReceiveQueue`, past which the client is held up, and are dropped after 30 seconds
+  or once the handler has ended. (#586)
+- HTTP/1.1: a WebSocket client that does not answer a ping within `wsPongTimeout` gets a
+  close frame with 1011 before the connection is closed, as over HTTP/2 and HTTP/3 and as
+  documented. It got a bare end of the connection. `ws.onClose` reports 1011, where it
+  reported 1006. (#589)
+- `ws.onClose` is called by the event loop, and never inside a call of the application's.
+  A `ws.send` that found the client gone called it at once. If it took the client off the
+  list that the application was broadcasting to, other clients got no message, or the
+  loop raised and the one that had published was closed with 1011; if it took a lock that
+  the broadcast held, the event loop hung. `ws.close` could do the same. The request can
+  still be read in it. (#588)
+- The async handlers of one HTTP/2 or HTTP/3 connection could hold request bodies without
+  a limit: with `decompressRequest`, 250 requests of 8 KB of gzip that decode to 8 MB each
+  took 2 GB if the handler awaited something. Once they hold more than `max(h2ConnWindow, maxBodySize)`
+  (HTTP/3: `h3ConnWindow`), the next request with a body that is not small waits until some
+  of them have ended, and the rest of the connection goes on. A handler that has ended
+  holds none once its response is complete, however slowly the client takes that.
+  (#546)
+- An HTTP/2 or HTTP/3 client could make the server hold 8.7 MB of header fields for 10 KB
+  sent, by naming a large one of its HPACK or QPACK table in 250 requests at once. The
+  open requests of a connection may now hold 12 KiB for each stream it may have, 3 MiB
+  by default. One past that is refused as not processed, and can be sent again.
+  With `onComplete` or `onError` set, an open request no longer holds its header fields
+  twice. (#569)
+- The `cookie` fields of an HTTP/2 or HTTP/3 request, of which browsers send one for each
+  cookie, are joined to one, as RFC 9113 requires: `req.header("cookie")` had the first
+  cookie only. `req.cookies` was right. (#548)
+- An HTTP/2 connection that opened no new request was ended with `ENHANCE_YOUR_CALM` at its
+  1000th PING, however slowly they came and though WebSocket messages or events went to
+  and fro. A tenth of `maxControlFrames` now comes back each second, and a PING for each
+  frame of data costs nothing. (#575)
+- An HTTP/2 client with 250 responses waiting for its window cost the server up to 3 ms of
+  CPU with every `SETTINGS_INITIAL_WINDOW_SIZE`, though it let nothing be sent. Such a
+  change now costs microseconds, and counts more towards `maxControlFrames` the more
+  streams are open. (#579)
+- HTTP/2 and HTTP/3 answer 501 to a request whose method this server does not have, such
+  as `PROPFIND` or `delete`, as HTTP/1.1 does. They reset it as malformed. A method that
+  is not a token still is. (#572)
 - `maxResetStreams` also counts the requests that a client makes the server end early.
   A stream error over HTTP/2 (#535), or an upload over its route's limit over HTTP/2 and
   HTTP/3 (#536), freed the request's place on the connection while its handler could
@@ -390,6 +553,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- An HTTP/2 or HTTP/3 request whose `host` field names another target than its
+  `:authority` is reset as malformed. `req.host` gave the one and `req.header("host")`
+  the other. They may differ in case, and in having the default port of the scheme.
+  (#545)
+- `staticHandler` answers 404 to a path with a `.` or `..` segment, also `%2e%2e`, or
+  with an escaped `/`. It resolved them within its directory, so that
+  `/assets/x/../private/f` or `/assets/private%2Ff` got a file past a middleware that
+  guards `/assets/private/`. On macOS, whose file systems find `private` as `PRIVATE`
+  too, a name must now be written as it is on the disk. (#550)
+- `req.url.path` is the path that was sent, always. Of `//admin/x` it was `/x`, with
+  `admin` as the host name, while the router went to `/admin/x`: a middleware that
+  checks `req.url.path` was got around. A `#`, which no request target may have, no
+  longer ends the path or the query either. (#550)
+- With `compress`, a response that would have been compressed for another client has
+  `Vary: Accept-Encoding` too, as do its `304` and a `206` of the same content. Only the
+  compressed one had it, so a shared cache that saw the other first could give that to
+  everyone. (#584)
+- HTTP/1.1 takes a request target in absolute form, `GET http://host/path`, as RFC 9112
+  requires; it was a 404. `req.path` and `req.url` have it from the path on, and its
+  host replaces that of `Host`, in `req.host` and `req.headers`. `req.scheme` and
+  `req.isSecure` go by the connection, whatever scheme it has. An HTTP/1.0 request
+  without a `Host` gets that of its target. (#555)
+- An HTTP/1.1 `Host` that is not a host and port, such as `u@h`, `a/b` or `a:b`, is
+  answered 400. HTTP/2 and HTTP/3 have the same rule for theirs, and now refuse a port
+  that is no number too. (#555)
+- A request target that does not start with `/` is answered 400. `GET admin` reached the
+  route `/admin`, past a middleware that looks for that path. `OPTIONS *` is answered
+  204 by the router; it was a 404, or went to a route like `/*`. (#555)
+- `Transfer-Encoding: chunked` with a parameter, as in `chunked;a=b`, is answered 400.
+  (#555)
+- `high(int)` means unlimited for every limit and timeout, as documented. With it as
+  `shutdownGrace` or `listenBacklog` the server did not start (`OverflowDefect`,
+  `RangeDefect`); as `h3StreamWindow`, `h3ConnWindow` or `maxConcurrentStreams` the first
+  HTTP/3 connection ended the process; and as `h2StreamWindow` it sent HTTP/2 clients a
+  window size that they refuse. A negative value is now refused at start for every numeric
+  setting, by name; it was for some, while a negative `writeTimeout` or `wsPingInterval`
+  silently turned the timeout off. (#553)
+- `reloadTls` or `lastTlsReloadError` on one thread while another closed the server read the
+  TLS configuration that `close()` had freed, which could crash the process. A reload that
+  has begun now completes first; once the server is closed `reloadTls` returns false and
+  `lastTlsReloadError` says why. `close()`, or `close()` beside `waitFor`, on several threads
+  at once crashed or hung too: one thread now takes the server down and the others return
+  when that is done. In a handler, a `blocking:` body or a hook `close()` held up the very
+  shutdown it had asked for, until `shutdownHardTimeout`, and then leaked the server: there
+  it now asks for the shutdown and returns, and `close` or `waitFor` on another thread
+  frees the server. (#576)
+- Behind a trusted proxy, a client could forge `req.clientIp`, `req.host` and `req.scheme`.
+  Only the first line of `X-Forwarded-For` or `Forwarded` was read, which is the client's
+  where the proxy adds a line of its own, as HAProxy does; and a `Forwarded` from the
+  client, which HAProxy and nginx pass on, beat the `X-Forwarded-*` that they set. All
+  lines now count as one list, in `req.forwardedFor` too, and one family of headers is
+  read: `X-Forwarded-*`, or `Forwarded` with the new setting `forwardedHeaders =
+  ForwardedHeaders.Forwarded`. **A server behind a proxy that sends only `Forwarded` needs
+  that setting.** Of several `X-Forwarded-Host` or `X-Forwarded-Proto` values the last
+  counts, not the first, and of several `Forwarded` elements the outermost trusted
+  proxy's. The proxy must overwrite or remove those two headers; HARDENING.md shows how.
+  `req.clientIp` is the bare address also where the proxy writes `1.2.3.4:5001` or
+  `[2001:db8::1]:77` in `X-Forwarded-For`: such a trusted proxy was taken for the client,
+  and a rate limit by client saw another one for each port. (#552)
+- `cors()` sends `Vary: Origin` with every response that would have other headers for
+  another `Origin`, preflights included. It did so only for an allowed origin, so a cache
+  could keep the copy of another client, which has no CORS headers, and give it to that
+  origin. With a plain `*` every response now has `Access-Control-Allow-Origin: *`, also
+  if the request has no `Origin`, for the same reason. A `Vary` that the handler sets, in
+  `res.headers` or with `res.send`, is added to that of a middleware and no longer
+  replaces it. (#583)
+- `If-Modified-Since`, `If-Unmodified-Since` and `If-Range` take a date in the obsolete
+  RFC 850 and asctime forms too, as RFC 9110 requires. A condition with one was ignored,
+  so that an `If-Unmodified-Since` that had failed let the request through.
+  (#549)
+- `req.json` and `parseClientJson` accept JSON as RFC 8259 has it and nothing else.
+  They took over from `parseJson` that anything may follow a NUL character, and that
+  `-`, `.`, `01`, `[1,2,]`, comments, control characters and unknown escapes in strings
+  are fine; text that is not UTF-8 is refused too. Half a surrogate pair, such as
+  `"\ud800"`, is read as U+FFFD. Reading is faster than before. A number with hundreds
+  of digits, or a huge exponent, is the double next to it; it could be off by any factor.
+  (#571)
+- A `;` or `,` in a quoted string no longer ends the value. In a multipart body,
+  `filename="cat.png; filename=shell.php; x"` was a file named `shell.php`, and
+  `name="note; name=role; x"` a field named `role`. Escaped quotes and backslashes, as
+  curl sends them, are decoded, and the backslashes of a Windows path stay. The first of
+  two `name` or `filename` parameters counts, and a part that has only a `filename*` is
+  a file. The same goes for the boundary, `Forwarded` (a client could forge its address
+  with a `Host` that a proxy passed on in quotes), `Accept` and the extensions of a
+  WebSocket handshake. (#573)
+- Of two `Content-Disposition` or `Content-Type` headers in one multipart part the first
+  counts, not the last. (#573)
+- The head of a multipart part ends at its first empty line. A part with bare LF line
+  ends was dropped, and one with no head took it from its content. (#573)
+- `req.form` and `req.query` no longer make an empty field of nothing between two `&`,
+  as in `a=1&&b=2&`, and `req.form` bounds the memory that many tiny fields take. A
+  body of 8 MB of `&` took 850 MB, and one of `a&` 680 MB. An urlencoded body with over
+  10,000 fields, and one more for every 16 bytes, now raises the new `FormLimitError`.
+  (#551)
+- A server with an async adapter no longer stops accepting for good when a client uses
+  up its file descriptors. With chronos, an event loop ended if the first task posted to
+  it (`loop.post`) ran while there was no descriptor for its dispatcher; with
+  asyncdispatch, the task or handler that needed the dispatcher failed. Each loop now
+  creates it as it starts, and `start` raises if there are too few descriptors for the
+  loops. With an adapter each takes 3 on Linux (4 with chronos 4.6) and 5 to 7 on macOS,
+  also in a program that imports one and never uses it. A program that imports both
+  adapters still creates a loop's dispatcher at its first use.
+  (#547)
+- `examples/hls`: a viewer that leaves over HTTP/1.1 while it waits for a playlist no
+  longer keeps its connection until the server stops. Nobody answered its request, and
+  as it no longer counted as waiting, `HLS_MAX_WAITERS` did not bound such connections.
+  Nor can viewers of different streams that arrive together exceed that limit any more.
+  (#567)
+- `examples/hls` notices when the disk is full. A short segment, or the end of a long
+  one, was lost without an error: the upload got 201, and viewers a truncated file. The
+  saved timeline could be replaced by an empty one, with which the server did not start
+  again. Such uploads now get 507, and the timeline stays as it was. (#568)
+- `examples/hls` builds although Docker still has an older layer of its base image. It
+  installed the compiler with the package index of that layer, and the mirrors no longer
+  had the versions named there. (#566)
 - An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
   request that was answered from its `req.onBody` callback, or refused in the middle of
   its body, was stopped while ngtcp2 delivered parts of it that had arrived out of
@@ -1327,21 +1605,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and outside `-d:chronosStrictReentrancy` an idle dispatcher always keeps the
   sentinel entry `poll()` re-queues: the assertion fired, the teardown
   swallowed it, and the dispatcher stayed in chronos's threadvar, which nothing
-  frees when the thread exits. The teardown now empties the queue first. The
-  pump's idle check, since #412, also created a dispatcher itself
-  (`getThreadDispatcher()` creates one on first use); the pump, the loop's
-  dispatcher-fd registration and the teardown now leave the dispatcher alone
-  until the adapter has handed it work, on both adapters; on asyncdispatch
-  that now means once the dispatcher exists, so a dispatcher that could not be
-  created (the accept had taken the process's last descriptor, and opening its
-  kqueue or epoll fd failed with EMFILE) no longer ends the loop thread, where
-  the pump's next request for it raised `Too many open files` out of the loop:
-  the request whose handler hit it is answered 500, and the loop serves the
-  next one once a descriptor is free. A loop thread that
-  has run an adapter handler still gets one, even if every handler completed
-  without suspending, since such a handler may have detached a task onto it
-  that only the pump will drive and neither runtime can say whether it did
-  without creating the dispatcher; its teardown now releases it.
+  frees when the thread exits. The teardown now empties the queue first, and
+  releases the dispatcher that each loop creates as it starts (see
+  #547) even if no handler ever suspended.
   Both adapters also leaked the storage of their thread-local reader tables
   (2.5 KB each once a loop thread had streamed a request body or read a
   WebSocket through the adapter); the teardown now frees them. A worker
@@ -2813,6 +3079,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - What may need a look when upgrading, each described under Fixed:
+  - `ws.onDrain` is called once more when a WebSocket is gone, after `onClose`, if an async
+    handler or `ws.doAsync` body of it still runs. `ws.isAlive` is false and
+    `ws.bufferedAmount` 0 then. (#585)
+  - Over HTTP/3, a client's reset of its side of a stream ends a request that is not being
+    answered yet, for `onDisconnect` and `maxResetStreams` too. (#563)
+  - A client's close frame is answered once the messages before it are handled, which may
+    be later than before, up to `wsPongTimeout` seconds after the last progress. A body
+    that sends for as long as the client is there should ask `ws.isAlive`, which is false
+    meanwhile. If you call `ws.close` or `ws.abort` then, `onClose` still gets the
+    client's code. (#585)
+  - An async handler gets the WebSocket messages that arrived before it began its
+    `ws.messages` or set `ws.onMessage`, which were dropped. (#586)
+  - `ws.onClose` reports 1011, not 1006, for an HTTP/1.1 client that did not answer the
+    keepalive ping, as it did over HTTP/2 and HTTP/3. (#589)
+  - `ws.onClose` runs after the `ws.send` or `ws.close` that ended the WebSocket has
+    returned, not inside it, and `ws.isAlive` is false from the moment that
+    a WebSocket is closing, not only once it is gone. (#588)
+  - A request with a body of more than 32 KB, or a compressed one, waits while the handlers
+    of its HTTP/2 or HTTP/3 connection hold more than 8 MB of bodies. Raise `h2ConnWindow`
+    and `h3ConnWindow` if a proxy sends many large uploads to slow handlers over one
+    connection. (#546)
+  - An HTTP/2 or HTTP/3 request is refused, to be sent again, if the header fields of all
+    open requests of its connection take over 12 KiB for each of `maxConcurrentStreams`.
+    (#569)
+  - An unknown method is answered 501 over HTTP/2 and HTTP/3 too, no longer with a reset.
+    (#572)
+  - A negative value is refused at start for every numeric setting, a negative
+    `writeTimeout` or `wsPingInterval` included: 0 turns those off. (#553)
+  - `Forwarded` from a trusted proxy is ignored unless `forwardedHeaders` is set to it, and
+    the last `X-Forwarded-Host` / `-Proto` value counts, not the first. (#552)
+  - `req.clientIp` never has a port or brackets, whatever the proxy writes; lines of
+    `X-Forwarded-For` after the first count, in `req.forwardedFor` too. (#552)
+  - An HTTP/1.1 request is answered 400 if its `Host` is not a host and port, if its
+    target does not start with `/`, or if its `Transfer-Encoding: chunked` has a
+    parameter. (#555)
+  - An absolute-form target, `GET http://host/path`, now reaches the route `/path`. Its
+    host replaces `Host`, in `req.host` and `req.headers`. (#555)
+  - The router answers `OPTIONS *` with 204 itself. A route like `/*` no longer gets it.
+    (#555)
+  - An HTTP/2 or HTTP/3 request is reset if its `host` names another target than its
+    `:authority`, or if either has a port that is no number. (#545)
+  - `req.url` has only a path and a query, never a host or an anchor. `req.url.path` keeps
+    a leading `//` and a `#`: do not redirect to it without a host of your own in front.
+    (#550)
+  - `staticHandler` answers 404 to a path with a `.` or `..` segment or an escaped `/`,
+    which it resolved. Links to files must be written without them. (#550)
+  - On macOS `staticHandler` answers 404 also to a name in other upper and lower case, or
+    in another Unicode form, than on the disk, as it always did on Linux.
+    (#550)
+  - `req.json` and `parseClientJson` raise `JsonParsingError` for all that is not strict
+    JSON: comments, a comma behind the last element, `01`, a NUL character, text that is
+    not UTF-8. (#571)
+  - `req.form` raises `FormLimitError` for an urlencoded body with over 10,000 fields and
+    one more for every 16 bytes. Catch it to answer 413; uncaught it is a 500. (#551)
+  - `req.form` and `req.query` have no empty field for nothing between two `&`.
+    (#551)
+  - In a multipart part the first `name`, the first `filename` and the first header of a
+    name count, not the last. (#573)
+  - A multipart `name` or `filename` has the escapes `\"` and `\\` decoded, and a part with
+    only a `filename*` is in `req.files`, no longer in `req.form`. (#573)
+  - `res.headers["Vary"] = v` adds to the `Vary` that is there, and so does one passed to
+    `res.send`. Call `res.headers.del("Vary")` first to replace it. (#583)
+  - `cors()` with a plain `*` sends its headers with every response, also to a request
+    without an `Origin`. Otherwise every response has `Vary: Origin`. (#583)
+  - With `compress`, responses that go out uncompressed have `Vary: Accept-Encoding` too,
+    if another client would get them compressed. (#584)
+  - A conditional request with a date in the RFC 850 or asctime form is no longer taken for
+    an unconditional one, so it may get a 304 or 412. (#549)
+  - `close()` and `waitFor()` return at once in a handler, a `blocking:` body or a hook.
+    There `close()` only asks the server to stop: call `close` or `waitFor` on another
+    thread as well, which frees it. (#576)
+  - After `close()`, `reloadTls` returns false, and `lastTlsReloadError` says that the
+    server is closed. (#576)
+  - With an async adapter `start` raises if there are fewer free file descriptors than the
+    event loops take: 3 for each on Linux (4 with chronos 4.6), 5 to 7 on macOS. Raise
+    the limit (`ulimit -n`) or lower `numThreads`. (#547)
+  - Over HTTP/1.1 too, an async handler that returns without `res.finish` leaves its
+    streamed response open; before, that cut it. (#581)
+  - Over HTTP/1.1 such a response ends, as if the client had left, once the client has
+    closed its side and nothing has been written for `writeTimeout`. A request that is
+    not answered yet gets a `503` then, or after a longer `responseTimeout`. Not while
+    its async handler or a `blocking:` body runs or `onBody` waits for the body, nor
+    for `text/event-stream`: send heartbeats there. So a client that closes its sending side alone is lost to an
+    answer that a detached task, a timer or another thread takes longer for. With
+    `writeTimeout = 0` it stays until it is answered. (#582)
+  - `res.send`, `res.sendHead` or an exception right after `res.sendFile` no longer
+    replaces the file, and `res.ended` is true from that call on. To answer something
+    else, decide before it. (#578)
+  - Middleware that sets `res.headers` after the handler has run is too late for a
+    `sendFile`, as it always was for a `send`: set them before. (#578)
+  - Over HTTP/1.1 `res.onDrain` before `sendHead` no longer waits for the head: with
+    nothing queued the callback runs on the next pass of the loop, as over HTTP/2 and
+    HTTP/3. A producer that sends the head later has to register again, or after it.
+    (#574)
+  - Over HTTP/1.1 a client that closes only its sending side looks like one that has
+    left. A handler that waits by registering `res.onDrain` again and again without
+    writing, or a body sink again and again after the body, is called every 10 ms then,
+    after the first 16 calls, and for `writeTimeout` at most. (#574)
+  - `return` in a `res.stream`, `res.withSse` or async `req.stream` block ends the
+    response in full. To cut it, raise or call `res.abort()`. (#577)
+  - `GET https://host/path` over plaintext HTTP/1.1 is answered 421, unless the peer is in
+    `trustedProxies`. (#570)
   - `res.write` returns false also to give other connections a turn, and `onDrain`
     follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
     (#502, #505)

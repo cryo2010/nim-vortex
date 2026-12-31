@@ -36,6 +36,23 @@ them, so a new release can start before the old one stops. Different addresses m
 have the same port, also when one of them is the wildcard: a server on `127.0.0.1`
 then gets every connection to that address, and one on all interfaces the others.
 
+TCP connections stay with the old process then. Those over HTTP/3 may not: the kernel
+divides the UDP packets anew among the sockets of both, so half of the open connections,
+if both have as many threads, end when the second process starts, with the requests on
+them. Give both the same `h3ResetKey`, and their clients are told at once and connect
+again. Without it they wait for their idle timeout. The same goes for the clients of a
+process that crashed.
+
+```nim
+app.serve(443, config = initVortexConfig(
+  certFile = "cert.pem", keyFile = "key.pem",
+  h3ResetKey = getEnv("H3_RESET_KEY")))    # openssl rand -hex 32
+```
+
+The key belongs to one host and is a secret. Use another one on each host: see
+[HARDENING.md](https://github.com/cryo2010/nim-vortex/blob/main/HARDENING.md#quic-ingress-http3). To end no connection at all, start the
+new process on another host or port and have a load balancer move the clients.
+
 ## Worker threads
 
 `onWorkerStart` and `onWorkerStop` run once on each

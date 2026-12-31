@@ -43,9 +43,12 @@ proc media(req: Request, res: Response) {.gcsafe.} =
     req.serveContent(res, found.body, "application/vnd.apple.mpegurl",
                      etag = found.tag, cacheControl = "max-age=1")
   of Parked:
-    # Not answered here. Another thread does, or nobody if the client goes.
+    # Not answered here but by another thread. If the client goes, by whoever takes
+    # the waiter out: over HTTP/1.1 one that has left looks like one that has only
+    # ended its sending side, and its connection stays until there is an answer.
     let waiter = found.waiter
-    req.onDisconnect(proc (req: Request) {.gcsafe.} = s.leave(waiter))
+    req.onDisconnect(proc (req: Request) {.gcsafe.} =
+      if s.leave(waiter): res.sendError(Http400, "the connection was closed"))
   of UnknownVariant: res.sendError(Http404, "no such playlist")
   of TooFarAhead: res.sendError(Http400, "_HLS_msn is too far ahead")
   of NoRoom: res.sendError(Http503, "too many viewers are waiting", 1)

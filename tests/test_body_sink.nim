@@ -95,7 +95,27 @@ proc hConnectSink(req: Request, res: Response) {.gcsafe.} =
   req.attach(addr a)
   hConnect(req, res)
 
+proc hChain(req: Request, res: Response) {.gcsafe.} =
+  ## The body goes to the first sink. Each of the others is registered in the last
+  ## call of the one before, the fifth twice, and the last of them answers.
+  let order = new string
+  var depth = new int
+  proc add(name: string, then: proc() {.gcsafe.}) {.gcsafe.} =
+    req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      inc depth[]
+      order[].add name & $chunk.len & $last & $req.bodyComplete & $depth[] & " "
+      if last: then()
+      dec depth[]
+  add("a") do ():
+    add("b") do ():
+      add("c") do ():
+        add("d") do ():
+          add("e", proc() {.gcsafe.} = discard)
+          add("f", proc() {.gcsafe.} = res.send(Http200, order[]))
+
 var rt = newRouter()
+rt.post("/chain", hChain)
+rt.post("/chain-stream", hChain, streaming = true)
 rt.post("/count", count, streaming = true)
 rt.get("/count", count, streaming = true)
 rt.post("/twice", hTwice)
@@ -201,6 +221,17 @@ withServer(rt.toHandler, cfg, srv):                 # no predicate: all buffered
       check srv.port.uploadH2("/twice", "hello").data == "hello"   # as above (#500)
       checkSink(a, 5, true)
       checkSink(b, 0, false)
+
+    test "each registered in the last call of another gets its own (#580)":
+      const wanted = "a5truetrue1 b0truefalse2 c0truefalse2 d0truefalse2 " &
+                     "e0truefalse2 f0truefalse2 "
+      for path in ["/chain", "/chain-stream"]:
+        let s = connectTimeout(srv.port, 5000)
+        for _ in 0 ..< 2:
+          s.send(head("POST", path, "Content-Length: 5") & "hello")
+          check s.readHttpResponse(5000).body == wanted
+        s.close()
+        check srv.port.uploadH2(path, "hello").data == wanted
 
     test "h2: the sink gets the body, with no window credited twice":
       let big = "x".repeat(48 * 1024)

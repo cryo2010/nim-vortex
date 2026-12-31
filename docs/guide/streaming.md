@@ -82,8 +82,8 @@ req.stream(chunk, last):        # sync: `last` marks the final chunk
 ```
 
 With an async adapter the pull-loop form drops `last` and **auto-acks with an
-empty `200`** on a clean exit, unless the handler responded from inside the
-block (a `res.send(Http201, id)`/4xx *inside* wins), or the block raises (then
+empty `200`** on a clean exit, by `break` or `return` too, unless the handler
+responded from inside the block (a `res.send(Http201, id)`/4xx *inside* wins), or the block raises (then
 `500`, never `200`). A truncated body ends the loop without the `200` and without
 raising, since a client going away is not a server fault:
 
@@ -137,7 +137,8 @@ directly.
 ## Download
 
 The recommended way to stream a response is the `res.stream` template: it opens
-the body with `sendHead` on entry and ends it with `finish` on a clean exit (or
+the body with `sendHead` on entry and ends it with `finish` on a clean exit, by
+`return` too (or
 `abort`, a visible truncation, if the block raises). With an async adapter,
 `await res.write` writes each chunk and awaits the drain, so backpressure is
 handled for you:
@@ -203,11 +204,11 @@ and earns fewer drain callbacks than a 64 KiB one), and no chunk size can
 stall the stream.
 
 An `onDrain` callback that raises, `s.onDrain` of an SSE stream too, cuts its
-response as `res.abort()` does, and [`onError`](/guide/observability#exceptions-onerror) hears of the
+response as `res.abort()` does (`500` if it had no head yet), and [`onError`](/guide/observability#exceptions-onerror) hears of the
 exception. Other requests of an HTTP/2 or HTTP/3 connection go on.
 
-An `onBody`, `onDrain` or WebSocket `onClose` callback may end or write to another
-request, whose callback then runs inside it. Past a fixed depth that one runs after it
+An `onBody` or `onDrain` callback, or an `onClose` of a WebSocket, may end or write to
+another request, whose `onBody` or `onDrain` then runs inside it. Past a fixed depth that one runs after it
 instead, so do not poll the async dispatcher (`waitFor`) in a callback until another
 was made.
 
@@ -240,6 +241,17 @@ any `res.trailers` on all three. On a mid-stream error call `res.abort()` rather
 HTTP/1.1 closes the connection before the terminating chunk, HTTP/2 and HTTP/3
 reset the stream, so the client sees the transfer was cut short. What a slow client
 has not taken by then is dropped, while `finish` waits for it.
+
+Nothing ends the response for you while the client is there, so every path of the
+producer has to reach `finish` or `abort`. Over HTTP/1.1 a client that leaves shows only
+as one that has closed its sending side, and such a client may still be reading. Its
+response goes on while the async handler or a `blocking:` body runs, or `onBody` waits for
+the rest of the body. Without these, with a detached task, a timer or an `onDrain` that
+writes nothing for example, it is ended once nothing has been written for `writeTimeout`
+(30 s by default; 0 = never); a request with no response yet is answered `503`, after
+`responseTimeout` if that is longer. Event streams are not ended: a heartbeat finds out
+that their client has gone. Over HTTP/2 and HTTP/3 the response ends as soon as the client
+closes the connection or resets the stream.
 
 A body that declared a `contentLength` and then ends at a different length is
 treated as that same truncation, whichever way `finish` was reached: the server

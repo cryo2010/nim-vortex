@@ -26,6 +26,30 @@ suite "conditional (pure)":
     # nothing blocks -> proceed
     check evalPreconditions("", "", "", "", "\"y\"", lm, true) == pcProceed
 
+  test "parseHttpDate takes the three forms of RFC 9110 5.6.7 (#549)":
+    let t = some(fromUnix(784111777))
+    for date in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT",
+                 "Sun Nov  6 08:49:37 1994", " Sun Nov  6 08:49:37 1994 "]:
+      checkpoint date
+      check parseHttpDate(date) == t
+    check parseHttpDate("Tue Nov 14 22:13:20 2023") == some(fromUnix(1700000000))
+    for bad in ["", ",", "Sunday, 06-Nov-1994 08:49:37 GMT", "Sun, 06-Nov-94 08:49:37 GMT",
+                "Sunday, 06-Nov-+4 08:49:37 GMT", "Sunday, 6-Nov-94 08:49:37 GMT",
+                "Sunday, 31-Feb-94 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 PST",
+                "Sun Nov 6 08:49:37 1994", "Sun Nov  6 08:49:37 1994 GMT", "Sun Nov  6 1994"]:
+      checkpoint bad
+      check parseHttpDate(bad).isNone
+
+  test "a year of two digits is at most 50 years ahead":
+    proc year(date: string): int =
+      parseHttpDate(date, now = fromUnix(1798632000)).get.utc.year   # 2026-12-30 12:00
+    check year("Sunday, 06-Nov-27 08:49:37 GMT") == 2027
+    check year("Sunday, 06-Nov-76 08:49:37 GMT") == 2076
+    check year("Wednesday, 30-Dec-76 11:59:59 GMT") == 2076
+    check year("Wednesday, 30-Dec-76 12:00:01 GMT") == 1976
+    check year("Sunday, 06-Nov-77 08:49:37 GMT") == 1977
+    check year("Tuesday, 29-Feb-00 08:49:37 GMT") == 2000
+
   test "parseRanges: single, multiple, suffix, unsatisfiable, whole":
     check parseRanges("bytes=0-3", 16) == (true, @[(0'i64, 3'i64)])
     check parseRanges("bytes=0-3,8-11", 16) == (true, @[(0'i64, 3'i64), (8'i64, 11'i64)])
@@ -79,6 +103,18 @@ suite "serveContent end-to-end":
 
   test "If-Unmodified-Since before mtime -> 412":
     check req(@[("If-Unmodified-Since", httpDate(fromUnix(1000)))]).status.startsWith("412")
+
+  test "a date in an obsolete form counts in every condition":
+    for date in ["Tuesday, 14-Nov-23 22:13:20 GMT", "Tue Nov 14 22:13:20 2023"]:
+      checkpoint date
+      check req(@[("If-Modified-Since", date), ("Connection", "close")]).code == Http304
+      check req(@[("If-Unmodified-Since", date)]).code == Http200
+      check req(@[("Range", "bytes=0-3"), ("If-Range", date)]).code == Http206
+    for date in ["Tuesday, 14-Nov-23 22:13:19 GMT", "Tue Nov 14 22:13:19 2023"]:
+      checkpoint date
+      check req(@[("If-Modified-Since", date)]).code == Http200
+      check req(@[("If-Unmodified-Since", date)]).code == Http412
+      check req(@[("Range", "bytes=0-3"), ("If-Range", date)]).code == Http200
 
   test "single Range -> 206 with the slice + Content-Range":
     let r = req(@[("Range", "bytes=0-3")])

@@ -2155,65 +2155,61 @@ block:
       let r = slow.readHttpResponse(3000)
       check r.ok and r.body == "slow"
 
-# --- the dispatcher cannot be created (#422) ----------------------------------
+# --- no descriptor for a dispatcher (#422) ------------------------------------
 #
-# The accept takes the process's last descriptor, so the handler's first use of
-# the dispatcher, which opens its kqueue/epoll fd, fails with EMFILE. The
+# The accept takes the process's last descriptor, so the handler's first await
+# finds none for a dispatcher, which needs its own kqueue/epoll fd. The
 # asyncdispatch adapter marked the dispatcher live anyway, its pump then asked
 # for it outside any guard, and the OSError ended the loop thread ("Too many
-# open files"): every later connection to that loop was refused. asyncdispatch
-# only: chronos raises an OSDefect from newDispatcher there, which its adapter
-# already survived, but that Defect object stays referenced and its
-# newDispatcher allocation stack would trip tests/leakcheck.sh.
+# open files"): every later connection to that loop was refused. Now the loop has
+# had its dispatcher since it started. test_adapter_loops.nim has the posted task.
 
 proc hFirstAwait(req: Request, res: Response) {.async.} =
   await sleepMs(1)
   res.send(Http200, "ok")
 
-when not defined(vortexChronos):
-  block:
-    let emRouter = newRouter()
-    emRouter.get("/", hFirstAwait)
-    var emSrv = newVortex(emRouter.toHandler,
-                          initVortexConfig(numThreads = 1, workerThreads = 1)).start(0)
-    defer: emSrv.close()
+block:
+  let emRouter = newRouter()
+  emRouter.get("/", hFirstAwait)
+  var emSrv = newVortex(emRouter.toHandler,
+                        initVortexConfig(numThreads = 1, workerThreads = 1)).start(0)
+  defer: emSrv.close()
 
-    proc emGet(): HttpResp =
+  proc emGet(): HttpResp =
+    try:
+      let s = connectTimeout(emSrv.port, 1000)
+      defer: s.close()
+      s.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      s.readHttpResponse(2000)
+    except CatchableError: (false, "", "", "")
+
+  suite suiteName & " (no descriptor for the dispatcher, #422)":
+    test "the first handler to await is answered without a descriptor to spare (#422)":
+      sleep(50)                          # the loop is up and idle
+      var openFds: seq[int]
+      for fd in 0 ..< 4096:
+        if fcntl(cint(fd), F_GETFD) != -1: openFds.add fd
+      var lim, saved: RLimit
+      doAssert getrlimit(RLIMIT_NOFILE, lim) == 0
+      saved = lim
+      # The smallest limit with two free descriptor numbers under it: one for
+      # this client's socket, one for the connection the server accepts.
+      var limit = 0
+      var free = 0
+      while free < 2:
+        if limit notin openFds: inc free
+        inc limit
+      lim.rlim_cur = limit
+      doAssert setrlimit(RLIMIT_NOFILE, lim) == 0
+      var first: HttpResp
       try:
-        let s = connectTimeout(emSrv.port, 1000)
-        defer: s.close()
-        s.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-        s.readHttpResponse(2000)
-      except CatchableError: (false, "", "", "")
-
-    suite suiteName & " (no descriptor for the dispatcher, #422)":
-      test "a loop thread survives a dispatcher it cannot create (#422)":
-        sleep(50)                          # the loop is up and idle
-        var openFds: seq[int]
-        for fd in 0 ..< 4096:
-          if fcntl(cint(fd), F_GETFD) != -1: openFds.add fd
-        var lim, saved: RLimit
-        doAssert getrlimit(RLIMIT_NOFILE, lim) == 0
-        saved = lim
-        # The smallest limit with two free descriptor numbers under it: one for
-        # this client's socket, one for the connection the server accepts.
-        var limit = 0
-        var free = 0
-        while free < 2:
-          if limit notin openFds: inc free
-          inc limit
-        lim.rlim_cur = limit
-        doAssert setrlimit(RLIMIT_NOFILE, lim) == 0
-        var first: HttpResp
-        try:
-          first = emGet()
-        finally:
-          doAssert setrlimit(RLIMIT_NOFILE, saved) == 0
-        # The handler's own sleepAsync met the EMFILE and failed its request.
-        check first.ok and first.head.startsWith("HTTP/1.1 500")
-        sleep(50)
-        let second = emGet()
-        check second.ok and second.body == "ok"
+        first = emGet()
+      finally:
+        doAssert setrlimit(RLIMIT_NOFILE, saved) == 0
+      check first.ok and first.body == "ok"
+      sleep(50)
+      let second = emGet()
+      check second.ok and second.body == "ok"
 
 # --- a detached task that fails (#423) ----------------------------------------
 #

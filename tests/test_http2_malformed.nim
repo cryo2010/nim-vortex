@@ -13,6 +13,7 @@
 import std/[unittest, net, httpcore]
 import vortex/[settings, request, server]
 import vortex/http2/frames
+import vortex/fieldrules
 import ./h2client
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
@@ -156,14 +157,24 @@ suite "HTTP/2 conformance follow-ups (#240)":
     c.close()
     s2.close()
 
-  test "an unknown method is rejected, not routed as GET (#240.4)":
+  test "an unknown method is answered 501, not routed as GET (#240.4, #572)":
     # `else: HttpGet` used to run the GET handler for PURGE, a method-ACL
     # bypass differential with the h1 parser.
-    check sendReq(@[(":method", "PURGE"), (":scheme", "http"), (":path", "/"),
-                    (":authority", "localhost")]).rstError(1) == int(errProtocol)
+    for verb in ["PURGE", "delete", "M-SEARCH", "!#$%&'*+-.^_`|~9"]:
+      checkpoint verb
+      let head = @[(":method", verb), (":scheme", "http"), (":path", "/"),
+                   (":authority", "localhost")]
+      for got in [sendReq(head), sendReqBody(head, "a body")]:
+        check (":status", "501") in decodeHeaders(got.headerPayload(1))
+        check got.goawayError() == -1
 
   test "a non-token method value is rejected (#240.4)":
     check sendReq(@[(":method", "GET X"), (":scheme", "http"), (":path", "/"),
+                    (":authority", "localhost")]).rstError(1) == int(errProtocol)
+    check sendReq(@[(":method", ""), (":scheme", "http"), (":path", "/"),
+                    (":authority", "localhost")]).rstError(1) == int(errProtocol)
+    # Nor does a method that would get a 501 hide what else is wrong.
+    check sendReq(@[(":method", "PURGE"), (":scheme", "http"), (":path", "x"),
                     (":authority", "localhost")]).rstError(1) == int(errProtocol)
 
   test "a CONNECT carrying :scheme and :path is malformed (#240.5)":
@@ -172,6 +183,34 @@ suite "HTTP/2 conformance follow-ups (#240)":
     check sendReq(@[(":method", "CONNECT"), (":scheme", "http"),
                     (":path", "/"), (":authority", "localhost")])
       .rstError(1) == int(errProtocol)
+
+  test "a host that differs from :authority is malformed (RFC 9113 8.3.1)":
+    check sendReq(base & @[("host", "other")]).rstError(1) == int(errProtocol)
+    check sendReq(base & @[("host", "LocalHost:80")]).hasResponse(1)
+    proc class(scheme, authority, host: string, more: seq[(string, string)] = @[]):
+        RequestHeadClass =
+      var meth, path, s, a, protocol: string
+      var cookies = 0
+      let first = @[(":method", if more.len > 0: "CONNECT" else: "GET"), (":path", "/"),
+                    (":authority", authority), (":scheme", scheme)] & more
+      classifyRequestHead(first & @[("host", host)], meth, path, s, a, protocol,
+                          cookies)
+    for (scheme, a, b) in [("https", "a.test", "A.Test"), ("https", "a.test", "a.test:443"),
+                           ("HTTPS", "a.test:443", "a.test"), ("http", "a.test:80", "a.test:"),
+                           ("http", "[::1]", "[::1]:80"), ("https", "a.test:81", "a.TEST:81")]:
+      checkpoint scheme & " " & a & " " & b
+      check class(scheme, a, b) == rhRequest
+      check class(scheme, b, a) == rhRequest
+    for (scheme, a, b) in [("https", "a.test", "b.test"), ("https", "a.test", "a.test:80"),
+                           ("http", "a.test", "a.test:443"), ("https", "a.test", "a.test."),
+                           ("https", "a.test:4430", "a.test"), ("ftp", "a.test:80", "a.test"),
+                           ("http", "[::1]", "[::1:80]"), ("http", "a.test:180", "a.test:1")]:
+      checkpoint scheme & " " & a & " " & b
+      check class(scheme, a, b) == rhInvalid
+      check class(scheme, b, a) == rhInvalid
+    let ws = @[(":protocol", "websocket")]
+    check class("http", "a.test", "a.test:80", ws) == rhWebSocket
+    check class("http", "a.test", "b.test", ws) == rhInvalid
 
   test "a '+'-prefixed Content-Length is rejected (#240.6)":
     # RFC 9110 8.6 is 1*DIGIT. parseBiggestInt read "+5" as 5, which matches

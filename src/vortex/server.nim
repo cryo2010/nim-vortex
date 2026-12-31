@@ -12,7 +12,8 @@ when defined(nimdoc):
   const osInvalidSocket = SocketHandle(-1)
 else:
   import std/[posix, nativesockets, net]
-import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs
+import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs, ./serverstate
+from ./loops import installAsync, asyncAdapters, dispatcherDescriptors, loopOfThread
 when not defined(plainHttp):
   import ./transport/tls
   import ./http3/handover
@@ -174,7 +175,6 @@ type
     pool: ptr WorkerPool
     shared: ptr ServerShared    ## this server's own stop signal; never freed, and
                                 ## kept here after teardown for isDraining
-    stopped: bool               ## torn down, or detached: nothing left to wait for
     drainDelay: int             ## settings.drainDelay, on top of hardShutdownSec
     shutdown: ptr ShutdownRecord  ## the flag plus each loop's wake fd (#418);
                                   ## read atomically by the overflow path
@@ -312,6 +312,10 @@ proc validateConfig(s: VortexConfig) =
   if s.minTlsVersion == TlsVersion.V13 and s.maxTlsVersion == TlsVersion.V12:
     raise newException(CatchableError,
       "maxTlsVersion (TLS 1.2) is below minTlsVersion (TLS 1.3).")
+  if s.h3ResetKey.len > 0 and (s.h3ResetKey.len < 32 or '\0' in s.h3ResetKey):
+    raise newException(CatchableError,
+      "h3ResetKey must have at least 32 characters, none of them NUL: take the " &
+      "output of `openssl rand -hex 32`.")
   if hasCert and s.http3 and s.maxTlsVersion == TlsVersion.V12:
     # QUIC mandates TLS 1.3 (RFC 9001 4.2), so h3 cannot honor a TLS 1.2
     # ceiling. Serving it anyway would apply the policy on TCP and silently
@@ -320,21 +324,35 @@ proc validateConfig(s: VortexConfig) =
       "maxTlsVersion (TLS 1.2) cannot be served over HTTP/3, which requires " &
       "TLS 1.3. Set http3 = false to keep the TLS 1.2 ceiling, or raise " &
       "maxTlsVersion.")
-  # Report the first offending field by name rather than a bare "a setting is
-  # negative", and add new numeric settings here as they appear.
-  for (name, val) in [
-      ("maxHeaderSize", s.maxHeaderSize), ("maxBodySize", s.maxBodySize),
-      ("maxWsMessageSize", s.maxWsMessageSize), ("headerTimeout", s.headerTimeout),
-      ("maxWsSendBacklog", s.maxWsSendBacklog),
-      ("maxWsReceiveQueue", s.maxWsReceiveQueue),
-      ("bodyTimeout", s.bodyTimeout), ("keepAliveTimeout", s.keepAliveTimeout),
-      ("responseTimeout", s.responseTimeout), ("shutdownGrace", s.shutdownGrace),
-      ("drainDelay", s.drainDelay),
-      ("maxConnections", s.maxConnections), ("numThreads", s.numThreads),
-      ("workerThreads", s.workerThreads)]:
-    if val < 0:
-      raise newException(CatchableError,
-        "setting '" & name & "' must not be negative (got " & $val & ")")
+  # Whatever is a number: no setting has a use for a negative one.
+  for name, val in fieldPairs(s):
+    when val is int:
+      if val < 0:
+        raise newException(CatchableError,
+          "setting '" & name & "' must not be negative (got " & $val & ")")
+
+proc withinBounds(s: VortexConfig): VortexConfig =
+  ## A value like high(int) says unlimited, but what the loops and the protocols do
+  ## with it has its bounds: a time is added to the clock, or multiplied to
+  ## nanoseconds, and a window has only so many bits on the wire. So it is replaced by
+  ## one that nothing overflows and that nobody will tell from no limit (#553).
+  ## `satAdd` alone does not do for the times: the loops also move deadlines on, by the
+  ## seconds that they missed.
+  result = s
+  for name, val in fieldPairs(result):
+    when val is int:
+      const limit = case name
+        of "headerTimeout", "bodyTimeout", "keepAliveTimeout", "responseTimeout",
+           "writeTimeout", "wsPingInterval", "wsPongTimeout", "shutdownGrace",
+           "drainDelay", "shutdownHardTimeout":
+          1_000_000_000                      # seconds, 31 years
+        of "listenBacklog", "maxConcurrentStreams", "maxResetStreams",
+           "maxControlFrames", "h2StreamWindow", "h2ConnWindow":
+          int(high(int32))                   # listen(2); RFC 9113 6.5.2, 6.9
+        of "h3StreamWindow", "h3ConnWindow":
+          1 shl 60                           # RFC 9000 16: a varint has 62 bits
+        else: high(int)
+      val = min(val, limit)
 
 proc teardownResources(server: var Server) =
   ## Free every shared resource a Server owns, in one place, and null the handles
@@ -366,6 +384,7 @@ proc teardownResources(server: var Server) =
     else: freeOutbox ob
   server.outboxes.setLen(0)
   when not defined(plainHttp):
+    server.shared.endTls(wait = true)    # reloadTls on another thread, say
     if server.tls != nil:
       freeTlsConfig(cast[ptr TlsConfig](server.tls))
       server.tls = nil
@@ -376,16 +395,89 @@ proc teardownResources(server: var Server) =
     if server.handover != nil:
       free(cast[ptr Handover](server.handover))
       server.handover = nil
-  server.stopped = true
 
-proc startServer(handler: RequestHandler, settings: VortexConfig,
+proc prepareAsync(core: ptr LoopCore) =
+  ## Have the async adapter create this loop thread's dispatcher; raises if it cannot.
+  ##
+  ## That takes `dispatcherDescriptors`. The adapters would create it at the
+  ## first use of async on the loop, which is any time later, a task posted to the
+  ## loop included, and a client can use up the process's descriptors until then:
+  ## the chronos adapter's pump then raised, which ended the loop. With asyncdispatch
+  ## a completed future had no queue to resume its handler from. At the start there
+  ## is still somebody to tell.
+  posix.errno = 0
+  installAsync(core)
+  # asyncdispatch's adapter creates it in there and keeps a failure to itself:
+  # errno is what is left of that.
+  let failure = posix.errno
+  if core.hooks.ioFdHook() >= 0: return        # chronos's adapter creates it here
+  if failure != 0: raiseOSError(OSErrorCode(failure))
+  # A dispatcher without a descriptor of its own to watch (chronos on poll).
+  discard core.hooks.pumpHook()
+
+const
+  ownDescriptors = when defined(linux): 2 else: 4
+    ## A loop's own: its wakeup (an eventfd, or a pipe) and its selector (with kqueue,
+    ## std/selectors holds a socket too).
+
+proc freeDescriptors(like: SocketHandle, wanted: int): seq[cint] =
+  ## The numbers of up to `wanted` free descriptors, lowest first: the ones that the
+  ## process gets next. Fewer if there are not so many, and errno then says why.
+  while result.len < wanted:
+    let fd = fcntl(cint(like), F_DUPFD_CLOEXEC, 0)
+    if fd < 0: break
+    result.add fd
+  let failure = posix.errno
+  for fd in result: discard posix.close(fd)
+  posix.errno = failure
+
+proc checkDescriptors(like: SocketHandle, loops: int) =
+  ## Raise unless there are enough of them for `loops` event loops. Asked before any
+  ## loop starts, and not left to the dispatchers: chronos 4.6 frees a dispatcher
+  ## that gets a selector and no wakeup descriptor twice, and leaks the selector.
+  let needed = loops * (ownDescriptors + dispatcherDescriptors)
+  let there = freeDescriptors(like, needed).len
+  if there < needed:
+    raiseOSError(OSErrorCode(posix.errno), $loops & " event loops with an async adapter" &
+      " need " & $needed & " free file descriptors, there are " & $there)
+
+proc loopThread(arg: LoopThreadArg) {.thread, gcsafe.} =
+  ## `runLoopThread`, with a dispatcher there from before the first event to after the
+  ## last. A program without an async adapter has none, and one with both cannot tell
+  ## yet which of them the loop will need.
+  let core = arg.core
+  if asyncAdapters != 1:
+    runLoopThread(arg)
+    return
+  var failure = ""
+  try: prepareAsync(core)
+  except CatchableError, Defect:
+    failure = "the async dispatcher of event loop " & $core.id &
+              " cannot be created: " & getCurrentExceptionMsg()
+  if failure.len > 0:
+    # As runLoopThread does for a loop that cannot be created, but this start fails:
+    # better than a server that would lose the loop later.
+    closeOutbox core.outbox
+    arg.gate.arrive(failure)
+    if arg.listenFd != osInvalidSocket: discard posix.close(cint(arg.listenFd))
+    if arg.udpFd != osInvalidSocket: discard posix.close(cint(arg.udpFd))
+    retireCore(core)
+    unguardThread()      # collects on this thread, see runLoopThread
+    discard arg.alive[].fetchSub(1, moAcquireRelease)
+    return
+  let release = core.hooks.teardownHook        # retireCore clears the hooks
+  runLoopThread(arg)
+  release()              # for a loop that could not be created; else done already
+
+proc startServer(handler: RequestHandler, config: VortexConfig,
                  streamRoute: StreamRouteCb,
                  closures: openArray[ptr pointer]): Server =
   ## Internal: bind, start loops + workers in the background, return immediately.
   ## The public entry point is the `Vortex` object (`newVortex`, `serve`,
   ## `start`) at the bottom of this module. `closures` are where the
   ## environments of the application's are kept, for `share`.
-  validateConfig(settings)
+  validateConfig(config)
+  let settings = config.withinBounds
   signal(SIGPIPE, SIG_IGN)   # a mid-response client reset must not kill us
                              # (OpenSSL's raw write on Linux has no MSG_NOSIGNAL)
   result.handler = cast[RawClosure](handler)     # `handler` outlives the loops:
@@ -474,12 +566,13 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
         # (which loads the cert) in newLoop, and a valid udpFd is the loops'
         # "h3 enabled" signal.
         result.quicReload = createShared(CertReload)
-        initCertReload(cast[ptr CertReload](result.quicReload))
+        initCertReload(cast[ptr CertReload](result.quicReload), numLoops)
         if numLoops > 1: result.handover = newHandover(numLoops)
 
     result.threads = newSeq[Thread[LoopThreadArg]](numLoops)
     result.outboxes = newSeq[ptr Outbox](numLoops)
     result.cores = newSeq[ptr LoopCore](numLoops)
+    if installAsync != nil: checkDescriptors(fds[0], numLoops)
     # Also without a hook: a loop that could not be created refuses tasks by the
     # time anybody has a handle to it, instead of losing those it took.
     result.gate = newStartGate(numLoops)
@@ -490,7 +583,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
       result.cores[i].outbox = result.outboxes[i]
       result.cores[i].shared = result.shared
       result.shutdown.wake[i].store(result.outboxes[i].wakeWrite, moRelease)
-      createThread(result.threads[i], runLoopThread,
+      createThread(result.threads[i], loopThread,
                    (settings: cfg, handler: result.handler,
                     shared: result.shared, listenFd: fds[i],
                     pool: cast[pointer](result.pool),
@@ -537,8 +630,40 @@ proc abandon(server: var Server) =
   pin.onComplete = cast[ptr CompleteHook](addr server.onComplete)[]
   pin.onError = cast[ptr ErrorHook](addr server.onError)[]
 
+proc wouldWaitForItself(server: Server): bool =
+  ## Is this one of the server's loops or workers? Or a signal handler that
+  ## interrupted a reloadTls, which teardown sees to its end?
+  (loopOfThread != nil and loopOfThread.shared == server.shared) or
+    workerOf == server.shared or holdsTls()
+
+proc takeDown(server: var Server)
+
 proc waitFor*(server: var Server) =
-  ## Block until the loops and workers exit, then tear down. Bounded: Nim cannot
+  ## Block until this server is asked to stop and its loops and workers have
+  ## exited, then tear down. How long that may take at most, see
+  ## `shutdownHardTimeout`.
+  ##
+  ## Several threads may do this, or `close`, at once: one takes the server down, and
+  ## the others return when it is down. On one of the server's own threads (in a
+  ## handler, a `blocking:` body or a hook) it returns at once, as those have to end
+  ## first.
+  # waitFor doubles as the blocking body of serve(): until a signal /
+  # requestShutdown asks it to stop, the loops keep serving, so we must NOT touch
+  # the pool yet -- signalStop here would set pool.stopping and make every
+  # subsequent `blocking:` dispatch shed a 503. The same holds while the loops
+  # drain (see takeDown, #435).
+  # Poll the stop flag (10ms granularity), never timing out: a healthy server may
+  # serve for days before its first stop request.
+  if server.shared == nil or server.wouldWaitForItself: return
+  while not server.shared.isDraining:
+    sleep(10)
+  if server.shared.claimTeardown:
+    try: server.takeDown()
+    finally: server.shared.teardownOver()
+  else: server.shared.awaitTeardown()
+
+proc takeDown(server: var Server) =
+  ## Wait for the threads of a server asked to stop, and free it. Bounded: Nim cannot
   ## cancel a running thread, so a `blocking:` handler that never returns would
   ## otherwise hang joinThread forever. After `hardShutdownSec` we stop waiting,
   ## DETACH the stuck loop/worker threads, and intentionally leak the resources
@@ -546,16 +671,6 @@ proc waitFor*(server: var Server) =
   ## mirrors Go's `Server.Shutdown(ctx)` returning on the ctx deadline and tokio's
   ## `Runtime::shutdown_timeout` abandoning blocking threads: the leaked threads
   ## keep running against still-valid shared state until the process exits.
-  # Block until this server is actually asked to stop. waitFor doubles as the
-  # blocking body of serve(): until a signal / requestShutdown asks it to, the
-  # loops keep serving, so we must NOT touch the pool yet -- signalStop here would
-  # set pool.stopping and make every subsequent `blocking:` dispatch shed a 503.
-  # The same holds while the loops drain (below, #435).
-  # Poll the stop flag (10ms granularity), never timing out: a healthy server may
-  # serve for days before its first stop request.
-  if server.shared == nil or server.stopped: return   # never started, or done
-  while not server.shared.isDraining:
-    sleep(10)
   # One deadline for both phases. First the loops: a request in flight may still
   # dispatch blocking work (the second req.blocking of a handler, the next chunk
   # of a sendFile), so the pool keeps taking it until every loop has exited.
@@ -565,8 +680,8 @@ proc waitFor*(server: var Server) =
   #
   # The loops go on serving for drainDelay first, so that comes on top.
   let start = getMonoTime()
-  let deadline = start + initDuration(seconds =
-    min(satAdd(server.drainDelay, max(1, server.hardShutdownSec)), 2_000_000_000))
+  let deadline = start + initDuration(seconds =      # no overflow: see withinBounds
+    server.drainDelay + max(1, server.hardShutdownSec))
   template awaitZero(count: untyped) =
     while count > 0:
       let now = getMonoTime()
@@ -584,14 +699,14 @@ proc waitFor*(server: var Server) =
   if liveLoops() > 0 or liveWorkers() > 0:
     # Stuck thread(s) inside a never-returning body: detach and leak. Do NOT join
     # (it would hang) and do NOT free anything they still reference (pool,
-    # outboxes, tls, quicReload, handover, loopsAlive, gate). Drop our handles so a
-    # second close/waitFor is a no-op.
+    # outboxes, tls, quicReload, handover, loopsAlive, gate). Drop our handles, but
+    # for the last two of TLS: a stuck worker may be in reloadTls, reading them.
     #
     # Past the deadline the idle workers were only just told to stop, so count
     # the busy ones rather than every worker still alive.
     let busy = if server.pool != nil: server.pool.busyWorkers() else: 0
     opLog($liveLoops() & " event-loop and " & $busy & " worker thread(s) " &
-      "still running after " & $satAdd(server.drainDelay, server.hardShutdownSec) &
+      "still running after " & $(server.drainDelay + server.hardShutdownSec) &
       "s; detaching and " &
       "leaking their resources so shutdown returns (a blocking: handler has " &
       "not returned, or shutdownHardTimeout is shorter than the drain)")
@@ -611,12 +726,10 @@ proc waitFor*(server: var Server) =
     server.abandon()
     server.outboxes.setLen(0)
     server.pool = nil
-    server.stopped = true
     server.loopsAlive = nil
     server.gate = nil
-    server.tls = nil
-    server.quicReload = nil
     server.handover = nil
+    server.shared.endTls(wait = false)
     return
   # Clean path: every thread exited, so the joins below return immediately.
   for t in server.threads.mitems:
@@ -625,18 +738,41 @@ proc waitFor*(server: var Server) =
 
 proc close*(server: var Server) =
   ## Stop and tear down. Stops only this server, not others in the process.
+  ##
+  ## Any thread may call it, also while another is in `close`, `waitFor` or `serve`: it
+  ## returns once the server is down, whoever got it there. On one of the server's own
+  ## threads (in a handler, a `blocking:` body or a hook) it is `requestShutdown`: it
+  ## returns at once, since that thread has to end first, and `close` or `waitFor` on
+  ## another thread then frees what the server used.
   server.requestShutdown()
   server.waitFor()
 
-const noTlsReason = "TLS is not enabled on this server"
-  ## The one reload rejection that has no TlsConfig to record itself on, so both
-  ## reloadTls and lastTlsReloadError name it from here.
+const
+  noTlsReason = "TLS is not enabled on this server"
+  closedReason = "the server is closed"
+  ## The reload rejections that have no TlsConfig to record themselves on, so both
+  ## reloadTls and lastTlsReloadError name them from here.
 
-proc logNoTls() =
+proc logNoTls(reason: string) =
   ## The logged half of a rejection reloadTlsConfig never sees, in the same
   ## shape it writes for the ones it does (#378), through the loop's one
   ## operator-log sink (#388).
-  opLog("TLS reload failed: " & noTlsReason)
+  opLog("TLS reload failed: " & reason)
+
+when not defined(plainHttp):
+  template withTls(server: Server, without, body: untyped) =
+    ## `body` with the server's TlsConfig as `tls`, which cannot be freed meanwhile;
+    ## `without`, with the `reason`, if there is none.
+    if server.shared != nil and server.shared.useTls:
+      defer: server.shared.doneWithTls()
+      let tls {.inject.} = cast[ptr TlsConfig](server.tls)
+      if tls == nil:
+        let reason {.inject.} = noTlsReason
+        without
+      else: body
+    else:
+      let reason {.inject.} = if server.shared == nil: noTlsReason else: closedReason
+      without
 
 proc reloadTls*(server: var Server, certFile = "", keyFile = "",
                 ocspFile = "", ocspResponse = "", clearOcsp = false,
@@ -671,8 +807,7 @@ proc reloadTls*(server: var Server, certFile = "", keyFile = "",
   ## a configured `ocspFile` is re-read best-effort (so a bare `reloadTls()`
   ## after certbot picks up a refreshed staple without failing on a stale one).
   ## Staple rotation covers the default cert only: SNI ctxs and HTTP/3 do not
-  ## staple, so the h3 reload signal below carries the cert/key paths and the
-  ## per-host set, never a staple.
+  ## staple.
   ##
   ## The client CA (`verifyClient`) rotates on the same call, for every protocol
   ## and every SNI host: `clientCaPem` supplies a PEM bundle, `clientCaFile` a
@@ -685,36 +820,30 @@ proc reloadTls*(server: var Server, certFile = "", keyFile = "",
   ##
   ## Call from an ordinary thread (e.g. your own SIGHUP handling loop), not from
   ## inside a raw signal handler. Two threads may call it at once (a SIGHUP
-  ## loop plus an admin endpoint, say): the reloads serialise internally.
+  ## loop plus an admin endpoint, say): the reloads serialise internally. Nor does
+  ## it matter if another thread closes the server: a reload that has begun is
+  ## completed first, and once the server is closed this returns false.
   ## Covers HTTP/1.1, HTTP/2, and (when enabled)
   ## HTTP/3: each h3 loop builds a replacement QUIC ctx on its next tick and
   ## swaps it in only once the material has loaded and the key matches, so new
   ## h3 handshakes use the new certificate while in-flight ones keep theirs.
   when defined(plainHttp):
-    logNoTls()
+    logNoTls(noTlsReason)
     false
   else:
-    if server.tls == nil:
-      logNoTls()
+    server.withTls:
+      logNoTls(reason)
       return false
-    # Reuse eventloop's single SniCertEntry -> SniCert mapping rather than
-    # repeating the field list here; the other VortexConfig fields are unused by
-    # it. An empty `sni` stays empty, which reloadTlsConfig reads as "keep the
-    # configured per-host material and re-read its files".
-    let ok = reloadTlsConfig(cast[ptr TlsConfig](server.tls), certFile, keyFile,
-                             ocspFile, ocspResponse, clearOcsp,
-                             toSniCerts(VortexConfig(sni: @sni)),
-                             clientCaFile, clientCaPem)
-    # Only signal the h3 loops when the TCP reload succeeded, so TCP and h3
-    # never end up on different certificates and the returned bool applies to
-    # both. A per-loop h3 apply failure (e.g. a transient bad read) is logged by
-    # the loop; re-issue reloadTls to retry it.
-    if ok and server.quicReload != nil:
-      # The per-host set and the client CA travel with the paths, so h3 ends up
-      # on the same material as the TCP listener (#356, #432).
-      requestCertReload(cast[ptr CertReload](server.quicReload),
-                        cast[ptr TlsConfig](server.tls))
-    ok
+    do:
+      # Reuse eventloop's single SniCertEntry -> SniCert mapping rather than
+      # repeating the field list here; the other VortexConfig fields are unused by
+      # it. An empty `sni` stays empty, which reloadTlsConfig reads as "keep the
+      # configured per-host material and re-read its files".
+      result = reloadTlsConfig(tls, certFile, keyFile,
+                               ocspFile, ocspResponse, clearOcsp,
+                               toSniCerts(VortexConfig(sni: @sni)),
+                               clientCaFile, clientCaPem,
+                               quic = cast[ptr CertReload](server.quicReload))
 
 proc lastTlsReloadError*(server: Server): string =
   ## Why the most recent `reloadTls` returned false; "" when the last one
@@ -723,12 +852,12 @@ proc lastTlsReloadError*(server: Server): string =
   ## file or a rejected cipher string (#378). The same reason also goes to stderr
   ## as one `vortex: TLS reload failed: <reason>` line, so a hook that ignores
   ## the bool still leaves a trace. Under `-d:plainHttp`, where `reloadTls`
-  ## never succeeds, it always names that.
+  ## never succeeds, it always names that. After the server has closed it says so.
   when defined(plainHttp):
     noTlsReason
   else:
-    if server.tls == nil: return noTlsReason
-    lastTlsReloadError(cast[ptr TlsConfig](server.tls))
+    server.withTls: result = reason
+    do: result = lastTlsReloadError(tls)
 
 # --- the Vortex object API --------------------------------------------------
 
@@ -838,11 +967,15 @@ proc acceptDrops*(v: Vortex): AcceptDrops =
   v.server.acceptDrops()
 
 proc waitFor*(v: Vortex) =
-  ## Block until the loops exit (after `requestShutdown` or a signal).
+  ## Block until the server is down (after `requestShutdown` or a signal). Several
+  ## threads may; see the `Server` overload.
   v.server.waitFor()
 
 proc close*(v: Vortex) =
-  ## Stop and tear down this server (only this one, not others in the process).
+  ## Stop and tear down this server (only this one, not others in the process). Any
+  ## thread may, several at once too: each returns once the server is down. In a
+  ## handler, a `blocking:` body or a hook it only asks the server to stop (see the
+  ## `Server` overload).
   v.server.close()
 
 proc stop*(v: Vortex) =

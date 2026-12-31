@@ -26,6 +26,11 @@ app.get("/", handler)
 app.serve(8080)
 ```
 
+The event loop calls `onClose`, once, and never inside a `ws.send`, a `ws.close` or
+another call of yours. So a loop over your clients may send to each, though `onClose`
+takes the client that has gone off that list, or takes a lock that you hold meanwhile.
+`ws.isAlive` is false as soon as the WebSocket is closing or gone, by either side.
+
 ## Subprotocols
 
 To negotiate a subprotocol, pass your supported list (preference order) to
@@ -37,8 +42,10 @@ browser ends the connection with 1007 on text that is not, and gets the same mes
 again if it reconnects and resumes. JSON does not help, as `std/json` passes invalid
 bytes on. Check data from elsewhere where it comes in, or send it as `WsKind.Binary`.
 
-Read JSON that a client sent with `parseClientJson(msg)`. It is `parseJson`, but refuses an
-object whose keys were picked to collide in a hash table, which take seconds to read.
+Read JSON that a client sent with `parseClientJson(msg)`. Unlike `parseJson`,
+it refuses all that is not JSON as RFC 8259 has it (comments, `01`, a comma behind the
+last element, text that is not UTF-8), and an object whose keys were picked to collide
+in a hash table, which take seconds to read.
 
 ## Blocking and async work
 
@@ -88,6 +95,15 @@ proc chat(req: Request, res: Response) {.async.} =
 
 router.ws("/chat", chat)
 ```
+
+An async handler may await something between `acceptWebSocket` and its first
+`ws.messages`, `ws.receive` or `ws.onMessage = ...`, say to look up a token. Messages
+that arrive meanwhile are kept for it, up to `maxWsReceiveQueue` bytes, past which the
+client is held up, and for 30 seconds. After that, or once the handler has returned
+without asking for any, they are dropped, so a handler that only sends needs to do
+nothing about them. They are dropped as well while no async handler of the WebSocket
+runs, so a sync handler sets `onMessage` before it returns; and behind a `ws.messages`
+loop that was left with `break`.
 
 ## Routing the handshake
 
@@ -172,8 +188,7 @@ answer, to the latest of them.
 `ws.close` waits for the client to read what is queued, however slowly it does. To end
 a WebSocket without waiting, call `ws.abort()`, on its own or some time after
 `ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may. If the
-client's close frame came first, `onClose` has run with the client's code and does
-not run again.
+client's close frame came first, `onClose` gets the client's code instead.
 
 In the other direction, `ws.messages` and `ws.receive` hold at most
 `maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is
@@ -192,8 +207,8 @@ reading is paused:
 Works over `ws://` and, with a cert, `wss://`. Fragmented messages are
 reassembled (bounded by `maxWsMessageSize`), ping/pong and the close handshake
 are handled for you, and received text is validated as UTF-8. After `wsPingInterval`
-seconds without a byte from the client the server pings, and closes the connection if no reply
-arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). A client that
+seconds without a byte from the client the server pings, and closes the WebSocket with
+1011 if no reply arrives within `wsPongTimeout` (set `wsPingInterval = 0` to disable). A client that
 is slow to read what was sent before the ping has that time from when it got there. Over
 HTTP/2 and HTTP/3 a close frame the peer will not take is also given up on after
 `wsPongTimeout`, and `onClose` reports 1006. A large response on the same
@@ -202,9 +217,20 @@ timeout applies to an accepted WebSocket, on any protocol. A graceful
 shutdown closes every WebSocket with 1001 (going away), after a running
 `ws.blocking:` body has replied (messages buffered behind it are not started);
 like any close the server starts, it does not
-wait for the peer's close frame, so `onClose` reports 1006. When a client ends its
-side, what it sent before is handled first, behind a running `ws.blocking:` body
-too, and answered. A close without a
+wait for the peer's close frame, so `onClose` reports 1006. When a client closes a
+WebSocket, or ends its side, what it sent before is handled first and answered, and our
+close frame goes out behind the answers: those of a `ws.messages` loop, of a
+`ws.blocking:` body, and of a `ws.doAsync:` body begun for a message. `onClose` comes
+after the last message, but does not wait for such `ws.doAsync:` bodies: they go on
+sending after it, and `ws.onDrain` goes on being called for them. It is called once
+more when the WebSocket is gone and an async body of it still runs, so that none waits
+for it for ever.
+`ws.isAlive` is false as soon as the client has closed, so do
+not ask it before you answer; it is for a body that goes on for as long as the client
+is there. An async handler that gets no further for `wsPongTimeout` seconds (at least
+1) is not waited for, and nor is a task you start in another way, as with `asyncCheck`:
+what they send later is dropped. A handler that calls `ws.receive` itself is done with a
+message once it asks for the next one, or returns. A close without a
 code is reported as 1005, and `ws.close(1005)` sends one. Building
 with `-d:wsDeflate` (links zlib) adds permessage-deflate (RFC 7692) message
 compression, negotiated automatically.

@@ -65,9 +65,7 @@ proc putMedia(req: Request, res: Response, s: ptr Stream,
       batch.add chunk
       if batch.len >= batchSize and req.isAlive:
         digest = req.blocking(part, batch, digest):
-          let f = open(part, fmAppend)
-          try: f.write batch
-          finally: f.close()
+          writeOut(part, batch, fmAppend)
           var d = digest
           d.update batch
           d

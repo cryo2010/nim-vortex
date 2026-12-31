@@ -12,7 +12,7 @@ proc route(req: Request, res: Response): int =
   if not req.path.validTarget:
     res.send(Http400, "Bad request target.\n")
     return -1
-  result = cfg()[].findRoute(req.host.bareHost, req.path.routePath)
+  result = cfg()[].findRoute(req.host.bareHost, req.path.matchPath)
   if result < 0:
     res.send(Http404, "No route.\n")
   elif req.fieldsOf.looped(cfg().name):

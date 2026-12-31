@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace h3client {
@@ -41,6 +42,7 @@ struct Client {
   ngtcp2_crypto_conn_ref ref{};
   int fd = -1;
   sockaddr_in local{}, remote{};
+  sockaddr_in dest{};        // where packets go: `remote`, but see h3c_aim
   SSL_CTX *ctx = nullptr;
   SSL *ssl = nullptr;
   ngtcp2_crypto_ossl_ctx *ossl = nullptr;
@@ -52,6 +54,10 @@ struct Client {
   long long dropped = 0;     // datagrams lost that way
   uint64_t closeCode = 0;
   bool hold = false;         // keep what is to go out in `held`
+  int copies = 1;
+  bool stateless = false;    // a stateless reset ended the connection
+  size_t maxRx = 65536;      // what is bigger does not arrive
+  size_t largest = 0;        // of what did
   std::vector<std::string> held;
   int64_t holeId = -1;       // the packets with byte `holeAt` of this stream are
   uint64_t holeAt = 0;       // never taken, nor acknowledged
@@ -149,8 +155,8 @@ int onHandshake(ngtcp2_conn *, void *u) {
 // A socket on another port, connected to the server.
 bool openSocket(Client *c) {
   c->fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (connect(c->fd, reinterpret_cast<sockaddr *>(&c->remote),
-              sizeof c->remote) != 0) return false;
+  if (connect(c->fd, reinterpret_cast<sockaddr *>(&c->dest),
+              sizeof c->dest) != 0) return false;
   socklen_t ln = sizeof c->local;
   return getsockname(c->fd, reinterpret_cast<sockaddr *>(&c->local), &ln) == 0;
 }
@@ -212,7 +218,7 @@ void flush(Client *c) {
     if (n < 0) { c->closed = true; return; }
     if (n == 0) return;
     if (c->hold) c->held.emplace_back(reinterpret_cast<char *>(buf), n);
-    else send(c->fd, buf, static_cast<size_t>(n), 0);
+    else for (int i = 0; i < c->copies; i++) send(c->fd, buf, static_cast<size_t>(n), 0);
   }
 }
 
@@ -244,7 +250,8 @@ int h3c_poll(void *p, int ms) {
   for (;;) {
     ssize_t n = recv(c->fd, buf, sizeof buf, MSG_DONTWAIT);
     if (n <= 0) break;
-    if (c->deaf) { c->dropped++; continue; }
+    if (c->deaf || static_cast<size_t>(n) > c->maxRx) { c->dropped++; continue; }
+    c->largest = std::max(c->largest, static_cast<size_t>(n));
     ngtcp2_pkt_info pi{};
     reading = c;
     int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf,
@@ -308,12 +315,22 @@ void h3c_deaf(void *p, int on) { static_cast<Client *>(p)->deaf = on != 0; }
 long long h3c_dropped(void *p) { return static_cast<Client *>(p)->dropped; }
 int h3c_handshaked(void *p) { return static_cast<Client *>(p)->handshaked; }
 
+void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn);
+
 // Connect to 127.0.0.1:port and complete the handshake, or have it refused
 // (h3c_handshaked); null if there is not even a socket. `window`: all that the server
 // may send on a request stream, 0 for no such end. Without `alpn` the ClientHello has
 // no such extension. `uniWindow` is what the server may send on each of its
 // unidirectional streams.
 void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
+  void *p = h3c_begin(port, window, uniWindow, alpn);
+  auto *c = static_cast<Client *>(p);
+  for (int i = 0; c && i < 1000 && !c->handshaked && !c->closed; i++) h3c_poll(p, 10);
+  return p;
+}
+
+// The same with nothing sent yet: h3c_poll does the handshake.
+void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   using namespace h3client;
   static std::once_flag once;
   std::call_once(once, [] { ngtcp2_crypto_ossl_init(); });
@@ -322,6 +339,7 @@ void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   c->remote.sin_family = AF_INET;
   c->remote.sin_port = htons(static_cast<uint16_t>(port));
   inet_pton(AF_INET, "127.0.0.1", &c->remote.sin_addr);
+  c->dest = c->remote;
   if (!openSocket(c)) { delete c; return nullptr; }
 
   c->ctx = SSL_CTX_new(TLS_client_method());
@@ -356,6 +374,11 @@ void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   cb.extend_max_stream_data = onWindow;
   cb.rand = randCb;
   cb.get_new_connection_id = newCid;
+  cb.recv_stateless_reset = [](ngtcp2_conn *, const ngtcp2_pkt_stateless_reset *,
+                               void *u) {
+    static_cast<Client *>(u)->stateless = true;
+    return 0;
+  };
 
   ngtcp2_settings st;
   ngtcp2_settings_default(&st);
@@ -381,7 +404,6 @@ void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
     return nullptr;
   }
   ngtcp2_conn_set_tls_native_handle(c->conn, c->ossl);
-  for (int i = 0; i < 1000 && !c->handshaked && !c->closed; i++) h3c_poll(c, 10);
   return c;
 }
 
@@ -408,6 +430,34 @@ void h3c_abandon(void *p, long long id, unsigned long long code) {
   auto *c = static_cast<Client *>(p);
   c->streams[id].stopped = true;
   ngtcp2_conn_shutdown_stream(c->conn, 0, id, code);
+}
+
+// Whether a stateless reset ended the connection.
+int h3c_stateless(void *p) { return static_cast<Client *>(p)->stateless; }
+
+// Send to another port from now on, from the same one. The connection does not know.
+void h3c_aim(void *p, int port) {
+  auto *c = static_cast<Client *>(p);
+  c->dest.sin_port = htons(static_cast<uint16_t>(port));
+  connect(c->fd, reinterpret_cast<sockaddr *>(&c->dest), sizeof c->dest);
+}
+
+// Send every datagram this many times.
+void h3c_copies(void *p, int n) { static_cast<Client *>(p)->copies = n; }
+
+// From now on datagrams over `n` bytes get lost on their way here, as on a path whose
+// MTU is smaller. Returns the largest that has arrived since the last call.
+size_t h3c_path_limit(void *p, size_t n) {
+  auto *c = static_cast<Client *>(p);
+  c->maxRx = n;
+  return std::exchange(c->largest, 0);
+}
+
+// RESET_STREAM alone: the server's side stays open.
+void h3c_reset_ours(void *p, long long id, unsigned long long code) {
+  auto *c = static_cast<Client *>(p);
+  c->streams[id].stopped = true;
+  ngtcp2_conn_shutdown_stream_write(c->conn, 0, id, code);
 }
 
 // Leave with a CONNECTION_CLOSE.

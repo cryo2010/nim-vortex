@@ -76,6 +76,11 @@ typedef struct {
   /* The request stream is fully received (peer FIN after headers/body). */
   void (*on_stream_end)(void *user, void *conn_ud, int64_t stream_id);
 
+  /* The client sent RESET_STREAM before the end of its request (at most once a
+   * stream). Return nonzero to give up the response as well: the stream is then
+   * reset. on_stream_close follows once both sides are over. */
+  int (*on_stream_reset)(void *user, void *conn_ud, int64_t stream_id);
+
   /* The stream was closed/reset by the peer or transport (app_error is the
    * HTTP/3/QUIC application error code, 0 if none). Fires at most once/stream. */
   void (*on_stream_close)(void *user, void *conn_ud, int64_t stream_id,
@@ -104,6 +109,10 @@ typedef struct {
    * call. Only with a cid_key. */
   void (*on_foreign)(void *user, int loop, uint8_t *data, size_t len,
                      void *peer, size_t peer_len);
+
+  /* A new connection was refused because there are max_connections (once a
+   * connection, but for one that goes on trying for more than 3 seconds). */
+  void (*on_refused)(void *user);
 } VqCallbacks;
 
 /* ---- engine config -------------------------------------------------------- */
@@ -179,6 +188,9 @@ typedef struct {
    * reaped where h1/h2 ones survive. The shim arms ngtcp2's keep-alive at a
    * third of it so a live-but-quiet connection keeps both timers fed. */
   uint64_t max_idle_timeout_sec;
+  /* How long a client has to complete the handshake, in seconds (0 = until the
+   * idle timeout). */
+  uint64_t handshake_timeout_sec;
 
   /* With several loops, one engine each on a socket of its own: this one's number,
    * how many there are, and 16 random bytes that all have in common, from which
@@ -186,42 +198,36 @@ typedef struct {
   int loop_index;
   int loop_count;
   const uint8_t *cid_key;
+  /* A secret (NUL-terminated) that a process shares with the one that takes the port
+   * over from it, or NULL/empty. The ids are made from this then, not from cid_key,
+   * so that each knows the other's: a client whose connection this process does not
+   * have gets a stateless reset. See resetClient. `local_port` is the server's: the
+   * ids of a server on another port with the same secret mean nothing here. */
+  const char *reset_key;
+  int local_port;
 } VqConfig;
+
+/* Set the UDP socket never to have IP fragment what it sends, as QUIC requires (RFC
+ * 9000 14). Best effort. */
+void vq_socket_no_fragments(int fd);
 
 /* Create/destroy the per-loop engine. Returns NULL on failure (bad cert etc.).*/
 VqEngine *vq_engine_new(const VqConfig *cfg);
 void      vq_engine_free(VqEngine *e);
 
-/* Hot-reload the TLS certificate/key from PEM file paths. 0 on success, -1 on
- * failure. A fresh SSL_CTX is built from the new material plus the engine's
- * retained TLS policy (passphrase, verify mode, cipher suites, version pinning,
- * client CA) and installed only once the certificate and key both loaded and
- * match, so a refused reload leaves the engine serving exactly what it was
- * serving before. Any per-host (SNI) contexts are rebuilt in the same
- * transaction, from `sni` when one is given and otherwise from the material
- * they were configured with, so a rotation of on-disk per-host certificates is
- * picked up with the default one and a failure anywhere leaves every context as
- * it was.
+/* Hot-reload the TLS certificate/key. 0 on success, -1 on failure. A fresh SSL_CTX
+ * is built from the new material plus the engine's retained TLS policy (verify mode,
+ * cipher suites, version pinning, client CA) and installed only once the certificate
+ * and key both loaded and match, so a refused reload leaves the engine serving
+ * exactly what it was serving before. The per-host (SNI) contexts are rebuilt in the
+ * same transaction, and a failure anywhere leaves every context as it was.
  *
- * NULL/empty paths mean "rebuild from the material this engine was configured
- * with, re-reading any files": the bare-reloadTls() form. Material configured
- * as in-memory PEM or PKCS#12 *bytes* has nothing to re-read, so that is a
- * no-op for the default certificate (a configured pkcs12_file is re-read) and
- * still refreshes the per-host files. Explicit paths replace whatever the
- * material was sourced from, with the TCP path's rules: a certificate path
- * clears the in-memory PEM and the bundle, and a one-sided reload against a
- * PKCS#12-sourced certificate (cert without key, or key without cert) is
- * refused, since the bundle carries both halves. What loads successfully
- * becomes the material the next bare reload re-reads.
- *
- * `sni`/`sni_len`, when non-empty, REPLACE the per-host set wholesale, host
- * names included: the reloadTls(sni = ...) override, which reached the TCP
- * listener alone before this (a host added through it was served the DEFAULT
- * certificate over h3, and a host removed from it kept being served over h3 for
- * the life of the process). The entries are borrowed for the call; the shim
- * copies what it keeps, and keeps nothing unless the whole reload succeeded. An
- * empty set rebuilds the configured per-host material instead; there is no
- * spelling for "drop every host", matching the TCP path.
+ * `def` is the material of the default certificate, both halves of it (its `host` is
+ * not used), and `sni`/`sni_len` that of every per-host one: the set there is from now
+ * on, host names included. reloadTls() gives the bytes that the TCP listener took
+ * (requestCertReload): read here, a loop and a tick later, the files could have
+ * changed again. All is borrowed for the call. The engine keeps no material, only the
+ * contexts and the names, and nothing at all unless the whole reload succeeded.
  *
  * `client_ca_pem`, when non-empty, replaces the client CA bundle of the default
  * and every per-host context (#432); NULL/empty rebuilds from the configured one,
@@ -234,8 +240,7 @@ void      vq_engine_free(VqEngine *e);
  * and the old context lives as long as the sessions created on it. The same
  * holds for a per-host context a connection already switched to, which
  * SSL_set_SSL_CTX up-ref'd for it. */
-int vq_engine_reload_cert(VqEngine *e, const char *cert_file,
-                          const char *key_file, const VqSniCert *sni,
+int vq_engine_reload_cert(VqEngine *e, const VqSniCert *def, const VqSniCert *sni,
                           size_t sni_len, const char *client_ca_pem);
 
 /* Why the last vq_engine_reload_cert on `e` failed (empty if it succeeded), or,
@@ -262,12 +267,17 @@ void vq_engine_pump(VqEngine *e, uint64_t now_ns);
  * UINT64_MAX if none pending (fold into the selector timeout). */
 uint64_t vq_engine_next_expiry_ns(VqEngine *e, uint64_t now_ns);
 
-/* Fire expired ngtcp2 timers (loss detection, idle, etc.). */
-void vq_engine_handle_expiry(VqEngine *e, uint64_t now_ns);
+/* Fire expired ngtcp2 timers (loss detection, idle, etc.). `read_ns` is when the
+ * socket was last read until it was empty, on the same clock. */
+void vq_engine_handle_expiry(VqEngine *e, uint64_t now_ns, uint64_t read_ns);
 
 /* Nonzero while a client may still have to be told again that we closed its
  * connection: for 3 PTO after the close (RFC 9000 10.2). */
 int vq_engine_closing(VqEngine *e, uint64_t now_ns);
+
+/* The server is about to leave: from now on it resets nobody else's clients (see
+ * resetClient). */
+void vq_engine_drain(VqEngine *e);
 
 /* ---- response submission (from the loop thread) --------------------------- */
 /* One-shot response: status + headers (+ optional body), FIN if fin!=0. */
@@ -303,6 +313,8 @@ uint64_t vq_stream_window(VqConn *conn, int64_t stream_id);
 /* Mark a stream as an accepted WebSocket: it takes turns with the
  * ordinary responses of its urgency. */
 void   vq_stream_tunnel(VqConn *conn, int64_t stream_id);
+/* The same turns for a response that is not a WebSocket: server-sent events. */
+void   vq_stream_take_turns(VqConn *conn, int64_t stream_id);
 /* Body bytes the peer has acknowledged on this connection so far, over every
  * stream: of WebSocket streams if `tunnels`, of the others if not. */
 uint64_t vq_conn_acked(VqConn *conn, int tunnels);

@@ -95,20 +95,13 @@ proc noop(arg: pointer) {.gcsafe, raises: [].} = discard
 
 # This loop thread's chronos dispatcher is in use (#422). chronos has no
 # "exists" query: getThreadDispatcher() creates one on first use, kqueue/epoll
-# fd and all, and the pump's idle check used to call it on every pass. Set where
-# vortex first hands chronos work (noteDispatcher: ensurePump, the pending-op
-# tally, completeSoon); until then the pump, the loop's fd registration and the
-# teardown leave the dispatcher alone. ensurePump runs for every watched handler,
-# including one that completed without suspending: it may have detached a task
-# onto chronos that nothing else will drive (#412), and whether it did cannot be
-# asked without creating the dispatcher, so such a thread gets one too (and its
-# teardown releases it).
+# fd and all. Set as the loop starts (ensurePump), and cleared by the teardown,
+# after which nothing here may create another.
 var dispatcherLive {.threadvar.}: bool
 
 proc noteDispatcher() {.inline.} =
-  ## Contract shared with the asyncdispatch backend: vortex is about to hand
-  ## the dispatcher work (a watched future, a detached task's completion), so
-  ## the pump must drive it from here on.
+  ## Contract shared with the asyncdispatch backend: the pump must drive the
+  ## dispatcher from here on.
   dispatcherLive = true
 
 # How many entries an idle chronos dispatcher keeps in its callback queue
@@ -142,6 +135,10 @@ const nestedSelector =
     defined(linux) or defined(macosx) or defined(freebsd) or
       defined(netbsd) or defined(openbsd) or defined(dragonfly)
 
+const descriptorsTaken = ord(nestedSelector) +
+  (when compiles(closeThreadDispatcher()): (when defined(linux): 1 else: 2) else: 0)
+  ## The selector, and since chronos 4.6 a wake-up descriptor (releaseDispatcher).
+
 when not nestedSelector:
   import std/importutils                    # ioRegistered: the poll engine's fds
   import std/tables                         # ... and that table's len
@@ -154,7 +151,7 @@ proc ioFd(): int {.nimcall, gcsafe.} =
   ## LoopCore.hooks.ioFdHook: this thread's dispatcher selector fd.
   when nestedSelector:
     {.gcsafe.}:
-      if not dispatcherLive: return -1   # register it once it exists
+      if not dispatcherLive: return -1
       int(getFd(getIoHandler(getThreadDispatcher())))
   else: -1
 
@@ -303,8 +300,7 @@ proc pumpIdle(): int =
   ## selector fd for it (ioFdHook), whose readiness sets ioReady, so the task
   ## runs in the pass its I/O is ready in (#419). Without that fd (chronos's
   ## poll engine) the pump polls on every pass while chronos watches any fd,
-  ## under idleCap's 5 ms cap. A thread that has not handed chronos any work
-  ## has nothing to drive, and no dispatcher to create (#422).
+  ## under idleCap's 5 ms cap.
   if not dispatcherLive: return -1
   when nestedSelector:
     let io = ioReady
@@ -387,8 +383,7 @@ proc teardown() {.nimcall, gcsafe.} =
   ## leaks another. Drain ready callbacks so completed futures are released, then
   ## close the selector fd and drop the dispatcher; the post-run GC_fullCollect in
   ## runLoopThread (once the Loop is out of scope) collects any remaining cycles.
-  ## A thread that never handed chronos work has no dispatcher to release, and
-  ## must not create one just to close it.
+  ## Never creates one just to close it.
   {.gcsafe.}:
     if not dispatcherLive: return
     var spins = 0

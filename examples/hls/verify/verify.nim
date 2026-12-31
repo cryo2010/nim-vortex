@@ -1,7 +1,7 @@
 ## Judges a running HLS origin from outside. One command per check, see `usage`; each
 ## exits 0 or prints what is wrong and exits 1. run.sh strings them together.
 
-import std/[net, osproc, sequtils, sets, strtabs, tables]
+import std/[net, osproc, sequtils, sets, strtabs, tables, uri]
 import ./client
 
 const protos = ["h1", "h2", "h3"]
@@ -254,7 +254,74 @@ proc gate() {.async.} =
   await sleepAsync(1000)
   must await(metric("hls_waiters")) == 0 and
     await(metric("hls_waiters_left_total")) == left + 1, "a viewer that left is still parked"
+
+  # So does its connection. These end theirs properly, with a close_notify, which over
+  # HTTP/1.1 is also what a client does that still wants its answer.
+  const leavers = 20
+  let ctx = newContext(verifyMode = CVerifyPeer, caFile = getEnv("CA", "/certs/ca.pem"))
+  let url = parseUri(edge)
+  let playlist = "/play/" & token & "/" & target & "/v0/index.m3u8"
+  let before = await metric("process_open_fds")
+  var viewers: seq[Socket]
+  for _ in 0 ..< leavers:
+    let s = newSocket()
+    s.connect(url.hostname, Port(parseInt(url.port)))
+    ctx.wrapConnectedSocket(s, handshakeAsClient, url.hostname)
+    # An answer first: a socket closed with something unread, the server's TLS session
+    # tickets, resets the connection, and that is no goodbye.
+    s.send("HEAD " & playlist & " HTTP/1.1\r\nHost: hls\r\n\r\n")
+    var line = ""
+    while line != "\r\n":
+      line = s.recvLine(timeout = 5000)
+      must line.len > 0, "closed without an answer"
+    viewers.add s
+  for s in viewers: s.send("GET " & playlist & "?_HLS_msn=1 HTTP/1.1\r\nHost: hls\r\n\r\n")
+  let parking = getMonoTime()
+  while await(metric("hls_waiters")) < leavers:
+    must parking.seconds < 5, "not all parked"
+    await sleepAsync(50)
+  for s in viewers: s.close()
+  let closing = getMonoTime()
+  while await(metric("process_open_fds")) > before + leavers div 4:
+    must closing.seconds < 5, $leavers & " viewers left, but their connections did not: " &
+      $await(metric("process_open_fds")) & " descriptors, " & $before & " before"
+    await sleepAsync(100)
+  echo "  ", leavers, " viewers left while they waited, and so did their connections"
   await api.close()
+
+# --- a disk that does not take what it is given ------------------------------------
+
+proc seed() {.async.} =
+  ## A stream with one segment, saved.
+  let base = "/ingest/" & target & "/"
+  must await(put(base & "v0/0.ts", "segment 0")) == 201, "segment"
+  must await(put(base & "v0/index.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:2\n" &
+    "#EXTINF:2,\n0.ts\n")) == 204, "playlist"
+  must await(put(base & "master.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n" &
+    "v0/index.m3u8\n")) == 204, "master playlist"
+
+proc unsaved(why: string) {.async.} =
+  ## Every upload is answered, a segment that cannot be stored with 507, and what was
+  ## saved before stays as it was.
+  let base = "/ingest/" & target & "/"
+  let path = dataDir / target / "timeline.json"
+  let saved = readFile(path)
+  discard parseJson(saved)
+  let stored = filesOf(target).len
+  # The stream goes on in memory. First, as a refused segment may leave room.
+  let master = await put(base & "master.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:" &
+    "BANDWIDTH=2000\nv0/index.m3u8\n")
+  must master == 204, "master playlist: " & $master
+  must readFile(path) == saved, "the timeline was " & $saved.len & " bytes, now " &
+    $readFile(path).len
+  for size in [3000, 600_000]:         # less than a File buffers, and several batches
+    let status = await put(base & "v0/1.ts", 'x'.repeat(size))
+    must status == 507, $size & " bytes: " & $status
+  let began = getMonoTime()             # the part file goes right after the answer
+  while filesOf(target).len != stored:
+    must began.seconds < 5, "left behind: " & $filesOf(target)
+    await sleepAsync(50)
+  echo "  the disk ", why, ": segments got 507, the timeline stayed as it was"
 
 # --- retention: what a stream may keep, and for how long --------------------------
 
@@ -727,6 +794,8 @@ const usage = """verify COMMAND
   walk                    fetch and check everything the playlists name
   access                  keys, tokens, traversal, size limit
   gate                    a playlist before its segment; reloads that expire
+  seed                    publish one segment
+  unsaved WHY             uploads while the disk takes nothing
   retention               what leaves the DVR and what expires; the limits of a stream
   reload                  blocking reloads on a live stream
   load                    VIEWERS viewers for SECONDS seconds
@@ -747,6 +816,8 @@ proc main() {.async.} =
   of "walk": await walk()
   of "access": await access()
   of "gate": await gate()
+  of "seed": await seed()
+  of "unsaved": await unsaved(args[1])
   of "retention": await retention()
   of "reload": await reload()
   of "load": await load()

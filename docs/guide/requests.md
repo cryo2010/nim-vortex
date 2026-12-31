@@ -26,9 +26,10 @@ proc handler(req: Request, res: Response) =
 | Member | Type | Description |
 |--------|------|-------------|
 | `req.method` | `HttpMethod` | request method (`HttpGet`, `HttpPost`, …) |
-| `req.path` | `string` | raw request target, query string included |
+| `req.path` | `string` | raw request target, query string included; of an absolute-form one (`GET http://a/x?y`) from the path on |
 | `req.url` | `Uri` | parsed target; `req.url.path` excludes the query (lazy, cached) |
-| `req.query` | `Table[string, string]` | decoded query params, last value wins (lazy, cached) |
+| `req.routePath` | `string` | the path as the router reads it: no query or empty segments, percent-escapes decoded (`//%61dmin/x/` is `/admin/x`). For a middleware that decides by path (see [Middleware](/guide/middleware)) |
+| `req.query` | `Table[string, string]` | decoded query params, last value wins (lazy, cached); `decodeQuery(req.url.query)` of `std/uri` has all, and an empty pair for nothing between two `&` |
 | `req.params` | `PathParams` | all router path parameters |
 | `req.param(name)` | `string` | one router path parameter; "" if absent |
 | `req.httpVersion` | `int` | `1`, `2`, or `3` |
@@ -53,7 +54,7 @@ proc handler(req: Request, res: Response) =
 | `req.body` | `string` | request body (decompressed if `decompressRequest`) |
 | `req.bodyComplete` | `bool` | did the whole body really arrive? Check it before storing or acknowledging a streamed upload: false when the client left or the body was otherwise cut short, and whenever the answer is not known (see [Upload](/guide/streaming#upload)) |
 | `req.json` | `JsonNode` | body parsed as JSON, cached per request; empty body is `{}`; raises `JsonParsingError` on malformed input, and on an object whose keys were picked to collide in a hash table |
-| `req.form` | `FormFields` | form fields from an `application/x-www-form-urlencoded` body *or* the text parts of `multipart/form-data` (decoded, `+` is a space); indexed like `req.headers`; `[]` is the first value ("" if absent), `in` tests presence, iterate for all (first wins on a repeat). Empty for other content types; uploaded files are on `req.files` |
+| `req.form` | `FormFields` | form fields from an `application/x-www-form-urlencoded` body *or* the text parts of `multipart/form-data` (decoded, `+` is a space); indexed like `req.headers`; `[]` is the first value ("" if absent), `in` tests presence, iterate for all (first wins on a repeat). Raises `FormLimitError` for an urlencoded body with over 10,000 fields and one more for every 16 bytes. Empty for other content types; uploaded files are on `req.files` |
 | `req.files` | `UploadedFiles` | uploaded files of a `multipart/form-data` body, keyed by form field name; `req.files["avatar"]` is the first `UploadedFile` (`.filename` / `.contentType` / `.content`) and raises `KeyError` if absent (check `"avatar" in req.files` first), with `in` and iteration |
 
 ### Client, origin and proxies
@@ -61,11 +62,11 @@ proc handler(req: Request, res: Response) =
 | Member | Type | Description |
 |--------|------|-------------|
 | `req.remoteAddress` | `string` | direct peer IP (real client IP under PROXY protocol) |
-| `req.clientIp` | `string` | origin client IP behind a trusted proxy chain; peels only trusted hops (spoof-resistant); falls back to `req.remoteAddress`. Requires `trustedProxies` |
-| `req.forwardedFor` | `seq[string]` | parsed `X-Forwarded-For` chain, client → nearest proxy |
-| `req.forwardedProto` / `req.forwardedHost` | `string` | client-facing proto / host from `Forwarded` or `X-Forwarded-*`, only from a trusted proxy; "" otherwise (folded into `req.scheme` / `req.host`) |
+| `req.clientIp` | `string` | origin client IP behind a trusted proxy chain; peels only trusted hops (spoof-resistant); the bare address, without a port or brackets; falls back to `req.remoteAddress`. Requires `trustedProxies` |
+| `req.forwardedFor` | `seq[string]` | parsed `X-Forwarded-For` chain, client → nearest proxy, over all lines of the header; a client can forge it, `req.clientIp` is what to trust |
+| `req.forwardedProto` / `req.forwardedHost` | `string` | client-facing proto / host from `X-Forwarded-Proto` / `-Host`, or from `Forwarded` with `forwardedHeaders = ForwardedHeaders.Forwarded`, only from a trusted proxy; "" otherwise (folded into `req.scheme` / `req.host`) |
 | `req.fromTrustedProxy` | `bool` | is the direct peer in `trustedProxies`? (forwarded headers are believed only then) |
-| `req.host` | `string` | forwarded host behind a trusted proxy (`X-Forwarded-Host` / RFC 7239 `Forwarded`), else `:authority` (h2/h3) or `Host` (h1) |
+| `req.host` | `string` | forwarded host behind a trusted proxy (see `req.forwardedHost`), else `:authority` (h2/h3), or `Host` (h1), which the authority of an absolute-form target replaces |
 | `req.scheme` | `string` | `"https"` / `"http"` for the original request; the trusted proxy's forwarded proto if any, else the connection's own scheme (for absolute URLs / redirects behind a TLS terminator) |
 | `req.isSecure` | `bool` | arrived over TLS/HTTPS or QUIC; behind a trusted proxy, reflects the forwarded proto (so Secure cookies / HSTS gate correctly after termination) |
 | `req.origin` | `string` | `Origin` header |

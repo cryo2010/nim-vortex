@@ -8,12 +8,18 @@
 ## missing file raises KeyError (there is no empty file), so check
 ## `"x" in req.files` first or handle the exception.
 
-import std/strutils
+import std/[strutils, uri]
+import ./fieldrules
 
 type
+  FormLimitError* = object of ValueError
+    ## `req.form` raises it for an urlencoded body with far more fields than one
+    ## of its size has (see `parseUrlEncoded`).
+
   UploadedFile* = object
     name*: string          ## the form field name (the <input name>)
-    filename*: string      ## the client-supplied filename
+    filename*: string      ## as the client sent it. Browsers send `"` as %22, which
+                           ## stays so. Never use it as a path
     contentType*: string   ## the part's Content-Type
     content*: string       ## the raw file bytes
 
@@ -67,49 +73,94 @@ proc `[]`*(u: UploadedFiles, name: string): UploadedFile =
     if f.name == name: return f
   raise newException(KeyError, "no uploaded file for form field: " & name)
 
-# --- parsing ----------------------------------------------------------------
+# --- application/x-www-form-urlencoded ----------------------------------------
+
+const
+  freeFields = 10_000     ## fields that a body of any size may have
+  bytesPerField = 16      ## and one more for each so many bytes of it. The smallest
+                          ## part of a multipart body is over twice as long
+
+func decoded(data: string, first, last: int): string =
+  if first <= last: result = decodeUrl(data[first .. last])  # no memory for an empty one
+
+iterator urlEncodedPairs*(data: string): (string, string) =
+  ## The pairs of `a=1&b=2`, decoded. As in WHATWG URL 5.1, and other than with
+  ## `decodeQuery` of std/uri, nothing between two `&` is no pair; `=` alone is one
+  ## with an empty name and value.
+  var first = 0
+  while first < data.len:
+    if data[first] == '&':
+      inc first
+      continue
+    var stop = data.find('&', first)
+    if stop < 0: stop = data.len
+    var eq = data.find('=', first, stop - 1)
+    if eq < 0: eq = stop
+    yield (decoded(data, first, eq - 1), decoded(data, eq + 1, stop - 1))
+    first = stop + 1
+
+proc parseUrlEncoded*(body: string): seq[(string, string)] =
+  ## The fields of an `application/x-www-form-urlencoded` body. Each takes 50 bytes of
+  ## memory or more, so a body with fields of two bytes would take many times its size.
+  ## `FormLimitError` for one with over 10,000 fields and one more for every 16 bytes.
+  var count = 0
+  for i in 0 ..< body.len:
+    if body[i] != '&' and (i == 0 or body[i - 1] == '&'): inc count
+  if count > freeFields + body.len div bytesPerField:
+    raise newException(FormLimitError, "too many form fields: " & $count &
+      " in a body of " & $body.len & " bytes")
+  result = newSeqOfCap[(string, string)](count)
+  for pair in urlEncodedPairs(body): result.add pair
+
+# --- multipart/form-data -----------------------------------------------------
 
 proc multipartBoundary*(contentType: string): string =
   ## The `boundary` parameter of a multipart Content-Type (quotes stripped);
   ## "" if absent.
-  for part in contentType.split(';'):
-    let p = part.strip
-    if p.toLowerAscii.startsWith("boundary="):
-      result = p[9 .. ^1].strip
-      if result.len >= 2 and result[0] == '"' and result[^1] == '"':
-        result = result[1 ..< result.len-1]
-      return
+  for (k, v) in fieldParams(contentType):
+    if k == "boundary": return v
 
-proc dispositionParams(hv: string): seq[(string, string)] =
-  ## Split `form-data; name="a"; filename="b"` into (key, value) pairs (keys
-  ## lowercased, surrounding quotes stripped). A ';' inside a quoted value is not
-  ## handled (rare in practice); such a field name/filename would split early.
-  for part in hv.split(';'):
-    let eq = part.find('=')
-    if eq < 0: continue
-    let k = part[0 ..< eq].strip.toLowerAscii
-    var v = part[eq+1 .. ^1].strip
-    if v.len >= 2 and v[0] == '"' and v[^1] == '"': v = v[1 ..< v.len-1]
-    result.add (k, v)
+proc extendedValue(v: string): string =
+  ## `utf-8''na%C3%AFve.txt` decoded (RFC 8187), or as it is in another charset.
+  let lang = v.find('\'')
+  let text = if lang < 0: -1 else: v.find('\'', lang + 1)
+  if text < 0 or v[0 ..< lang].toLowerAscii != "utf-8": return v
+  decodeUrl(v[text + 1 .. ^1], decodePlus = false)
 
 proc parsePart(form: var MultipartForm, part: string) =
-  let sep = part.find("\r\n\r\n")
-  if sep < 0: return                          # no header/body separator
-  let content = part[sep+4 .. ^1]
-  var name, filename, ctype: string
-  var hasFilename = false
-  for line in part[0 ..< sep].split("\r\n"):
+  var name, filename, extended, ctype: string
+  var hasName, hasFilename, hasExtended, hasDisposition = false
+  var at = 0
+  while true:                                 # its header lines, to the empty one
+    var stop = part.find('\n', at)
+    if stop < 0: return                       # no header/body separator
+    var line = part[at ..< stop]
+    if line.endsWith('\r'): line.setLen(line.len - 1)
+    at = stop + 1
+    if line.len == 0: break
     let c = line.find(':')
     if c < 0: continue
     let hn = line[0 ..< c].strip.toLowerAscii
     let hv = line[c+1 .. ^1].strip
-    if hn == "content-disposition":
-      for (k, v) in dispositionParams(hv):
-        if k == "name": name = v
-        elif k == "filename": (filename = v; hasFilename = true)
-    elif hn == "content-type":
+    if hn == "content-disposition" and not hasDisposition:
+      hasDisposition = true
+      # The first of each counts, as in req.form and req.cookies.
+      for (k, v) in fieldParams(hv):
+        case k
+        of "name":
+          if not hasName: (name = v; hasName = true)
+        of "filename":
+          if not hasFilename: (filename = v; hasFilename = true)
+        of "filename*":
+          if not hasExtended: (extended = v; hasExtended = true)
+        else: discard
+    elif hn == "content-type" and ctype.len == 0:
       ctype = hv
+  # RFC 7578 4.2 forbids `filename*` here, but some clients send it, and nothing else,
+  # for a name that is not ASCII.
+  if hasExtended and not hasFilename: (filename = extendedValue(extended); hasFilename = true)
   if name.len == 0 and not hasFilename: return   # not a form-data part
+  let content = part[at .. ^1]
   if hasFilename:
     form.files.add UploadedFile(name: name, filename: filename,
       contentType: (if ctype.len > 0: ctype else: "application/octet-stream"),

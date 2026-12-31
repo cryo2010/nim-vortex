@@ -61,7 +61,7 @@ both() {  # both "COMMAND" "COMMAND": at the same time, fail if either does
 
 suite_start=$(now)
 build unit server verify publisher
-mint hls short localhost
+mint hls short full localhost
 
 suite_start=$(now)
 step "start"
@@ -84,6 +84,28 @@ serve short short "$p-short" -e HLS_DVR_SECONDS=10 -e HLS_RETAIN_SECONDS=2 \
   -e HLS_VOD_TTL_SECONDS=8 -e HLS_MAX_WAITERS=5
 (data=$p-short host=short; check gate retention)
 docker rm -f "$p-short" >/dev/null
+
+step "a disk that takes no more: no segment and no timeline is stored in part"
+docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=2m,uid=10001 \
+  "$p-full" >/dev/null
+serve full full "$p-full" --stop-timeout 30
+run full-disk -d -v "$p-full:/data" "$(image publisher)" sleep 900 >/dev/null  # keeps it
+on_full() { docker exec -u 0 "$p-full" sh -c "$1"; }
+(
+  data=$p-full host=full
+  check gate seed
+  on_full 'chmod 555 /data/gate /data/gate/obj'
+  check gate unsaved "may not be written to"
+  on_full 'chmod 755 /data/gate /data/gate/obj; dd if=/dev/zero of=/data/pad bs=4k 2>/dev/null' || true
+  check gate unsaved "is full"
+  on_full 'rm /data/pad'
+  stopping=$(now)
+  docker restart "$p-full" >/dev/null
+  healthy "$p-full"
+  [ $(($(now) - stopping)) -le 15 ] || die "the restart took $(($(now) - stopping)) s"
+  check gate reachable
+)
+docker rm -f "$p-full" "$p-full-disk" >/dev/null
 
 step "publishing fMP4 (http_persistent 1) and MPEG-TS (http_persistent 0)"
 started=$(now)

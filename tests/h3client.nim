@@ -20,6 +20,11 @@ type
     reset*: int64                ## the code of a RESET_STREAM, -1 without one
 
 proc cConnect(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
+proc cBegin(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_begin", cdecl.}
+proc cCopies(p: pointer, n: cint) {.importc: "h3c_copies", cdecl.}
+proc cPathLimit(p: pointer, n: csize_t): csize_t {.importc: "h3c_path_limit", cdecl.}
+proc cStateless(p: pointer): cint {.importc: "h3c_stateless", cdecl.}
+proc cAim(p: pointer, port: cint) {.importc: "h3c_aim", cdecl.}
 proc cHandshaked(p: pointer): cint {.importc: "h3c_handshaked", cdecl.}
 proc cMove(p: pointer, newCid: cint): cint {.importc: "h3c_move", cdecl.}
 proc cDeaf(p: pointer, on: cint) {.importc: "h3c_deaf", cdecl.}
@@ -30,6 +35,7 @@ proc cOpen(p: pointer, uni: cint): clonglong {.importc: "h3c_open", cdecl.}
 proc cSend(p: pointer, id: clonglong, data: cstring, n: csize_t, fin: cint)
   {.importc: "h3c_send", cdecl.}
 proc cAbandon(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_abandon", cdecl.}
+proc cResetOurs(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_reset_ours", cdecl.}
 proc cLeave(p: pointer, code: culonglong) {.importc: "h3c_leave", cdecl.}
 proc cInLen(p: pointer, id: clonglong): csize_t {.importc: "h3c_in_len", cdecl.}
 proc cIn(p: pointer, id: clonglong): pointer {.importc: "h3c_in", cdecl.}
@@ -124,6 +130,32 @@ proc abandon*(c: H3Raw, id: int64, code = 0x10c) =
   ## Give up on the stream, in both directions.
   cAbandon(c.p, id, culonglong(code))
 
+proc h3Knock*(port: int, copies = 1): H3Raw =
+  ## A client that sends its first packet, `copies` of it. It goes on with the
+  ## handshake if it is driven.
+  result = H3Raw(p: cBegin(cint(port), 0, 1 shl 20, 1))
+  doAssert result.p != nil
+  cCopies(result.p, cint(copies))
+  discard cPoll(result.p, 0)
+  cCopies(result.p, 1)
+
+proc handshaked*(c: H3Raw): bool = cHandshaked(c.p) != 0
+
+proc pathLimit*(c: H3Raw, n = 65536): int {.discardable.} =
+  ## Datagrams of more than `n` bytes get lost from now on. The largest that has
+  ## arrived since the last call.
+  int(cPathLimit(c.p, csize_t(n)))
+
+proc stateless*(c: H3Raw): bool = cStateless(c.p) != 0
+  ## Did a stateless reset (RFC 9000 10.3) end the connection?
+
+proc aim*(c: H3Raw, port: int) = cAim(c.p, cint(port))
+  ## Send the connection's packets to another port from now on, from the same one.
+
+proc resetOurs*(c: H3Raw, id: int64, code = 0x10c) =
+  ## Give up sending on the stream, and go on reading it.
+  cResetOurs(c.p, id, culonglong(code))
+
 proc connectWithoutAlpn*(port: int): int64 =
   ## The code a client that offers no ALPN protocol is refused with, -1 if it is
   ## let in.
@@ -159,12 +191,16 @@ proc addPair(u, n: pointer, nl: csize_t, v: pointer, vl: csize_t) {.cdecl.} =
   if vl > 0: copyMem(addr b[0], v, vl)
   cast[ptr Fields](u)[].add (a, b)
 
+proc received*(c: H3Raw, id: int64): string =
+  ## The bytes that have arrived on the stream.
+  result = newString(int(cInLen(c.p, id)))
+  if result.len > 0: copyMem(addr result[0], cIn(c.p, id), result.len)
+
 proc answer*(c: H3Raw, id: int64): Answer =
   ## What has arrived on the stream.
   result.reset = cReset(c.p, id)
   result.ended = cFin(c.p, id) != 0
-  var raw = newString(int(cInLen(c.p, id)))
-  if raw.len > 0: copyMem(addr raw[0], cIn(c.p, id), raw.len)
+  let raw = c.received(id)
   var pos = 0
   proc num(v: var uint64): bool =
     if pos >= raw.len: return false

@@ -44,6 +44,14 @@ type
     Require    ## require a valid PROXY header from a trusted peer; drop
                ## the connection otherwise
 
+  ForwardedHeaders* {.pure.} = enum
+    ## Which headers of a trusted proxy (`trustedProxies`) say who the client is and
+    ## what it asked for. Only one family is ever read, for a proxy that writes the
+    ## one passes the other on as the client sent it. The proxy must overwrite these
+    ## headers, or append to them; see HARDENING.md.
+    XForwarded,  ## X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto (default)
+    Forwarded    ## RFC 7239 Forwarded
+
   SniCertEntry* = object
     ## A per-hostname certificate for SNI. `host` selects it; the cert/key come
     ## from one source (files, in-memory PEM, or PKCS#12), like the defaults.
@@ -120,7 +128,13 @@ type
     proxyProtocol*: ProxyProtocol  ## accept a HAProxy PROXY header (see enum)
     trustedProxies*: seq[string]   ## IPs/CIDRs allowed to send a PROXY header;
                                    ## empty trusts any direct peer (safe only when
-                                   ## the listener is not publicly reachable)
+                                   ## the listener is not publicly reachable).
+                                   ## Also whose forwarded headers are believed,
+                                   ## where empty means nobody's
+    forwardedHeaders*: ForwardedHeaders  ## which ones those are, for
+                                   ## `req.clientIp`, `req.host`, `req.scheme` and
+                                   ## `req.isSecure`; the other family is ignored
+                                   ## (see enum)
 
     # Limits (bytes unless noted)
     maxHeaderSize*: int       ## request line + headers, 431 when exceeded
@@ -156,7 +170,8 @@ type
                                   ## or by an error or an upload over its limit once
                                   ## the handler has started. Over h3 a malformed
                                   ## request always counts
-    maxControlFrames*: int        ## h2 PING/SETTINGS/etc. between stream progress
+    maxControlFrames*: int        ## h2 PING/SETTINGS/etc. between stream progress; a
+                                  ## tenth comes back each second
     maxRequestsPerSocket*: int    ## HTTP/1 keep-alive requests before close
     h2StreamWindow*: int          ## h2 receive window advertised per stream
                                   ## (SETTINGS_INITIAL_WINDOW_SIZE): the upload
@@ -178,8 +193,18 @@ type
                                   ## initial_max_data, the aggregate flow-control
                                   ## limit across all of a connection's streams.
                                   ## Should be >= h3StreamWindow.
+    h3ResetKey*: string           ## a secret of 32 characters or more that this
+                                  ## process has in common with the ones before and
+                                  ## after it on this host and port ("" = none).
+                                  ## With it, an HTTP/3 client whose connection was
+                                  ## with one of those is told so and reconnects at
+                                  ## once, instead of waiting for its idle timeout.
+                                  ## Not for more than one host: whoever sees the
+                                  ## traffic of a client could then end its
+                                  ## connections through the other one.
 
     # Timeouts (seconds; 0 disables). Never early, up to about two seconds late.
+    # Here and above high(int) means unlimited; no number may be negative.
     headerTimeout*: int       ## from first byte of a request to end of headers
     bodyTimeout*: int         ## from end of headers to end of body
     keepAliveTimeout*: int    ## idle time between requests, not counting the time a
@@ -198,7 +223,9 @@ type
                               ## like bodyTimeout; 0 disables.
     securityHeaders*: bool    ## auto-add the OWASP baseline headers to responses
     wsPingInterval*: int      ## WebSocket idle before a keepalive ping (0 disables)
-    wsPongTimeout*: int       ## close a WebSocket if no frame arrives this long after a ping
+    wsPongTimeout*: int       ## close a WebSocket if no frame arrives this long after a ping,
+                              ## or if its client has closed and an async handler gets no
+                              ## further for this long with what it sent before
     shutdownGrace*: int       ## drain window on graceful shutdown
     drainDelay*: int          ## seconds to go on serving after a stop request,
                               ## with `isDraining` already true, before the
@@ -335,6 +362,7 @@ proc initVortexConfig*(
     reusePort = true,
     proxyProtocol = ProxyProtocol.Disabled,
     trustedProxies: seq[string] = @[],
+    forwardedHeaders = ForwardedHeaders.XForwarded,
     maxHeaderSize = 16 * 1024,
     maxHeaderCount = 100,
     maxBodySize = 8 * 1024 * 1024,
@@ -354,6 +382,7 @@ proc initVortexConfig*(
     h2ConnWindow = 1024 * 1024,
     h3StreamWindow = 1024 * 1024,
     h3ConnWindow = 4 * 1024 * 1024,
+    h3ResetKey = "",
     headerTimeout = 10,
     bodyTimeout = 30,
     keepAliveTimeout = 60,

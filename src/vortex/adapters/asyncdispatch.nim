@@ -59,25 +59,18 @@ import ./detachedfailure
 export asyncdispatch
 
 # This loop thread's asyncdispatch dispatcher is in use (#422).
-# getGlobalDispatcher() creates one on first use, so nothing here may call it
-# before vortex has handed the dispatcher work: set by noteDispatcher (from
-# ensurePump and completeSoon), and until then the pump, the loop's fd
-# registration and the teardown leave the dispatcher alone. See chronos.nim's
-# dispatcherLive for why a handler that never suspended still counts.
+# getGlobalDispatcher() creates one on first use. noteDispatcher does so as the
+# loop starts (ensurePump); if that failed, and after the teardown, the pump, the
+# loop's fd registration and the teardown leave it alone.
 var dispatcherLive {.threadvar.}: bool
 
 proc noteDispatcher() =
-  ## Contract shared with the chronos backend: vortex is about to hand the
-  ## dispatcher work, so the pump must drive it from here on.
+  ## Contract shared with the chronos backend: the pump must drive the
+  ## dispatcher from here on.
   ##
-  ## Only once the dispatcher exists: creating it opens its selector,
-  ## which fails under fd exhaustion (EMFILE when the accept took the last fd).
-  ## Set regardless, the flag sent the pump to getGlobalDispatcher(), which
-  ## tried again outside any guard, and the OSError ended the loop thread. A
-  ## failed creation leaves the flag clear, so the pump keeps leaving the
-  ## dispatcher alone, and the next handler that hands it work tries again
-  ## (the handler's own sleepAsync or socket call met the same OSError and
-  ## failed only that request).
+  ## Creating it opens its selector, which fails when the process is out of
+  ## descriptors. Then the flag stays clear, and the start of the server, whose
+  ## prepareAsync finds no dispatcher, says so.
   if dispatcherLive: return
   try:
     discard getGlobalDispatcher()
@@ -105,6 +98,9 @@ proc nextTimerCap(d: PDispatcher): int =
 # Elsewhere std/selectors falls back to select/poll, whose state is no fd.
 const nestedSelector = ioselSupportedPlatform and not defined(nuttx)
 
+const descriptorsTaken = when defined(linux): 1 else: 2
+  ## The selector; with kqueue, std/selectors holds a socket too.
+
 # The loop's selector found the dispatcher's fd readable this iteration (set by
 # ioReadyHook): the pump polls its I/O even with no timer or callback due.
 var ioReady {.threadvar.}: bool
@@ -113,7 +109,7 @@ proc ioFd(): int {.nimcall, gcsafe.} =
   ## LoopCore.hooks.ioFdHook: this thread's dispatcher selector fd.
   when nestedSelector:
     {.gcsafe.}:
-      if not dispatcherLive: return -1   # register it once it exists
+      if not dispatcherLive: return -1   # it could not be created
       getIoHandler(getGlobalDispatcher()).getFd
   else: -1
 
@@ -156,7 +152,7 @@ proc pump(): int {.nimcall, gcsafe.} =
   ## (not nestedSelector) the pump polls registered I/O on every pass under that
   ## 5 ms cap, as before.
   {.gcsafe.}:
-    if not dispatcherLive: return -1     # nothing handed to it yet (#422)
+    if not dispatcherLive: return -1     # it could not be created
     # dispatcherLive means it exists, so this does not create it; guarded like
     # the poll all the same, since a raise here would end the loop thread.
     var d: PDispatcher
@@ -191,8 +187,7 @@ proc teardown() {.nimcall, gcsafe.} =
   ## leaks another. Drain ready callbacks so completed futures are released, then
   ## close the selector fd and drop the dispatcher; the post-run GC_fullCollect in
   ## runLoopThread (once the Loop is out of scope) collects any remaining cycles.
-  ## A thread that never handed asyncdispatch work has no dispatcher to release,
-  ## and must not create one just to close it.
+  ## Never creates one just to close it.
   {.gcsafe.}:
     if not dispatcherLive: return
     proc pending(): bool =
