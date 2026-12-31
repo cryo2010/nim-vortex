@@ -4018,6 +4018,29 @@ keepRequest = proc (core: ptr LoopCore, key: ReqKey) {.nimcall, gcsafe,
     core.putKept(key, kept)
   except Exception: discard
 
+dropBody = proc (core: ptr LoopCore, key: ReqKey): bool {.nimcall, gcsafe,
+                                                           raises: [].} =
+  ## A file that a worker sends is a whole response too: its handler can add nothing.
+  let req = Request(core: core, fd: key[0], gen: key[1], stream: key[2],
+                    serial: key[3])
+  template drop(st, streaming: untyped) =
+    result = st.rs.fileAnswer or (st.rs.responded and not streaming)
+    if result:
+      st.body = ""
+      st.rs.jsonCached = false
+      st.rs.cachedJson = nil
+  try:
+    if req.fd < 0:
+      when not defined(plainHttp):
+        let h3c = h3ConnOf(core, req.fd, req.gen)
+        let st = if h3c != nil: h3StreamPtr(h3c, uint64(req.stream)) else: nil
+        if st != nil: drop(st, st.rs.respStreaming)
+    else:
+      let c = liveConn(req)
+      let st = if c != nil: h2Stream(c, req.stream) else: nil
+      if st != nil: drop(st, st.respPhase == rpStreaming)
+  except Exception: discard
+
 type PoolSaturatedError* = object of CatchableError
   ## Raised by an awaitable `req.blocking(...)` when the worker pool is saturated
   ## (its queue is at `maxBlockingQueue`), so the caller can fail fast instead of

@@ -339,15 +339,17 @@ type
 
   HeldBodies* = object
     ## The request bodies that the handlers of an HTTP/2 or HTTP/3 connection hold,
-    ## decoded: each from the call of its handler until the stream is gone and the
-    ## handler has ended, as that may have its own copy. Over `maxBytes`, the next
-    ## request with a body waits for some of them to end (bodyWaits), and all else
-    ## goes on.
+    ## decoded: each from the call of its handler until that has ended, as it may have
+    ## its own copy, and the stream is gone or has its whole response. Over `maxBytes`,
+    ## the next request with a body waits for some of them to end (bodyWaits), and all
+    ## else goes on.
     list: seq[tuple[stream: uint32, bytes: int, over: bool]]  ## over: no stream now
     bytes: int                      ## their sum
-    maxBytes*: int
-    waits*: bool                    ## a request does wait: tell driveUnheld
-    overs: int                      ## how many are `over`
+    maxBytes: int
+    small: int                      ## A body up to this size is not counted and does not
+                                    ## wait: with one each, all the handlers a connection
+                                    ## may have hold no more than `maxBytes` once more,
+                                    ## and one of them may be what another waits for.
 
   Connection* = object
     fd*: int32
@@ -839,6 +841,7 @@ type
     awaited: Table[ReqKey, int]
       ## Those whose async handler is suspended, with the number of such futures.
       ## Message tasks of a WebSocket count with its handler.
+    bodiesHeld*: int          ## entries in the HeldBodies of all connections
     unheld*: seq[(int32, uint32)]
       ## The (fd, gen) of connections that are no longer at maxHandlers, or over what
       ## HeldBodies allows, for driveUnheld. While non-empty the selector does not wait.
@@ -1731,6 +1734,11 @@ var keptCost*: proc (entry: KeptEntry): int {.nimcall, gcsafe, raises: [].}
   ## Internal, from request.nim too: the memory that `entry` takes, in bytes. More
   ## than 0.
 
+var dropBody*: proc (core: ptr LoopCore, key: ReqKey): bool {.nimcall, gcsafe,
+                                                               raises: [].}
+  ## Internal, from request.nim: frees the body of an HTTP/2 or HTTP/3 request, if its
+  ## response is complete. False if not.
+
 proc handlersRun*(core: ptr LoopCore): bool {.inline.} =
   ## Internal, for `keep`: is there a handler that is not done yet?
   core.running.len > 0 or core.awaited.len > 0
@@ -1806,14 +1814,14 @@ proc startRunning*(core: ptr LoopCore, key: ReqKey) {.inline.} =
   ## Internal, for `handling`.
   core.running.add (key, nil)
 
-proc letBodyGo(core: ptr LoopCore, key: ReqKey) {.gcsafe, raises: [].}
+proc letBodyGo*(core: ptr LoopCore, key: ReqKey) {.gcsafe, raises: [].}
 
 proc doneRunning*(core: ptr LoopCore, key: ReqKey) =
   ## Internal, for `handling`.
   if core.running.len == 0: return
   let entry = move core.running[^1].kept
   core.running.setLen(core.running.len - 1)
-  core.letBodyGo key
+  if core.bodiesHeld > 0: core.letBodyGo key
   if entry == nil:
     core.release key
     return
@@ -1854,61 +1862,77 @@ template withRunning(core: ptr LoopCore, key: ReqKey, carrier, body: untyped) =
 
 func full*(b: HeldBodies): bool {.inline.} = b.bytes > b.maxBytes
 
+func counts*(b: HeldBodies, body: string): bool {.inline.} = body.len > b.small
+
+proc initBodies*(core: ptr LoopCore, maxBytes: int): HeldBodies =
+  let most = if core.config.maxHandlers > 0: core.config.maxHandlers else: 256
+  HeldBodies(maxBytes: maxBytes, small: maxBytes div most)
+
+proc dropBodies*(core: ptr LoopCore, b: var HeldBodies) =
+  ## The connection is gone.
+  core.bodiesHeld -= b.list.len
+  b = default(HeldBodies)
+
 proc bodyWaits*(core: ptr LoopCore, b: HeldBodies, body: string,
                 headers: openArray[(string, string)]): bool =
-  ## Must this request, its body complete, wait until others have ended? Not a small
-  ## body: all the handlers a connection may have, with one each, hold no more than
-  ## `maxBytes` once more, and one of them may be what a handler is waiting for.
+  ## Must this request, its body complete, wait until others have ended?
   if not b.full or body.len == 0: return false
-  let most = if core.config.maxHandlers > 0: core.config.maxHandlers else: 256
-  if body.len > b.maxBytes div most: return true
+  if b.counts(body): return true
   if core.config.decompressRequest:
     for (name, _) in headers:
       if name == "content-encoding": return true        # it may grow
   false
 
-proc remove(core: ptr LoopCore, b: var HeldBodies, i: int, fd: int32, gen: uint32) =
-  b.bytes -= b.list[i].bytes
-  if b.list[i].over: dec b.overs
+proc resize(core: ptr LoopCore, b: var HeldBodies, i, bytes: int, key: ReqKey) =
+  ## Whether a request waits is not known here: driveUnheld looks each time that the
+  ## connection gets below its bound.
+  let was = b.full
+  b.bytes += bytes - b.list[i].bytes
+  b.list[i].bytes = bytes
+  if was and not b.full: core.unheld.add (key[0], key[1])
+
+proc remove(core: ptr LoopCore, b: var HeldBodies, i: int, key: ReqKey) =
+  core.resize(b, i, 0, key)
   b.list.del i
-  if b.waits and not b.full:
-    b.waits = false
-    core.unheld.add (fd, gen)
+  dec core.bodiesHeld
 
 proc holdBody*(core: ptr LoopCore, key: ReqKey, bytes: int) =
   ## The request's handler is to be called, with a body of so many bytes. Again once
   ## that is decoded.
   core.withRunning(key, carrier):
     let b = addr carrier.bodies
-    for held in b.list.mitems:
-      if held.stream == key[2] and not held.over:
-        b.bytes += bytes - held.bytes
-        held.bytes = bytes
+    for i in 0 ..< b.list.len:
+      if b.list[i].stream == key[2] and not b.list[i].over:
+        core.resize(b[], i, bytes, key)
         return
+    if bytes <= b.small: return
     b.list.add (key[2], bytes, false)
     b.bytes += bytes
+    inc core.bodiesHeld
 
 proc endBody*(core: ptr LoopCore, key: ReqKey) =
   ## The request's stream is gone. If its handler is not, that may have the body.
+  if core.bodiesHeld == 0: return
   core.withRunning(key, carrier):
     let b = addr carrier.bodies
     for i in 0 ..< b.list.len:
       if b.list[i].stream == key[2]:
-        if core.isRunning(key) or key in core.awaited:
-          if not b.list[i].over: inc b.overs
-          b.list[i].over = true
-        else: core.remove(b[], i, key[0], key[1])
+        if core.isRunning(key) or key in core.awaited: b.list[i].over = true
+        else: core.remove(b[], i, key)
         return
 
-proc letBodyGo(core: ptr LoopCore, key: ReqKey) =
-  ## A handler has ended, or its call: is it done with a request whose stream is gone?
-  if key[0] >= 0 and key[2] == 0: return                       # HTTP/1.1
+proc letBodyGo*(core: ptr LoopCore, key: ReqKey) =
+  ## A handler has ended, or its call, or a response is complete. Once both are, nobody
+  ## reads the body any more: a client that is slow to take the response, for which the
+  ## stream stays, must not hold up the uploads of others behind the same proxy.
+  if core.bodiesHeld == 0 or (key[0] >= 0 and key[2] == 0): return      # or HTTP/1.1
+  if core.isRunning(key) or key in core.awaited: return
   core.withRunning(key, carrier):
     let b = addr carrier.bodies
-    if b.overs == 0 or core.isRunning(key) or key in core.awaited: return
     for i in 0 ..< b.list.len:
-      if b.list[i].over and b.list[i].stream == key[2]:
-        core.remove(b[], i, key[0], key[1])
+      if b.list[i].stream == key[2]:
+        let gone = b.list[i].over or (block: {.cast(gcsafe).}: dropBody(core, key))
+        if gone: core.remove(b[], i, key)
         return
 
 proc handlerWaits*(core: ptr LoopCore, key: ReqKey) =

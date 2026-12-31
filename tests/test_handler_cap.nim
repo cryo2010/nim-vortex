@@ -6,6 +6,7 @@
 ## for chronos.
 
 import std/[unittest, net, os, strutils, tables, times, atomics, httpcore, deques,
+            sequtils,
             importutils]
 from std/posix import SHUT_WR, TLinger, SO_LINGER, SOL_SOCKET, setsockopt, SockLen
 import vortex/[settings, server, routing]
@@ -126,7 +127,38 @@ proc upload(req: Request, res: Response) {.async.} =
     n += part.len
   res.send(Http200, $n)
 
+var seen: Atomic[int]            ## what the handlers of /slow had of their bodies
+
+proc slow(req: Request, res: Response) {.async.} =
+  ## Answers with more than the client takes, and reads its body after that.
+  let answer = repeat('a', 20_000)
+  if req.path == "/slow/stream":
+    res.sendHead(Http200, "text/plain")
+    discard res.write(answer)
+    res.finish()
+  else: res.send(Http200, answer)
+  if req.path != "/slow/now": await nap(20)
+  discard seen.fetchAdd(req.body.len)
+
+proc sendLater(res: Response, gated: bool) {.async.} =
+  if gated: await work(0)
+  else: await nap(20)
+  res.send(Http200, repeat('a', if gated: 1 else: 20_000))
+
+proc slowLate(req: Request, res: Response) {.gcsafe.} =
+  ## The response comes after the handler, from nothing that the server knows of.
+  let answer = sendLater(res, gated = req.path == "/late/gated")
+  when defined(vortexChronos): asyncSpawn answer
+  else: asyncCheck answer
+
 let app = newVortex()
+app.post("/slow/now", slow)
+app.post("/slow/later", slow)
+app.post("/slow/stream", slow)
+app.post("/late", slowLate)
+app.post("/late/gated", slowLate)
+app.get("/held", proc (req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, $req.core.bodiesHeld))
 app.get("/streamed", streamed)
 app.get("/raise", streamed)
 app.get("/cancel", streamed)
@@ -837,6 +869,37 @@ for h3 in [false, true]:
           check p.resetCode(id) == -1
         check not p.goaway
 
+    test "each that waits has its turn, though the client sends no more":
+      for (path, streams) in {"/body": 64, "/body": 4, "/late/gated": 64}:
+        checkpoint path & " " & $streams
+        withPeer(h3, bodies(h3, streams)):
+          for n in [60_000, 60_000, 60_000, 40_000]: discard p.post(path, repeat('x', n))
+          p.settle(300)
+          check started.load == 2
+          for n in 3 .. 4:
+            discard passes.fetchAdd(1)
+            check waitUntil(started.load == n, 3000)
+          open[0].store(true)
+          check waitUntil(running.load == 0)
+
+    test "a response that the client does not take holds up nobody":
+      withPeer(h3, bodies(h3)):
+        let shut = newPeer(srv.port, h3, shut = true)
+        for path in ["/slow/now", "/slow/later", "/slow/stream", "/late"]:
+          checkpoint path
+          seen.store(0)
+          for n in 1 .. 4:
+            discard shut.post(path, large)
+            if path != "/late": check shut.gets(seen.load == n * large.len, 3000)
+          started.store(0)
+          discard shut.post("/body", large)
+          check shut.gets(started.load == 1, 3000)
+          passes.store(1)
+          check waitUntil(running.load == 0)
+        shut.close()
+        let id = p.request("GET", "/held")
+        check p.gets(p.answer(id).body == "0")
+
     test "a small one does not wait":
       withPeer(h3, bodies(h3)):
         for _ in 1 .. 3: discard p.post("/body", large)
@@ -900,6 +963,83 @@ for h3 in [false, true]:
           if p.resetCode(id) != -1:
             check p.resetCode(id) == (if h3: 0x010b else: int(errRefusedStream))
         check not p.goaway
+
+    test "handlers that wait for what the client cannot send":
+      # The bodies that wait use up the connection's credit, which over HTTP/3 a new
+      # request needs too. So that ends, and what does not fit is refused.
+      var cfg = bodies(h3)
+      cfg.bodyTimeout = 2
+      withPeer(h3, cfg):
+        var ids: seq[int64]
+        for _ in 1 .. 12: ids.add p.post("/body", large)
+        p.settle(500)
+        check started.load == 2
+        let get = p.request("GET", "/now")
+        check p.gets(p.answer(get).body == "ok", 8000)
+        check p.gets(ids.countIt(p.resetCode(it) != -1) > 0, 8000)
+        check started.load == 2
+        check not p.goaway
+        open[0].store(true)
+        for id in ids:
+          check p.gets(p.answer(id).body == $large.len or p.resetCode(id) != -1)
+          if p.resetCode(id) != -1:
+            check p.resetCode(id) == (if h3: 0x010b else: int(errRefusedStream))
+        for id in ids[0 .. 1]: check p.resetCode(id) == -1
+
+    test "responseTimeout and a shutdown while some wait":
+      begin()
+      var cfg = bodies(h3)
+      cfg.responseTimeout = 1
+      var srv = app.start(0, config = cfg)
+      var p = newPeer(srv.port, h3)
+      var ids: seq[int64]
+      for _ in 1 .. 3: ids.add p.post("/body?gate=1", large)
+      for id in ids: check p.gets(p.answer(id).status == 503)
+      check started.load == 2                       # those run on
+      ids.add p.post("/body", large)
+      p.settle(200)
+      check started.load == 2
+      open[1].store(true)
+      check p.gets(started.load == 3)
+      open[0].store(true)
+      check p.gets(p.answer(ids[3]).status == 200)
+      check waitUntil(running.load == 0)
+      p.close()
+      srv.close()
+      begin()
+      srv = app.start(0, config = bodies(h3))
+      p = newPeer(srv.port, h3)
+      ids.setLen(0)
+      for _ in 1 .. 3: ids.add p.post("/body", large)
+      p.settle(300)
+      check started.load == 2
+      createThread(closing, close, addr srv)
+      p.settle(300)
+      open[0].store(true)
+      for id in ids: check p.gets(p.answer(id).body == $large.len)
+      joinThread(closing)
+      p.close()
+      check faults.load == 0
+
+    test "a connection for each of several loops":
+      begin()
+      var cfg = bodies(h3)
+      cfg.numThreads = 3
+      var srv = app.start(0, config = cfg)
+      var peers: seq[Peer]
+      for _ in 1 .. 8: peers.add newPeer(srv.port, h3)
+      var ids: seq[seq[int64]]
+      for p in peers:
+        var mine: seq[int64]
+        for _ in 1 .. 5: mine.add p.post("/body", large)
+        ids.add mine
+      for p in peers: p.settle(100)
+      check started.load == 2 * peers.len
+      open[0].store(true)
+      for i, p in peers:
+        for id in ids[i]: check p.gets(p.answer(id).body == $large.len)
+        p.close()
+      srv.close()
 
     when defined(httpGzip):
       test "it is the decoded size that counts":

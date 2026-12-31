@@ -12,7 +12,7 @@ rejection when exceeded, and the handler never runs for a rejected request:
 |-------|---------|-------------|
 | `maxHeaderSize` | 16 KiB | request line + headers combined. HTTP/1.1 answers `431`, or `414` when the request line alone is too long; HTTP/2 and HTTP/3 reset the request at once, without a status, and keep the connection (HTTP/2 closes it over headers several times the limit). It bounds a trailer section there too. All open requests of one such connection may hold 12 KiB for each of `maxConcurrentStreams` together; one past that is refused, and may be sent again |
 | `maxHeaderCount` | 100 | number of header fields; `431` when exceeded (HTTP/1; HTTP/2 and HTTP/3 bound the decoded header list by size) |
-| `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, the request is answered `413`, on every protocol. A route can have [its own](#a-body-limit-per-route) |
+| `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, the request is answered `413`, on every protocol. A route can have [its own](#a-body-limit-per-route). The handlers of one HTTP/2 or HTTP/3 connection may hold as much together, 8 MiB by default, before its next request with a body of over 32 KiB waits; a larger `h2ConnWindow` / `h3ConnWindow` raises that |
 | `maxWsMessageSize` | 1 MiB | largest inbound WebSocket message; close `1009` over it |
 | `maxWsSendBacklog` | 64 MiB | unsent bytes one WebSocket may have; a client further behind is dropped (`onClose` 1006); 0 = no limit |
 | `maxWsReceiveQueue` | 1 MiB | bytes of messages `ws.messages` holds for a slow handler before the server stops reading that WebSocket; 0 = no limit |
@@ -21,9 +21,9 @@ rejection when exceeded, and the handler never runs for a rejected request:
 | `maxResetStreams` | 512 | requests an HTTP/2 or HTTP/3 peer may end early over a connection's life before it is closed (rapid-reset defense): by a reset, or by an error or an upload over its limit once the handler has started. Over HTTP/3 a malformed request always counts |
 | `maxControlFrames` | 1000 | HTTP/2 PING/SETTINGS/etc. between stream progress (flood defense); a tenth comes back each second |
 | `h2StreamWindow` | 1 MiB | HTTP/2 per-stream receive window (`SETTINGS_INITIAL_WINDOW_SIZE`); upload flow control; larger raises upload throughput on higher-latency links |
-| `h2ConnWindow` | 1 MiB | HTTP/2 per-connection receive window; caps total un-consumed upload buffer across all streams (≥ `h2StreamWindow`). If larger than `maxBodySize`, also how much of request bodies its handlers may hold before the next request with one waits |
+| `h2ConnWindow` | 1 MiB | HTTP/2 per-connection receive window; caps total un-consumed upload buffer across all streams (≥ `h2StreamWindow`). If larger than `maxBodySize`, also how much of request bodies its handlers may hold |
 | `h3StreamWindow` | 1 MiB | HTTP/3 (QUIC) per-stream receive window for request bodies (the h3 analog of `h2StreamWindow`) |
-| `h3ConnWindow` | 4 MiB | HTTP/3 (QUIC) per-connection receive window; aggregate flow-control limit across streams (≥ `h3StreamWindow`). If larger than `maxBodySize`, also how much of request bodies its handlers may hold before the next request with one waits |
+| `h3ConnWindow` | 4 MiB | HTTP/3 (QUIC) per-connection receive window; aggregate flow-control limit across streams (≥ `h3StreamWindow`). If larger than `maxBodySize`, also how much of request bodies its handlers may hold |
 
 ```nim
 app.serve(8080, config = initVortexConfig(

@@ -1439,24 +1439,24 @@ proc h2Input(loop: Loop, c: ptr Connection) =
   let h2 = h2Conn(c)
   c.inputLeft = h2Feed(c)
   if not c.inputLeft: h2NoteHead(c, loop.core.nowSec)
-  while c.state notin {csClosing, csFree} and h2HasReady(c):
+  while c.state notin {csClosing, csFree} and h2HasReady(h2, c):
     if loop.core.addr.full(c.asyncRunning):
       h2HoldReady(c)                   # driveUnheld goes on with it
       break
     var sid: uint32
-    if not h2NextReady(c, sid): break
+    if not h2NextReady(h2, c, sid): break
     # Rapid Reset: a stream can be RST in the same read batch after it was
     # queued as ready. Skip it so the handler (and any blocking: worker
     # task) never runs for an already-cancelled request.
     var whole = false
-    if not h2Start(c, sid, whole): continue
+    if not h2Start(h2, c, sid, whole): continue
     let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
                       stream: sid, bodyWhole: whole)
     try:
       {.gcsafe.}:
         loop.callHandler(req, response(req))
     except Exception: req.failRequest()
-    if h2HasReady(c) and loop.core.addr.turnOver:
+    if h2HasReady(h2, c) and loop.core.addr.turnOver:
       c.inputLeft = true
       break
   if c.state == csActive:
@@ -1490,7 +1490,7 @@ proc initH2(loop: Loop, c: ptr Connection) =
   c.h2Held = HeldWork(maxTasks: loop.settings.maxConcurrentStreams,
                       maxBytes: max(max(loop.settings.h2ConnWindow,
                                         loop.settings.maxBodySize), 65535))
-  c.bodies.maxBytes = c.h2Held.maxBytes            # and for what handlers have
+  c.bodies = loop.core.addr.initBodies(c.h2Held.maxBytes)   # and for what handlers have
 
 proc dropRawChunks(c: ptr Connection) =
   ## Compact the raw receive buffer under a chunked body. The parser copied the
@@ -2064,7 +2064,7 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
     loop.sslResumeCheck(c)         # the peer's close frame is still to be read
     return true
   if c.inputPausePins == 0 and
-      (c.rlen > 0 or (c.h2 != nil and h2HasReady(c)) or c.wsMoreEarly):
+      (c.rlen > 0 or (c.h2 != nil and h2HasReady(h2Conn(c), c)) or c.wsMoreEarly):
     loop.processInput(c)
     if c.state == csClosing and c.closeAfterFlush and c.pendingOut == 0:
       loop.flushOut(c)           # ended with nothing left to write: no message
@@ -2684,6 +2684,7 @@ proc handleAccept(loop: Loop) =
     let c = loop.core.conns.at(fd)
     c.fd = int32(fd)
     if c.gen == 0: c.gen = loop.core.firstGen     # never used
+    loop.core.addr.dropBodies(c.bodies)
     c[].clear(loop.settings.initialBufferSize)
     # Record the peer IP for req.remoteAddress (access logging, rate limiting,
     # audit). Best-effort: a formatting failure just leaves it empty.
@@ -2817,7 +2818,7 @@ when not defined(plainHttp):
     inc slot.gen
     slot.closeReq = false
     slot.asyncRunning = 0
-    slot.bodies = default(HeldBodies)
+    loop.core.addr.dropBodies(slot.bodies)
 
   proc h3Drive(loop: Loop) =
     ## Advance the QUIC stack: the ngtcp2/nghttp3 shim accepts connections and
@@ -3604,6 +3605,7 @@ when not defined(plainHttp):
       # the workers do for other requests must not suspend it.
       if h3SweepUploads(H3Conn(slot.conn), loop.core.nowSec, limit, slot.holding):
         acted = true
+      if h3SweepWithheld(H3Conn(slot.conn), loop.core.nowSec, limit): acted = true
       if slot.totalPins > 0:
         slot.stallSkipped = true               # conn is not ours to touch now
         continue
@@ -3650,6 +3652,9 @@ proc sweepH2(loop: Loop, c: ptr Connection): bool =
     loop.flushOut(c)
     if c.state != csActive: return false
   if loop.settings.bodyTimeout > 0:
+    if h2SweepWithheld(c, now, loop.settings.bodyTimeout):
+      loop.flushOut(c)
+      if c.state != csActive: return false
     if c.inputPausePins > 0:
       c.stall.since = 0            # a WINDOW_UPDATE may sit unread: start over
       return true
