@@ -2,7 +2,8 @@
 ## reads on: a write past the mark flushes at once and may send all there is, and what
 ## the producer writes after that has to leave too, without a word from the client
 ## (#556). The producer here waits until the client has read everything,
-## which makes certain what is otherwise a race.
+## which makes certain what is otherwise a race. Its socket takes less than a buffer
+## of output until then, so that each flush ends with a full one.
 
 import std/[unittest, net, os, httpcore, atomics, strutils]
 from std/posix import nil
@@ -18,13 +19,23 @@ const ending = "the end of it"
 
 var stalled, quiet, emptied: Atomic[bool]
 
+proc setSendBuffer(res: Response, size: cint) =
+  var size = size
+  doAssert posix.setsockopt(posix.SocketHandle(res.fd), posix.SOL_SOCKET,
+    posix.SO_SNDBUF, addr size, posix.SockLen(sizeof(size))) == 0
+
 proc handler(req: Request, res: Response) {.gcsafe.} =
-  let chunk = "x".repeat(50_000)
+  let chunk = "x".repeat(respHighWater - 1000)
+  var calls = 0
   proc pump(res: Response) {.gcsafe.} =
     let c = conn(res.core, res.fd, res.gen)
-    if c.writeArmed and not stalled.load:         # by a flush that found it full
+    inc calls
+    # By a flush that found it full, and not one of the first, which are part of the
+    # read that brought the request: that ends with a flush in any case.
+    if c.writeArmed and calls > 4:
       stalled.store true
       discard waitUntil(quiet.load, 10_000)
+      res.setSendBuffer(4 * respHighWater)
       # The one that reaches the mark sends it all, and leaves nothing to refill with.
       for _ in 1 .. 2 * respHighWater div 500:
         discard res.write("y".repeat(500))
@@ -33,8 +44,11 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
       discard res.write(ending)
       res.finish()
       return
-    while res.write(chunk): discard
+    # Less than the mark, or a full socket would call this only once enough of it has
+    # left. With TLS that is all of it at once, and the socket is not full any more.
+    discard res.write(chunk)
     res.onDrain(pump)
+  res.setSendBuffer(8 * 1024)
   res.sendHead(Http200, "application/octet-stream")
   pump(res)
 
@@ -47,11 +61,13 @@ proc hello(): string =
                         ":authority": "x"})
 
 proc drive(recvSome: proc(most: int): string): string =
-  ## Reads slowly until the producer runs with a full socket, then all there is.
-  for i in 1 .. 60_000:
+  ## Reads until the producer runs with a full socket, then all there is.
+  for _ in 1 .. 1000:
     if stalled.load: break
-    result.add recvSome(1 + i * 7919 mod (32 * 1024))
-    if i mod 3 == 0: sleep 1
+    sleep 1                                 # or the server never finds it full
+    let some = recvSome(4 * 1024)
+    if some.len == 0: break
+    result = some
   while true:
     let some = recvSome(16 * 1024)
     if some.len > 0: result.add some
