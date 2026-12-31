@@ -5,6 +5,7 @@
 ## more value: whoever takes it out of the table, under the lock, answers it.
 
 import std/[atomics, locks, monotimes, os, tables, times]
+from std/posix import fsync
 import vortex/asyncdispatch
 import ./config, ./metrics
 
@@ -53,6 +54,16 @@ var
 proc objectPath*(stream, obj: string): string = conf.dataDir / stream / "obj" / obj
 proc partPath*(stream: string, start: int64): string =
   conf.dataDir / stream / "tmp" / $start & ".part"
+
+proc writeOut*(path, data: string, mode: FileMode, sync = false) =
+  ## Raises unless all of it was written. Unbuffered for that: what a File still holds
+  ## in its buffer is lost without an error if the disk is full by the time of
+  ## `flushFile` or `close`.
+  let f = open(path, mode, bufSize = 0)
+  try:
+    f.write data
+    if sync and fsync(f.getFileHandle) != 0: raiseOSError(osLastError())
+  finally: f.close()
 
 proc addStream*(name: string): ptr Stream =
   result = createShared(Stream)

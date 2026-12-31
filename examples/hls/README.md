@@ -99,7 +99,8 @@ segment is shown to anyone, and the objects in `obj/`. At start the timelines ar
 read back, and objects none of them mentions are deleted.
 
 Only `timeline.json` is synced to disk. A crash of the process loses nothing that was
-published; a power cut may damage the last seconds of video. Tokens and parked requests are not
+published; a power cut may damage the last seconds of video. While the disk is full,
+segments get 507 and the timeline on disk stays as it was last saved. Tokens and parked requests are not
 stored.
 
 Segments leave the DVR window after an hour and their files 2 minutes later, for
