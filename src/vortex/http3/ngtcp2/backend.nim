@@ -545,7 +545,6 @@ proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64, counts = true) =
     if counts: vqStreamReset(h3c.vq, int64(usid), appErr)
     else: vqStreamCut(h3c.vq, int64(usid), appErr)
   var drainCb = move st.rs.onRespDrain
-  if h3c.core.bodiesHeld > 0: h3c.core.letBodyGo h3c.keyOf(usid)
   releaseSink(h3c, usid)
   h3c.fireEndedDrain(usid, drainCb)
 
@@ -1703,7 +1702,6 @@ proc h3SendHead*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
   if st.isHead:
     vqStreamFinish(conn.vq, int64(sid))
     stopIfRequestOpen(conn, sid)
-    core.letBodyGo conn.keyOf(sid)
 
 proc h3StreamWrite*(conn: H3Conn, sid: uint64, data: openArray[char]): int =
   if not conn.live(sid) or not conn.streams[sid].rs.respStreaming: return 0
