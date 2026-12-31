@@ -498,6 +498,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one, was lost without an error: the upload got 201, and viewers a truncated file. The
   saved timeline could be replaced by an empty one, with which the server did not start
   again. Such uploads now get 507, and the timeline stays as it was. (#568)
+- `examples/hls` builds although Docker still has an older layer of its base image. It
+  installed the compiler with the package index of that layer, and the mirrors no longer
+  had the versions named there. (#566)
 - An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
   request that was answered from its `req.onBody` callback, or refused in the middle of
   its body, was stopped while ngtcp2 delivered parts of it that had arrived out of
