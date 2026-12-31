@@ -599,6 +599,8 @@ type
     compress*: bool           ## gzip/brotli eligible responses (needs the flags)
     decompressRequest*: bool  ## decode gzip/br/zstd request bodies into req.body
     maxDecompressedBody*: int ## cap on a decoded request body (decompression bomb)
+    creditHold*: int          ## seconds for which a connection's credit may be withheld
+                              ## (H2Conn.holdUntil): bodyTimeout, or its default
     maxHandlers*: int         ## async handlers a connection may have running at once
                               ## (maxConcurrentStreams; 0 = no limit)
     trustedProxies*: seq[string]  ## CIDR/IP allowlist; forwarded headers

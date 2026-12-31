@@ -21,7 +21,7 @@ else:
 import vortex/http2/frames
 when defined(httpGzip): import vortex/gzip
 from vortex/connection import conn
-from vortex/http2/codec import h2Conn
+from vortex/http2/codec import h2Conn, H2Conn
 import ./helper, ./h2client, ./wsclient
 when not defined(plainHttp):
   import ./h3client
@@ -140,18 +140,62 @@ proc slow(req: Request, res: Response) {.async.} =
   if req.path != "/slow/now": await nap(20)
   discard seen.fetchAdd(req.body.len)
 
-proc sendLater(res: Response, gated: bool) {.async.} =
-  if gated: await work(0)
-  else: await nap(20)
-  res.send(Http200, repeat('a', if gated: 1 else: 20_000))
+proc sendLater(res: Response, path: string) {.async.} =
+  if path == "/late/gated":
+    await work(0)
+    res.send(Http200, "a")
+    return
+  await nap(20)
+  if path == "/late/stream":
+    res.sendHead(Http200, "text/plain")
+    discard res.write(repeat('a', 20_000))
+    res.finish()
+  else: res.send(Http200, repeat('a', 20_000))
 
 proc slowLate(req: Request, res: Response) {.gcsafe.} =
   ## The response comes after the handler, from nothing that the server knows of.
-  let answer = sendLater(res, gated = req.path == "/late/gated")
+  let answer = sendLater(res, req.path)
   when defined(vortexChronos): asyncSpawn answer
   else: asyncCheck answer
 
+template withConn(req: Request, conn, body: untyped) =
+  ## `body` with the H2Conn or H3Conn of the request, unless that has gone.
+  privateAccess(H2Conn)
+  when not defined(plainHttp):
+    privateAccess(H3Conn)
+    if req.fd < 0:
+      let conn {.inject.} = h3ConnOf(req.core, req.fd, req.gen)
+      if conn != nil: body
+  if req.fd >= 0:
+    let c = req.core.conn(req.fd, req.gen)
+    if c != nil:
+      let conn {.inject.} = h2Conn(c)
+      body
+
+var holds, waiting: Atomic[int]   ## bytes, of all streams and of those not started
+
+proc measure(req: Request, res: Response) {.gcsafe.} =
+  var n = 0
+  req.withConn(conn):
+    for st in conn.streams.values: n += st.body.len
+    waiting.store(conn.bufferedBytes)
+  holds.store(n)
+  res.send(Http200, "ok")
+
+proc age(req: Request, res: Response) {.async.} =
+  ## The time that the connection's credit may be withheld is over each time.
+  discard running.fetchAdd(1)
+  while not open[3].load:
+    await nap(300)
+    req.withConn(conn):
+      if conn.holdUntil > 0: conn.holdUntil = req.core.nowSec
+  discard running.fetchAdd(-1)
+  res.send(Http200, "ok")
+
 let app = newVortex()
+app.get("/measure", measure)
+app.get("/age", age)
+app.post("/late/stream", slowLate)
 app.post("/slow/now", slow)
 app.post("/slow/later", slow)
 app.post("/slow/stream", slow)
@@ -206,6 +250,8 @@ type Peer = ref object
   goaway, closed: bool
   pongs: int
   unsent: OrderedTable[int64, string]   ## HTTP/2 uploads that wait for credit
+  partial: seq[int64]                   ## those that are not to end
+  whole: bool                           ## no DATA frame smaller than it need be
   windows: Table[int64, int]            ## what the server allows, 0: in all
   resets: Table[int64, int]
 
@@ -239,8 +285,9 @@ proc sendUploads(p: Peer) =
   for id, rest in p.unsent.mpairs:
     while rest.len > 0:
       let n = min(min(p.windows[0], p.windows[id]), min(rest.len, 16_384))
-      if n <= 0: break
-      f.addData(uint32(id), rest[0 ..< n], endStream = n == rest.len)
+      if n <= 0 or p.whole and n < min(rest.len, 16_384): break
+      f.addData(uint32(id), rest[0 ..< n],
+                endStream = n == rest.len and id notin p.partial)
       p.windows[0] -= n
       p.windows[id] -= n
       rest = rest[n .. ^1]
@@ -259,13 +306,13 @@ proc request(p: Peer, verb, path: string, fin = true): int64 =
     (":path", path), (":authority", "localhost")], endStream = fin)
   p.two.sendRaw(f)
 
-proc post(p: Peer, path, body: string, encoding = ""): int64 =
+proc post(p: Peer, path, body: string, encoding = "", fin = true): int64 =
   ## A POST that is sent as the server gives credit for it, by `pump`.
   let more = if encoding.len > 0: @[("content-encoding", encoding)] else: @[]
   when not defined(plainHttp):
     if p.h3:
       result = p.three.start(headers(h3client.request("POST", path, more)) &
-                             data(body), true)
+                             data(body), fin)
       p.three.poll(0)
       return
   result = int64(p.sid)
@@ -275,6 +322,7 @@ proc post(p: Peer, path, body: string, encoding = ""): int64 =
     (":path", path), (":authority", "localhost")] & more, endStream = false)
   p.two.sendRaw(f)
   p.unsent[result] = body
+  if not fin: p.partial.add result
   p.windows[result] = 65535
   p.sendUploads()
 
@@ -885,17 +933,24 @@ for h3 in [false, true]:
     test "a response that the client does not take holds up nobody":
       withPeer(h3, bodies(h3)):
         let shut = newPeer(srv.port, h3, shut = true)
-        for path in ["/slow/now", "/slow/later", "/slow/stream", "/late"]:
+        for path in ["/slow/now", "/slow/later", "/slow/stream", "/late",
+                     "/late/stream"]:
           checkpoint path
           seen.store(0)
           for n in 1 .. 4:
             discard shut.post(path, large)
-            if path != "/late": check shut.gets(seen.load == n * large.len, 3000)
+            if "/late" notin path: check shut.gets(seen.load == n * large.len, 3000)
           started.store(0)
           discard shut.post("/body", large)
           check shut.gets(started.load == 1, 3000)
           passes.store(1)
           check waitUntil(running.load == 0)
+          holds.store(-1)
+          for _ in 1 .. 20:                      # nor is their memory in use
+            if holds.load == 0: break
+            discard shut.request("GET", "/measure")
+            shut.settle(50)
+          check holds.load == 0
         shut.close()
         let id = p.request("GET", "/held")
         check p.gets(p.answer(id).body == "0")
@@ -967,24 +1022,76 @@ for h3 in [false, true]:
     test "handlers that wait for what the client cannot send":
       # The bodies that wait use up the connection's credit, which over HTTP/3 a new
       # request needs too. So that ends, and what does not fit is refused.
-      var cfg = bodies(h3)
-      cfg.bodyTimeout = 2
-      withPeer(h3, cfg):
-        var ids: seq[int64]
-        for _ in 1 .. 12: ids.add p.post("/body", large)
-        p.settle(500)
-        check started.load == 2
-        let get = p.request("GET", "/now")
-        check p.gets(p.answer(get).body == "ok", 8000)
-        check p.gets(ids.countIt(p.resetCode(it) != -1) > 0, 8000)
-        check started.load == 2
-        check not p.goaway
-        open[0].store(true)
-        for id in ids:
-          check p.gets(p.answer(id).body == $large.len or p.resetCode(id) != -1)
-          if p.resetCode(id) != -1:
-            check p.resetCode(id) == (if h3: 0x010b else: int(errRefusedStream))
-        for id in ids[0 .. 1]: check p.resetCode(id) == -1
+      for (timeout, whole) in {2: false, 2: true, 0: false}:
+        if h3 and whole: continue
+        checkpoint $timeout & " " & $whole
+        var cfg = bodies(h3)
+        cfg.bodyTimeout = timeout
+        withPeer(h3, cfg):
+          p.whole = whole                          # leaves some of the window
+          var ids: seq[int64]
+          if timeout == 0: discard p.request("GET", "/age")
+          for _ in 1 .. 12: ids.add p.post("/body", large)
+          # `whole`: bodyTimeout ends at the same time that credit is given.
+          p.settle(if whole: 100 else: 500)
+          check started.load == 2
+          let get = p.request("GET", "/now")
+          check p.gets(p.answer(get).body == "ok", 8000)
+          check p.gets(ids.countIt(p.resetCode(it) != -1) > 0, 8000)
+          check started.load == 2
+          check not p.goaway
+          open[0].store(true)
+          for id in ids:
+            check p.gets(p.answer(id).body == $large.len or p.resetCode(id) != -1)
+            if p.resetCode(id) != -1:
+              check p.resetCode(id) == (if h3: 0x010b else: int(errRefusedStream))
+          for id in ids[0 .. 1]: check p.resetCode(id) == -1
+          # It was for that time only: what is too much is not refused any more.
+          open[3].store(true)
+          check waitUntil(running.load == 0)
+          open[0].store(false)
+          ids.setLen(0)
+          for _ in 1 .. 8: ids.add p.post("/body", large)
+          p.settle(500)
+          open[0].store(true)
+          for id in ids: check p.gets(p.answer(id).body == $large.len)
+
+    for way in ["a small upload that ends", "an upload that is read",
+                "a reset of all that wait"]:
+      test "no more than a window comes on top, after " & way:
+        withPeer(h3, bodies(h3)):
+          let over = way == "a small upload that ends"
+          var spare: seq[int64]
+          for _ in 1 .. 5:
+            spare.add p.post("/body", repeat('x', if over: 1 else: 2000),
+                             fin = false)
+          for _ in 1 .. 2: discard p.post("/body", large)
+          check p.gets(started.load == 2)
+          if over: discard p.request("GET", "/age")
+          for n, id in spare:
+            case way
+            of "a small upload that ends":
+              for _ in 1 .. 3: discard p.post("/body", large)
+              p.settle(1700)                       # so there is credit again
+              p.raw(id, "", fin = true)
+              check p.gets(started.load == 3 + n)
+            of "an upload that is read":
+              discard p.post("/body", large)
+              p.settle(200)
+              let up = p.request("POST", "/upload", fin = false)
+              p.settle(200)
+              p.raw(up, "", fin = true)
+              check p.gets(p.answer(up).body == "0")
+            else:
+              p.raw(id, "", fin = true)
+              for _ in 1 .. 2: discard p.post("/body", large, fin = false)
+              p.settle(200)
+              p.reset(id)
+              p.settle(200)
+          waiting.store(-1)
+          discard p.request("GET", "/measure")
+          check p.gets(waiting.load != -1)
+          check waiting.load <= most + (if h3: most else: 65535)
 
     test "responseTimeout and a shutdown while some wait":
       begin()

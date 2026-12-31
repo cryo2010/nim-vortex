@@ -222,9 +222,9 @@ type
                               ## handler is yet to be called
     withheld: int             ## of the connection's window, not credited as
                               ## bufferedBytes is at its bound (settleCredit)
-    withheldSince: int64      ## nowSec since when it is, or a queued request was the
-                              ## last to have its turn
-    stuck: bool               ## that was too long ago: see h2SweepWithheld
+    holdUntil: int64          ## the deadline for that, 0: bufferedBytes is not at its
+                              ## bound. -1: no longer, until one of those has its turn
+                              ## and leaves room; what comes on top is refused
     inputStreams: int         ## WebSockets and streaming uploads the client has not
                               ## ended
     # Per-connection write scheduler (RFC 9218): one round-robin ready-queue per
@@ -597,14 +597,25 @@ proc bufferedMax(h2: H2Conn): int =
   ## Of bodies whose handler is not called yet, those still arriving included.
   max(h2.connRecvWindow, max(h2.maxBody, h2.routeCap))
 
+func mayWithhold(h2: H2Conn): bool =
+  ## Over the bound: only while there is a request whose turn makes room, no open upload
+  ## that needs the window, and not for ever, as the handlers may be waiting for what the
+  ## client cannot send.
+  h2.queuedBodies > 0 and h2.inputStreams == 0 and
+    (h2.holdUntil == 0 or h2.core.nowSec < h2.holdUntil)
+
 proc settleCredit(h2: H2Conn, c: ptr Connection) =
   ## Give back what handleData has withheld of the connection's window, unless that is
-  ## still what is to be done.
-  if h2.withheld > 0 and (h2.stuck or h2.queuedBodies == 0 or h2.inputStreams > 0 or
-                          h2.bufferedBytes <= h2.bufferedMax):
-    let n = h2.withheld
-    h2.withheld = 0
-    h2.creditConn(c, n)
+  ## still what is to be done. It can be withheld once only for what is over the bound
+  ## then, or a client could add a window each time.
+  if h2.withheld == 0: return
+  let over = h2.bufferedBytes > h2.bufferedMax
+  if over and h2.mayWithhold: return
+  h2.holdUntil = if over: -1 else: 0
+  h2.creditGiven = true              # even if the client had a little left
+  let n = h2.withheld
+  h2.withheld = 0
+  h2.creditConn(c, n)
 
 proc unreserve(h2: H2Conn, c: ptr Connection, st: var H2Stream) {.inline.} =
   ## The stream's body leaves bufferedBytes: its handler is called, or never will be.
@@ -1819,7 +1830,7 @@ proc h2SweepStall*(c: ptr Connection, now, limit: int64): StallSweep =
 proc h2CreditStall*(c: ptr Connection, gap: int64) =
   ## The loop thread did not run for `gap` seconds (see the loop's creditStall).
   if c.h2 == nil: return
-  h2Conn(c).withheldSince += gap
+  if h2Conn(c).holdUntil > 0: h2Conn(c).holdUntil += gap
   for st in h2Conn(c).streams.mvalues:
     if st.rs.waitSince != 0: st.rs.waitSince += gap
   if c.stall.since == 0 or c.inputPausePins > 0: return
@@ -2134,16 +2145,13 @@ proc h2SweepUnanswered*(c: ptr Connection, now, limit: int64): bool =
       h2.answerOver(c, sid, Http503)                            # the one before
   late.len > 0
 
-proc h2SweepWithheld*(c: ptr Connection, now, limit: int64): bool =
-  ## None of the complete requests that fill bufferedBytes had its turn for `limit`
-  ## seconds, and the client gets no credit. The handlers may be waiting for something
-  ## that needs it, so this must end: until one has its turn, what comes on top is
-  ## refused (stuck). True if there is credit to be sent.
+proc h2SweepWithheld*(c: ptr Connection): bool =
+  ## Is the time over for which credit may be withheld (holdUntil)? True if there is
+  ## some to be sent.
   let h2 = h2Conn(c)
-  if h2.withheld == 0 or now - h2.withheldSince <= limit: return false
-  h2.stuck = true
+  if h2.withheld == 0: return false
   h2.settleCredit(c)
-  true
+  h2.withheld == 0
 
 proc h2Start*(h2: H2Conn, c: ptr Connection, sid: uint32, whole: var bool): bool =
   ## The turn of `sid` has come: is its handler to be called? It counts as started
@@ -2155,9 +2163,8 @@ proc h2Start*(h2: H2Conn, c: ptr Connection, sid: uint32, whole: var bool): bool
   whole = st.rs.bodyEnded and not st.rs.reqStreaming
   st.started = true
   if st.bufferedCounted > 0:
-    h2.withheldSince = h2.core.nowSec
-    h2.stuck = false
     h2.unreserve(c, st[])
+    if h2.holdUntil != 0 and h2.bufferedBytes <= h2.bufferedMax: h2.holdUntil = 0
   if c.bodies.counts(st.body) and not st.rs.reqStreaming and not st.isWsConnect:
     h2.core.holdBody(reqKey(c.fd, c.gen, sid, 0), st.body.len)
   if st.isWsConnect: h2.creditGiven = true     # to be accepted: see h2BodyStillMoving
@@ -2523,16 +2530,16 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       #
       # Not so while complete requests wait for their handler's turn: then the client
       # gets no more credit for the connection, as from a server that is slow, and is
-      # refused nothing (#546), for a time (stuck). A window's worth comes
-      # on top. If a WebSocket or a streaming upload shares that window, its handler may
+      # refused nothing (#546), while mayWithhold. A window's worth comes on
+      # top. If a WebSocket or a streaming upload shares that window, its handler may
       # wait for input, and may be what the others wait for: that one must get it.
       st.bufferedCounted += dataLen
       h2.bufferedBytes += dataLen
       let over = dataLen > 0 and h2.bufferedBytes > h2.bufferedMax
-      let wait = over and h2.queuedBodies > 0 and h2.inputStreams == 0 and not h2.stuck
+      let wait = over and h2.mayWithhold
       if wait:
         withheld = fh.length
-        if h2.withheld == 0: h2.withheldSince = h2.core.nowSec
+        if h2.holdUntil == 0: h2.holdUntil = deadlineIn(h2.core.config.creditHold)
         h2.withheld += withheld
       if over and not wait:
         h2.streamError(c, sid, errRefusedStream)

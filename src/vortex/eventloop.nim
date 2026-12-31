@@ -549,6 +549,7 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
     settings.forwardedHeaders == ForwardedHeaders.Forwarded
   result.core.config.maxDecompressedBody = settings.maxBodySize
   result.core.config.maxHandlers = settings.maxConcurrentStreams
+  result.core.config.creditHold = if settings.bodyTimeout > 0: settings.bodyTimeout else: 30
   result.core.nowSec = monoSec()
   result.sweptSec = result.core.nowSec
   result.core.pool = pool
@@ -3600,12 +3601,12 @@ when not defined(plainHttp):
                       loop.settings.keepAliveTimeout, slot.totalPins > 0):
         acted = true
         continue
+      if h3SweepWithheld(H3Conn(slot.conn)): acted = true
       if limit <= 0: continue
       # Pinned or not: it ends single streams, as a client's reset does, and what
       # the workers do for other requests must not suspend it.
       if h3SweepUploads(H3Conn(slot.conn), loop.core.nowSec, limit, slot.holding):
         acted = true
-      if h3SweepWithheld(H3Conn(slot.conn), loop.core.nowSec, limit): acted = true
       if slot.totalPins > 0:
         slot.stallSkipped = true               # conn is not ours to touch now
         continue
@@ -3651,10 +3652,10 @@ proc sweepH2(loop: Loop, c: ptr Connection): bool =
   if h2SendHeld(c):
     loop.flushOut(c)
     if c.state != csActive: return false
+  if h2SweepWithheld(c):
+    loop.flushOut(c)
+    if c.state != csActive: return false
   if loop.settings.bodyTimeout > 0:
-    if h2SweepWithheld(c, now, loop.settings.bodyTimeout):
-      loop.flushOut(c)
-      if c.state != csActive: return false
     if c.inputPausePins > 0:
       c.stall.since = 0            # a WINDOW_UPDATE may sit unread: start over
       return true

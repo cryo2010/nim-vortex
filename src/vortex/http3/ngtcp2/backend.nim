@@ -260,8 +260,7 @@ type
                             ## the table take, see headsMax
     queuedBodies: int       ## as in H2Conn, all three
     withheld: int
-    withheldSince: int64
-    stuck: bool
+    holdUntil: int64
     inputStreams: int
     lastStreamId: uint64
     goneAway: bool          ## initial GOAWAY notice sent
@@ -381,14 +380,20 @@ proc h3Drained*(conn: H3Conn): bool =
   true
 
 proc bufferedMax(h3c: H3Conn): int =
-  ## As in the h2 codec, as are the three below.
+  ## As in the h2 codec, as are the four below.
   max(int(gConnWindow), max(gMaxBody, h3c.routeCap))
 
+func mayWithhold(h3c: H3Conn): bool =
+  h3c.queuedBodies > 0 and h3c.inputStreams == 0 and
+    (h3c.holdUntil == 0 or h3c.core.nowSec < h3c.holdUntil)
+
 proc settleCredit(h3c: H3Conn) =
-  if h3c.withheld > 0 and (h3c.stuck or h3c.queuedBodies == 0 or
-                           h3c.inputStreams > 0 or h3c.bufferedBytes <= h3c.bufferedMax):
-    if h3c.vq != nil: vqConnConsume(h3c.vq, csize_t(h3c.withheld))
-    h3c.withheld = 0
+  if h3c.withheld == 0: return
+  let over = h3c.bufferedBytes > h3c.bufferedMax
+  if over and h3c.mayWithhold: return
+  h3c.holdUntil = if over: -1 else: 0
+  if h3c.vq != nil: vqConnConsume(h3c.vq, csize_t(h3c.withheld))
+  h3c.withheld = 0
 
 proc unreserve(h3c: H3Conn, st: var H3Stream) =
   if st.bufferedCounted == 0: return
@@ -413,9 +418,8 @@ proc h3Start*(conn: H3Conn, sid: uint64): bool =
   if st == nil: return false
   st.started = true
   if st.bufferedCounted > 0:
-    conn.withheldSince = conn.core.nowSec
-    conn.stuck = false
     conn.unreserve(st[])
+    if conn.holdUntil != 0 and conn.bufferedBytes <= conn.bufferedMax: conn.holdUntil = 0
   if conn.core.h3slots[conn.slot].bodies.counts(st.body) and
       not st.rs.reqStreaming and not st.isWsConnect:
     conn.core.holdBody(conn.keyOf(sid), st.body.len)
@@ -891,8 +895,8 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     st.bufferedCounted += int(len)
     h3c.bufferedBytes += int(len)
     let over = h3c.bufferedBytes > h3c.bufferedMax
-    if over and h3c.queuedBodies > 0 and h3c.inputStreams == 0 and not h3c.stuck:
-      if h3c.withheld == 0: h3c.withheldSince = h3c.core.nowSec
+    if over and h3c.mayWithhold:
+      if h3c.holdUntil == 0: h3c.holdUntil = deadlineIn(h3c.core.config.creditHold)
       h3c.withheld += int(len)
       return
     vqConnConsume(h3c.vq, len)
@@ -1120,12 +1124,11 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
     dropStream(conn, sid, RequestOutcome.Aborted)
     result = true
 
-proc h3SweepWithheld*(conn: H3Conn, now, limit: int64): bool =
+proc h3SweepWithheld*(conn: H3Conn): bool =
   ## h3 twin of h2SweepWithheld. New requests need the credit as well here.
-  if conn.withheld == 0 or now - conn.withheldSince <= limit: return false
-  conn.stuck = true
+  if conn.withheld == 0: return false
   conn.settleCredit()
-  true
+  conn.withheld == 0
 
 proc inUse(conn: H3Conn): bool =
   ## Is a request or a WebSocket under way on this connection? Not one that is
@@ -1158,7 +1161,7 @@ proc h3SweepIdle*(conn: H3Conn, now, limit: int64, pinned: bool): bool =
 proc h3CreditUploads*(conn: H3Conn, gap: int64) =
   ## The loop did not run for `gap` seconds, see creditStall in the event loop.
   conn.idleSince = min(conn.idleSince + gap, monoSec())
-  conn.withheldSince += gap
+  if conn.holdUntil > 0: conn.holdUntil += gap
   for st in conn.streams.mvalues:
     st.bodyAt += gap
     if st.rs.waitSince != 0: st.rs.waitSince += gap
