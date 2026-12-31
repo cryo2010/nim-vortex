@@ -2079,7 +2079,7 @@ proc h2Start*(c: ptr Connection, sid: uint32, whole: var bool): bool =
   true
 
 proc h2HoldReady*(c: ptr Connection) =
-  ## No handler can be called now (AsyncHandlers), and `ready` keeps the ids of
+  ## No handler can be called now (asyncRunning), and `ready` keeps the ids of
   ## streams that have ended: drop those now and then, as a client may open and end
   ## streams all the while.
   let h2 = h2Conn(c)
