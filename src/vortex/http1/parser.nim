@@ -126,6 +126,11 @@ proc headDone*(p: RequestParser): bool {.inline.} =
   ## True once the whole request head is parsed, until the next reset.
   p.phase notin {ppReqLine, ppHeaders, ppError}
 
+proc addedHost*(p: RequestParser): tuple[start, len: int32] {.inline.} =
+  ## The authority of an absolute-form target if there is no Host field that it could
+  ## replace, as HTTP/1.0 allows; otherwise empty. With it, the request has a Host.
+  if not p.seenHost: (p.authStart, p.authLen) else: (0'i32, 0'i32)
+
 proc started*(p: RequestParser): bool {.inline.} =
   ## True if any bytes of the current request have been consumed.
   p.phase != ppReqLine or p.pos != p.reqStart

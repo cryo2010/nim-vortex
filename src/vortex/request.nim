@@ -595,6 +595,11 @@ proc path*(req: Request): string =
                            int(c.parser.pathStart + c.parser.pathLen) - 1)
     if result.startsWith('?'): result.insert "/"      # http://host?query
 
+proc h1AddedHost(c: ptr Connection): string =
+  ## See RequestParser.addedHost.
+  let (start, len) = c.parser.addedHost
+  if len > 0: result = c.rbuf.substr(int(start), int(start + len) - 1)
+
 proc nextField(req: Request, trailers: bool, at: var int,
                field: var (string, string)): bool =
   ## The next header field, or trailer, from index `at` on. Resolved each time: in
@@ -626,6 +631,10 @@ proc nextField(req: Request, trailers: bool, at: var int,
       field = (c.rbuf.substr(int(hs.nameStart), int(hs.nameStart + hs.nameLen) - 1),
                c.rbuf.substr(int(hs.valStart), int(hs.valStart + hs.valLen) - 1))
       return true
+    if not trailers and at == fields[].len:
+      inc at
+      field = ("host", h1AddedHost(c))
+      return field[1].len > 0
 
 iterator items*(h: RequestHeaders): (string, string) =
   ## Yields (name, value) pairs (`for (n, v) in req.headers`). HTTP/2 and /3
@@ -660,6 +669,7 @@ proc header*(req: Request, name: string): string =
       if h1NameMatches(c, h, name):
         return c.rbuf.substr(int(h.valStart),
                              int(h.valStart + h.valLen) - 1)
+    if cmpIgnoreCase(name, "host") == 0: return h1AddedHost(c)
 
 proc headers*(req: Request): RequestHeaders {.inline.} =
   ## A read-only, case-insensitive view of the request headers, matching the
@@ -693,6 +703,7 @@ proc contains*(h: RequestHeaders, name: string): bool =
   do:
     for hs in c.parser.headers:               # HTTP/1: compare against the read buffer
       if h1NameMatches(c, hs, name): return true
+    return cmpIgnoreCase(name, "host") == 0 and c.parser.addedHost.len > 0
 
 # --- request trailers -------------------------------------------------------
 

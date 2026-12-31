@@ -413,7 +413,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/1.1 takes a request target in absolute form, `GET http://host/path`, as RFC 9112
   requires; it was a 404. `req.path` and `req.url` have it from the path on, and its
   host replaces that of `Host`, in `req.host` and `req.headers`. The scheme in it is
-  ignored: `req.scheme` and `req.isSecure` go by the connection. (#555)
+  ignored: `req.scheme` and `req.isSecure` go by the connection. An HTTP/1.0 request
+  without a `Host` gets that of its target. (#555)
 - An HTTP/1.1 `Host` that is not a host and port, such as `u@h`, `a/b` or `a:b`, is
   answered 400. HTTP/2 and HTTP/3 have the same rule for theirs, and now refuse a port
   that is no number too. (#555)

@@ -43,6 +43,7 @@ proc hWhere(req: Request, res: Response) {.gcsafe.} =
   proc told(req: Request): string =
     for (n, v) in req.headers:
       if n.toLowerAscii == "host": result.add " " & v
+    doAssert ("Host" in req.headers) == (result.len > 0)
     [req.path, $req.url, req.host, req.scheme, $req.isSecure, req.header("host"),
      req.headers["Host"], req.query.getOrDefault("q")].join("|") & "|" & result
   if req.param("how") == "worker":
@@ -78,6 +79,19 @@ suite "router: targets that are not a plain path":
         check r.endsWith([path, path, "a.test:81", "http", "false", "a.test:81",
                           "a.test:81", "1", " a.test:81"].join("|"))
         check seen.recv == ("/where/" & how, "q=1", "a.test:81")
+
+  test "absolute-form over HTTP/1.0 gives a request the Host that it lacks":
+    for how in ["loop", "worker"]:
+      for (fields, host) in {"": "a.test:81", "Host: b.test\r\n": "a.test:81"}:
+        let r = rawExchange(s5.port, "GET http://a.test:81/where/" & how &
+                                     " HTTP/1.0\r\nX: y\r\n" & fields & "\r\n")
+        checkpoint r
+        check r.endsWith(["", host, "http", "false", host, host, "", " " & host].join("|"))
+        discard seen.recv
+      let r = rawExchange(s5.port, "GET /where/" & how & " HTTP/1.0\r\nX: y\r\n\r\n")
+      checkpoint r
+      check r.endsWith("||http|false||||")          # none, and none left over
+      check seen.recv == ("/where/" & how, "", "")
 
   test "absolute-form without a path is /":
     check ask("GET http://a.test HTTP/1.1").endsWith("\r\n\r\n/")
