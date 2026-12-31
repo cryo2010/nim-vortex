@@ -82,7 +82,7 @@ task testchronos, "Test the chronos async adapter (needs chronos)":
   for t in ["test_adapter", "test_adapter_closures", "test_adapter_loops",
             "test_adapter_ws", "test_adapter_streams", "test_stream_block_exits",
             "test_ws_closing", "test_request_after_send", "test_handler_cap",
-            "test_endless_callbacks"]:
+            "test_endless_callbacks", "test_two_adapters"]:
     exec "nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src " &
          "-o:tests/" & t & "_chronos tests/" & t & ".nim"
 

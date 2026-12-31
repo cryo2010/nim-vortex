@@ -13,7 +13,7 @@ when defined(nimdoc):
 else:
   import std/[posix, nativesockets, net]
 import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs, ./serverstate
-from ./loops import installAsync, dispatcherDescriptors, loopOfThread
+from ./loops import installAsync, asyncAdapters, dispatcherDescriptors, loopOfThread
 when not defined(plainHttp):
   import ./transport/tls
   import ./http3/handover
@@ -443,9 +443,10 @@ proc checkDescriptors(like: SocketHandle, loops: int) =
 
 proc loopThread(arg: LoopThreadArg) {.thread, gcsafe.} =
   ## `runLoopThread`, with a dispatcher there from before the first event to after the
-  ## last. A program without an async adapter has none.
+  ## last. A program without an async adapter has none, and one with both cannot tell
+  ## yet which of them the loop will need.
   let core = arg.core
-  if installAsync == nil:
+  if asyncAdapters != 1:
     runLoopThread(arg)
     return
   var failure = ""

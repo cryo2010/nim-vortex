@@ -30,6 +30,11 @@ var installAsync*: proc (core: ptr LoopCore) {.nimcall, gcsafe.}
   ## thread calls it before the first event, and so before any code of the
   ## application's: the loop then has a dispatcher, and a pump that drives it.
 
+var asyncAdapters*: int
+  ## Internal: how many of them the program has. A loop drives one. With two it is
+  ## the one that the loop uses first, and `installAsync`, which is the last one's,
+  ## is called only for hooks and posted tasks.
+
 var dispatcherDescriptors*: int
   ## Internal: how many descriptors that dispatcher takes. Set with `installAsync`.
 

@@ -653,7 +653,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   asyncdispatch, the task or handler that needed the dispatcher failed. Each loop now
   creates it as it starts, and `start` raises if there are too few descriptors for the
   loops. With an adapter each takes 3 on Linux (4 with chronos 4.6) and 5 to 7 on macOS,
-  also in a program that imports one and never uses it.
+  also in a program that imports one and never uses it. A program that imports both
+  adapters still creates a loop's dispatcher at its first use.
   (#547)
 - `examples/hls`: a viewer that leaves over HTTP/1.1 while it waits for a playlist no
   longer keeps its connection until the server stops. Nobody answered its request, and

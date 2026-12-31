@@ -3374,15 +3374,22 @@ proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
       if c != nil: loop.closeConn(c, RequestOutcome.Aborted)
   except Exception: discard
 
+proc chooseAdapter(loop: Loop) {.inline.} =
+  ## Before code of the application's that may use async outside of any handler. A
+  ## program with one adapter has done this as the loop started.
+  if asyncAdapters > 1: installAsync(addr loop.core)
+
 proc runHook(loop: Loop, hook: LoopHook, name: string) =
   ## A hook of the application's that must not end the loop.
   if hook == nil: return
+  loop.chooseAdapter()
   try: hook(LoopHandle(core: addr loop.core))
   except Exception as e: opLog(hookError(name, e))
   loop.noWait = true
 
 proc runTask(loop: Loop, m: OutMsg) =
   ## A task posted to this loop (loops.post).
+  loop.chooseAdapter()
   try: cast[TaskRun](m.buf)(m.user, run = true)
   except Exception as e: opLog(hookError("a task posted to event loop " &
                                          $loop.core.id, e))
@@ -3392,6 +3399,7 @@ proc startLoop(loop: Loop) =
   let hook = loop.settings.onLoopStart
   var err: ref Exception
   if hook != nil:
+    loop.chooseAdapter()
     try: hook(LoopHandle(core: addr loop.core))
     except Exception as e: err = e
     loop.noWait = true

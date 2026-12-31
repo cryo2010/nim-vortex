@@ -55,7 +55,8 @@ proc takeUnread(key: ReqKey, data: var string): bool {.nimcall, gcsafe.}
 proc ensurePump*(core: ptr LoopCore) {.inline.} =
   ## Have this loop thread's dispatcher driven. Idempotent. Each loop calls it
   ## before its first event (installAsync), so that whatever the application runs
-  ## there finds it done; the entry points below do so too.
+  ## there finds it done; the entry points below do so too, for a program with both
+  ## adapters.
   noteDispatcher()
   if core.hooks.pumpHook == nil:
     core.hooks.pumpHook = pump
@@ -68,6 +69,7 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
 
 installAsync = proc (core: ptr LoopCore) {.nimcall, gcsafe.} = ensurePump(core)
 dispatcherDescriptors = descriptorsTaken
+inc asyncAdapters
 
 proc handlerLeft(ws: WebSocket) {.gcsafe, raises: [].}
 
