@@ -4,7 +4,7 @@
 ## machine instead of drifting mirrors (a divergence here is a smuggling
 ## vector: bytes one protocol accepts that another would reject).
 
-from std/strutils import strip, find, toLowerAscii
+from std/strutils import strip, find, toLowerAscii, HexDigits
 
 const tokenDelims* = {'"', '(', ')', ',', '/', ':', ';', '<', '=', '>',
                       '?', '@', '[', '\\', ']', '{', '}'}
@@ -185,16 +185,31 @@ func validTrailerField*(name, val: string): bool =
     not isFramingField(name)
 
 const
-  authorityChars = {'0'..'9', 'A'..'Z', 'a'..'z', '-', '.', '_', '~', '%', '!',
-                    '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '[', ']'}
-    ## RFC 3986 3.2.2 and 3.2.3: a host and port, with no userinfo (RFC 9113
-    ## 8.3.1 / RFC 9114 4.3.1).
+  regNameChars = {'0'..'9', 'A'..'Z', 'a'..'z', '-', '.', '_', '~', '%', '!',
+                  '$', '&', '\'', '(', ')', '*', '+', ',', ';', '='}
   schemeChars = {'0'..'9', 'A'..'Z', 'a'..'z', '+', '-', '.'}
 
-func validAuthority(s: string): bool =
-  for ch in s:
-    if ch notin authorityChars: return false
-  s.len > 0
+func validAuthority*(s: openArray[char]): bool =
+  ## Is `s` a host with an optional port (RFC 3986 3.2.2 and 3.2.3), with no userinfo?
+  ## The one rule for `Host` (RFC 9112 3.2), `:authority` (RFC 9113 8.3.1 / RFC 9114
+  ## 4.3.1) and the authority of an absolute-form target. What is in the brackets of an
+  ## IP literal is checked for its characters only.
+  var i = 0
+  if s.len > 0 and s[0] == '[':
+    inc i
+    while i < s.len and (s[i] in regNameChars or s[i] == ':'): inc i
+    if i == 1 or i == s.len or s[i] != ']': return false
+    inc i
+  else:
+    while i < s.len and s[i] in regNameChars:
+      if s[i] == '%' and not (i + 2 < s.len and s[i + 1] in HexDigits and
+                              s[i + 2] in HexDigits): return false
+      inc i
+  if i < s.len:
+    if s[i] != ':': return false
+    inc i
+    while i < s.len and s[i] in {'0'..'9'}: inc i
+  i == s.len and i > 0
 
 func validScheme(s: string): bool =
   for ch in s:

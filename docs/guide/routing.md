@@ -61,7 +61,8 @@ An unhandled `OPTIONS` on a known path is answered automatically with a 204 and
 an `Allow` header listing the resource's methods (register an `options` handler
 to override it). Registering the same `(method, path)` twice, directly or via a
 mount, raises `RouteConflictError` at registration rather than silently
-overwriting.
+overwriting. `OPTIONS *`, which asks about the server and no path, gets an empty 204
+that no route can take over.
 
 ## Mounting routers
 

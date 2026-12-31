@@ -75,6 +75,7 @@ when not defined(plainHttp):
     "a path without its slash": changed(":path", "a"),
     "an empty authority": changed(":authority", ""),
     "userinfo in the authority": changed(":authority", "u@localhost"),
+    "a port that is none": changed(":authority", "localhost:x"),
     "a scheme that is none": changed(":scheme", "1https"),
     "an unknown method": changed(":method", "G T"),
     "two hosts": good & @[("host", "a"), ("host", "a")],

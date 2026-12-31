@@ -591,6 +591,7 @@ proc path*(req: Request): string =
   do:
     result = c.rbuf.substr(int(c.parser.pathStart),
                            int(c.parser.pathStart + c.parser.pathLen) - 1)
+    if result.startsWith('?'): result.insert "/"      # http://host?query
 
 proc nextField(req: Request, trailers: bool, at: var int,
                field: var (string, string)): bool =

@@ -390,6 +390,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- HTTP/1.1 takes a request target in absolute form, `GET http://host/path`, as RFC 9112
+  requires; it was a 404. `req.path` and `req.url` have it from the path on, and its
+  host replaces that of `Host`, in `req.host` and `req.headers`. The scheme in it is
+  ignored: `req.scheme` and `req.isSecure` go by the connection. (#555)
+- An HTTP/1.1 `Host` that is not a host and port, such as `u@h`, `a/b` or `a:b`, is
+  answered 400. HTTP/2 and HTTP/3 have the same rule for theirs, and now refuse a port
+  that is no number too. (#555)
+- A request target that does not start with `/` is answered 400. `GET admin` reached the
+  route `/admin`, past a middleware that looks for that path. `OPTIONS *` is answered
+  204 by the router; it was a 404, or went to a route like `/*`. (#555)
+- `Transfer-Encoding: chunked` with a parameter, as in `chunked;a=b`, is answered 400.
+  (#555)
 - `cors()` sends `Vary: Origin` with every response that would have other headers for
   another `Origin`, preflights included. It did so only for an allowed origin, so a cache
   could keep the copy of another client, which has no CORS headers, and give it to that

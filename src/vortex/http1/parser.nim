@@ -11,7 +11,7 @@
 
 import std/httpcore
 from ../fieldrules import tokenDelims, ContentLengthResult, parseContentLength,
-  clOk, clOverflow, clMalformed, clConflict
+  clOk, clOverflow, clMalformed, clConflict, validAuthority
   # RFC 9110 5.6.2 token separators (shared with the h2 codec and h3 backend
   # so the parsers cannot drift apart on what a field name may contain).
 
@@ -55,6 +55,9 @@ type
     pos*: int                 ## scan position (end of consumed input)
     httpMethod*: HttpMethod
     pathStart*, pathLen*: int32
+                              ## the target from its path on. It starts with `?`
+                              ## for an absolute-form one with a query and no path
+    authStart, authLen: int32 ## the authority of an absolute-form target
     minor*: int8              ## HTTP/1.<minor>
     headers*: seq[HeaderSlice]
     trailers*: seq[HeaderSlice] ## chunked trailer fields (req.trailers)
@@ -134,6 +137,7 @@ proc reset*(p: var RequestParser, reqStart: int) =
   p.pos = reqStart
   p.pathStart = 0
   p.pathLen = 0
+  p.authLen = 0
   p.minor = 1
   p.headers.setLen(0)
   p.trailers.setLen(0)
@@ -187,6 +191,34 @@ proc parseMethod(p: var RequestParser, buf: openArray[char],
   else: discard
   false
 
+proc parseOtherTarget(p: var RequestParser, buf: openArray[char],
+                      start, last: int): bool =
+  ## A request target buf[start ..< last] that does not start with `/`. False if it is
+  ## none of those RFC 9112 3.2 has. The router skips empty segments, so `GET admin`
+  ## would otherwise reach the route `/admin`, past a check of the path for that.
+  template slice(first, stop: int): untyped = buf.toOpenArray(first, stop - 1)
+  if p.httpMethod == HttpConnect: return validAuthority(slice(start, last))
+  if p.httpMethod == HttpOptions and eqLit(buf, start, last - start, "*"): return true
+  # Absolute-form (3.2.2). Its scheme is what the client says, so it goes no further:
+  # req.scheme and req.isSecure tell of the connection.
+  let auth = if ieqLit(buf, start, min(last - start, 7), "http://"): start + 7
+             elif ieqLit(buf, start, min(last - start, 8), "https://"): start + 8
+             else: return false
+  var stop = auth
+  while stop < last and buf[stop] notin {'/', '?', '#'}: inc stop
+  # An http URI has a host (RFC 9110 4.2.1), and a request target no fragment.
+  if not validAuthority(slice(auth, stop)) or buf[auth] == ':': return false
+  if stop == last:                          # no path: the slash before the authority
+    p.pathStart = int32(auth - 1)
+    p.pathLen = 1
+  elif buf[stop] == '#': return false
+  else:
+    p.pathStart = int32(stop)
+    p.pathLen = int32(last - stop)
+  p.authStart = int32(auth)
+  p.authLen = int32(stop - auth)
+  true
+
 proc parseReqLine(p: var RequestParser, buf: openArray[char],
                   lineEnd: int): ParseResult =
   # buf[p.pos ..< lineEnd] is the request line without CRLF.
@@ -203,6 +235,8 @@ proc parseReqLine(p: var RequestParser, buf: openArray[char],
     if b < 0x21'u8 or b == 0x7f'u8: return p.fail(Http400)
   p.pathStart = int32(sp1 + 1)
   p.pathLen = int32(sp2 - sp1 - 1)
+  if buf[sp1 + 1] != '/' and not p.parseOtherTarget(buf, sp1 + 1, sp2):
+    return p.fail(Http400)
   # Version: exactly "HTTP/1.0" or "HTTP/1.1"
   let vs = sp2 + 1
   if lineEnd - vs != 8 or not (buf[vs] == 'H' and buf[vs+1] == 'T' and
@@ -266,7 +300,13 @@ proc processHeader(p: var RequestParser, buf: openArray[char],
       prevChunked = isChunked
       lastChunked = isChunked
       inc codings
-      while i < last and buf[i] != ',': inc i    # skip parameters to next comma
+      # Skip parameters to the next comma. chunked has none, and an error is what
+      # RFC 9112 7.1 wants of one that does; a quoted string may hide a comma. Both
+      # are read differently by a proxy that sees another coding there.
+      while i < last and buf[i] != ',':
+        if buf[i] == '"' or isChunked and buf[i] notin {' ', '\t'}:
+          return p.fail(Http400)
+        inc i
     if codings == 0 or chunkedNonFinal: return p.fail(Http400)
     # `chunked` as the final coding makes the message well-framed regardless of
     # any preceding codings (RFC 9112 6.1): e.g. `gzip, chunked` frames as
@@ -291,11 +331,10 @@ proc processHeader(p: var RequestParser, buf: openArray[char],
     # RFC 9112 3.2: reject more than one Host field (smuggling guard).
     if p.seenHost: return p.fail(Http400)
     p.seenHost = true
-    # The Host value is a uri-host[:port] (RFC 9112 3.2 / 9110 4): whitespace
-    # or controls make it invalid.
-    for i in h.valStart ..< h.valStart + h.valLen:
-      if uint8(buf[i]) <= 0x20'u8 or uint8(buf[i]) == 0x7f'u8:
-        return p.fail(Http400)
+    # Empty is what a client sends that has no authority (RFC 9112 3.2).
+    if h.valLen > 0 and not validAuthority(
+        buf.toOpenArray(int(h.valStart), int(h.valStart + h.valLen) - 1)):
+      return p.fail(Http400)
   prNeedMore
 
 proc parseHeaderLine(p: var RequestParser, buf: openArray[char],
@@ -357,6 +396,13 @@ proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
           # RFC 9112 3.2: an HTTP/1.1 request MUST carry a Host field.
           if p.minor == 1 and not p.seenHost:
             return p.fail(Http400)
+          if p.authLen > 0:
+            # The target's authority replaces what Host says (RFC 9112 3.2.2), in the
+            # headers too, so that nothing can go by the other.
+            for h in p.headers.mitems:
+              if ieqLit(buf, h.nameStart, h.nameLen, "host"):
+                h.valStart = p.authStart
+                h.valLen = p.authLen
           p.pos = nl + 1
           p.bodyStart = p.pos
           p.maxBody = limits.maxBodySize

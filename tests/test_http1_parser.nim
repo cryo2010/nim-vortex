@@ -118,7 +118,100 @@ suite "headers":
       check res == prError
       check p.errorStatus == Http400
 
+proc hostOf(p: RequestParser, data: string): string =
+  for i in 0 ..< p.headers.len:
+    let (n, v) = p.headerOf(data, i)
+    if cmpIgnoreCase(n, "host") == 0: return v
+
+const
+  goodHosts = ["localhost", "a.test:8080", "a.test:", "127.0.0.1:80", "[::1]", "[::1]:8443",
+               "[fe80::1%25en0]", "[v1.a:b]", "my_host", "xn--bcher-kva.example",
+               "a.test.", "a%20b", "a!$&'()*+,;=~", "A.Test"]
+  badHosts = ["u@h", "u:p@h", "a/b", "http://a", "a:b", "a:80:80", "::1", "[::1", "[]",
+              "[::1]x", "[::1]:x", "[a/b]", "a]", "a?b", "a#b", "a\\b", "a%2", "a%zz",
+              "<a>", "a\"b", "b\xc3\xbccher"]
+
+suite "the request target (RFC 9112 3.2)":
+  test "absolute-form: the path is what follows the authority, which replaces Host":
+    for (target, path) in {"http://a.test:81/x?q=1": "/x?q=1", "http://a.test:81/": "/",
+                           "HTTPS://a.test:81//x": "//x", "http://a.test:81": "/",
+                           "http://a.test:81?q=http://b/": "?q=http://b/"}:
+      for host in ["b.test", "", "a.test:81"]:
+        let data = "GET " & target & " HTTP/1.1\r\nX: y\r\nhOsT: " & host & "\r\nZ: z\r\n\r\n"
+        for (res, p, _) in [parseAll(data), parseByByte(data)]:
+          checkpoint data
+          check res == prComplete
+          check p.pathOf(data) == path
+          check p.hostOf(data) == "a.test:81"
+          check p.headers.len == 3
+          check p.headerOf(data, 2) == ("Z", "z")
+
+  test "absolute-form still needs one good Host, and does not outlive its request":
+    for (host, ok) in {"": false, "Host: a\r\nHost: a\r\n": false,
+                       "Host: u@a\r\n": false, "Host: a\r\n": true}:
+      let (res, p, _) = parseAll("GET http://a/ HTTP/1.1\r\n" & host & "\r\n")
+      check (res == prComplete) == ok
+      if not ok: check p.errorStatus == Http400
+    let data = "GET http://a/1 HTTP/1.1\r\nHost: b\r\n\r\nGET /2 HTTP/1.1\r\nHost: c\r\n\r\n"
+    var p: RequestParser
+    p.reset(0)
+    var body = ""
+    check p.parse(data, data.len, limits(), body) == prComplete
+    check p.hostOf(data) == "a"
+    p.reset(p.pos)
+    check p.parse(data, data.len, limits(), body) == prComplete
+    check p.hostOf(data) == "c"
+
+  test "absolute-form takes an authority by the rule for Host":
+    for h in goodHosts:
+      let data = "GET http://" & h & "/p HTTP/1.1\r\nHost: x\r\n\r\n"
+      let (res, p, _) = parseAll(data)
+      checkpoint h
+      check res == prComplete
+      check p.hostOf(data) == h
+    for h in badHosts:
+      if '/' in h or '?' in h: continue          # end the authority here
+      let (res, p, _) = parseAll("GET http://" & h & "/p HTTP/1.1\r\nHost: x\r\n\r\n")
+      checkpoint h
+      check res == prError
+      check p.errorStatus == Http400
+
+  test "a target of no known form is rejected":
+    for line in ["GET x", "GET admin", "GET ?q", "GET *", "GET http:/a/x", "GET http:///x",
+                 "GET http://:80/x", "GET http://", "GET http://a#f", "GET http:a", "GET http",
+                 "GET ftp://a/x", "GET //a/x http://b", "GET a.test:80", "OPTIONS **",
+                 "OPTIONS *?q", "CONNECT http://a:1/", "CONNECT u@a:1"]:
+      let (res, p, _) = parseAll(line & " HTTP/1.1\r\nHost: x\r\n\r\n")
+      checkpoint line
+      check res == prError
+      check p.errorStatus == Http400
+
+  test "asterisk-form for OPTIONS and authority-form for CONNECT stay as they are":
+    for (line, target) in {"OPTIONS *": "*", "CONNECT a.test:443": "a.test:443",
+                           "CONNECT [::1]:443": "[::1]:443"}:
+      let data = line & " HTTP/1.1\r\nHost: x\r\n\r\n"
+      let (res, p, _) = parseAll(data)
+      check res == prComplete
+      check p.pathOf(data) == target
+      check p.hostOf(data) == "x"
+
 suite "Host header (RFC 9112 3.2)":
+  test "a Host that is no host and port is rejected, also over HTTP/1.0":
+    for h in badHosts:
+      for minor in ["0", "1"]:
+        let (res, p, _) = parseAll("GET / HTTP/1." & minor & "\r\nHost: " & h & "\r\n\r\n")
+        checkpoint h
+        check res == prError
+        check p.errorStatus == Http400
+
+  test "IP literals, ports, an empty Host and unusual names are accepted":
+    for h in @goodHosts & @["", ":8080"]:
+      let data = "GET / HTTP/1.1\r\nHost: " & h & "\r\n\r\n"
+      let (res, p, _) = parseAll(data)
+      checkpoint h
+      check res == prComplete
+      check p.hostOf(data) == h
+
   test "HTTP/1.1 without Host is rejected":
     let (res, p, _) = parseAll("GET / HTTP/1.1\r\n\r\n")
     check res == prError
@@ -225,6 +318,20 @@ suite "bodies":
       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
     check res == prComplete
     check p.chunked
+
+  test "a parameter of chunked, or a quoted one of another coding, is rejected":
+    for te in ["chunked;a=b", "chunked;", "chunked ;a", "chunked x", "chunked;q=1, chunked",
+               "gzip;a=\"b, chunked", "gzip;a=\", chunked\""]:
+      let (res, p, _) = parseAll("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: " &
+                                 te & "\r\n\r\n0\r\n\r\n")
+      checkpoint te
+      check res == prError
+      check p.errorStatus == Http400
+    for te in ["chunked ,", ", Chunked", "gzip;q=1 , chunked"]:
+      let (res, _, _) = parseAll("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: " &
+                                 te & "\r\n\r\n0\r\n\r\n")
+      checkpoint te
+      check res == prComplete
 
   test "duplicate Transfer-Encoding header lines rejected (400)":
     # Two TE field lines combine into one coding list, leaving chunked non-final

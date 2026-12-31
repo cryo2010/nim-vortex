@@ -363,6 +363,11 @@ proc route*(router: Router, req: Request, res: Response) {.gcsafe.} =
   ## parameters become req.params.
   var m: Matcher
   let node = router.matchPath(req, m)        # ptr into the shared trie
+  if m.path == "*" and req.method == HttpOptions:
+    # The server as a whole, not a path (RFC 9110 9.3.7): a ping. A route like `/*` or
+    # `/:id` may have matched, which would take it for one.
+    res.send(HttpCode(204), "")
+    return
   if node == nil:
     router.notFound(req, res)
     return

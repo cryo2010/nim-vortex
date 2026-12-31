@@ -754,7 +754,7 @@ The `Request` object passed into the handler contains the content and metadata r
 | Member | Type | Description |
 |--------|--------|---------------|
 | `req.method` | `HttpMethod` | request method (`HttpGet`, `HttpPost`, …) |
-| `req.path` | `string` | raw request target, query string included |
+| `req.path` | `string` | raw request target, query string included; of an absolute-form one (`GET http://a/x?y`) from the path on |
 | `req.url` | `Uri` | parsed target; `req.url.path` excludes the query (lazy, cached) |
 | `req.query` | `Table[string, string]` | decoded query params, last value wins (lazy, cached) |
 | `req.headers[name]` | `string` | one header, case-insensitive; "" if absent. `name in req.headers` tests presence; `for (n, v) in req.headers` iterates (pseudo-headers skipped). Read-only view (no allocation) mirroring `res.headers[name]` |
@@ -768,7 +768,7 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.mediaType` | `string` | Content-Type media type without parameters (`"application/json"`); "" if absent |
 | `req.contentLength` | `int` | body length in bytes |
 | `req.accepts(offered…)` | `string` | best of `offered` per `Accept` (q-values, `type/*`, `*/*`); "" if none, first offer if no header. Also `req.acceptsLanguage` / `req.acceptsCharset` |
-| `req.host` | `string` | forwarded host behind a trusted proxy (`X-Forwarded-Host` / RFC 7239 `Forwarded`), else `:authority` (h2/h3) or `Host` (h1) |
+| `req.host` | `string` | forwarded host behind a trusted proxy (`X-Forwarded-Host` / RFC 7239 `Forwarded`), else `:authority` (h2/h3), or `Host` (h1), which the authority of an absolute-form target replaces |
 | `req.scheme` | `string` | `"https"` / `"http"` for the original request — the trusted proxy's forwarded proto if any, else the connection's own scheme (for absolute URLs / redirects behind a TLS terminator) |
 | `req.origin` | `string` | `Origin` header |
 | `req.originAllowed(allowed, allowMissing = false)` | `bool` | Origin allowlist check (CSWSH defense) |
@@ -1193,7 +1193,8 @@ An unhandled `OPTIONS` on a known path is answered automatically with a 204 and
 an `Allow` header listing the resource's methods (register an `options` handler
 to override it). Registering the same `(method, path)` twice, directly or via a
 mount, raises `RouteConflictError` at registration rather than silently
-overwriting.
+overwriting. `OPTIONS *`, which asks about the server and no path, gets an empty 204
+that no route can take over.
 
 Compose routers by mounting one under a prefix with `use`:
 

@@ -85,7 +85,7 @@ proc setTarget*(info: var RequestInfo, target: string) =
   let q = target.find('?')
   if q < 0: info.path = target
   else:
-    info.path = target[0 ..< q]
+    info.path = if q == 0: "/" else: target[0 ..< q]    # http://host?query
     info.query = target[q + 1 .. ^1]
 
 proc setHead*(life: RequestLife, headers: openArray[(string, string)]) =
