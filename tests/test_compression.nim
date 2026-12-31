@@ -19,13 +19,20 @@ when not defined(httpGzip):
   echo "SKIP: gzip response compression needs -d:httpGzip"
   quit 0
 
-import std/[unittest, os, osproc, strutils, httpcore, net, atomics, options, times]
+import std/[unittest, os, osproc, strutils, httpcore, net, atomics, options, times,
+            random]
 import vortex/[settings, request, server, routing, staticfiles]
 import ./helper
 
 let curlBin = requireCurl()
 
 const bigText = "The quick brown fox jumps over the lazy dog. ".repeat(120)  # ~5 KiB
+
+let noise = block:               # of a compressible type, but gzip makes it no smaller
+  var r = initRand(1)
+  var s = newString(3000)
+  for ch in s.mitems: ch = char(r.rand(255))
+  s
 
 var keptRes: Response            # a parked handle (plain words, no GC'd fields)
 var keptReady: Atomic[bool]      # /park stored keptRes
@@ -108,6 +115,14 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   of "/pending-type":
     res.headers["Content-Type"] = "image/png"
     res.send(Http200, bigText)
+  of "/noise":
+    {.cast(gcsafe).}: res.send(Http200, noise)
+  of "/own-vary":
+    res.send(Http200, bigText, @[("Vary", "Accept-Encoding, Cookie")])
+  of "/stream":
+    res.sendHead(Http200, "text/plain")
+    discard res.write(bigText)
+    res.finish()
   else:        res.send(Http404)
 
 let tmp = getTempDir() / "vortex_gzip_" & $getCurrentProcessId()
@@ -127,7 +142,7 @@ r.head("/assets/*", sh)
 for p in ["/big", "/small", "/png", "/worker", "/park", "/answer-kept", "/app",
           "/content", "/own-206", "/own-206-stream", "/pending", "/pending-worker",
           "/pending-stream", "/pending-encoded", "/pending-encoded-worker",
-          "/pending-type"]:
+          "/pending-type", "/noise", "/own-vary", "/stream"]:
   r.get(p, RequestHandler(handler))
 var srv = newVortex(r.toHandler(),
   initVortexConfig(numThreads = 1, workerThreads = 2, compress = true)).start(0)
@@ -406,6 +421,35 @@ proc rangeSuite(proto, exe, origin: string) =
       check head.field("content-type") == "image/png"
       check head.field("content-encoding") == ""
       check body == bigText
+
+    test "every response that Accept-Encoding decides about says so, compressed or not":
+      for coding in ["", "identity", "gzip;q=0", "gzip"]:
+        let asked = "Accept-Encoding:" & (if coding.len > 0: " " & coding else: "")
+        for path in ["/big", "/worker", "/noise", "/stream", "/content", "/assets/doc.txt",
+                     "/assets/large.txt"]:
+          for how in ["", " -I"]:
+            let (head, _) = get(path & how, asked)
+            checkpoint path & how & " " & coding & "\n" & head
+            check " 200" in head.splitLines[0]
+            check head.field("content-encoding") ==
+              (if coding == "gzip" and path != "/noise": "gzip" else: "")
+            check head.field("vary") == "accept-encoding"
+        for path in ["/pending", "/pending-worker", "/pending-stream"]:
+          check get(path, asked)[0].field("vary") == "Origin, accept-encoding"
+        check get("/own-vary", asked)[0].field("vary").toLowerAscii ==
+          "accept-encoding, cookie"
+        for path in ["/assets/doc.txt", "/assets/large.txt", "/content"]:
+          let tag = get(path)[0].field("etag")
+          for (cond, code) in {"If-None-Match: " & tag: " 304", "Range: bytes=1-9": " 206"}:
+            let (head, _) = get(path, asked, cond)
+            checkpoint path & " " & coding & "\n" & head
+            check code in head.splitLines[0]
+            check head.field("vary") == "accept-encoding"
+        # Never compressed, whatever the client accepts.
+        for path in ["/small", "/png", "/pending-encoded", "/own-206", "/assets/doc.bin",
+                     "/assets/tiny.txt"]:
+          checkpoint path
+          check get(path, asked)[0].field("vary") == ""
 
     test "HEAD says what GET does, small, compressed or streamed":
       for name in ["tiny.txt", "doc.txt", "large.txt"]:

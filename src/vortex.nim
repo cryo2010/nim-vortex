@@ -41,7 +41,7 @@ export request except closeDue, dispatchBlockingData, dispatchBlockingResult,
                       failRequest, addDrainWaiter, turnSpent, attachSink,
                       promptBody, BodySink, noteRoute, reportError,
                       handlerRaised, setBodyLimit,
-                      withPending, codingFor, codedHeaders,
+                      withPending, codingFor, codedHeaders, varyByCoding,
                       cutStreamed, ownsConnection, dropRanges
 export clientjson
 export server

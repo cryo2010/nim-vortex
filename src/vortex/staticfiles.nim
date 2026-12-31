@@ -226,7 +226,9 @@ proc serveResolved(req: Request, res: Response, data: string)
   let condLastMod = if useLastMod: some(mtime) else: none(Time)
   let mime = if contentType.len > 0: contentType else: mimeType(real)
   # Whether the whole file would go out compressed, see serveContent (#490).
-  let coded = res.codingFor(200, mime, size, res.withPending(hdrs)).len > 0
+  let (varies, coding) = res.codingFor(200, mime, size, res.withPending(hdrs))
+  let coded = coding.len > 0
+  if varies: hdrs = varyByCoding(hdrs)          # a 304 and a 206 too
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       condEtag, condLastMod, req.method in {HttpGet, HttpHead})

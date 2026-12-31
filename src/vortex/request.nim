@@ -1791,17 +1791,27 @@ proc withPending*(res: Response,
   @headers
 
 proc codingFor*(res: Response, code: int, contentType: string, length: int64,
-                headers: openArray[(string, string)]): string =
+                headers: openArray[(string, string)]):
+               tuple[varies: bool, coding: string] =
   ## Internal: the content coding the server applies to this response, or "" if it
-  ## goes out as it is. `length` is -1 for a body of unknown length. `headers` are
-  ## all of the response (see withPending).
+  ## goes out as it is. `varies` if the client's Accept-Encoding decided that, which
+  ## the response then has to say (varyByCoding). `length` is -1 for a body of unknown
+  ## length. `headers` are all of the response (see withPending).
   when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
     # A 206 of several ranges has its Content-Range fields in the body (#490).
     if not res.core.config.compress or code == 206 or
         length in 0'i64 ..< compressMinSize or
         not compressibleType(contentType) or encodingSettled(headers):
-      return ""
-    result = chooseEncoding(res.request)
+      return
+    result = (true, chooseEncoding(res.request))
+
+proc varyByCoding*(headers: openArray[(string, string)]): seq[(string, string)] =
+  ## Internal: `headers` for a response whose coding goes by the client's
+  ## Accept-Encoding, compressed or not: without the `Vary`, a cache may give the copy
+  ## of one client to another.
+  var all = ResponseHeaders(s: @headers)
+  all["vary"] = "accept-encoding"             # joins one that is there
+  all.s
 
 proc codedHeaders*(headers: openArray[(string, string)],
                    coding: string): seq[(string, string)] =
@@ -1810,17 +1820,13 @@ proc codedHeaders*(headers: openArray[(string, string)],
   ## application's entity tag names, so the tag becomes a weak one (RFC 9110
   ## 8.8.3): it still answers If-None-Match with a 304, and no longer lets
   ## If-Range join parts of two codings. Ranges are not offered (#490).
-  var vary = ""
   for (n, v) in headers:
     case n.toLowerAscii
     of "accept-ranges": discard
     of "etag": result.add (n, if v.startsWith("W/"): v else: "W/" & v)
-    of "vary": vary.add (if vary.len > 0: ", " else: "") & v
     else: result.add (n, v)
   if coding.len > 0: result.add ("content-encoding", coding)
-  if "accept-encoding" notin vary.toLowerAscii:
-    vary.add (if vary.len > 0: ", " else: "") & "accept-encoding"
-  result.add ("vary", vary)
+  result = varyByCoding(result)
 
 proc toHeaderPairs(j: JsonNode): seq[(string, string)] =
   ## Header pairs from a JSON object: string values pass through, others are
@@ -1839,8 +1845,8 @@ proc sendBody(res: Response, code: HttpCode, body: openArray[char],
     if res.core.config.compress and body.len >= compressMinSize:
       let all = res.withPending(headers)
       let allCt = contentTypeOf(all)
-      let enc = res.codingFor(int(code), if allCt.len > 0: allCt else: defaultCt,
-                              body.len, all)
+      let (varies, enc) = res.codingFor(
+        int(code), if allCt.len > 0: allCt else: defaultCt, body.len, all)
       var packed = ""
       when defined(httpBrotli):
         if enc == "br": packed = brotli(body)
@@ -1852,6 +1858,9 @@ proc sendBody(res: Response, code: HttpCode, body: openArray[char],
         # A Content-Type set in res.headers wins over `writeCt`, as ever.
         sendRaw(res, code, packed, if allCt.len > 0: "" else: writeCt,
                 codedHeaders(all, enc), akCompressed)
+        return
+      if varies:
+        sendRaw(res, code, body, writeCt, varyByCoding(headers))
         return
   sendRaw(res, code, body, writeCt, headers)
 
@@ -2100,7 +2109,9 @@ proc serveContent*(req: Request, res: Response, body: openArray[char],
   # Whether the whole body would go out compressed (#490): then its 304 has the
   # headers of that response, and a date in If-Range is no proof that the client's
   # part is of the uncompressed one, as both have the same Last-Modified.
-  let coded = res.codingFor(200, contentType, size, res.withPending(hdrs)).len > 0
+  let (varies, coding) = res.codingFor(200, contentType, size, res.withPending(hdrs))
+  let coded = coding.len > 0
+  if varies: hdrs = varyByCoding(hdrs)          # a 304 and a 206 too
   case evalPreconditions(req.header("if-match"), req.header("if-none-match"),
       req.header("if-modified-since"), req.header("if-unmodified-since"),
       etag, lastModified, isGetHead)
@@ -2658,8 +2669,9 @@ proc sendHead*(res: Response, code: HttpCode, contentType = "",
     # Negotiate streaming compression up front: it drops Content-Length (the
     # compressed size is unknown -> chunked) and adds Content-Encoding + Vary.
     let wireCt = if ct.len > 0: ct else: contentTypeOf(userHeaders)
-    let enc = res.codingFor(int(code), wireCt, contentLength, userHeaders)
+    let (varies, enc) = res.codingFor(int(code), wireCt, contentLength, userHeaders)
     if enc.len > 0: userHeaders = codedHeaders(userHeaders, enc)
+    elif varies: userHeaders = varyByCoding(userHeaders)
     # Inject the security-headers baseline here too (a streaming response's head;
     # merged once, not per chunk).
     let hdrs = withSecHeaders(res.core, userHeaders)

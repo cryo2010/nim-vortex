@@ -390,6 +390,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- With `compress`, a response that would have been compressed for another client has
+  `Vary: Accept-Encoding` too, as do its `304` and a `206` of the same content. Only the
+  compressed one had it, so a shared cache that saw the other first could give that to
+  everyone. (#584)
 - HTTP/1.1 takes a request target in absolute form, `GET http://host/path`, as RFC 9112
   requires; it was a 404. `req.path` and `req.url` have it from the path on, and its
   host replaces that of `Host`, in `req.host` and `req.headers`. The scheme in it is
