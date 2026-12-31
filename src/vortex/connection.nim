@@ -464,7 +464,8 @@ type
     turnQueued*: bool         ## it is in Loop.turns
     # HTTP/1-only streaming state; the shared flags/callbacks live in `rs`.
     respFraming*: RespFraming ## how the open streaming body is delimited
-    respBackedUp*: bool       ## write() reported backpressure; onDrain pending
+    respBackedUp*: bool       ## write() reported backpressure, or an onDrain waits
+                              ## for wbuf to be empty
     drainQueued*: bool        ## HTTP/1: its onDrain waits in LoopCore.laters
     bodyFed*: int             ## body bytes already delivered to onBody
     bodyUnacked*: int         ## manualAck streaming body: bytes delivered to

@@ -398,6 +398,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
   none for the life of the connection. (#561)
+- Over HTTP/1.1 a `res.onDrain` callback that was registered while nothing was queued,
+  before `sendHead`, was never called, so a response that the callback begins never
+  came. It is called on the next pass of the loop, as over HTTP/2 and HTTP/3, or once
+  the responses before it have left. If it raises before there is a head, the request
+  is answered `500` instead of never (#574).
 - An HTTP/1.1 response that is cut (`res.abort`, a handler that raises after the
   head, a file that ends early) no longer takes the end of the responses before it
   along, when the client is slow to read a pipeline: those arrive whole, and then
@@ -3027,6 +3032,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `res.send`, `res.sendHead` or an exception right after `res.sendFile` no longer
     replaces the file, and `res.ended` is true from that call on. To answer something
     else, decide before it. (#578)
+  - Over HTTP/1.1 `res.onDrain` before `sendHead` no longer waits for the head: with
+    nothing queued the callback runs on the next pass of the loop, as over HTTP/2 and
+    HTTP/3. A producer that sends the head later has to register again, or after it.
+    (#574)
   - `res.write` returns false also to give other connections a turn, and `onDrain`
     follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
     (#502, #505)

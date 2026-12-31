@@ -1520,7 +1520,7 @@ proc fireAnsweredDrain(core: ptr LoopCore, c: ptr Connection) {.raises: [].} =
   ## the response is over (#408). On HTTP/1.1 `bufferedAmount` is the whole
   ## connection's pending output, so `await res.drained()` (or `res.onDrain`)
   ## can register before any head while an earlier pipelined response is still
-  ## queued; only sendHead arms such a registration, and a buffered `send`
+  ## queued, and a buffered `send`
   ## used to go straight on to the keep-alive reset, which dropped the callback
   ## with the rest of the request state, so the coroutine stayed parked for
   ## good. Fired after `responded` is set, so the callback observes
@@ -2718,11 +2718,10 @@ proc queueDrainKick(core: ptr LoopCore, rs: ptr RequestState,
 
 proc h1ArmHeadDrain(res: Response) {.raises: [].} =
   ## HTTP/1.1 half of onDrain's arming for a registration made BEFORE the head
-  ## (#403): onDrain marks c.respBackedUp only on a streaming response, so a
-  ## callback registered first sat unmarked, and flushOut never fired it once
-  ## the body backed up. Mark it now that the response streams, AFTER the head's
-  ## own flush so it is not fired inside sendHead, and owe it a loop pass in
-  ## case the buffer is already empty and no drain event will come.
+  ## (#403) and not fired yet. Mark it AFTER the head's own flush, before which
+  ## openHead cleared the mark, so that it is not fired inside sendHead, and owe
+  ## it a loop pass in case the buffer is already empty and no drain event will
+  ## come.
   let c = liveConn(res)
   if c == nil or c.rs.onRespDrain == nil or not c.rs.respStreaming: return
   c.respBackedUp = true
@@ -2868,6 +2867,7 @@ proc openHead(res: Response, code: HttpCode, contentType: string,
       kickConn(res)
       return
     c.rs.noteStatus(int(code))
+    c.respBackedUp = false              # see h1ArmHeadDrain
     if c.parser.httpMethod == HttpHead:
       # HEAD carries no body. The caller declared a length (file serving):
       # report it as the Content-Length a GET would return -- length-delimited
@@ -3156,13 +3156,13 @@ proc armDrain(res: Response, rs: ptr RequestState) =
   ## delivers it, and queue one loop pass (runDrainKicks) that fires it if the
   ## response is already fully drained, for when no event is owed at all.
   ## h3 needs no mark (its writable callback checks the backlog, not a flag), only
-  ## the loop pass. An h1 registration made before the head is marked by sendHead
-  ## (h1ArmHeadDrain).
+  ## the loop pass.
   if res.fd >= 0:
     let c = liveConn(res)
     if c != nil:
       if res.stream != 0: h2ArmDrain(c, res.stream)
       elif c.rs.respStreaming: c.respBackedUp = true
+      # else runDrainKicks marks it, so that sendHead does not call it.
   queueDrainKick(res.core, rs, reqKey(res.fd, res.gen, res.stream, res.serial))
 
 proc setDrain(res: Response, cb: proc(res: Response) {.gcsafe.}) {.gcsafe.}
@@ -3230,8 +3230,10 @@ proc setDrain(res: Response, cb: proc(res: Response) {.gcsafe.}) =
     forgetReported()
     try: captured(held)
     except Exception as e:
-      Request(core: held.core, fd: held.fd, gen: held.gen, stream: held.stream,
-              serial: held.serial).reportError(e)
+      let req = Request(core: held.core, fd: held.fd, gen: held.gen,
+                        stream: held.stream, serial: held.serial)
+      req.reportError(e)
+      if not held.responded: req.failRequest()   # there is nothing to cut
       raise
   armDrain(res, rs)
 
@@ -3311,11 +3313,11 @@ proc runDrainKicks*(core: ptr LoopCore): int {.discardable, raises: [].} =
           core.hooks.flushHook(core.loopPtr, fd, gen)
         if not core.callDrain(cb, fd, gen, stream): cut()
         continue
-      # h1: drained means the write buffer is empty. With bytes still queued,
-      # mark the response (a registration made before sendHead, or one the
-      # flag missed) so the write interest flushOut armed delivers it. Before
-      # the head, sendHead marks it (h1ArmHeadDrain).
-      if not c.rs.respStreaming: continue
+      # h1: drained means the write buffer is empty. With bytes still queued, of
+      # an earlier response if this one has no head yet, mark the response so
+      # that the write interest flushOut armed delivers it. A WebSocket's is left
+      # to the teardown, as over HTTP/2.
+      if c.ws != nil: continue
       if pendingOut(c) > 0:
         c.respBackedUp = true
         continue

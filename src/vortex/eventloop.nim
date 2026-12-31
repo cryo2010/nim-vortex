@@ -1309,7 +1309,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
     elif c.ws != nil:
       wsDrained(addr loop.core, c)
       return
-    elif c.rs.respStreaming and c.respBackedUp:
+    elif c.respBackedUp:                    # HTTP/1, with or without a head
       if c.rs.onRespDrain != nil and loop.core.deep:
         if not c.drainQueued:
           c.drainQueued = true

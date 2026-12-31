@@ -203,7 +203,7 @@ and earns fewer drain callbacks than a 64 KiB one), and no chunk size can
 stall the stream.
 
 An `onDrain` callback that raises, `s.onDrain` of an SSE stream too, cuts its
-response as `res.abort()` does, and [`onError`](/guide/observability#exceptions-onerror) hears of the
+response as `res.abort()` does (`500` if it had no head yet), and [`onError`](/guide/observability#exceptions-onerror) hears of the
 exception. Other requests of an HTTP/2 or HTTP/3 connection go on.
 
 An `onBody`, `onDrain` or WebSocket `onClose` callback may end or write to another
