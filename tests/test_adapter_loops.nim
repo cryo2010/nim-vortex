@@ -323,3 +323,28 @@ suite suiteName & "no descriptor left":
       check ticks.load == accepted
       check openFds() == before
     check told > 0
+
+  test "but it asks for no more than they take":
+    const loops = 8
+    let cfg = initVortexConfig(numThreads = loops, workerThreads = 1, shutdownGrace = 1)
+    let before = openFds()
+    let srv = newVortex(app.toHandler, cfg).start(0)
+    let need = openFds().len - before.len      # listeners, wakeups, selectors, dispatchers
+    srv.close()
+    checkpoint $need & " descriptors for " & $loops & " loops"
+    var limit = 0                              # with `need` free ones below it
+    var free = 0
+    while free < need:
+      if cint(limit) notin before: inc free
+      inc limit
+    for i in 1 .. 3:
+      let tight = newVortex(app.toHandler, cfg)
+      withFdLimit(limit):
+        tight.start(0)
+        for loop in tight.loops:
+          check loop.post(proc () {.nimcall, gcsafe.} = discard)
+      tight.close()
+      check openFds() == before
+    withFdLimit(limit - 1):
+      expect CatchableError: newVortex(app.toHandler, cfg).start(0)
+    check openFds() == before

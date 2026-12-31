@@ -487,9 +487,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   up its file descriptors. With chronos, an event loop ended if the first task posted to
   it (`loop.post`) ran while there was no descriptor for its dispatcher; with
   asyncdispatch, the task or handler that needed the dispatcher failed. Each loop now
-  creates it as it starts, and `start` raises if there are too few descriptors for
-  that. It takes one to four a loop, also in a program that imports an adapter and
-  never uses it.
+  creates it as it starts, and `start` raises if there are too few descriptors for the
+  loops. With an adapter each takes 3 on Linux (4 with chronos 4.6) and 5 to 7 on macOS,
+  also in a program that imports one and never uses it.
   (#547)
 - `examples/hls`: a viewer that leaves over HTTP/1.1 while it waits for a playlist no
   longer keeps its connection until the server stops. Nobody answered its request, and
@@ -1440,21 +1440,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and outside `-d:chronosStrictReentrancy` an idle dispatcher always keeps the
   sentinel entry `poll()` re-queues: the assertion fired, the teardown
   swallowed it, and the dispatcher stayed in chronos's threadvar, which nothing
-  frees when the thread exits. The teardown now empties the queue first. The
-  pump's idle check, since #412, also created a dispatcher itself
-  (`getThreadDispatcher()` creates one on first use); the pump, the loop's
-  dispatcher-fd registration and the teardown now leave the dispatcher alone
-  until the adapter has handed it work, on both adapters; on asyncdispatch
-  that now means once the dispatcher exists, so a dispatcher that could not be
-  created (the accept had taken the process's last descriptor, and opening its
-  kqueue or epoll fd failed with EMFILE) no longer ends the loop thread, where
-  the pump's next request for it raised `Too many open files` out of the loop:
-  the request whose handler hit it is answered 500, and the loop serves the
-  next one once a descriptor is free. A loop thread that
-  has run an adapter handler still gets one, even if every handler completed
-  without suspending, since such a handler may have detached a task onto it
-  that only the pump will drive and neither runtime can say whether it did
-  without creating the dispatcher; its teardown now releases it.
+  frees when the thread exits. The teardown now empties the queue first, and
+  releases the dispatcher that each loop creates as it starts (see
+  #547) even if no handler ever suspended.
   Both adapters also leaked the storage of their thread-local reader tables
   (2.5 KB each once a loop thread had streamed a request body or read a
   WebSocket through the adapter); the teardown now frees them. A worker

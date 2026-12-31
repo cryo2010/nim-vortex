@@ -24,6 +24,14 @@ app.get("/", hello)
 app.serve(8080, config = config)
 ```
 
+## File descriptors
+
+With `vortex/asyncdispatch` or `vortex/chronos` each event loop opens its file
+descriptors as it starts, besides its listeners: 3 on Linux (4 with chronos 4.6), and 6
+on macOS (5 with chronos, 7 with 4.6). `start` and `serve` raise an `OSError` if there
+are not so many free. Raise the limit (`ulimit -n`) then, or lower `numThreads`; every
+connection takes one more.
+
 ## Stopping a server
 
 End a server you `start`ed with `close()`. Dropping the last reference to it does

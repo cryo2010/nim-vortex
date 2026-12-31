@@ -390,30 +390,10 @@ proc teardownResources(server: var Server) =
       free(cast[ptr Handover](server.handover))
       server.handover = nil
 
-const loopDescriptors = when defined(linux): 4 else: 8
-  ## What a loop with an async adapter opens as it starts, at most: its wakeup, its
-  ## selector and the dispatcher, whose parts differ between adapters and versions.
-
-proc checkDescriptors(like: SocketHandle, loops: int) =
-  ## Raise unless there are enough of them for `loops` event loops. Asked before any
-  ## loop starts, and not left to the dispatchers: chronos 4.6 frees a dispatcher
-  ## that gets a selector and no wakeup descriptor twice, and leaks the selector.
-  let needed = loops * loopDescriptors
-  var taken = newSeqOfCap[cint](needed)
-  var failure: cint
-  while failure == 0 and taken.len < needed:
-    let fd = fcntl(cint(like), F_DUPFD_CLOEXEC, 0)
-    if fd >= 0: taken.add fd
-    else: failure = posix.errno
-  for fd in taken: discard posix.close(fd)
-  if failure != 0:
-    raiseOSError(OSErrorCode(failure), $loops & " event loops with an async adapter" &
-      " need " & $needed & " free file descriptors, there are " & $taken.len)
-
 proc prepareAsync(core: ptr LoopCore) =
   ## Have the async adapter create this loop thread's dispatcher; raises if it cannot.
   ##
-  ## That takes descriptors, one to four of them. The adapters would create it at the
+  ## That takes descriptors, up to `dispatcherMost`. The adapters would create it at the
   ## first use of async on the loop, which is any time later, a task posted to the
   ## loop included, and a client can use up the process's descriptors until then:
   ## the chronos adapter's pump then raised, which ended the loop. With asyncdispatch
@@ -428,6 +408,60 @@ proc prepareAsync(core: ptr LoopCore) =
   if failure != 0: raiseOSError(OSErrorCode(failure))
   # A dispatcher without a descriptor of its own to watch (chronos on poll).
   discard core.hooks.pumpHook()
+
+const
+  ownDescriptors = when defined(linux): 2 else: 4
+    ## A loop's own: its wakeup (an eventfd, or a pipe) and its selector (with kqueue,
+    ## std/selectors holds a socket too).
+  dispatcherMost = 3
+    ## An async dispatcher's, at most: chronos 4.6 has a selector and a socket pair.
+
+proc freeDescriptors(like: SocketHandle, wanted: int): seq[cint] =
+  ## The numbers of up to `wanted` free descriptors, lowest first: the ones that the
+  ## process gets next. Fewer if there are not so many, and errno then says why.
+  while result.len < wanted:
+    let fd = fcntl(cint(like), F_DUPFD_CLOEXEC, 0)
+    if fd < 0: break
+    result.add fd
+  let failure = posix.errno
+  for fd in result: discard posix.close(fd)
+  posix.errno = failure
+
+var dispatcherNeeds: Atomic[int]
+  ## One more than an async dispatcher of this program takes, 0 before it is known. It
+  ## depends on the adapter, its version and the system: none for chronos on poll.
+
+proc measureDispatcher(like: SocketHandle) {.thread.} =
+  ## Create one, on a thread of its own as they are per thread, and see which of the
+  ## next descriptors it took. Others may be opened meanwhile, which counts too much.
+  let next = freeDescriptors(like, dispatcherMost)
+  if next.len < dispatcherMost: return
+  guardThread()
+  let core = createShared(LoopCore)
+  try:
+    prepareAsync(core)
+    var took = 0
+    for fd in next: took += ord(fcntl(fd, F_GETFD) >= 0)
+    dispatcherNeeds.store(took + 1)
+  except CatchableError, Defect: discard       # then the most is asked for
+  if core.hooks.teardownHook != nil: core.hooks.teardownHook()
+  deallocShared core
+  unguardThread()
+
+proc checkDescriptors(like: SocketHandle, loops: int) =
+  ## Raise unless there are enough of them for `loops` event loops. Asked before any
+  ## loop starts, and not left to the dispatchers: chronos 4.6 frees a dispatcher
+  ## that gets a selector and no wakeup descriptor twice, and leaks the selector.
+  if dispatcherNeeds.load == 0:
+    var probe: Thread[SocketHandle]
+    createThread(probe, measureDispatcher, like)
+    joinThread probe
+  let known = dispatcherNeeds.load
+  let needed = loops * (ownDescriptors + (if known > 0: known - 1 else: dispatcherMost))
+  let there = freeDescriptors(like, needed).len
+  if there < needed:
+    raiseOSError(OSErrorCode(posix.errno), $loops & " event loops with an async adapter" &
+      " need " & $needed & " free file descriptors, there are " & $there)
 
 proc loopThread(arg: LoopThreadArg) {.thread, gcsafe.} =
   ## `runLoopThread`, with a dispatcher there from before the first event to after the
