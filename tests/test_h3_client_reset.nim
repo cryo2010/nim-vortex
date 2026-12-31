@@ -34,6 +34,10 @@ when not defined(plainHttp):
     res.sendHead(Http200, "text/plain")
     discard res.write("early ")
     keep(req, res), streaming = true)
+  app.post("/unread", proc (req: Request, res: Response) {.gcsafe.} =
+    res.sendHead(Http200, "text/plain")
+    discard res.write("early ")
+    keep(req, res), streaming = true)
   app.addRoute(HttpConnect, "/ws", proc (req: Request, res: Response) {.gcsafe.} =
     let ws = req.acceptWebSocket()
     ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
@@ -119,6 +123,7 @@ when not defined(plainHttp):
       check c.waitFor(5, started.load > before)
       c.resetOurs(id)
       check c.waitFor(5, cutShort.load == ends + 1)
+      check c.waitFor(2, c.cancelled(id))         # not only once the answer is over
       c.settle 5_000
       check left.load == gone
       discard srv.loops[0].post("", proc (_: string) {.gcsafe.} =
@@ -127,6 +132,24 @@ when not defined(plainHttp):
         res.finish())
       let got = c.finish(id, 5)
       check (got.body, got.ended, got.reset) == ("early late", true, -1'i64)
+      c.close()
+
+    test "ends the body for a sink that is registered after it":
+      let c = h3Connect(port)
+      let before = started.load
+      let ends = cutShort.load
+      let id = c.start(headers(request("POST", "/unread")) & data("part"), fin = false)
+      check c.waitFor(5, started.load > before)
+      c.resetOurs(id)
+      check c.waitFor(2, c.cancelled(id))
+      discard srv.loops[0].post("", proc (_: string) {.gcsafe.} =
+        let (req, res) = kept[^1]
+        req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
+          if last and not req.bodyComplete:
+            cutShort.atomicInc
+            res.finish()))
+      check c.waitFor(2, cutShort.load == ends + 1)
+      check c.finish(id, 5).body == "early "
       c.close()
 
     test "says nothing of a request that was read to its end":
