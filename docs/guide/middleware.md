@@ -39,6 +39,21 @@ is a plain proc, you can wrap one directly without a router:
 `newVortex(logging(requireAuth(handler))).serve(8080)`. An `{.async.}`
 handler needs wrapping first: `logging(requireAuth(toHandler(handler)))`.
 
+To guard a part of the site, [mount a router](/guide/routing#mounting-routers) that has the middleware: it then
+runs for exactly the routes in it. A middleware that decides by path must not compare
+`req.path` or `req.url.path`, which are what the client sent. The router ignores empty
+segments and decodes percent-escapes, so `//admin/x` and `/%61dmin/x` reach the route
+`/admin/x` too. `req.routePath` is the path as the router reads it. Compare whole
+segments of it:
+
+```nim
+let path = req.routePath
+if path == "/admin" or path.startsWith("/admin/"): ...
+```
+
+Do not redirect to `req.path` or `req.url.path` alone either: a browser takes
+`//evil.example` for another site. Put `"https://"` and your host in front.
+
 The request stays readable for as long as its handler runs, also after the response
 was sent, in an `{.async.}` handler as in middleware behind `next`. Only `req.body`
 reads empty after an `await` during which the client left before the response was

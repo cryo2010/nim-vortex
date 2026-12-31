@@ -1,7 +1,7 @@
 ## Router features: automatic OPTIONS (Allow header), duplicate-route detection
 ## (fail hard at registration), and that an explicit OPTIONS handler wins.
 
-import std/[unittest, net, httpcore, strutils, tables, uri]
+import std/[unittest, net, httpcore, strutils, tables, uri, os, osproc]
 import std/httpclient except Response
 import vortex/[settings, request, server, routing, cors, lifecycle]
 import ./helper, ./h2client
@@ -105,6 +105,86 @@ suite "router: targets that are not a plain path":
     let frames = c.readFrames()
     check (":status", "204") in decodeHeaders(frames.headerPayload(1))
     check frames.rstError(3) == 1            # the same rule for the authority
+
+proc hSaw(req: Request, res: Response) {.gcsafe.} =
+  proc told(req: Request): string =
+    [req.path, req.url.path, req.url.hostname, req.url.query, req.url.anchor,
+     req.routePath, req.query.getOrDefault("q")].join("|")
+  if req.header("x-worker").len > 0:
+    req.blocking: res.send(Http200, req.told)
+  else: res.send(Http200, req.told)
+
+proc guard(next: RequestHandler): RequestHandler =
+  proc (req: Request, res: Response) {.gcsafe.} =
+    let p = req.routePath
+    if p == "/admin" or p.startsWith("/admin/"): res.send(Http403, "guarded")
+    else: next(req, res)
+
+const
+  sameAsAdmin = ["/admin/x", "//admin/x", "/admin//x/", "/%61dmin/x", "//%61dmin/%78?q=1",
+                 "///admin/x", "/admin/x?q=/../", "/admin/x/"]
+  notAdmin = ["/./admin/x", "/admin%2Fx", "/a/../admin/x", "/%2Fadmin/x", "/admin;/x",
+              "/%2561dmin/x", "/administrator/x", "/Admin/x", "/admin#/x"]
+
+template pathSuite(proto, exe, origin: string) =
+  suite "router: the path a middleware sees, " & proto:
+    proc ask(target: string, worker = false): string =
+      execCmdEx(exe & " -sk -m 10 --path-as-is" &
+                (if worker: " -H 'x-worker: 1'" else: "") & " -w ' %{http_code}'" &
+                " --request-target '" & target & "' " & origin & "/")[0].strip
+
+    test "url.path is that of the target, and no part of it a host":
+      for worker in [false, true]:
+        for (target, url, routePath, q) in [
+            ("//see/x?q=1", "//see/x||q=1|", "/see/x", "1"),
+            ("//see:80/x", "//see:80/x|||", "", ""),
+            ("//see", "//see|||", "/see", ""),
+            ("/see//u@h:80/x", "/see//u@h:80/x|||", "/see/u@h:80/x", ""),
+            ("/see/c//%2e%2e/", "/see/c//%2e%2e/|||", "/see/c/..", ""),
+            ("/see/a%2Fb/%25%zz", "/see/a%2Fb/%25%zz|||", "/see/a%2Fb/%25%25zz", ""),
+            ("/see/x#y?q=1#z", "/see/x#y||q=1#z|", "/see/x#y", "1#z")]:
+          let got = ask(target, worker)
+          checkpoint target & " -> " & got
+          if routePath.len == 0: check got == "404 Not Found 404"
+          else: check got == [target, url, routePath, q].join("|") & " 200"
+
+    test "what a guard by routePath lets through never reaches the guarded route":
+      for t in sameAsAdmin:
+        checkpoint t
+        check ask(t) == "guarded 403"
+      for t in notAdmin:
+        checkpoint t
+        check ask(t) == "404 Not Found 404"
+
+    test "the middleware of a mounted router runs for its routes however they are written":
+      for t in sameAsAdmin:
+        checkpoint t
+        check ask(t.replace("admin", "inner").replace("%61dmin", "%69nner")) == "guarded 403"
+
+block:
+  let r6 = newRouter()
+  r6.use(guard)
+  r6.get("/see/*", hSaw)
+  r6.get("/see", hSaw)
+  r6.get("/admin/x", hRoot)
+  let inner = newRouter()
+  inner.use(proc(next: RequestHandler): RequestHandler =
+    result = proc(req: Request, res: Response) {.gcsafe.} = res.send(Http403, "guarded"))
+  inner.get("/x", hRoot)
+  r6.use("/inner", inner)
+  let curl = requireCurl()
+  withServer(r6.toHandler, initVortexConfig(numThreads = 1), s6):
+    let origin = "http://127.0.0.1:" & $s6.port
+    pathSuite("HTTP/1.1", curl, origin)
+    pathSuite("HTTP/2", curl & " --http2-prior-knowledge", origin)
+  let h3 = findH3Curl()
+  if h3.len == 0: echo "SKIP: the path over HTTP/3 (no HTTP/3-capable curl found)"
+  else:
+    let (cert, key) = makeCertPair("vortex_router_path_")
+    withServer(r6.toHandler, initVortexConfig(numThreads = 1, certFile = cert,
+                                              keyFile = key), s7):
+      pathSuite("HTTP/3", h3 & " --http3-only", "https://localhost:" & $s7.port)
+    removeDir(cert.parentDir)
 
 suite "router: explicit OPTIONS wins over automatic":
   test "a registered OPTIONS handler is used instead of the auto 204":

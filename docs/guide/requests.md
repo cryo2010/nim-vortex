@@ -28,6 +28,7 @@ proc handler(req: Request, res: Response) =
 | `req.method` | `HttpMethod` | request method (`HttpGet`, `HttpPost`, …) |
 | `req.path` | `string` | raw request target, query string included; of an absolute-form one (`GET http://a/x?y`) from the path on |
 | `req.url` | `Uri` | parsed target; `req.url.path` excludes the query (lazy, cached) |
+| `req.routePath` | `string` | the path as the router reads it: no query or empty segments, percent-escapes decoded (`//%61dmin/x/` is `/admin/x`). For a middleware that decides by path (see [Middleware](/guide/middleware)) |
 | `req.query` | `Table[string, string]` | decoded query params, last value wins (lazy, cached) |
 | `req.params` | `PathParams` | all router path parameters |
 | `req.param(name)` | `string` | one router path parameter; "" if absent |

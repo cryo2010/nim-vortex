@@ -1065,9 +1065,18 @@ proc contentLength*(req: Request): int =
   do:
     result = if c.parser.chunked: c.chunkBody.len else: c.parser.bodyLen
 
+proc targetUri(target: string): Uri =
+  ## The request target as a Uri. parseUri is for references: it takes the first
+  ## segment of `//admin/x` for a host, and what follows a `#`, which no target has,
+  ## for a fragment. A check of the path would then see another than the router does.
+  let q = target.find('?')
+  result = initUri()
+  result.path = if q < 0: target else: target[0 ..< q]
+  if q >= 0: result.query = target[q + 1 .. ^1]
+
 template lazyUrl(store: untyped, target: string): Uri =
   if not store.urlCached:
-    store.cachedUrl = parseUri(target)
+    store.cachedUrl = targetUri(target)
     store.urlCached = true
   store.cachedUrl
 
@@ -1082,9 +1091,11 @@ template lazyQuery(store: untyped, rawQuery: string):
 
 proc url*(req: Request): Uri =
   ## The request target parsed as a Uri (so `req.url.path` excludes the
-  ## query string). Parsed lazily on first access, cached per request.
+  ## query string). Only `path` and `query` are ever set, both as they were sent.
+  ## Parsed lazily on first access, cached per request. To guard a part of the site
+  ## by its path, see `routePath`.
   let snap = snapOf(req)
-  if snap != nil: return parseUri(snap.target)  # no live cache to reuse
+  if snap != nil: return targetUri(snap.target)  # no live cache to reuse
   if req.offLoopNoSnap: return        # fail closed off the loop (#420)
   let rs = reqState(req)
   if rs == nil: return
@@ -1096,7 +1107,7 @@ proc query*(req: Request): Table[string, string] =
   ## `decodeQuery(req.url.query)` directly if you need every occurrence.
   let snap = snapOf(req)
   if snap != nil:
-    for (k, v) in urlEncodedPairs(parseUri(snap.target).query): result[k] = v
+    for (k, v) in urlEncodedPairs(targetUri(snap.target).query): result[k] = v
     return
   if req.offLoopNoSnap: return        # fail closed off the loop (#420)
   let rs = reqState(req)
@@ -2119,6 +2130,7 @@ proc redirect*(res: Response, location: string, permanent = false,
   ## body (RFC 9110 15.4) -- use these to redirect a POST/PUT/PATCH so it is not
   ## silently downgraded to GET. For a plaintext-listener -> HTTPS redirect:
   ## `res.redirect("https://" & req.host & req.url.path, permanent = true)`.
+  ## Not to a path from the request alone: `//evil.example` there is another site.
   ## Serve HTTPS with HSTS (securityHeaders) so subsequent requests skip the
   ## plaintext hop entirely.
   let code =

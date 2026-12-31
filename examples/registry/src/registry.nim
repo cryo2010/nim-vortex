@@ -446,7 +446,9 @@ endpoint(removeManifest, readWrite):
   else: res.send(Http202)
 
 proc nextLink(req: Request, params: openArray[(string, string)]): (string, string) =
-  ("Link", "<" & req.url.path & "?" & encodeQuery(params) & ">; rel=\"next\"")
+  # With one slash in front: `<//v2/...>` would name a host.
+  let path = "/" & req.url.path.strip(trailing = false, chars = {'/'})
+  ("Link", "<" & path & "?" & encodeQuery(params) & ">; rel=\"next\"")
 
 endpoint(tagList, readOnly):
   let wanted = req.queryParam("n")

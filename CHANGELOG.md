@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `req.routePath` is new public API: the path as the router reads it, without empty
+  segments and with percent-escapes decoded, for a middleware that decides by path.
+  `//admin/x` and `/%61dmin/x` reach the route `/admin/x`, which a check of `req.path`
+  misses. (#550)
 - `parseClientJson(text)` is new public API: `parseJson` for text from clients that does
   not come through `req.json`, such as WebSocket messages. It refuses an object whose
   keys were picked to collide in a hash table. (#522)
@@ -390,6 +394,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- `req.url.path` is the path that was sent, always. Of `//admin/x` it was `/x`, with
+  `admin` as the host name, while the router went to `/admin/x`: a middleware that
+  checks `req.url.path` was got around. A `#`, which no request target may have, no
+  longer ends the path or the query either. (#550)
 - With `compress`, a response that would have been compressed for another client has
   `Vary: Accept-Encoding` too, as do its `304` and a `206` of the same content. Only the
   compressed one had it, so a shared cache that saw the other first could give that to
