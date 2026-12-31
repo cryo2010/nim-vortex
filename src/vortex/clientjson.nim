@@ -122,8 +122,55 @@ proc readString(r: var Reader): string =
       r.at += n
     else: r.fail("control character in a string")
 
+proc strtod(s: cstring, rest: ptr cstring): cdouble {.importc, header: "<stdlib.h>".}
+
+proc longFloat(text: openArray[char]): float =
+  ## The number in `text`, which is one by the grammar, whatever its length.
+  ## `parseBiggestFloat` drops all but the first 494 digits, also those in front of the
+  ## point, takes some that are over 2^64 for zero, and its exponent overflows. Like it,
+  ## this gives strtod digits and an exponent but no point, as the locale may have
+  ## another one.
+  const
+    enough = 800             ## no double, nor the middle of two, has more digits
+    unbounded = 1_000_000_000_000_000        ## a text is never as long
+  var digits = if text[0] == '-': "-" else: ""
+  var exponent = 0           # of the last one in `digits`
+  var i = digits.len
+  let first = i
+  var fraction, more = false
+  while i < text.len and text[i] notin {'e', 'E'}:
+    let c = text[i]
+    inc i
+    if c == '.':
+      fraction = true
+      continue
+    if fraction: dec exponent
+    if digits.len == first and c == '0': continue
+    if digits.len - first < enough: digits.add c
+    else:
+      inc exponent
+      if c != '0': more = true
+  if digits.len == first: digits.add '0'
+  if more:                   # decides only if the value is just at the middle of two
+    digits.add '1'
+    dec exponent
+  if i < text.len:
+    inc i
+    let negative = text[i] == '-'
+    if text[i] in {'+', '-'}: inc i
+    var said = 0
+    while i < text.len and said < unbounded:
+      said = said * 10 + ord(text[i]) - ord('0')
+      inc i
+    exponent += (if negative: -said else: said)
+  digits.add 'e'
+  digits.addInt clamp(exponent, -100_000, 100_000)
+  strtod(cstring(digits), nil)
+
 proc readNumber(r: var Reader): JsonNode =
+  const long = 24            # -1.2345678901234567e-300: no double needs more
   let start = r.at
+  var exponent = high(int)   # where it starts
   var isInt = true
   template digits() =
     if r.peek notin {'0' .. '9'}: r.fail("digit expected")
@@ -139,6 +186,7 @@ proc readNumber(r: var Reader): JsonNode =
     isInt = false
     inc r.at
     if r.peek in {'+', '-'}: inc r.at
+    exponent = r.at
     digits()
   template number: untyped = r.text.toOpenArray(start, r.at - 1)
   if isInt:
@@ -150,7 +198,8 @@ proc readNumber(r: var Reader): JsonNode =
       result = json.parseJson(number.join)
   else:
     var value: BiggestFloat
-    discard parseBiggestFloat(number, value)
+    if r.at - start > long or r.at - exponent > 9: value = longFloat(number)
+    else: discard parseBiggestFloat(number, value)
     result = newJFloat(value)
 
 proc readWord(r: var Reader, word: static string) =

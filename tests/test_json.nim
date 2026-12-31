@@ -198,6 +198,33 @@ suite "parseClientJson":
       check node.kind == parseJson(text).kind
       check $node == $parseJson(text)
 
+  test "a number of any length is the double next to it":
+    proc num(text: string): float =
+      let node = parseClientJson(text)
+      check node.kind == JFloat
+      node.getFloat
+    let zeros = repeat('0', 500)
+    check num("1." & zeros & "1") == 1.0
+    check num("-1." & zeros & "1") == -1.0
+    check num(repeat('1', 300) & ".5") == 1.1111111111111112e299
+    check num(repeat('1', 600) & ".5") == Inf
+    check num(repeat('1', 600) & ".5e-599") == 1.1111111111111112
+    check num("0." & zeros & "123e501") == 1.23
+    check num("1" & zeros & "e-500") == 1.0
+    check num("0." & zeros & "e9") == 0.0
+    # 2^53 + 1 lies in the middle of two: only the last digit tells which is next.
+    check num("9007199254740993." & zeros) == 9007199254740992.0
+    check num("9007199254740993." & zeros & "1") == 9007199254740994.0
+    check num("9007199254740993." & zeros & zeros & "1") == 9007199254740994.0
+    for e in ["99999999999999999999", "9223372036854775808", zeros & "400"]:
+      check num("1e" & e) == Inf
+      check num("-1E+" & e) == -Inf
+      check num("1e-" & e) == 0.0
+      check num("0e" & e) == 0.0
+    check num("1e" & zeros & "2") == 100.0
+    check num("18446744073709551616e1000") == Inf        # 2^64
+    check $num("-0.0e99999999999999999999") == "-0.0"
+
   test "half a surrogate pair is within the grammar":
     check parseClientJson("\"a\\ud800b\\udc00\"").getStr == "a\uFFFDb\uFFFD"
     check parseClientJson("\"\\ud800\\ud83d\\ude00\"").getStr == "\uFFFD\u{1F600}"

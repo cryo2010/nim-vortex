@@ -13,9 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segments and with percent-escapes decoded, for a middleware that decides by path.
   `//admin/x` and `/%61dmin/x` reach the route `/admin/x`, which a check of `req.path`
   misses. (#550)
-- `parseClientJson(text)` is new public API: `parseJson` for text from clients that does
-  not come through `req.json`, such as WebSocket messages. It refuses an object whose
-  keys were picked to collide in a hash table. (#522)
+- `parseClientJson(text)` is new public API: it reads JSON from clients that does not come
+  through `req.json`, such as WebSocket messages. Unlike `parseJson` it refuses all that
+  is not JSON as RFC 8259 has it, and an object whose keys were picked to collide in a
+  hash table. (#522)
 - `ws.abort()` is new public API: it ends a WebSocket without waiting for a client
   that is behind, by dropping what is queued, before or after `ws.close`. `onClose`
   gets code 1006. (#431)
@@ -468,7 +469,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They took over from `parseJson` that anything may follow a NUL character, and that
   `-`, `.`, `01`, `[1,2,]`, comments, control characters and unknown escapes in strings
   are fine; text that is not UTF-8 is refused too. Half a surrogate pair, such as
-  `"\ud800"`, is read as U+FFFD. Reading is faster than before. (#571)
+  `"\ud800"`, is read as U+FFFD. Reading is faster than before. A number with hundreds
+  of digits, or a huge exponent, is the double next to it; it could be off by any factor.
+  (#571)
 - A `;` or `,` in a quoted string no longer ends the value. In a multipart body,
   `filename="cat.png; filename=shell.php; x"` was a file named `shell.php`, and
   `name="note; name=role; x"` a field named `role`. Escaped quotes and backslashes, as
