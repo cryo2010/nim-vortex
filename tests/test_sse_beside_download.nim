@@ -79,6 +79,7 @@ suite "events beside a download":
       check race("/events", "u=3, i", "")
       check race("/events", "u=3, i", "u=3, i")
       check race("/events", "u=1", "")
+      check race("/events", "u=0", "u=0")
 
     test "HTTP/3: what the client says of their urgency still counts":
       check not race("/events", "u=5", "")
