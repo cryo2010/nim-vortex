@@ -146,6 +146,7 @@ proc vqStreamFinish(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_finish".
 proc vqStreamBacklog(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_backlog".}
 proc vqStreamUnacked(conn: ptr VqConn, sid: int64): csize_t {.importc: "vq_stream_unacked".}
 proc vqStreamTunnel(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_tunnel".}
+proc vqStreamTakeTurns(conn: ptr VqConn, sid: int64) {.importc: "vq_stream_take_turns".}
 proc vqConnAcked(conn: ptr VqConn, tunnels: cint): uint64 {.importc: "vq_conn_acked".}
 proc vqStreamWindow(conn: ptr VqConn, sid: int64): uint64 {.importc: "vq_stream_window".}
 proc vqStreamWriteShut(conn: ptr VqConn, sid: int64): cint {.importc: "vq_stream_write_shut".}
@@ -1551,6 +1552,8 @@ proc h3SendHead*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
   let hdrs = buildRespHeaders(core, code, contentType, extraHeaders,
                               contentLength, st.isHead, bodiless = false)
   var nv = toVq(hdrs)
+  if isEventStream(contentType, extraHeaders):
+    vqStreamTakeTurns(conn.vq, int64(sid))       # its head already
   vqSubmitHead(conn.vq, int64(sid), cint(code), addr nv[0], csize_t(nv.len))
   if st.isHead:
     vqStreamFinish(conn.vq, int64(sid))

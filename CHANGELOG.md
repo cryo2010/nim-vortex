@@ -362,6 +362,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Server-sent events (`res.sse`, or any `text/event-stream` response) take turns with the
+  other responses of their connection, over HTTP/2 and HTTP/3, as WebSockets do. Beside a
+  download of the same urgency none arrived until that was over, over HTTP/3 not even the
+  response head. (#564)
 - HTTP/3: a new process that takes the port over from an old one tells the old one's
   clients that their connections are gone, if both have the same new `h3ResetKey`. The
   kernel gives the new process the packets of more than half of the connections that are

@@ -188,8 +188,10 @@ struct Stream {
   bool writeShut = false;     // the peer sent STOP_SENDING (or we reset the
                               // stream): nothing more is delivered on it
   bool tunnel = false;        // an accepted WebSocket, see Conn::ackedTunnel
-  uint32_t urgency = 0;       // of a tunnel: what the client asked for
-  bool behind = false;        // in Conn::tunnelsBehind
+  bool turns = false;         // takes turns with others, see takeTurn: tunnels, and
+                              // responses that carry server-sent events
+  uint32_t urgency = 0;       // of such a one: what the client asked for
+  bool behind = false;        // in Conn::turnsTaken
   bool peerReset = false;     // the client sent RESET_STREAM before any stop of
                               // ours: its close stays a reset for the budget
   bool headDone = false;      // the request's header section is complete
@@ -248,8 +250,8 @@ struct Conn {
   uint64_t ackedBody = 0;             // response body bytes the peer has
                                       // acknowledged, over all streams ever
   uint64_t ackedTunnel = 0;           // the same for WebSocket streams
-  std::vector<int64_t> tunnelsBehind; // WebSocket streams that have had their
-                                      // turn, see takeTurn. Only open ones
+  std::vector<int64_t> turnsTaken;    // the streams with `turns` that have had
+                                      // theirs, see takeTurn. Only open ones
   std::vector<int64_t> inPacket;      // whose data the packet being written has
   uint64_t smallUntil = 0;            // send no packets over 1200 bytes, see
   uint64_t smallFor = 0;              // lookForBlackHole
@@ -650,7 +652,7 @@ int h3StreamClose(nghttp3_conn *, int64_t stream_id, uint64_t app_error_code,
     cb.on_stream_close(c->engine->cfg.user, c->conn_ud, stream_id,
                        app_error_code);
   if (Stream *s = c->stream(stream_id); s && s->behind) {
-    auto &behind = c->tunnelsBehind;
+    auto &behind = c->turnsTaken;
     behind.erase(std::remove(behind.begin(), behind.end(), stream_id),
                  behind.end());
   }
@@ -1805,18 +1807,18 @@ void setUrgency(Conn *c, int64_t sid, uint32_t urgency) {
 void takeTurn(Conn *c, int64_t sid) {
   if (sid & 3) return;                  // control and QPACK streams
   Stream *s = c->stream(sid);
-  if (s && s->tunnel) {
+  if (s && s->turns) {
     if (s->behind) return;
     s->behind = true;
-    c->tunnelsBehind.push_back(sid);
+    c->turnsTaken.push_back(sid);
     setUrgency(c, sid, std::min<uint32_t>(s->urgency + 1, NGHTTP3_URGENCY_LOW));
-  } else if (!c->tunnelsBehind.empty()) {
-    for (int64_t t : c->tunnelsBehind)
+  } else if (!c->turnsTaken.empty()) {
+    for (int64_t t : c->turnsTaken)
       if (Stream *w = c->stream(t)) {
         w->behind = false;
         setUrgency(c, t, w->urgency > 0 ? w->urgency - 1 : 0);
       }
-    c->tunnelsBehind.clear();
+    c->turnsTaken.clear();
   }
 }
 
@@ -3151,9 +3153,15 @@ size_t vq_stream_unacked(VqConn *conn, int64_t stream_id) {
 
 void vq_stream_tunnel(VqConn *conn, int64_t stream_id) {
   auto *c = reinterpret_cast<Conn *>(conn);
+  if (Stream *s = c->stream(stream_id)) s->tunnel = true;
+  vq_stream_take_turns(conn, stream_id);
+}
+
+void vq_stream_take_turns(VqConn *conn, int64_t stream_id) {
+  auto *c = reinterpret_cast<Conn *>(conn);
   Stream *s = c->stream(stream_id);
-  if (!s) return;
-  s->tunnel = true;
+  if (!s || s->turns) return;
+  s->turns = true;
   nghttp3_pri pri;
   if (c->h3 && nghttp3_conn_get_stream_priority(c->h3, &pri, stream_id) == 0) {
     s->urgency = pri.urgency;

@@ -96,6 +96,7 @@ type
     urgency*: uint8                  ## RFC 9218 priority: 0 (highest) .. 7, default 3
     incremental*: bool               ## RFC 9218: true = interleave (round-robin),
                                      ## false (default) = deliver sequentially
+    eventStream: bool                ## see isEventStream
 
   H2Conn* = ref object of RootObj
     core*: ptr LoopCore              ## owning loop core (for WS callbacks)
@@ -951,6 +952,10 @@ proc h2Sendable(h2: H2Conn, st: H2Stream): bool =
   if st.ws != nil: return WsConn(st.ws).wantClose
   st.pendingIsLast
 
+template takesTurns(st: ptr H2Stream): bool =
+  ## Is this one for wsQ?
+  st.ws != nil or st.eventStream
+
 proc h2Enqueue(h2: H2Conn, sid: uint32) =
   ## Add a stream to the round-robin ready-queue if it can send now and is not
   ## already queued (O(1) dedupe via inSendQ).
@@ -958,7 +963,7 @@ proc h2Enqueue(h2: H2Conn, sid: uint32) =
   if st == nil: return
   if not st.inSendQ and h2.h2Sendable(st[]):
     st.inSendQ = true
-    if st.ws != nil: h2.wsQ[st.urgency].addLast(sid)
+    if st.takesTurns: h2.wsQ[st.urgency].addLast(sid)
     else: h2.sendQ[st.urgency].addLast(sid)
 
 proc noteDataSent(h2: H2Conn, c: ptr Connection, isWs: bool) {.inline.} =
@@ -1177,8 +1182,8 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
   ## emit ONE frame, and requeue it. Incremental streams go to the BACK of their
   ## level (interleave/round-robin); non-incremental go to the FRONT so a single
   ## stream is delivered sequentially within its level before the next. The
-  ## WebSockets of a level alternate with its other streams, whose order among
-  ## themselves they leave alone. Bounded
+  ## WebSockets and event streams of a level alternate with its other streams, whose
+  ## order among themselves they leave alone. Bounded
   ## by the connection send window and the write-buffer cap (respHighWater) so no
   ## level monopolises the wire or buffers a whole response in RAM. When the pass
   ## ends with room, resume any producer parked on the buffer cap.
@@ -1217,12 +1222,13 @@ proc h2Schedule(h2: H2Conn, c: ptr Connection) =
       if sid in h2.streams and h2.h2Sendable(h2.streams[sid]): h2.h2Enqueue(sid)
     elif h2.h2Sendable(st[]):
       st.inSendQ = true
-      if st.incremental: h2.sendQ[st.urgency].addLast(sid)   # round-robin
+      if st.takesTurns: h2.wsQ[st.urgency].addLast(sid)
+      elif st.incremental: h2.sendQ[st.urgency].addLast(sid)   # round-robin
       else: h2.sendQ[st.urgency].addFirst(sid)               # keep this stream's turn
   for i in countdown(nPassed - 1, 0):          # back where they were
     let st = h2.findStream(passed[i])
     if st == nil: continue
-    if st.ws != nil: h2.wsQ[st.urgency].addFirst(passed[i])
+    if st.takesTurns: h2.wsQ[st.urgency].addFirst(passed[i])
     else: h2.sendQ[st.urgency].addFirst(passed[i])
   h2.scheduling = false
   if not h2.gone(c): h2.h2ResumeProducers(c)
@@ -1453,6 +1459,7 @@ proc h2SendHead*(c: ptr Connection, code: int, sid: uint32,
   st.respPhase = if st.isHead: rpHeadSent else: rpStreaming
   st.respDeclaredLen = contentLength
   st.respBodyWritten = 0
+  st.eventStream = isEventStream(contentType, extraHeaders)
   if st.isHead:
     st.pendingIsLast = true            # HEAD: headers only, close the stream
   var hb = ""

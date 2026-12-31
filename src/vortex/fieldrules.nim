@@ -4,7 +4,7 @@
 ## machine instead of drifting mirrors (a divergence here is a smuggling
 ## vector: bytes one protocol accepts that another would reject).
 
-from std/strutils import strip, find, toLowerAscii, removeSuffix, HexDigits
+from std/strutils import strip, find, toLowerAscii, removeSuffix, HexDigits, cmpIgnoreCase
 
 const tokenDelims* = {'"', '(', ')', ',', '/', ':', ';', '<', '=', '>',
                       '?', '@', '[', '\\', ']', '{', '}'}
@@ -393,3 +393,19 @@ iterator fieldParams*(hv: string): (string, string) =
   for part in splitOutsideQuotes(hv, ';'):
     let eq = part.find('=')
     if eq > 0: yield (part[0 ..< eq].strip.toLowerAscii, part[eq + 1 .. ^1].strip.unquoted)
+
+proc isEventStream*(contentType: string,
+                    extraHeaders: openArray[(string, string)]): bool =
+  ## Is a response with this head a stream of server-sent events? Both schedulers
+  ## have it take turns with the other responses of its urgency, like a WebSocket:
+  ## its events are small and are wanted when they happen, and by RFC 9218 alone they
+  ## would wait until a download that came before, or one that is not incremental, is
+  ## over.
+  const kind = "text/event-stream"
+  template names(value: string): bool =
+    value.len >= kind.len and cmpIgnoreCase(value[0 ..< kind.len], kind) == 0 and
+      (value.len == kind.len or value[kind.len] in {';', ' ', '\t'})
+  if names(contentType): return true
+  if contentType.len == 0:
+    for (name, value) in extraHeaders:
+      if cmpIgnoreCase(name, "content-type") == 0: return names(value)

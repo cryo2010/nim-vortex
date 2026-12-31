@@ -310,6 +310,8 @@ uint64_t vq_stream_window(VqConn *conn, int64_t stream_id);
 /* Mark a stream as an accepted WebSocket: it takes turns with the
  * ordinary responses of its urgency. */
 void   vq_stream_tunnel(VqConn *conn, int64_t stream_id);
+/* The same turns for a response that is not a WebSocket: server-sent events. */
+void   vq_stream_take_turns(VqConn *conn, int64_t stream_id);
 /* Body bytes the peer has acknowledged on this connection so far, over every
  * stream: of WebSocket streams if `tunnels`, of the others if not. */
 uint64_t vq_conn_acked(VqConn *conn, int tunnels);
