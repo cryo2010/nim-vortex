@@ -2885,6 +2885,13 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
   noteWrite(res, data.len)
   if result and res.turnSpent: result = false
 
+proc answerDue*(res: Response): bool {.raises: [].} =
+  ## Internal, for the adapters: the response has ended, or will without the
+  ## handler, as it is a file that workers read. Loop thread only.
+  if res.ended: return true
+  let rs = try: reqState(res) except Exception: nil
+  rs != nil and rs.fileAnswer
+
 proc endedByApp(res: Response) =
   ## `finish` or `abort` of a response under way: no onDisconnect after it.
   let rs = reqState(res)

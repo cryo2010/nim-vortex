@@ -1779,6 +1779,10 @@ proc handlerWaits*(core: ptr LoopCore, key: ReqKey) =
   inc futures[]
   if futures[] == 1: core.withRunning(key, n): inc n
 
+proc futuresOf*(core: ptr LoopCore, key: ReqKey): int {.inline.} =
+  ## How many futures of the request's handler are not finished yet.
+  core.awaited.getOrDefault(key)
+
 proc handlerDone*(core: ptr LoopCore, key: ReqKey) =
   var last = false
   core.awaited.withValue(key, futures):

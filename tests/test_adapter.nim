@@ -1898,9 +1898,44 @@ when defined(vortexChronos):
     work.cancelSoon()
     await work
 
+  proc hCancelledTimer(req: Request, res: Response) {.gcsafe.} =
+    ## The task that answers has cancelled the one that would do so if it is late.
+    let late = sleepAsync(60_000.milliseconds)
+    req.doAsync:
+      await late
+      res.send(Http504, "late")
+    req.doAsync:
+      await sleepMs(5)
+      late.cancelSoon()
+      await sleepMs(50)
+      res.send(Http200, "in time")
+
+  proc hAllCancelled(req: Request, res: Response) {.gcsafe.} =
+    for ms in [5, 30]:
+      req.doAsync:
+        let work = sleepAsync(60_000.milliseconds)
+        await sleepMs(ms)
+        work.cancelSoon()
+        await work
+
+  let cancelledFile = getTempDir() / "vortex_adapter_cancelled"
+  writeFile(cancelledFile, "a file".repeat(1_000_000))
+  proc hCancelledFile(req: Request, res: Response) {.async.} =
+    ## Workers answer: the head is still to come, or the rest of the file.
+    {.gcsafe.}: res.sendFile(cancelledFile)
+    if req.path == "/file-begun":
+      while not res.responded: await sleepMs(1)
+    let work = newFuture[void]("cancelled")
+    work.cancelSoon()
+    await work
+
   block:
     let router = newRouter()
     router.get("/cancelled/:how", hCancelled)
+    router.get("/timer", hCancelledTimer)
+    router.get("/all", hAllCancelled)
+    router.get("/file", hCancelledFile)
+    router.get("/file-begun", hCancelledFile)
     var srv = newVortex(router.toHandler, initVortexConfig(numThreads = 1)).start(0)
     suite suiteName & " (a cancelled handler)":
       test "answers 500, unless it had answered":
@@ -1911,7 +1946,18 @@ when defined(vortexChronos):
           let r = s.readHttpResponse(2000)
           check r.ok
           check r.head.startsWith("HTTP/1.1 " & status)
+
+      test "leaves the answer to whoever is still at it":
+        for (path, answer) in {"/timer": "200 7", "/file": "200 6000000",
+                               "/file-begun": "200 6000000", "/all": "500 25"}:
+          for version in ["--http1.1", "--http2-prior-knowledge"]:
+            let (got, _) = execCmdEx("curl -s -m 5 -o /dev/null " & version &
+              " -w '%{http_code} %{size_download}' http://127.0.0.1:" &
+              $srv.port & path)
+            checkpoint version & " " & path
+            check got.strip == answer
     srv.close()
+    removeFile(cancelledFile)
 
 # --- an idle loop thread with live long timers (#417) -------------------------
 #

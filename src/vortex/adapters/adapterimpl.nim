@@ -97,11 +97,15 @@ proc reportFailure(ws: WebSocket, fut: Future[void]) =
   if ws.core.ordinaryFailure(fut.error):
     reportWsError(ws.core, ws.fd, ws.stream, fut.error)
 
-proc brokeOff(req: Request, fut: Future[void]): bool =
+proc brokeOff(req: Request, fut: Future[void], counted: int): bool =
   ## Did the body end without having done its part? One that was cancelled (chronos)
-  ## has failed only if the request is still open, as nobody else answers it then.
+  ## has failed only if the request is still open and nobody is known to answer it:
+  ## neither another body of the request that still runs, which may have cancelled
+  ## this one, nor a worker with a file. `counted`: this one's own part of futuresOf.
   when compiles(fut.cancelled):
-    if fut.cancelled: return not response(req).ended
+    if fut.cancelled:
+      let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+      return req.core.futuresOf(key) == counted and not response(req).answerDue
   fut.failed
 
 proc watch(req: Request, fut: Future[void]) =
@@ -117,7 +121,7 @@ proc watch(req: Request, fut: Future[void]) =
     # Completed without suspending (httpbeast's nil-future case): any
     # send already ran inline during dispatch, so skip the callback
     # queue and the kick.
-    if req.brokeOff(fut):
+    if req.brokeOff(fut, counted = 0):
       req.reportFailure(fut)
       req.failRequest()
     return
@@ -126,7 +130,7 @@ proc watch(req: Request, fut: Future[void]) =
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
   req.core.handlerWaits key          # the request stays readable (#492)
   onCompleted(watched):
-    let failed = target.brokeOff(watched)
+    let failed = target.brokeOff(watched, counted = 1)
     if failed:
       forgetReported()
       target.reportFailure(watched)
