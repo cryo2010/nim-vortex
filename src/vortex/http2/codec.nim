@@ -2204,10 +2204,13 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
   if not fits:                       # larger than maxHeaderList (#466)
     h2.streamError(c, sid, errEnhanceYourCalm)
     return
-  let cost = headCost(fields)
+  var cookies = 0
+  let cost = headCost(fields, cookies)
   if c.headBytes > headsMax(h2.maxHeaderList, h2.maxConcurrentStreams) - cost:
-    # Not processed, so the client may send it again (RFC 9113 8.7). Charged as any
-    # other stream that is refused.
+    # Not processed, so the client may send it again (RFC 9113 8.7). As for other
+    # streams that are refused there is a charge. It ends no client, as opening the stream has just taken
+    # more off that count (noteControlProgress): one that goes on has its fields
+    # decoded and dropped, which is no more work than a request that is served.
     h2.noteControlFrame(c)
     if not c.closing:
       if endStream: h2.noteEndStream(st[])
@@ -2238,6 +2241,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
         h2.streamError(c, sid, errProtocol)
         return
       st.trailers.add (name, val)
+    if cookies > 1: joinCookies(st.trailers)
     h2.noteEndStream(st[])
     if st.rs.reqStreaming and st.dispatched:
       # A streaming route consumed the DATA via onBody as it arrived; the
@@ -2266,6 +2270,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if klass == rhInvalid:
       h2.streamError(c, sid, errProtocol)
       return
+    if cookies > 1: joinCookies(st.headers)
     if klass in {rhProtocol, rhMethod}:
       st.headersDone = true
       st.bodyRefused = true          # and what follows is not read

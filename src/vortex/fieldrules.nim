@@ -237,6 +237,32 @@ func validPath(path, meth: string): bool =
   if path == "*": return meth == "OPTIONS"
   path.len > 0 and path[0] == '/' and ' ' notin path and '\t' notin path
 
+func joinCookies*(fields: var seq[(string, string)]) =
+  ## Make one field, where the first is, of all `cookie` fields: a client may send one
+  ## for each cookie, as browsers do, and an application is to see them as over
+  ## HTTP/1.1 (RFC 9113 8.2.3, RFC 9114 4.2.1). In a new list, as the old one stays as
+  ## large as it was.
+  var size, count = 0
+  for i in 0 ..< fields.len:
+    if fields[i][0] == "cookie":
+      inc count
+      size += fields[i][1].len + 2
+  if count < 2: return
+  var rest = newSeqOfCap[(string, string)](fields.len - count + 1)
+  var at = -1
+  var joined = newStringOfCap(size)
+  for field in fields.mitems:
+    if field[0] != "cookie": rest.add move field
+    elif at < 0:
+      at = rest.len
+      joined.add field[1]
+      rest.add (move field[0], "")
+    else:
+      joined.add "; "
+      joined.add field[1]
+  rest[at][1] = move joined
+  fields = move rest
+
 type RequestHeadClass* = enum
   rhInvalid    ## malformed: reject the request / reset the stream
   rhRequest    ## a normal request (:method/:path/:scheme present, authority ok)

@@ -20,6 +20,17 @@ app.get("/slow", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, "slow"))
 app.post("/echo", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, req.body & $req.trailers.len))
+app.post("/fields", proc (req: Request, res: Response) {.gcsafe.} =
+  proc told(fields: openArray[(string, string)]): string =
+    for (n, v) in fields:
+      if n[0] in {'c', 'z'}: result.add n & "=" & v & "|"
+  var head, trailers: seq[(string, string)]
+  for (n, v) in req.headers: head.add (n, v)
+  for (n, v) in req.trailers: trailers.add (n, v)
+  var ids = ""
+  for v in req.cookies.all("id"): ids.add v
+  res.send(Http200, told(head) & told(trailers) & req.header("cookie") & "|" &
+           req.cookies["last"] & "|" & ids))
 app.get("/mem", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, $getOccupiedMem()))           # of the loop thread
 
@@ -36,6 +47,12 @@ const
     ## Of the requests that name it four times, at most so many are open.
 
 proc big(n: int): (string, string) = ("a", repeat('x', n))
+
+let
+  split = @[("cookie", "id=1"), ("z", "9"), ("cookie", "id=2"), ("cookie", "last=3")]
+  splitTold = "cookie=id=1; id=2; last=3|z=9|".repeat(2) & "id=1; id=2; last=3|3|12"
+var jar: seq[(string, string)]             ## a hundred of 80 bytes, as browsers send
+for i in 100 .. 199: jar.add ("cookie", "c" & $i & "=" & repeat('v', 75))
 
 suite "maxHeaderSize on HTTP/2":
   var srv = app.start(0, config = cfg(false))
@@ -115,6 +132,25 @@ suite "maxHeaderSize on HTTP/2":
       fs.count(ftHeaders) == 250 or fs.goawayError() >= 0)
     check fs.count(ftHeaders) == 250
     check fs.count(ftRstStream) == 0
+    c.close()
+
+  test "a field for each cookie, as browsers send them (#569)":
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, head("POST", "/fields") & split, endStream = false)
+    f.addRequest(1, split, endStream = true)
+    for i in 1'u32 .. 250:
+      f.addRequest(1 + 2 * i, head("POST", "/echo") & jar, endStream = false)
+    for i in 1'u32 .. 250: f.addData(1 + 2 * i, "", true)
+    c.sendAll(f)
+    let fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftHeaders) == 251 or fs.goawayError() >= 0)
+    check fs.count(ftHeaders) == 251
+    check fs.count(ftRstStream) == 0
+    var told = ""
+    for x in fs:
+      if x.typ == uint8(ftData) and x.streamId == 1: told.add x.payload
+    check told == splitTold
     c.close()
 
   when not defined(useMalloc):             # or there is no telling
@@ -244,6 +280,19 @@ when not defined(plainHttp):
         for id in open: check c.finish(id).body == "0"
         c.settle(100)
         check c.closed == -1
+      c.close()
+
+    test "a field for each cookie, as browsers send them (#569)":
+      let c = h3Connect(port)
+      check c.finish(c.start(headers(request("POST", "/fields", split)) &
+                             headers(split))).body == splitTold
+      var ids: seq[int64]
+      for _ in 1 .. 250:
+        ids.add c.start(headers(request("POST", "/echo", jar)), fin = false)
+        c.poll(0)
+      c.settle(300)
+      for id in ids: c.send(id, "", fin = true)
+      for id in ids: check c.finish(id).body == "0"
       c.close()
 
     srv.close()

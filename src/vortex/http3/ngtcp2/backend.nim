@@ -634,10 +634,11 @@ proc rejectHead(h3c: H3Conn, usid: uint64) =
   h3c.forget(usid)
   vqStreamReset(h3c.vq, int64(usid), 0x010e)     # H3_MESSAGE_ERROR
 
-proc holdHead(h3c: H3Conn, usid: uint64, fields: openArray[(string, string)]): bool =
+proc holdHead(h3c: H3Conn, usid: uint64, fields: openArray[(string, string)],
+              cookies: var int): bool =
   ## Count the fields of a request towards headsMax. Past that it is refused.
   template st: H3Stream = h3c.streams[usid]
-  let cost = headCost(fields)
+  let cost = headCost(fields, cookies)
   result = h3c.headBytes <= gHeadsMax - cost
   if result:
     st.headHeld += cost
@@ -660,6 +661,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   let usid = uint64(sid)
   h3c.openStream(usid)
   template st: H3Stream = h3c.streams[usid]
+  var cookies = 0
   if st.headersDone:
     # A header block after the request head is the trailer section (RFC 9114
     # 4.1). Capture it for req.trailers, dropping pseudo-headers (not allowed
@@ -685,18 +687,21 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
         dropStream(h3c, usid, RequestOutcome.Aborted)   # may be a WebSocket
         return
       st.trailers.add (name, val)
-    if not h3c.holdHead(usid, st.trailers):
+    if not h3c.holdHead(usid, st.trailers, cookies):
       rejectStream(h3c, usid, if st.started: 0x010c else: 0x010b, counts = st.started)
+    elif cookies > 1: joinCookies(st.trailers)
     return
   let arr = cast[ptr UncheckedArray[VqHeader]](hdrs)
   for i in 0 ..< int(n):
     st.headers.add (toStr(arr[i].name, arr[i].name_len),
                     toStr(arr[i].value, arr[i].value_len))
-  if not h3c.holdHead(usid, st.headers):
+  if not h3c.holdHead(usid, st.headers, cookies):
     h3c.forget(usid)                       # it was not processed: may be sent again
     vqStreamCut(h3c.vq, sid, 0x010b)       # H3_REQUEST_REJECTED
     return
-  case classifyH3Headers(st.headers)
+  let class = classifyH3Headers(st.headers)
+  if cookies > 1: joinCookies(st.headers)
+  case class
   of rhInvalid:
     rejectHead(h3c, usid)
     return
