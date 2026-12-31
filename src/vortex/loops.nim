@@ -26,9 +26,12 @@ var loopOfThread* {.threadvar.}: ptr LoopCore
   ## Internal: set by the loop thread itself.
 
 var installAsync*: proc (core: ptr LoopCore) {.nimcall, gcsafe.}
-  ## Internal: set by the async adapter's module as the program starts. Called
-  ## before a hook or a task of the application's runs on a loop, since it may
-  ## start async work and only an installed pump would drive that.
+  ## Internal: set by the async adapter's module as the program starts. Each loop's
+  ## thread calls it before the first event, and so before any code of the
+  ## application's: the loop then has a dispatcher, and a pump that drives it.
+
+var dispatcherDescriptors*: int
+  ## Internal: how many descriptors that dispatcher takes. Set with `installAsync`.
 
 func isNil*(loop: LoopHandle): bool {.inline.} = loop.core == nil
   ## True for the handle `currentLoop` returns off a loop.

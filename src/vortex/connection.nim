@@ -604,8 +604,8 @@ type
     ioFdHook*: proc (): int {.nimcall, gcsafe.}
       ## Registered by an adapter alongside pumpHook: the file descriptor of
       ## this loop thread's dispatcher selector (its kqueue or epoll fd), or -1
-      ## while there is none yet. The loop registers it with its own selector
-      ## for Read once it exists: a kqueue or epoll fd reads ready while it holds
+      ## if it has none. The loop registers it with its own selector
+      ## for Read: a kqueue or epoll fd reads ready while it holds
       ## pending events, so the dispatcher's I/O wakes the loop like any socket
       ## (#419). Unregistered before teardownHook closes the dispatcher.
     ioReadyHook*: proc () {.nimcall, gcsafe.}

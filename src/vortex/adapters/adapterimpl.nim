@@ -10,13 +10,13 @@
 # - the runtime import/export itself (Future[T], newFuture, complete,
 #   fail, addCallback, the `{.async.}` macro, `await`)
 # - `pump` / `teardown` procs (the loop hooks wired by `ensurePump`)
-# - `ioFd` / `onIoReady` procs: the dispatcher's selector fd (-1 while there is
+# - `ioFd` / `onIoReady` procs: the dispatcher's selector fd (-1 if it has
 #   none) and its readiness callback, which the loop registers and calls so the
 #   dispatcher's I/O wakes it (#419)
-# - `noteDispatcher()`: vortex is handing this thread's dispatcher work, so the
-#   pump, the fd registration and the teardown may use (and create) it from now
-#   on; neither runtime can say whether a thread already has a dispatcher
-#   without creating one (#422)
+# - `noteDispatcher()`: the pump, the fd registration and the teardown may use
+#   this thread's dispatcher from now on; neither runtime can say whether a
+#   thread already has one without creating it (#422)
+# - `descriptorsTaken`: how many descriptors that dispatcher takes
 # - `template onCompleted(fut, body)`: run `body` when `fut` completes,
 #   absorbing the backend's addCallback callback signature (and, for
 #   chronos, the pendingOps bookkeeping that drives its pump)
@@ -53,11 +53,9 @@ proc takeUnread(key: ReqKey, data: var string): bool {.nimcall, gcsafe.}
   ## LoopCore.hooks.takeUnreadHook (likewise).
 
 proc ensurePump*(core: ptr LoopCore) {.inline.} =
-  ## Idempotent; called automatically by the entry points below, each of which
-  ## is about to hand the dispatcher work: a watched future, or a handler that
-  ## may have detached a task onto it (#412). That is where this loop thread's
-  ## dispatcher starts to count as live (noteDispatcher, #422); before it no
-  ## adapter hook creates one.
+  ## Have this loop thread's dispatcher driven. Idempotent. Each loop calls it
+  ## before its first event (installAsync), so that whatever the application runs
+  ## there finds it done; the entry points below do so too.
   noteDispatcher()
   if core.hooks.pumpHook == nil:
     core.hooks.pumpHook = pump
@@ -69,8 +67,7 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
     core.hooks.ioReadyHook = onIoReady
 
 installAsync = proc (core: ptr LoopCore) {.nimcall, gcsafe.} = ensurePump(core)
-  # For what the application runs on a loop outside any request: the loop hooks
-  # and the tasks posted to it.
+dispatcherDescriptors = descriptorsTaken
 
 proc complete(req: Request, failed: bool) {.gcsafe.} =
   ## 500 on failure, or the end of a response left open by it, which nobody else

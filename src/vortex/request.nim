@@ -35,7 +35,7 @@ export PathParams, ResponseHeaders, WorkerStats
 import ./workerpool
 import ./filesource
 import ./loops
-export loops except loopOfThread, installAsync
+export loops except loopOfThread, installAsync, dispatcherDescriptors
 import ./http1/parser as h1parser
 import ./http1/codec as h1codec
 import ./http2/codec as h2codec

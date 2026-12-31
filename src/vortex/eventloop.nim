@@ -167,7 +167,7 @@ type
     sweptSec: int64              # the second of the last timeout sweep, see tick
     pumpCap: int                 # adapter-suggested selector timeout cap
     adapterFd: int               # the async adapter's dispatcher selector fd,
-                                 # registered for Read once it exists (#419);
+                                 # registered for Read (#419);
                                  # -1 = not yet, -2 = registration failed
     inPump: bool                 # the adapter's pump is running: loop-thread
                                  # flushes are held to its end (pumpHold)
@@ -3351,14 +3351,12 @@ proc dropFailed(loop: Loop, m: OutMsg, h3Touched: var bool) =
 proc runHook(loop: Loop, hook: LoopHook, name: string) =
   ## A hook of the application's that must not end the loop.
   if hook == nil: return
-  if installAsync != nil: installAsync(addr loop.core)
   try: hook(LoopHandle(core: addr loop.core))
   except Exception as e: opLog(hookError(name, e))
   loop.noWait = true
 
 proc runTask(loop: Loop, m: OutMsg) =
   ## A task posted to this loop (loops.post).
-  if installAsync != nil: installAsync(addr loop.core)
   try: cast[TaskRun](m.buf)(m.user, run = true)
   except Exception as e: opLog(hookError("a task posted to event loop " &
                                          $loop.core.id, e))
@@ -3368,7 +3366,6 @@ proc startLoop(loop: Loop) =
   let hook = loop.settings.onLoopStart
   var err: ref Exception
   if hook != nil:
-    if installAsync != nil: installAsync(addr loop.core)
     try: hook(LoopHandle(core: addr loop.core))
     except Exception as e: err = e
     loop.noWait = true
@@ -4129,22 +4126,18 @@ proc leaveQuic(loop: Loop, abort = false): bool =
 
 proc registerAdapterFd(loop: Loop) =
   ## Register the async adapter's dispatcher selector fd (a kqueue or epoll fd)
-  ## with the loop's selector for Read, once the dispatcher exists (#419). The
+  ## with the loop's selector for Read (#419). The
   ## dispatcher's own fds are invisible to this selector, so without it a task
   ## parked on the adapter's I/O alone (a detached task reading its own socket,
   ## no timer) ran only when the loop woke for some other reason, up to the 1 s
   ## idle wait later. A kqueue or epoll fd reads ready, level-triggered, while it
   ## holds pending events (nested kqueue checked on macOS), so its readiness
-  ## wakes the selector and ioReadyHook has the pump poll it. Polled after each
-  ## pump: the dispatcher is created lazily, possibly by this iteration's
-  ## handlers, and the hook returns -1 until then.
+  ## wakes the selector and ioReadyHook has the pump poll it. Called after the
+  ## first pump, by when loopThread (server.nim) has created the dispatcher.
   var fd = -1
   try:
-    # Inside the try: the hook may create the dispatcher, and creating one
-    # opens its selector, which raises OSError under fd exhaustion. Ask again
-    # next pass then; a loop thread must not end on it. That retry costs one
-    # hook call per loop pass, and only while it keeps failing (the adapters'
-    # hooks return -1 without creating anything until the dispatcher exists).
+    # Below 0 for a dispatcher without a descriptor to watch (chronos on poll).
+    # That costs one hook call per loop pass.
     fd = loop.core.hooks.ioFdHook()
   except CatchableError, Defect:
     return
