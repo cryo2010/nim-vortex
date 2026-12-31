@@ -796,7 +796,7 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.originAllowed(allowed, allowMissing = false)` | `bool` | Origin allowlist check (CSWSH defense) |
 | `req.remoteAddress` | `string` | direct peer IP (real client IP under PROXY protocol) |
 | `req.forwardedFor` | `seq[string]` | parsed `X-Forwarded-For` chain, client → nearest proxy, over all lines of the header; a client can forge it, `req.clientIp` is what to trust |
-| `req.clientIp` | `string` | origin client IP behind a trusted proxy chain — peels only trusted hops (spoof-resistant); falls back to `req.remoteAddress`. Requires `trustedProxies` |
+| `req.clientIp` | `string` | origin client IP behind a trusted proxy chain; peels only trusted hops (spoof-resistant); the bare address, without a port or brackets; falls back to `req.remoteAddress`. Requires `trustedProxies` |
 | `req.forwardedProto` / `req.forwardedHost` | `string` | client-facing proto / host from `X-Forwarded-Proto` / `-Host`, or from `Forwarded` with `forwardedHeaders = ForwardedHeaders.Forwarded`, only from a trusted proxy; "" otherwise (folded into `req.scheme` / `req.host`) |
 | `req.fromTrustedProxy` | `bool` | is the direct peer in `trustedProxies`? (forwarded headers are believed only then) |
 | `req.clientCertSubject` | `string` | mTLS client-cert subject DN in one-line form, for logs; "" if none |

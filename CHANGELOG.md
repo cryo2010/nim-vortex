@@ -449,7 +449,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that setting.** Of several `X-Forwarded-Host` or `X-Forwarded-Proto` values the last
   counts, not the first, and of several `Forwarded` elements the outermost trusted
   proxy's. The proxy must overwrite or remove those two headers; HARDENING.md shows how.
-  (#552)
+  `req.clientIp` is the bare address also where the proxy writes `1.2.3.4:5001` or
+  `[2001:db8::1]:77` in `X-Forwarded-For`: such a trusted proxy was taken for the client,
+  and a rate limit by client saw another one for each port. (#552)
 - `cors()` sends `Vary: Origin` with every response that would have other headers for
   another `Origin`, preflights included. It did so only for an allowed origin, so a cache
   could keep the copy of another client, which has no CORS headers, and give it to that

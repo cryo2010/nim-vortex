@@ -4,9 +4,10 @@
 ## Raw sockets so arbitrary headers reach the server. The test client is the
 ## trusted proxy: it sends what a proxy makes of a client's forged headers.
 
-import std/[unittest, net, strutils, httpcore]
+import std/[unittest, net, strutils, httpcore, tables, os]
 import vortex/[settings, request, server, routing]
 import ./h2client
+when not defined(plainHttp): import ./helper
 
 proc info(req: Request, res: Response) {.gcsafe.} =
   # scheme | host | clientIp | isSecure
@@ -63,6 +64,21 @@ suite "forwarded headers from a trusted proxy":
     let b = raw(trustSrv.port,
       "X-Forwarded-For: 203.0.113.5, 203.0.113.9, 127.0.0.1\r\n").body
     check b.split("|")[2] == "203.0.113.9"   # first untrusted from the right
+
+  test "X-Forwarded-For with a port or brackets yields the bare IP":
+    for (chain, ip) in {
+        "203.0.113.5:5001": "203.0.113.5",
+        "6.6.6.6, 203.0.113.5:5001, 127.0.0.1:77": "203.0.113.5",
+        "6.6.6.6, 127.0.0.1:77": "6.6.6.6",
+        "[2001:db8::1]:77": "2001:db8::1",
+        "[2001:db8::1], 127.0.0.1": "2001:db8::1",
+        "2001:db8::1": "2001:db8::1",
+        "unknown, 127.0.0.1": "unknown"}:
+      checkpoint chain
+      check raw(trustSrv.port, "X-Forwarded-For: " & chain & "\r\n").body.split("|")[2] == ip
+    # The list itself is as it was sent.
+    check raw(trustSrv.port, "X-Forwarded-For: 6.6.6.6:1, [::1]:2\r\n", "/chain").body ==
+      "6.6.6.6:1|[::1]:2"
 
   test "the proxy's own X-Forwarded-For line counts, after the client's":
     # What HAProxy's `option forwardfor` makes of a client that sends the header.
@@ -175,6 +191,24 @@ suite "over HTTP/2":
     check c.streamData(1, proc(acc: string): bool = acc.endsWith("false")) ==
       "http|x|203.0.113.5|false"
     c.close()
+
+when not defined(plainHttp):
+  suite "over HTTP/3":
+    test "every line counts there too":
+      let h3 = findH3Curl()
+      if h3.len == 0: skip()
+      else:
+        let (cert, key) = makeCertPair("vortex_forwarded_")
+        let srv = newVortex(rt.toHandler, initVortexConfig(numThreads = 1,
+          trustedProxies = @["127.0.0.1"], certFile = cert, keyFile = key)).start(0)
+        for path in ["/i", "/worker"]:
+          let (got, rc) = h3curl(h3, "-H 'X-Forwarded-For: 6.6.6.6' " &
+            "-H 'X-Forwarded-For: 203.0.113.5' -H 'X-Forwarded-Proto: http' " &
+            "-H 'X-Forwarded-Host: a.test' https://127.0.0.1:" & $srv.port & path)
+          check rc == 0
+          check got == "http|a.test|203.0.113.5|false"
+        srv.close()
+        removeDir(cert.parentDir)
 
 suite "forwarded headers without a trusted-proxy policy (ignored)":
   test "a direct client cannot forge scheme/host/for":

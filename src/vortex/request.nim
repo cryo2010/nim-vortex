@@ -12,7 +12,7 @@
 import std/[httpcore, strutils, sequtils, uri, tables, json, options, typetraits, macros, times,
             sets]
 import ./connection
-from ./fieldrules import wireValue, splitFromEnd, splitOutsideQuotes, unquoted
+from ./fieldrules import wireValue, fieldParams, splitFromEnd, splitOutsideQuotes
 import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
 from ./settings import ForwardedHeaders
@@ -878,11 +878,7 @@ proc parseForwarded(hdr: string): seq[ForwardedElem] =
   for elem in splitFromEnd(hdr, ','):
     if elem.strip.len == 0: continue
     var e: ForwardedElem
-    for param in splitOutsideQuotes(elem, ';'):
-      let eq = param.find('=')
-      if eq < 0: continue
-      let k = param[0 ..< eq].strip.toLowerAscii
-      let v = param[eq+1 .. ^1].strip.unquoted
+    for (k, v) in fieldParams(elem):
       case k
       of "for": e.forr = v
       of "proto": e.proto = v
@@ -910,6 +906,7 @@ proc forwardedElems(req: Request): seq[ForwardedElem] =
 proc fwdIp(s: string): string =
   ## Extract the bare IP from an RFC 7239 for= node (`ip`, `ip:port`,
   ## `"[v6]:port"`, `_obfuscated`); returns the token unchanged if it isn't one.
+  ## Some proxies write a port or brackets in X-Forwarded-For too.
   var v = s.strip(chars = {'"'})
   if v.startsWith("["):
     let rb = v.find(']')
@@ -977,7 +974,7 @@ proc clientIp*(req: Request): string =
   if req.usesForwarded: return req.fromForwarded.ip
   let chain = req.forwardedFor
   for i in countdown(chain.high, 0):
-    result = chain[i]
+    result = fwdIp(chain[i])
     if not isTrustedProxy(result, req.core.config.trustedProxies): return
 
 proc isSecure*(req: Request): bool =
