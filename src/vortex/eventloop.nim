@@ -1948,11 +1948,11 @@ proc resumeAfterRespond(loop: Loop, c: ptr Connection, stream: uint32) =
     loop.clearBodyPause(c)       # its input may have waited for this response
     loop.flushOut(c)
   elif c.rs.respStreaming:
-    # The response was left mid-stream: a handler (or its async future) failed
-    # or completed without calling finish(). The chunked body was never
-    # terminated, so the connection cannot be safely reused -- reusing it would
-    # let the next response's bytes be read as chunk data of this one (response
-    # desync). Flush whatever is buffered and close instead of resetting.
+    # A worker's message ended the request with the response mid-stream. The
+    # chunked body was never terminated, so the connection cannot be safely
+    # reused -- reusing it would let the next response's bytes be read as chunk
+    # data of this one (response desync). Flush whatever is buffered and close
+    # instead of resetting.
     c.rs.respStreaming = false
     dropGone(addr loop.core, c.rs)
     endH1(addr loop.core, c, RequestOutcome.Aborted)
@@ -2064,10 +2064,11 @@ proc kicked(loop: Loop, fd: int32, gen, stream,
     return nil                 # nothing deferred is pending. A response that
                                # ended before its request body is; one made
                                # inside the dispatch is wound up on its return
-  if stream == 0 and c.rs.fileAnswer and c.rs.respStreaming:
-    return nil                 # a handler that called sendFile has completed.
-                               # The file streams on by itself, and its last
-                               # chunk resumes the pipeline (#424)
+  if stream == 0 and c.rs.respStreaming:
+    return nil                 # the handler has completed, its response goes on:
+                               # a file (#424), or a task or an onDrain callback
+                               # that writes it. Its end resumes the pipeline,
+                               # which `abort` makes of a handler's failure
   c
 
 proc resumeKicked(loop: Loop, c: ptr Connection, stream: uint32) =

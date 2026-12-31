@@ -398,6 +398,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
   none for the life of the connection. (#561)
+- Over HTTP/1.1 with an async adapter, a response that something else still writes is no
+  longer cut when the handler returns after an `await`: a detached task, an `onDrain`
+  callback, an `SseStream` kept for later, or an ordinary async handler behind an async
+  middleware. It goes on until `finish` or `abort`, as over HTTP/2 and HTTP/3 and as
+  without the `await`. (#581)
 - `maxResetStreams` also counts the requests that a client makes the server end early.
   A stream error over HTTP/2 (#535), or an upload over its route's limit over HTTP/2 and
   HTTP/3 (#536), freed the request's place on the connection while its handler could
@@ -3008,6 +3013,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - With an async adapter `start` raises if there are fewer free file descriptors than the
     event loops take: 3 for each on Linux (4 with chronos 4.6), 5 to 7 on macOS. Raise
     the limit (`ulimit -n`) or lower `numThreads`. (#547)
+  - Over HTTP/1.1 too, an async handler that returns without `res.finish` leaves its
+    streamed response open; before, that cut it. (#581)
   - `res.write` returns false also to give other connections a turn, and `onDrain`
     follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
     (#502, #505)
