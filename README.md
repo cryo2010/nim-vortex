@@ -1892,7 +1892,9 @@ wait for the peer's close frame, so `onClose` reports 1006. When a client closes
 WebSocket, or ends its side, what it sent before is handled first and answered, and our
 close frame goes out behind the answers: those of a `ws.messages` loop, of a
 `ws.blocking:` body, and of a `ws.doAsync:` body begun for a message. `onClose` comes
-after the last message. `ws.isAlive` is false as soon as the client has closed, so do
+after the last message, but does not wait for such `ws.doAsync:` bodies: they go on
+sending after it, and `ws.onDrain` goes on being called for them.
+`ws.isAlive` is false as soon as the client has closed, so do
 not ask it before you answer; it is for a body that goes on for as long as the client
 is there. An async handler that gets no further for `wsPongTimeout` seconds (at least
 1) is not waited for, and nor is a task you start in another way, as with `asyncCheck`:

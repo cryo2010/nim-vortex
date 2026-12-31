@@ -90,6 +90,8 @@ proc noteClose(ws: WebSocket) =
     code.store(int(c))
     closes.atomicInc
 
+const paced = 40                    ## messages of "drain", 100 KB each
+
 proc answers(req: Request, res: Response) {.async.} =
   ## Takes `ms` for each message, in one of the ways there are.
   let parts = req.path.split('/')
@@ -150,6 +152,18 @@ proc answers(req: Request, res: Response) {.async.} =
       ws.doAsync:                               # a subscription that onClose ends
         ws.send(data)
         await closed
+  of "drain":
+    ws.noteClose()
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.doAsync:
+        for i in 1 .. paced:
+          ws.send(align($i, 100_000))
+          if ws.bufferedAmount > 0:
+            let drained = newFuture[void]("drained")
+            ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
+              ws.onDrain = nil
+              drained.complete()
+            await drained
   of "feed":
     ws.noteClose()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
@@ -172,7 +186,7 @@ proc answers(req: Request, res: Response) {.async.} =
 
 var app = newRouter()
 for how in ["messages", "tasks", "callback", "worker", "stuck", "feed", "loop",
-            "once", "once,+sends", "once,+tasks", "waits"]:
+            "once", "once,+sends", "once,+tasks", "waits", "drain"]:
   app.ws("/answers/" & how & "/:ms", answers)
 for how in ["messages", "callback", "blocking", "sends"]: app.ws("/early/" & how, early)
 app.get("/list", RequestHandler(listed))
@@ -371,6 +385,19 @@ for kind in kinds:
         go.store(true)
         p.close()
         srv.close()
+
+    test "an answer that waits for onDrain is sent to its end":
+      let srv = start(kind)
+      var p = open(kind, srv, "/answers/drain/0")
+      p.send text("go") & bye
+      let began = getMonoTime()
+      check p.sees(p.closeCode == 4001, 30)
+      check (getMonoTime() - began).inMilliseconds < 8000
+      check p.texts.len == paced
+      for i, t in p.texts: check t.strip == $(i + 1)
+      check closes.load == 1
+      p.close()
+      srv.close()
 
     test "what a message has started ends with the client":
       for how in ["feed", "loop"]:
