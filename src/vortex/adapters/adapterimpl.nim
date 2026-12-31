@@ -871,9 +871,9 @@ template messages*(ws: WebSocket, msg, body: untyped) =
     finally:
       clearWsReader(ws)
 
-template messages*(ws: WebSocket, msg, kind, body: untyped) =
-  ## Two-variable form of `messages`: `msg: string` plus `kind: WsKind`
-  ## (`WsKind.Text` / `WsKind.Binary`).
+template messages*(ws: WebSocket, msg, kindName, body: untyped) =
+  ## Two-variable form of `messages`, `ws.messages(msg, kind): body`: `msg: string`
+  ## plus `kind: WsKind` (`WsKind.Text` / `WsKind.Binary`), under names of your own.
   block:
     installWsReader(ws)
     try:
@@ -881,7 +881,7 @@ template messages*(ws: WebSocket, msg, kind, body: untyped) =
         let m = await ws.receive()
         if m.closed: break
         let msg {.inject.} = m.data
-        let kind {.inject.} = m.kind
+        let kindName {.inject.} = m.kind       # not `kind`, which would name the field
         body
     finally:
       clearWsReader(ws)

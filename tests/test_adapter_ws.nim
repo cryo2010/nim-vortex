@@ -50,6 +50,11 @@ proc handler(req: Request, res: Response) {.async.} =
     while ws.isAlive: await nap(20)
   discard ended.fetchAdd(1)
 
+proc named(req: Request, res: Response) {.async.} =
+  let ws = req.acceptWebSocket()
+  ws.messages(text, how):                   # any names will do (#587)
+    ws.send($how & " " & text, how)
+
 proc late(req: Request, res: Response) {.async.} =
   ## Accepts after an await, as a proxy does that dials its origin first.
   await nap(50)
@@ -117,6 +122,7 @@ app.get("/audited", audited)
 app.ws("/refused", refused)
 app.ws("/tardy", tardy)
 app.ws("/late", late)
+app.ws("/named", named)
 app.ws("/gap", gap)
 app.ws("/early", gap)
 app.ws("/tally", tally)
@@ -275,6 +281,16 @@ suite backend & ": the ws.messages queue (#431)":
       check fr.payload == (if path == "/leave": "\x03\xe8" else: "\x0f\xa0")
       s.close()
       check until(proc(): bool = ended.load == 1)
+    srv.close()
+
+  test "the kind of a message, by any name (#587)":
+    let srv = start()
+    let s = openWs(srv.port, "/named", timeoutMs = 5000).sock
+    s.sendText("a")
+    s.sendBin("b")
+    check s.recvFrame() == (true, false, 0x1, "Text a")
+    check s.recvFrame() == (true, false, 0x2, "Binary b")
+    s.close()
     srv.close()
 
   test "an accept after an await: the handshake is answered at once (#432)":
