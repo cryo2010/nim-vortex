@@ -63,6 +63,19 @@ suite "multipart parser (pure)":
         check m.files[0].content == "v"
     check disposition("name=\"note; name=role; x\"").fields == @[("note; name=role; x", "v")]
 
+  test "the first of two headers with one name counts":
+    let m = parseMultipart("--b\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a.png\"\r\n" &
+      "Content-Type: image/png\r\n" &
+      "content-disposition: form-data; name=\"role\"; filename=\"b.php\"\r\n" &
+      "content-type: text/html\r\n\r\nv\r\n--b--", "b")
+    check m.fields.len == 0
+    check m.files == @[UploadedFile(name: "up", filename: "a.png",
+                                    contentType: "image/png", content: "v")]
+    # Nor does the second add what the first has not.
+    check parseMultipart("--b\r\nContent-Disposition: form-data; name=\"note\"\r\n" &
+      "Content-Disposition: form-data; filename=\"b.php\"\r\n\r\nv\r\n--b--", "b").fields ==
+      @[("note", "v")]
+
   test "the head of a part ends at its first empty line":
     # after LF alone too, and one without a head does not take it from the content
     check parseMultipart("--b\nContent-Disposition: form-data; name=\"n\"\n\nv\r\n\r\nw\r\n--b--",

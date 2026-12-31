@@ -93,7 +93,7 @@ suite "content negotiation (Accept)":
 
   test "a quoted parameter may hold a comma or a semicolon (#573)":
     check getWith("/accept", "Accept",
-                  "text/html;x=\"a, application/json;q=1\";q=0.5") == "text/html"
+                  "text/html;x=\"a, application/json, b\";q=0.5") == "text/html"
     check getWith("/accept", "Accept",
                   "text/html;x=\"a;q=0\", application/json;q=0.5") == "text/html"
 

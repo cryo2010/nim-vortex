@@ -55,6 +55,13 @@ suite "permessage-deflate negotiation":
                         "other; x=\"a, permessage-deflate, b\"", "", [])
     check setup.extensions.len == 0
 
+  test "nor does a ; in one end a parameter":
+    # Split there, this is an offer with two good parameters.
+    var core = LoopCore(config: LoopConfig(wsCompression: true), nowSec: 1)
+    let setup = wsSetup(addr core, 3, 0, 4096, 7, "permessage-deflate; " &
+      "server_max_window_bits=\"10; client_max_window_bits=10\"", "", [])
+    check setup.extensions.len == 0
+
   test "only so many offers are looked at (#521)":
     let bad = repeat("permessage-deflate; p, ", 16)
     check allocations(repeat(bad, 100) & "permessage-deflate") <=

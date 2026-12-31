@@ -480,6 +480,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a file. The same goes for the boundary, `Forwarded` (a client could forge its address
   with a `Host` that a proxy passed on in quotes), `Accept` and the extensions of a
   WebSocket handshake. (#573)
+- Of two `Content-Disposition` or `Content-Type` headers in one multipart part the first
+  counts, not the last. (#573)
 - The head of a multipart part ends at its first empty line. A part with bare LF line
   ends was dropped, and one with no head took it from its content. (#573)
 - `req.form` and `req.query` no longer make an empty field of nothing between two `&`,
