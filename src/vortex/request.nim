@@ -12,7 +12,7 @@
 import std/[httpcore, strutils, sequtils, uri, tables, json, options, typetraits, macros, times,
             sets]
 import ./connection
-from ./fieldrules import wireValue, fieldParams, splitFromEnd, splitOutsideQuotes
+from ./fieldrules import wireValue, fieldParams, splitFromEnd, splitOutsideQuotes, isEventStream
 import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
 from ./oplog import opLog
@@ -2904,6 +2904,7 @@ proc openHead(res: Response, code: HttpCode, contentType: string,
       kickConn(res)
       return
     c.rs.noteStatus(int(code))
+    c.eventStream = isEventStream(ct, hdrs)
     c.respBackedUp = false              # see h1ArmHeadDrain
     if c.parser.httpMethod == HttpHead:
       # HEAD carries no body. The caller declared a length (file serving):

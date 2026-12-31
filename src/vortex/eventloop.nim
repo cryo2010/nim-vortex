@@ -3665,6 +3665,24 @@ proc sweepH2(loop: Loop, c: ptr Connection): bool =
       return false
   true
 
+proc leftOver(loop: Loop, c: ptr Connection): bool =
+  ## An HTTP/1 response begun and never ended, for a client that has closed: nobody
+  ## waits for it, and nothing else would end it. Its FIN alone does not say that it
+  ## has gone, nor can we know that nobody holds the response to write on, so it gets
+  ## writeTimeout from the last byte. Not while something of the request is there that
+  ## is known to act yet, nor for events, which may be hours apart.
+  if not c.peerHalfClosed or not c.rs.respStreaming or c.h2 != nil or c.ws != nil or
+      c.state != csActive or loop.settings.writeTimeout <= 0: return false
+  let written = c.stall.taken + c.pendingOut
+  if c.quietSince == 0 or written != c.quietAt or c.pendingOut > 0 or
+      c.eventStream or c.rs.fileAnswer or c.totalPins > 0 or
+      c.rs.onRespDrain != nil or c.rs.onBodyCb != nil or
+      loop.core.addr.futuresOf(reqKey(c.fd, c.gen, 0, c.reqSerial)) > 0:
+    c.quietAt = written
+    c.quietSince = loop.core.nowSec
+    return false
+  loop.core.nowSec - c.quietSince > loop.settings.writeTimeout
+
 proc sweepTimeouts(loop: Loop) =
   for c in loop.core.conns.slots:
     if c.state == csFree: continue
@@ -3674,6 +3692,9 @@ proc sweepTimeouts(loop: Loop) =
       # slow/stalled reader. Close regardless of the request deadline (which is
       # 0 for a mid-stream or active-h2 connection).
       loop.closeConn(c, RequestOutcome.Aborted)
+      continue
+    if loop.leftOver(c):
+      loop.closeConn(c)
       continue
     if c.h2 != nil and c.state == csActive and not loop.sweepH2(c): continue
     if (c.deadline == 0 or c.dlKind == dkBody) and c.state == csActive and

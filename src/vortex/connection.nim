@@ -474,6 +474,10 @@ type
                               ## reads are quiet until eventloop.unparkReads
     peerHalfClosed*: bool     ## peer sent FIN (half-close): no more requests,
                               ## but a buffered one still gets its response
+    eventStream*: bool        ## HTTP/1: the streamed response is one of events
+    quietAt*: int             ## what the response had written when eventloop.
+                              ## leftOver looked last, in bytes on the connection,
+    quietSince*: int64        ## and the second since which it is no more
     pipeHeld*: bool           ## HTTP/1: the next pipelined request waits, see
                               ## eventloop.holdPipeline (#453)
     inputLeft*: bool          ## its turn ended with input still to be handled in
@@ -2415,6 +2419,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.inStreamCall = false
   c.drained = 0
   c.peerHalfClosed = false
+  c.quietSince = 0
   c.readQuiet = false
   c.readParked = false
   c.requestCount = 0

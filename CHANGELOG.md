@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Over HTTP/1.1 a streamed response that an async handler left without `finish` kept its
+  connection for good after the client had closed. It ends once nothing has been written
+  for `writeTimeout` (#582).
 - An exception that was handled inside a `res.stream`, `res.withSse` or async `req.stream`
   block, or around it, and then raised again out of the block, ended the response as if it
   were complete. It cuts the response like any other (#577).
@@ -3127,6 +3130,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the limit (`ulimit -n`) or lower `numThreads`. (#547)
   - Over HTTP/1.1 too, an async handler that returns without `res.finish` leaves its
     streamed response open; before, that cut it. (#581)
+  - Over HTTP/1.1 such a response ends, as if the client had left, once the client has
+    closed its side and nothing has been written for `writeTimeout`. Not while its async
+    handler or a `blocking:` body runs, nor with an `onDrain` or `onBody` callback
+    registered, nor for `text/event-stream`: send heartbeats there. A detached task that
+    is silent for longer than that loses a client that closes its sending side alone.
+    With `writeTimeout = 0` it stays until `finish`. (#582)
   - `res.send`, `res.sendHead` or an exception right after `res.sendFile` no longer
     replaces the file, and `res.ended` is true from that call on. To answer something
     else, decide before it. (#578)
