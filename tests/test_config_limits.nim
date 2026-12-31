@@ -30,11 +30,12 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   else: res.send(Http200, "got " & $req.body.len)
 
 proc checkServes(port: Port) =
+  ## Raises, as `check` outside of a test fails none.
   let s = connectTimeout(port, 10_000)
   defer: s.close()
   for i in 0 ..< 2:
     s.send("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")
-    check s.readHttpResponse(10_000).body == "got 5"
+    doAssert s.readHttpResponse(10_000).body == "got 5"
   var c = newH2TestConn(port)
   var f = ""
   f.addPing()
@@ -43,26 +44,27 @@ proc checkServes(port: Port) =
   f.addData(1, repeat('x', 16_000), endStream = false)
   f.addData(1, repeat('x', 16_000), endStream = true)
   c.sendAll(f)
-  check c.streamData(1, proc (acc: string): bool = acc == "got 32000") == "got 32000"
+  doAssert c.streamData(1, proc (acc: string): bool = acc == "got 32000") == "got 32000"
   c.close()
   let (ws, _) = openWs(port, "/ws", timeoutMs = 10_000)
   ws.sendText("hi")
-  check ws.recvFrame().payload == "hi"
+  doAssert ws.recvFrame().payload == "hi"
   ws.close()
 
 proc checkServesTls(port: Port, body: string) =
   if h3.len == 0: return
   let (output, rc) = h3curl(h3, "-sk -m 20 --http3-only --data-binary @" & body &
                                 " https://localhost:" & $port & "/")
-  check rc == 0
-  check output.strip == "got 300000"
+  doAssert rc == 0
+  doAssert output.strip == "got 300000"
   let (output2, rc2) = h2curl("-sk -m 20 --http2 --data-binary @" & body &
                               " https://localhost:" & $port & "/")
-  check rc2 == 0
-  check output2.strip == "got 300000"
+  doAssert rc2 == 0
+  doAssert output2.strip == "got 300000"
 
 template eachNumber(cfg: untyped, body: untyped) =
-  ## `body` for every int setting, as `name`, with a config of its own.
+  ## `body` for every int setting, as `name`, with a config of its own. What goes wrong
+  ## in it it has to raise, so that the setting is named and the others are tried too.
   block:
     let names = block:
       var ns: seq[string]
@@ -70,12 +72,11 @@ template eachNumber(cfg: untyped, body: untyped) =
         when v is int: ns.add n
       ns
     for name {.inject.} in names:
-      checkpoint name
       var cfg {.inject.} = initVortexConfig(numThreads = 1, workerThreads = 1,
                                             shutdownGrace = 1)
       try: body
-      except Exception as e:               # so that the others are tried as well
-        echo name, ": ", e.name, ": ", e.msg
+      except Exception as e:
+        checkpoint name & ": " & $e.name & ": " & e.msg
         fail()
 
 proc set(cfg: var VortexConfig, name: string, val: int) =
@@ -91,7 +92,7 @@ suite "a setting at high(int)":
         let srv = newVortex(RequestHandler(handler), cfg).start(0)
         checkServes(srv.port)
         srv.requestShutdown()
-        check srv.isDraining
+        doAssert srv.isDraining
         # An endless drainDelay goes on serving, which is what it is for.
         if name == "drainDelay": checkServes(srv.port)
         else: srv.close()
@@ -141,9 +142,9 @@ suite "a setting below zero":
       cfg.set(name, -1)
       try:
         newVortex(RequestHandler(handler), cfg).start(0).close()
-        check name == "accepted"
+        doAssert false, "accepted"
       except CatchableError as e:
-        check "'" & name & "'" in e.msg
+        doAssert "'" & name & "'" in e.msg, e.msg
 
 when not defined(plainHttp): removeDir(certFile.parentDir)
 echo "config limits ok"

@@ -332,6 +332,8 @@ proc withinBounds(s: VortexConfig): VortexConfig =
   ## with it has its bounds: a time is added to the clock, or multiplied to
   ## nanoseconds, and a window has only so many bits on the wire. So it is replaced by
   ## one that nothing overflows and that nobody will tell from no limit (#553).
+  ## `satAdd` alone does not do for the times: the loops also move deadlines on, by the
+  ## seconds that they missed.
   result = s
   for name, val in fieldPairs(result):
     when val is int:
@@ -701,8 +703,8 @@ proc takeDown(server: var Server) =
   #
   # The loops go on serving for drainDelay first, so that comes on top.
   let start = getMonoTime()
-  let deadline = start + initDuration(seconds =
-    min(satAdd(server.drainDelay, max(1, server.hardShutdownSec)), 2_000_000_000))
+  let deadline = start + initDuration(seconds =      # no overflow: see withinBounds
+    server.drainDelay + max(1, server.hardShutdownSec))
   template awaitZero(count: untyped) =
     while count > 0:
       let now = getMonoTime()
@@ -727,7 +729,7 @@ proc takeDown(server: var Server) =
     # the busy ones rather than every worker still alive.
     let busy = if server.pool != nil: server.pool.busyWorkers() else: 0
     opLog($liveLoops() & " event-loop and " & $busy & " worker thread(s) " &
-      "still running after " & $satAdd(server.drainDelay, server.hardShutdownSec) &
+      "still running after " & $(server.drainDelay + server.hardShutdownSec) &
       "s; detaching and " &
       "leaking their resources so shutdown returns (a blocking: handler has " &
       "not returned, or shutdownHardTimeout is shorter than the drain)")
