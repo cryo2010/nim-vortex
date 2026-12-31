@@ -1416,16 +1416,13 @@ proc reloadTlsConfig*(cfg: ptr TlsConfig, certFile = "", keyFile = "",
   # (hosts may be added or removed), otherwise the stored material is reused,
   # which is what makes a bare reload re-read renewed per-host files. Built into
   # locals and swapped in only on success, so a rejection persists nothing.
-  var newHosts = @(cfg.sniHosts)
-  var newSniMaterial = @(cfg.sniMaterial)
+  var newHosts = if sni.len > 0: @[] else: @(cfg.sniHosts)
+  var newSniMaterial = if sni.len > 0: @[] else: @(cfg.sniMaterial)
   defer:
     for old in newSniMaterial.mitems: wipe old
-  if sni.len > 0:
-    newHosts = @[]
-    newSniMaterial = @[]
-    for sc in sni:
-      newHosts.add sc.host
-      newSniMaterial.add sc.material
+  for sc in sni:
+    newHosts.add sc.host
+    newSniMaterial.add sc.material
   let p12Sourced = m.pkcs12.len > 0 or m.pkcs12File.len > 0
   if certFile.len > 0:
     # The mirror image of the keyFile-only rejection below, and for the same
@@ -1438,7 +1435,7 @@ proc reloadTlsConfig*(cfg: ptr TlsConfig, certFile = "", keyFile = "",
       return reloadFailed(cfg, "a certificate-only reload cannot replace a " &
         "PKCS#12 bundle: rotate certFile and keyFile together, or " &
         "reconfigure with a new bundle")
-    m.certFile = certFile; m.certPem = ""; m.pkcs12File = ""; m.pkcs12 = ""
+    m.certFile = certFile; wipe m.certPem; m.pkcs12File = ""; wipe m.pkcs12
   if keyFile.len > 0:
     # A key-only rotation cannot apply to a PKCS#12-sourced certificate: the
     # bundle carries both halves and loadCertKey gives it unconditional
@@ -1452,7 +1449,7 @@ proc reloadTlsConfig*(cfg: ptr TlsConfig, certFile = "", keyFile = "",
       return reloadFailed(cfg, "a keyFile-only reload cannot apply to a " &
         "PKCS#12-sourced certificate: rotate certFile and keyFile together, " &
         "or reconfigure with a new bundle")
-    m.keyFile = keyFile; m.keyPem = ""; m.pkcs12File = ""; m.pkcs12 = ""
+    m.keyFile = keyFile; wipe m.keyPem; m.pkcs12File = ""; wipe m.pkcs12
   # Resolve the staple for the new ctx *before* buildTlsCtx, so any rejection
   # leaves the running ctx (and its staple) completely untouched. newOcsp is the
   # bytes to attach; newOcspFile the path to remember for future re-reads.
