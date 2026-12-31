@@ -254,9 +254,11 @@ struct Conn {
                                       // theirs, see takeTurn. Only open ones
   bool turnsAtTop = false;            // one with `turns` had urgency 0
   std::vector<int64_t> inPacket;      // whose data the packet being written has
-  uint64_t trialEnd = 0;              // send no packets over 1200 bytes: as a
+  bool trial = false;                 // send no packets over 1200 bytes: as a
   uint64_t smallUntil = 0;            // trial, or since that has worked. See
   uint64_t smallFor = 0;              // lookForBlackHole
+  uint64_t trialEnd = 0;              // the last moment for an answer to the first
+                                      // of the trial, 0 until that is sent
   uint64_t holeCheckAt = 0;
   int64_t bigSid = -1;                // the first big packet since then had data
   uint64_t bigEnd = 0;                // of this stream, up to there: once that is
@@ -1864,10 +1866,11 @@ constexpr uint64_t kSmallFor = 30 * NGTCP2_SECONDS, kSmallForMax = 600 * NGTCP2_
 // until ngtcp2 knows no more than that of it (the client moved: it looks for the
 // path's size anew) or it is time to try again, since routes change.
 size_t packetRoom(Conn *c, uint64_t now_ns) {
-  if (!c->trialEnd && !c->smallUntil) return kMaxUdpPayload;
-  if ((c->trialEnd || now_ns < c->smallUntil) &&
+  if (!c->trial && !c->smallUntil) return kMaxUdpPayload;
+  if ((c->trial || now_ns < c->smallUntil) &&
       ngtcp2_conn_get_path_max_tx_udp_payload_size(c->conn) > kSmallPacket)
     return kSmallPacket;
+  c->trial = false;
   c->trialEnd = c->smallUntil = 0;
   return kMaxUdpPayload;
 }
@@ -1883,6 +1886,10 @@ void notePacket(Conn *c, size_t n, uint64_t now_ns) {
           c->bigEnd = s->txSent;
         }
       }
+  // Half a packet at least: repeated data, not an acknowledgement or the like.
+  if (c->trial && !c->trialEnd && n > kSmallPacket / 2)
+    c->trialEnd = now_ns + std::max<uint64_t>(ngtcp2_conn_get_pto(c->conn),
+                                              NGTCP2_SECONDS / 10);
   c->inPacket.clear();
 }
 
@@ -1892,23 +1899,23 @@ void notePacket(Conn *c, size_t n, uint64_t now_ns) {
 // three probe timeouts, and big packets had some of it, repeat it in small ones. If
 // that is acknowledged at once, it was the size (endTrial).
 //
-// Called when a timer has fired, so ngtcp2 is about to repeat something, and unless
-// the loop has not read the socket for a while: the answer may lie there.
+// Called when a timer has fired, unless the loop has not read the socket for a while:
+// the answer may lie there. If it was not the probe timer, ngtcp2 repeats nothing yet.
 void lookForBlackHole(Conn *c, uint64_t now_ns) {
-  if (c->trialEnd || c->smallUntil || now_ns < c->holeCheckAt) return;
+  if (c->trial || c->smallUntil || now_ns < c->holeCheckAt) return;
   c->holeCheckAt = now_ns + NGTCP2_SECONDS / 10;
   if (ngtcp2_conn_get_path_max_tx_udp_payload_size(c->conn) <= kSmallPacket) return;
-  const uint64_t pto = ngtcp2_conn_get_pto(c->conn);
-  const uint64_t still = std::max<uint64_t>(3 * pto, NGTCP2_SECONDS);
+  const uint64_t still = std::max<uint64_t>(3 * ngtcp2_conn_get_pto(c->conn),
+                                            NGTCP2_SECONDS);
   for (auto &[sid, s] : c->streams)
     if (s->txBig > s->txAcked && !s->writeShut && now_ns >= s->txStillSince + still) {
-      c->trialEnd = now_ns + std::max<uint64_t>(pto, NGTCP2_SECONDS / 10);
+      c->trial = true;
       c->bigSid = -1;                          // what it had is repeated in small ones
       return;
     }
 }
 
-// Something was acknowledged. Later than a probe timeout after the first small packets,
+// Something was acknowledged. Later than a probe timeout after the first small packet,
 // it is only that the client is back from a pause, in which it got none of any size.
 void endTrial(Conn *c) {
   if (c->readAt <= c->trialEnd) {
@@ -1916,6 +1923,7 @@ void endTrial(Conn *c) {
     c->smallFor = c->smallFor ? std::min(2 * c->smallFor, kSmallForMax) : kSmallFor;
     c->smallUntil = c->readAt + c->smallFor;
   }
+  c->trial = false;
   c->trialEnd = 0;
 }
 

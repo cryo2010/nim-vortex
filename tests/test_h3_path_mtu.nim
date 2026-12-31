@@ -18,6 +18,8 @@ when not defined(plainHttp):
     res.send(Http200, "ok"))
   app.get("/big", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, repeat('x', size)))
+  app.post("/upload", proc (req: Request, res: Response) {.gcsafe.} =
+    res.send(Http200, "whole"))
   app.get("/busy", proc (req: Request, res: Response) {.gcsafe.} =
     sleep 2500                                    # holds up the loop
     res.send(Http200, "ok"))
@@ -72,6 +74,26 @@ when not defined(plainHttp):
       check c.get("/big").body.len == size
       check c.waitFor(10, c.get("/big").body.len == size and c.pathLimit() > 1250)
       c.close()
+
+    test "also beside other traffic of the connection":
+      # Which has timers and acknowledgements of its own.
+      for beside in ["an upload", "requests"]:
+        for _ in 1 .. 4:
+          let c = h3Connect(port)
+          let up = c.start(headers(request("POST", "/upload")), fin = false)
+          let id = c.start(headers(request("GET", "/big")))
+          check c.waitFor(10, c.received(id).len > size div 4)
+          c.pathLimit(1250)
+          let began = getMonoTime()
+          while c.received(id).len < size and
+              getMonoTime() - began < initDuration(seconds = 25):
+            if beside == "requests": discard c.start(headers(request("GET", "/")))
+            else: c.send(up, data(repeat('u', 500)))
+            c.settle(if beside == "requests": 200 else: 60)
+          checkpoint beside & ": " & $(getMonoTime() - began).inMilliseconds & " ms, " &
+            $c.dropped & " packets lost"
+          check getMonoTime() - began < initDuration(seconds = 4)
+          c.close()
 
     proc bigAfter(pause: proc (c: H3Raw)): bool =
       ## Whether big packets are sent after `pause` in the middle of a download.
