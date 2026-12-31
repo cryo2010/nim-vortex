@@ -22,7 +22,8 @@ import ./multipart
 import ./clientjson
 import ./clientcert
 export clientcert
-export multipart          # MultipartForm/MultipartFile + field/file accessors
+export multipart except urlEncodedPairs, parseUrlEncoded
+                          # MultipartForm/MultipartFile + field/file accessors
 import ./blockingguard
 import ./conditional
 export blockingguard
@@ -1112,7 +1113,9 @@ proc url*(req: Request): Uri =
 proc query*(req: Request): Table[string, string] =
   ## Decoded query parameters, built lazily on first access and cached
   ## per request. Duplicate keys keep the last value; use
-  ## `decodeQuery(req.url.query)` directly if you need every occurrence.
+  ## `decodeQuery(req.url.query)` of std/uri directly if you need every occurrence.
+  ## Other than this it also yields a pair of two empty strings for nothing between
+  ## two `&`, as in `a=1&&b=2`; skip those.
   let snap = snapOf(req)
   if snap != nil:
     for (k, v) in urlEncodedPairs(targetUri(snap.target).query): result[k] = v

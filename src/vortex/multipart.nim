@@ -8,7 +8,7 @@
 ## missing file raises KeyError (there is no empty file), so check
 ## `"x" in req.files` first or handle the exception.
 
-import std/strutils
+import std/[strutils, uri]
 import ./fieldrules
 
 type
@@ -80,30 +80,8 @@ const
   bytesPerField = 16      ## and one more for each so many bytes of it. The smallest
                           ## part of a multipart body is over twice as long
 
-func hexValue(c: char): int {.inline.} =
-  case c
-  of '0' .. '9': ord(c) - ord('0')
-  of 'a' .. 'f': ord(c) - ord('a') + 10
-  of 'A' .. 'F': ord(c) - ord('A') + 10
-  else: -1
-
-func percentDecoded(data: string, first, last: int, plusIsSpace: bool): string =
-  ## `data[first .. last]` with `%xx` decoded, and `+` if asked. A `%` without two hex
-  ## digits stays as it is.
-  if first > last: return                    # no memory for an empty one
-  result = newStringOfCap(last - first + 1)
-  var i = first
-  while i <= last:
-    var c = data[i]
-    if c == '+' and plusIsSpace: c = ' '
-    elif c == '%' and i + 2 <= last:
-      let hi = hexValue(data[i + 1])
-      let lo = hexValue(data[i + 2])
-      if hi >= 0 and lo >= 0:
-        c = chr(hi shl 4 or lo)
-        i += 2
-    result.add c
-    inc i
+func decoded(data: string, first, last: int): string =
+  if first <= last: result = decodeUrl(data[first .. last])  # no memory for an empty one
 
 iterator urlEncodedPairs*(data: string): (string, string) =
   ## The pairs of `a=1&b=2`, decoded. As in WHATWG URL 5.1, and other than with
@@ -118,8 +96,7 @@ iterator urlEncodedPairs*(data: string): (string, string) =
     if stop < 0: stop = data.len
     var eq = data.find('=', first, stop - 1)
     if eq < 0: eq = stop
-    yield (percentDecoded(data, first, eq - 1, plusIsSpace = true),
-           percentDecoded(data, eq + 1, stop - 1, plusIsSpace = true))
+    yield (decoded(data, first, eq - 1), decoded(data, eq + 1, stop - 1))
     first = stop + 1
 
 proc parseUrlEncoded*(body: string): seq[(string, string)] =
@@ -148,7 +125,7 @@ proc extendedValue(v: string): string =
   let lang = v.find('\'')
   let text = if lang < 0: -1 else: v.find('\'', lang + 1)
   if text < 0 or v[0 ..< lang].toLowerAscii != "utf-8": return v
-  percentDecoded(v, text + 1, v.high, plusIsSpace = false)
+  decodeUrl(v[text + 1 .. ^1], decodePlus = false)
 
 proc parsePart(form: var MultipartForm, part: string) =
   var name, filename, extended, ctype: string

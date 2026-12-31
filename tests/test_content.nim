@@ -69,6 +69,11 @@ suite "req.form (x-www-form-urlencoded)":
     check c.getContent(base & "/query?a=1&&&b=2&") == "2,2,false"
     check c.getContent(base & "/query?&&") == "0,0,false"
 
+  test "how it is parsed is not part of the public API":
+    check declared(FormFields)
+    check not declared(parseUrlEncoded)
+    check not declared(urlEncodedPairs)
+
   test "far more fields than a body of its size has are refused, not dropped":
     check postForm("/fields", "a&".repeat(10_000)).startsWith("10000:a=|")
     check postForm("/fields", "name=0123456789&".repeat(100_000)).startsWith("100000:")

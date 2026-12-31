@@ -784,7 +784,7 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.path` | `string` | raw request target, query string included; of an absolute-form one (`GET http://a/x?y`) from the path on |
 | `req.url` | `Uri` | parsed target; `req.url.path` excludes the query (lazy, cached) |
 | `req.routePath` | `string` | the path as the router reads it: no query or empty segments, percent-escapes decoded (`//%61dmin/x/` is `/admin/x`). For a middleware that decides by path (see [Middleware](#middleware)) |
-| `req.query` | `Table[string, string]` | decoded query params, last value wins (lazy, cached) |
+| `req.query` | `Table[string, string]` | decoded query params, last value wins (lazy, cached); `decodeQuery(req.url.query)` of `std/uri` has all, and an empty pair for nothing between two `&` |
 | `req.headers[name]` | `string` | one header, case-insensitive; "" if absent. `name in req.headers` tests presence; `for (n, v) in req.headers` iterates (pseudo-headers skipped). Read-only view (no allocation) mirroring `res.headers[name]` |
 | `req.header(name)` | `string` | alias of `req.headers[name]` |
 | `req.trailers[name]` | `string` | one request *trailer* (a field sent after a chunked/streamed body), case-insensitive; "" if absent. `name in req.trailers` and iteration too. Same view shape as `req.headers`; empty until the body has fully arrived. h1/h2/h3 |
