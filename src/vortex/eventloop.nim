@@ -1356,7 +1356,8 @@ proc respondError(loop: Loop, c: ptr Connection, code: HttpCode) =
   # The parser has the method once it has the target; before, it is the last one's.
   let isHead = c.parser.pathLen > 0 and c.parser.httpMethod == HttpHead
   appendResponse(c.wbuf, code, loop.core.dateStr, loop.core.serverHeader,
-                 "text/plain", msg, [], keepAlive = false, skipBody = isHead)
+                 "text/plain", msg, [], keepAlive = false, skipBody = isHead,
+                 altSvc = loop.core.altSvc, secHeaders = loop.core.secHeaders)
   if c.leftOpen:                     # by the handler, as far as it knows (#433)
     noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
   c.rs.responded = true
