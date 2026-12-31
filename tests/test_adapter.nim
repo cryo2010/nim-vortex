@@ -1911,12 +1911,14 @@ when defined(vortexChronos):
       res.send(Http200, "in time")
 
   proc hAllCancelled(req: Request, res: Response) {.gcsafe.} =
-    for ms in [5, 30]:
+    proc cancelledAfter(ms: int) =
       req.doAsync:
         let work = sleepAsync(60_000.milliseconds)
         await sleepMs(ms)
         work.cancelSoon()
         await work
+    cancelledAfter(5)
+    cancelledAfter(30)
 
   proc hCancelledWs(req: Request, res: Response) {.async.} =
     ## The callbacks go on without the handler.
