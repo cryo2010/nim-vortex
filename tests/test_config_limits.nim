@@ -27,6 +27,9 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
   of "/stall":                     # the loop misses some ticks, see creditStall
     sleep(3500)
     res.send(Http200, "stalled")
+  of "/stall8":
+    sleep(8000)
+    res.send(Http200, "stalled")
   else: res.send(Http200, "got " & $req.body.len)
 
 proc checkServes(port: Port) =
@@ -135,6 +138,26 @@ suite "a setting at high(int)":
     let t0 = getMonoTime()
     srv.close()
     check (getMonoTime() - t0).inMilliseconds < 15_000
+
+  test "one of them does not keep the others from being credited for a stall":
+    # An overflow in creditStall is caught, and ends that second's sweep unnoticed.
+    let srv = newVortex(RequestHandler(handler), initVortexConfig(
+      numThreads = 1, workerThreads = 1, shutdownGrace = 1,
+      headerTimeout = 5, keepAliveTimeout = high(int))).start(0)
+    let idle = connectTimeout(srv.port, 10_000)
+    idle.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    check idle.readHttpResponse(10_000).body == "got 0"
+    let slow = connectTimeout(srv.port, 10_000)
+    slow.send("GET / HTTP/1.1\r\nHost: x\r\n")        # over in 5 to 6 s, or 11 with credit
+    sleep(100)
+    let s = connectTimeout(srv.port, 20_000)
+    s.send("GET /stall8 HTTP/1.1\r\nHost: x\r\n\r\n")
+    check s.readHttpResponse(20_000).body == "stalled"
+    sleep(1800)                              # two ticks later
+    slow.send("\r\n")
+    check slow.readHttpResponse(10_000).body == "got 0"
+    for c in [idle, slow, s]: c.close()
+    srv.close()
 
 suite "a setting below zero":
   test "each is refused, by name":
