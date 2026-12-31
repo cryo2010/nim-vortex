@@ -410,6 +410,13 @@ void h3c_abandon(void *p, long long id, unsigned long long code) {
   ngtcp2_conn_shutdown_stream(c->conn, 0, id, code);
 }
 
+// RESET_STREAM alone: the server's side stays open.
+void h3c_reset_ours(void *p, long long id, unsigned long long code) {
+  auto *c = static_cast<Client *>(p);
+  c->streams[id].stopped = true;
+  ngtcp2_conn_shutdown_stream_write(c->conn, 0, id, code);
+}
+
 // Leave with a CONNECTION_CLOSE.
 void h3c_leave(void *p, unsigned long long code) {
   auto *c = static_cast<Client *>(p);

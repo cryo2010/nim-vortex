@@ -362,6 +362,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: a client that resets a request before the end of it, or whose request the server
+  resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
+  could not drop the QPACK table entries they refer to, and with enough of them could add
+  none for the life of the connection. (#561)
 - `maxResetStreams` also counts the requests that a client makes the server end early.
   A stream error over HTTP/2 (#535), or an upload over its route's limit over HTTP/2 and
   HTTP/3 (#536), freed the request's place on the connection while its handler could

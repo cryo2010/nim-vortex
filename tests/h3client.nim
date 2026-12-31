@@ -30,6 +30,7 @@ proc cOpen(p: pointer, uni: cint): clonglong {.importc: "h3c_open", cdecl.}
 proc cSend(p: pointer, id: clonglong, data: cstring, n: csize_t, fin: cint)
   {.importc: "h3c_send", cdecl.}
 proc cAbandon(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_abandon", cdecl.}
+proc cResetOurs(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_reset_ours", cdecl.}
 proc cLeave(p: pointer, code: culonglong) {.importc: "h3c_leave", cdecl.}
 proc cInLen(p: pointer, id: clonglong): csize_t {.importc: "h3c_in_len", cdecl.}
 proc cIn(p: pointer, id: clonglong): pointer {.importc: "h3c_in", cdecl.}
@@ -124,6 +125,10 @@ proc abandon*(c: H3Raw, id: int64, code = 0x10c) =
   ## Give up on the stream, in both directions.
   cAbandon(c.p, id, culonglong(code))
 
+proc resetOurs*(c: H3Raw, id: int64, code = 0x10c) =
+  ## Give up sending on the stream, and go on reading it.
+  cResetOurs(c.p, id, culonglong(code))
+
 proc connectWithoutAlpn*(port: int): int64 =
   ## The code a client that offers no ALPN protocol is refused with, -1 if it is
   ## let in.
@@ -159,12 +164,16 @@ proc addPair(u, n: pointer, nl: csize_t, v: pointer, vl: csize_t) {.cdecl.} =
   if vl > 0: copyMem(addr b[0], v, vl)
   cast[ptr Fields](u)[].add (a, b)
 
+proc received*(c: H3Raw, id: int64): string =
+  ## The bytes that have arrived on the stream.
+  result = newString(int(cInLen(c.p, id)))
+  if result.len > 0: copyMem(addr result[0], cIn(c.p, id), result.len)
+
 proc answer*(c: H3Raw, id: int64): Answer =
   ## What has arrived on the stream.
   result.reset = cReset(c.p, id)
   result.ended = cFin(c.p, id) != 0
-  var raw = newString(int(cInLen(c.p, id)))
-  if raw.len > 0: copyMem(addr raw[0], cIn(c.p, id), raw.len)
+  let raw = c.received(id)
   var pos = 0
   proc num(v: var uint64): bool =
     if pos >= raw.len: return false

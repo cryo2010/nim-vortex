@@ -195,6 +195,7 @@ struct Stream {
   bool dropped = false;       // reset or stopped by us: what the client still
                               // sends on it is not read
   bool cancelled = false;     // see cancelSection
+  bool ended = false;         // the client's side is read to its FIN
   RequestReader rd;
   void *conn_ud = nullptr;    // vortex per-conn context (cached for callbacks)
 };
@@ -1030,6 +1031,7 @@ int feedRequest(Conn *c, Stream *s, const uint8_t *p, size_t n, int fin) {
     if (rd.hasLength && rd.body != rd.declared)
       return refuse(NGHTTP3_H3_MESSAGE_ERROR);
   }
+  if (fin) s->ended = true;
   return pass(end, fin);
 }
 
@@ -1137,8 +1139,8 @@ int cbStreamClose(ngtcp2_conn *, uint32_t flags, int64_t stream_id,
 
 int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t, uint64_t,
                   void *user_data, void *) {
-  // RESET_STREAM from the client. Only recorded: ngtcp2 already stops
-  // forwarding the stream's data, and cbStreamClose finalizes it. The flag is
+  // RESET_STREAM from the client. ngtcp2 already stops forwarding the stream's
+  // data, and cbStreamClose finalizes it. The flag is
   // what tells vq_stream_stop_sending that the client abandoned the request on
   // its own, so a response that completes afterwards (a route that answers at
   // once) does not earn the #404 rapid-reset exemption: the close is the
@@ -1146,8 +1148,11 @@ int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t, uint64_t,
   // our stop is that reply (RFC 9000 3.5) and is not recorded.
   auto *c = static_cast<Conn *>(user_data);
   Stream *s = c->stream(stream_id);
-  if (s && !s->stopSent) s->peerReset = true;
-  return 0;
+  if (!s) return 0;
+  if (!s->stopSent) s->peerReset = true;
+  if (s->ended || !c->h3) return 0;
+  // Its field sections are not read any more, or never were (RFC 9204 2.2.2.2).
+  return dropRequest(c, s) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
 }
 
 // The peer reads no more of this stream. ngtcp2 has reset our side, so what is
@@ -2983,6 +2988,7 @@ int vq_stream_write_shut(VqConn *conn, int64_t stream_id) {
 void vq_stream_reset(VqConn *conn, int64_t stream_id, uint64_t app_error) {
   auto *c = reinterpret_cast<Conn *>(conn);
   shutStream(c, stream_id, true, app_error);
+  if (Stream *s = c->stream(stream_id); s && !s->ended) cancelSection(c, s);
   if (c->h3) nghttp3_conn_shutdown_stream_write(c->h3, stream_id);
   // The Stream stays until the client has acknowledged the reset and ended its own
   // side, which it may never do, so the body goes now (#530). Nothing reads it
