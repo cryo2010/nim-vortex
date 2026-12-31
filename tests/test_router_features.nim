@@ -103,6 +103,22 @@ suite "router: targets that are not a plain path":
     check "|https|true|" in r
     for path in ["/", "/where/loop", "/"]: check seen.recv[0] == path
 
+  test "an https :scheme over plaintext HTTP/2 is served, and told to nobody (#570)":
+    # Every HTTP/2 request has a scheme, and a gateway that ends TLS passes on the
+    # client's (Envoy does by default), so a 421 would refuse all that it sends.
+    var c = newH2TestConn(s5.port); defer: c.close()
+    var f = ""
+    f.addRequest(1, {":method": "GET", ":scheme": "https", ":path": "/where/loop",
+                     ":authority": "a.test"})
+    c.sendAll(f)
+    let frames = c.readFrames()
+    check (":status", "200") in decodeHeaders(frames.headerPayload(1))
+    var body = ""
+    for f in frames:
+      if f.typ == 0: body.add f.payload        # DATA
+    checkpoint body
+    check "|http|false|" in body
+
   test "absolute-form over HTTP/1.0 gives a request the Host that it lacks":
     for how in ["loop", "worker"]:
       for (fields, host) in {"": "a.test:81", "Host: b.test\r\n": "a.test:81"}:
