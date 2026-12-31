@@ -108,8 +108,8 @@ suite "targets and routes":
 
   test "a path has one route, however it is written":
     for t in ["/admin/x", "/%61dmin/x?q", "//admin//x", "/admin%2Fx", "/%2f%61%64min/x"]:
-      check t.routePath == "/admin/x"
-    check "/a%20b/%C3".routePath == "/a%20b/%C3"
+      check t.matchPath == "/admin/x"
+    check "/a%20b/%C3".matchPath == "/a%20b/%C3"
 
   test "a rate limit counts an IPv6 network as one client":
     check "192.0.2.7".clientKey == "192.0.2.7"
