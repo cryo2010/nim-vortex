@@ -530,8 +530,8 @@ rejection when exceeded, and the handler never runs for a rejected request:
 | `maxWsSendBacklog` | 64 MiB | unsent bytes one WebSocket may have; a client further behind is dropped (`onClose` 1006); 0 = no limit |
 | `maxWsReceiveQueue` | 1 MiB | bytes of messages `ws.messages` holds for a slow handler before the server stops reading that WebSocket; 0 = no limit |
 | `initialBufferSize` | 8 KiB | per-connection read/write buffer starting size (grows as needed) |
-| `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection |
-| `maxResetStreams` | 512 | resets of open streams an HTTP/2 or HTTP/3 peer may send over a connection's life before it is closed (rapid-reset defense) |
+| `maxConcurrentStreams` | 256 | open HTTP/2 or HTTP/3 streams per connection, and async handlers it may have running (HTTP/1.1 too); past that its next request waits for one to end |
+| `maxResetStreams` | 512 | requests an HTTP/2 or HTTP/3 peer may end early over a connection's life before it is closed (rapid-reset defense): by a reset, or by an error or an upload over its limit once the handler has started. Over HTTP/3 a malformed request always counts |
 | `maxControlFrames` | 1000 | HTTP/2 PING/SETTINGS/etc. between stream progress (flood defense) |
 | `h2StreamWindow` | 1 MiB | HTTP/2 per-stream receive window (`SETTINGS_INITIAL_WINDOW_SIZE`) — upload flow control; larger raises upload throughput on higher-latency links |
 | `h2ConnWindow` | 1 MiB | HTTP/2 per-connection receive window — caps total un-consumed upload buffer across all streams (≥ `h2StreamWindow`) |
@@ -1928,8 +1928,9 @@ let config = initVortexConfig(
 - An exception from the hook is logged and dropped.
 - An error the application catches itself is not reported, and neither is a
   `RequestGoneError` because the client left.
-- chronos never hands a Defect raised after an `await` to the future that awaits
-  it. That one is only logged, without its request, whose client gets an answer only
+- With chronos, a Defect raised after an `await` arrives as an `AsyncBodyDefect` whose
+  `parent` is the Defect. One in a detached task, or behind a combinator such as
+  `allFutures`, is only logged, without its request, whose client gets an answer only
   if `responseTimeout` is set.
 
 ### Server lifecycle

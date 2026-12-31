@@ -1886,6 +1886,99 @@ block:
       # bound leaves headroom for a loaded host.
       check (getMonoTime() - t0).inMilliseconds < 2500
 
+# --- a handler that is cancelled (chronos) ------------------------------------
+
+when defined(vortexChronos):
+  proc hCancelled(req: Request, res: Response) {.async.} =
+    ## What it awaits is cancelled: at once, after an await, or once it has answered.
+    let how = req.param("how")
+    if how == "answered": res.send(Http200, "answered")
+    let work = sleepAsync(60_000.milliseconds)
+    if how != "now": await sleepMs(5)
+    work.cancelSoon()
+    await work
+
+  proc hCancelledTimer(req: Request, res: Response) {.gcsafe.} =
+    ## The task that answers has cancelled the one that would do so if it is late.
+    let late = sleepAsync(60_000.milliseconds)
+    req.doAsync:
+      await late
+      res.send(Http504, "late")
+    req.doAsync:
+      await sleepMs(5)
+      late.cancelSoon()
+      await sleepMs(50)
+      res.send(Http200, "in time")
+
+  proc hAllCancelled(req: Request, res: Response) {.gcsafe.} =
+    proc cancelledAfter(ms: int) =
+      req.doAsync:
+        let work = sleepAsync(60_000.milliseconds)
+        await sleepMs(ms)
+        work.cancelSoon()
+        await work
+    cancelledAfter(5)
+    cancelledAfter(30)
+
+  proc hCancelledWs(req: Request, res: Response) {.async.} =
+    ## The callbacks go on without the handler.
+    req.acceptWebSocket().onMessage =
+      proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} = ws.send(data)
+    let work = newFuture[void]("cancelled")
+    await sleepMs(5)
+    work.cancelSoon()
+    await work
+
+  let cancelledFile = getTempDir() / "vortex_adapter_cancelled"
+  writeFile(cancelledFile, "a file".repeat(1_000_000))
+  proc hCancelledFile(req: Request, res: Response) {.async.} =
+    ## Workers answer: the head is still to come, or the rest of the file.
+    {.gcsafe.}: res.sendFile(cancelledFile)
+    if req.path == "/file-begun":
+      while not res.responded: await sleepMs(1)
+    let work = newFuture[void]("cancelled")
+    work.cancelSoon()
+    await work
+
+  block:
+    let router = newRouter()
+    router.get("/cancelled/:how", hCancelled)
+    router.get("/timer", hCancelledTimer)
+    router.get("/all", hAllCancelled)
+    router.get("/file", hCancelledFile)
+    router.get("/file-begun", hCancelledFile)
+    router.get("/ws", hCancelledWs)
+    var srv = newVortex(router.toHandler, initVortexConfig(numThreads = 1)).start(0)
+    suite suiteName & " (a cancelled handler)":
+      test "answers 500, unless it had answered":
+        let s = connectTimeout(srv.port, 3000)
+        defer: s.close()
+        for (how, status) in {"now": "500", "later": "500", "answered": "200"}:
+          s.send("GET /cancelled/" & how & " HTTP/1.1\r\nHost: x\r\n\r\n")
+          let r = s.readHttpResponse(2000)
+          check r.ok
+          check r.head.startsWith("HTTP/1.1 " & status)
+
+      test "leaves the answer to whoever is still at it":
+        for (path, answer) in {"/timer": "200 7", "/file": "200 6000000",
+                               "/file-begun": "200 6000000", "/all": "500 25"}:
+          for version in ["--http1.1", "--http2-prior-knowledge"]:
+            let (got, _) = execCmdEx("curl -s -m 5 -o /dev/null " & version &
+              " -w '%{http_code} %{size_download}' http://127.0.0.1:" &
+              $srv.port & path)
+            checkpoint version & " " & path
+            check got.strip == answer
+
+      test "leaves a WebSocket it has accepted to its callbacks":
+        let (s, _) = openWs(srv.port, "/ws")
+        defer: s.close()
+        sleep(100)
+        s.sendText("still here")
+        let echo = s.recvFrame()
+        check echo.op == 1 and echo.payload == "still here"
+    srv.close()
+    removeFile(cancelledFile)
+
 # --- an idle loop thread with live long timers (#417) -------------------------
 #
 # A timer nobody waits on (a detached heartbeat, the leftover timer of a
@@ -2428,11 +2521,10 @@ block:
 #
 # chronos's async transform does not catch a Defect (not even under
 # handleException): one raised after an await leaves the continuation inside
-# the pump's poll and the body's future never completes. The pump catches it
-# like a detached task's failure, but must say what it is, since the request it
-# was answering gets nothing until its timeout. A doAsync: body is the
-# adapter's own closure, which turns the Defect into a failed future and so a
-# 500, as the asyncdispatch transform does for any async body.
+# the pump's poll and the body's future never completes. The pump finds that body
+# and has it fail, so that whoever awaits it goes on and the request gets its 500,
+# as the asyncdispatch transform does for any async body. One it cannot find, in a
+# detached task or behind a combinator's future, it reports as what it is.
 
 proc hGoneFuture(req: Request, res: Response) {.async.} =
   # The await ends with the client, not with a timer.
@@ -2509,6 +2601,64 @@ proc hDefectAfterAwait(req: Request, res: Response) {.async.} =
   await sleepMs(1)
   raise newException(IndexDefect, "handler defect (#423)")
 
+proc defective(): Future[int] {.async.} =
+  await sleepMs(1)
+  raise newException(IndexDefect, "nested defect")
+
+proc hNestedDefect(req: Request, res: Response) {.async.} =
+  ## Whoever awaits the body gets to clean up, and may catch it.
+  var cleaned = 0
+  try:
+    try: discard await defective()
+    finally: inc cleaned
+  except CatchableError, Defect: inc cleaned
+  res.send(Http200, "cleaned " & $cleaned)
+
+proc hDefectWs(req: Request, res: Response) {.async.} =
+  let ws = req.acceptWebSocket()
+  ws.messages(msg): discard await defective()
+
+proc hDetachedDefect(req: Request, res: Response) {.async.} =
+  let task = defective()
+  await sleepMs(20)
+  res.send(Http200, "detached " & $task.finished)
+
+when defined(vortexChronos):
+  type NoAnswer = object of CatchableError
+
+  proc strictDefect(): Future[int] {.async: (raises: [NoAnswer, CancelledError]).} =
+    await sleepMs(1)
+    raise newException(IndexDefect, "strict defect")
+
+  proc strict(): Future[string] {.async: (raises: [NoAnswer, CancelledError]).} =
+    ## Lets the error of what it awaits pass, as it is none of its own.
+    result = "half a result"
+    discard await strictDefect()
+
+  proc hStrictDefect(req: Request, res: Response) {.async.} =
+    res.send(Http200, await strict())
+
+  var lost {.threadvar.}: Future[int]
+  proc hLoseDefect(req: Request, res: Response) {.async.} =
+    lost = defective()                 # nobody awaits it when it raises
+    await sleepMs(20)
+    res.send(Http200, "lost")
+
+  proc hAwaitLost(req: Request, res: Response) {.async.} =
+    discard await lost
+
+  proc hAwaitEachOther(req: Request, res: Response) {.async.} =
+    var second: Future[void]
+    let begun = newFuture[void]("begun")
+    proc first() {.async.} =
+      await begun
+      await second
+    let one = first()
+    proc other() {.async.} = await one
+    second = other()
+    begun.complete()
+    await second
+
 proc hDoAsyncDefect(req: Request, res: Response) {.gcsafe.} =
   req.doAsync:
     await sleepMs(1)
@@ -2535,10 +2685,18 @@ block:
   let defRouter = newRouter()
   defRouter.get("/defect", hDefectAfterAwait)
   defRouter.get("/doasync", hDoAsyncDefect)
+  defRouter.get("/nested", hNestedDefect)
+  defRouter.get("/detached", hDetachedDefect)
+  defRouter.ws("/ws", hDefectWs)
+  when defined(vortexChronos):
+    defRouter.get("/strict", hStrictDefect)
+    defRouter.get("/lose", hLoseDefect)
+    defRouter.get("/await-lost", hAwaitLost)
+    defRouter.get("/each-other", hAwaitEachOther)
   defRouter.get("/alive", hAlive)
   var defSrv = newVortex(defRouter.toHandler,
                          initVortexConfig(numThreads = 1)).start(0)
-  defer: defSrv.close()   # chronos: waits out the 3 s drain for the lost future
+  defer: defSrv.close()
 
   proc defGet(path: string, ms = 2000): HttpResp =
     try:
@@ -2555,21 +2713,64 @@ block:
       check r.ok and r.head.startsWith("HTTP/1.1 500")
       check defGet("/alive").body == "alive"
 
-    test "a handler's Defect after an await is reported and the loop serves on (#423)":
+    test "a handler's Defect after an await answers 500 (#423)":
       var r: HttpResp
       let log = captureStderr:
-        r = defGet("/defect", 300)
+        r = defGet("/defect")
         sleep(50)
-      when defined(vortexChronos):
-        # The handler's future never completes: no response, but the loop says
-        # why, under its own line rather than as a detached task's failure.
-        check not r.ok
-        check "async adapter: an async body raised a Defect past an await" in log
-        check "IndexDefect: handler defect (#423)" in log
-        check "a detached task failed" notin log
-      else:
-        check r.ok and r.head.startsWith("HTTP/1.1 500")
+      check r.ok and r.head.startsWith("HTTP/1.1 500")
+      check "GET /defect failed: " in log
+      check "handler defect (#423)" in log
+      check "async adapter" notin log
       check defGet("/alive").body == "alive"
+
+    test "a Defect in what a handler awaits goes to that handler":
+      check defGet("/nested").body == "cleaned 2"
+      let s = openWs(defSrv.port, "/ws").sock
+      s.sendText("hi")
+      let f = s.recvFrame()
+      check f.op == 0x8 and f.payload.startsWith("\x03\xf3")    # 1011
+      s.close()
+
+    when defined(vortexChronos):
+      test "a Defect behind a body that raises only what it lists is no result":
+        let r = defGet("/strict")
+        check r.head.startsWith("HTTP/1.1 500")
+        check "half a result" notin r.body
+
+      test "a Defect ends its own handler beside others that raised unseen":
+        for _ in 1 .. 8:               # whichever the adapter comes to first
+          check defGet("/lose").body == "lost"
+          let waits = connectTimeout(defSrv.port, 1000)
+          waits.send("GET /await-lost HTTP/1.1\r\nHost: x\r\n\r\n")
+          sleep(20)
+          check defGet("/defect").head.startsWith("HTTP/1.1 500")
+          check waits.readHttpResponse(2000).head.startsWith("HTTP/1.1 500")
+          waits.close()
+
+      test "a Defect while two bodies await each other leaves the loop running":
+        var other = newVortex(defRouter.toHandler, initVortexConfig(numThreads = 1,
+          shutdownGrace = 1)).start(0)
+        var stuck: seq[Socket]
+        for _ in 1 .. 8:               # whichever the adapter comes to first
+          stuck.add connectTimeout(other.port, 1000)
+          stuck[^1].send("GET /each-other HTTP/1.1\r\nHost: x\r\n\r\n")
+        sleep(50)
+        let s = connectTimeout(other.port, 1000)
+        s.send("GET /defect HTTP/1.1\r\nHost: x\r\n\r\n")
+        check s.readHttpResponse(2000).head.startsWith("HTTP/1.1 500")
+        s.close()
+        for s in stuck: s.close()
+        other.close()
+
+    test "a Defect that nobody awaits is reported":
+      var r: HttpResp
+      let log = captureStderr: r = defGet("/detached")
+      when defined(vortexChronos):
+        check r.body == "detached false"
+        check "async adapter: an async body raised a Defect past an await" in log
+        check "IndexDefect: nested defect" in log
+      else: check r.body == "detached true"
 
 suite suiteName & " (failure summary, #423)":
   test "the log line stops at the runtime's traceback and is capped":

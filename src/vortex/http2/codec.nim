@@ -36,6 +36,9 @@ type
                                      ## stream's receive window (we enforce it)
     endStreamSeen*: bool             ## client half-closed
     dispatched*: bool
+    started: bool                    ## its handler was called (h2Start),
+                                     ## not just queued
+    resetCounted: bool               ## its end is in rstStreamCount already
     isHead*: bool
     headersDone*: bool
     contentLength*: int64            ## -1 unknown; validated vs body
@@ -640,7 +643,9 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
   h2.core.endSink(bodyCb)
   h2.core.endDrain(drainCb, fd, gen, sid)
 
-proc streamError(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
+proc resetStream(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
+  ## Reset a stream for a reason of our own (a handler's abort, a deadline). For
+  ## a frame of the peer that is in error, see streamError.
   # RFC 9113 5.1 forbids RST_STREAM on an idle stream id (one never opened): a
   # peer must treat RST-on-idle as a connection PROTOCOL_ERROR. Only emit the
   # reset for an id we have actually seen (<= lastStreamId); an idle-id caller
@@ -650,6 +655,24 @@ proc streamError(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
   if sid != 0 and sid <= h2.lastStreamId:
     c.wbuf.addRstStream(sid, err)
   h2.teardownStream(c, sid)
+
+proc noteReset(h2: H2Conn, c: ptr Connection) =
+  ## Rapid Reset (CVE-2023-44487): a peer that opens streams and has them reset
+  ## at once costs handler work while never holding concurrency. Cap the
+  ## cumulative resets of a connection.
+  inc h2.rstStreamCount
+  if h2.maxResetStreams > 0 and h2.rstStreamCount > h2.maxResetStreams:
+    h2.connError(c, errEnhanceYourCalm)
+
+proc streamError(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
+  ## Answer a stream error of the peer with RST_STREAM. Once the handler was
+  ## called, this ends the request early exactly as a RST_STREAM of the peer would
+  ## (CVE-2025-8671), so it counts as one: the slot is free again while the
+  ## handler may still run. May close the connection.
+  let st = h2.findStream(sid)
+  let counts = st != nil and st.started and not st.resetCounted
+  h2.resetStream(c, sid, err)
+  if counts: h2.noteReset(c)
 
 proc completeStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises: [].} =
   ## The response's final frame (END_STREAM on HEADERS, DATA or the trailer
@@ -1026,7 +1049,7 @@ proc h2WsAbort*(c: ptr Connection, sid: uint32) =
   let h2 = h2Conn(c)
   if h2 == nil or sid notin h2.streams or h2.streams[sid].ws == nil: return
   h2.expectWsTail(sid)
-  h2.streamError(c, sid, errCancel)
+  h2.resetStream(c, sid, errCancel)
 
 proc h2WsFinalize(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## The WebSocket close frame has fully flushed: send END_STREAM and drop the
@@ -1515,7 +1538,7 @@ proc h2StreamAbort*(c: ptr Connection, sid: uint32) =
   h2.streams[sid].respPhase = rpAborted
   let (fd, gen) = (c.fd, c.gen)
   var drainCb = h2.takeEndedDrain(c, h2.streams[sid])
-  h2.streamError(c, sid, errInternal)
+  h2.resetStream(c, sid, errInternal)
   h2.core.endDrain(drainCb, fd, gen, sid)
 
 proc h2StreamFinish*(c: ptr Connection, sid: uint32,
@@ -1722,7 +1745,7 @@ proc h2SweepStall*(c: ptr Connection, now, limit: int64): StallSweep =
   c.stall.since = 0
   for sid in stalled:
     if h2.gone(c): break
-    if sid in h2.streams: h2.streamError(c, sid, errCancel)
+    if sid in h2.streams: h2.resetStream(c, sid, errCancel)
   ssReset
 
 proc h2CreditStall*(c: ptr Connection, gap: int64) =
@@ -2009,14 +2032,21 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   ## streamed is reset, as HTTP/1.1 cuts it.
   template st: H2Stream = h2.streams[sid]
   if st.respPhase == rpStreaming:
-    h2.streamError(c, sid, errCancel)
+    # A file is a whole answer, and does not count, as any other complete one.
+    if st.rs.fileAnswer: h2.resetStream(c, sid, errCancel)
+    else: h2.streamError(c, sid, errCancel)
     return
+  # Counts as in streamError. The stream stays until the client's window lets the
+  # 413 out, and may be reset yet: resetCounted.
+  let counts = st.started and not st.rs.responded
+  st.resetCounted = counts
   st.bodyRefused = true
   if st.bufferedCounted > 0:
     h2.bufferedBytes -= st.bufferedCounted
     st.bufferedCounted = 0
   st.body.setLen(0)
   h2.answerOver(c, sid, Http413)
+  if counts: h2.noteReset(c)
 
 proc h2SweepUnanswered*(c: ptr Connection, now, limit: int64): bool =
   ## responseTimeout: answer 503 on each stream whose handler has not answered in
@@ -2034,17 +2064,29 @@ proc h2SweepUnanswered*(c: ptr Connection, now, limit: int64): bool =
       h2.answerOver(c, sid, Http503)                            # the one before
   late.len > 0
 
-proc h2Dispatchable*(c: ptr Connection, sid: uint32, whole: var bool): bool =
-  ## Is the handler of `sid` to be called, whose turn has come? Not if the client has
-  ## reset the stream meanwhile, or the codec has answered it 413. `whole`: nothing
-  ## more of its body is to come, as it is a buffered request or a WebSocket
-  ## handshake (Request.bodyWhole, #434).
+proc h2Start*(c: ptr Connection, sid: uint32, whole: var bool): bool =
+  ## The turn of `sid` has come: is its handler to be called? It counts as started
+  ## then. Not if the client has reset the stream meanwhile, or the server has
+  ## answered it 413 or 503. `whole`: nothing more of its body is to come, as it is a
+  ## buffered request or a WebSocket handshake (Request.bodyWhole, #434).
   let h2 = h2Conn(c)
   if h2 == nil: return false
   let st = h2.findStream(sid)
-  if st == nil or st.bodyRefused: return false
+  if st == nil or st.bodyRefused or st.rs.responded: return false
   whole = st.rs.bodyEnded and not st.rs.reqStreaming
+  st.started = true
+  if st.isWsConnect: h2.creditGiven = true     # to be accepted: see h2BodyStillMoving
   true
+
+proc h2HoldReady*(c: ptr Connection) =
+  ## No handler can be called now (asyncRunning), and `ready` keeps the ids of
+  ## streams that have ended: drop those now and then, as a client may open and end
+  ## streams all the while.
+  let h2 = h2Conn(c)
+  if h2.ready.len <= 2 * h2.maxConcurrentStreams: return
+  for _ in 0 ..< h2.ready.len:
+    let sid = h2.ready.popFirst()
+    if sid in h2.streams: h2.ready.addLast sid
 
 # --- request validation / dispatch -----------------------------------------
 
@@ -2364,7 +2406,8 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # consumption (h2DeliverBody / ackBody) so the connection window bounds the
   # total un-consumed upload buffer across all streams. The stream window is
   # eager too, except a streaming request defers it to consumption likewise.
-  if fh.length > 0:
+  # Not after a GOAWAY of ours: nothing more is read.
+  if fh.length > 0 and not c.closing:
     let connNow = fh.length - streamingConnDefer
     if connNow > 0:
       h2.creditConn(c, connNow)
@@ -2756,18 +2799,14 @@ proc handleRstStream(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
     elif h2.resetCredit > 0: dec h2.resetCredit
     else: h2.noteControlFrame(c)
     return
+  let counted = h2.streams[fh.streamId].resetCounted    # a 413 still on its way
   # Unified teardown: reclaim deferred connection-window credit (#231),
   # deliver onClose to a WebSocket, and fire onBodyCb(last=true) /
   # onRespDrain so a handler suspended in await req.read()/res.drained()
   # resumes instead of leaking a zombie coroutine (#232).
   h2.teardownStream(c, fh.streamId, RequestOutcome.ClientGone)
   if h2.gone(c): return
-  # Rapid Reset (CVE-2023-44487): a peer that opens then immediately
-  # resets streams costs handler work while never holding concurrency.
-  # Cap cumulative resets per connection.
-  inc h2.rstStreamCount
-  if h2.maxResetStreams > 0 and h2.rstStreamCount > h2.maxResetStreams:
-    h2.connError(c, errEnhanceYourCalm)
+  if not counted: h2.noteReset(c)
 
 proc handlePriority(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
                     payloadPos: int) =
@@ -2986,6 +3025,9 @@ proc h2BodyStillMoving*(c: ptr Connection): bool =
   var uploads = 0
   for st in h2.streams.mvalues:
     if not st.awaitsClient: continue
+    if st.isWsConnect and not st.started:      # it waits for its handler's turn
+      inc uploads
+      continue
     # An answered or refused one is not waiting for its handler to read.
     if st.bodyRefused or (st.rs.responded and st.respPhase != rpStreaming):
       return false

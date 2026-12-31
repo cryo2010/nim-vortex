@@ -57,7 +57,7 @@ type
   PinRelease* = enum
     ## Which pin (if any) applying an outbox message releases. The message IS
     ## the release token: the trampoline that owns a worker task decides the
-    ## kind once (Response.relKind), the emit path stamps it into exactly one
+    ## kind once (beginWorkerTask), the emit path stamps it into exactly one
     ## message, and processOutbox releases exactly that -- no ambient
     ## thread-local state, no per-message-kind release rules to keep in sync.
     prNone,       ## releases nothing (ws frames, an awaitable body's own
@@ -403,6 +403,12 @@ type
                               ## while it is mid-stream, instead of starving
                               ## them until the read unpins. Loop-thread only.
     h2Held*: HeldWork         ## what the workers of an HTTP/2 connection hold
+    asyncRunning*: int32      ## its requests whose async handler was called and has
+                              ## not ended, whatever became of them: a client gets
+                              ## the place of a stream back with the end of its
+                              ## response or its WebSocket, and the handler may go
+                              ## on. At maxHandlers its next request waits for one
+                              ## of them to end, and all else goes on
     flushHold*: int32         ## > 0 while a batch of loop-thread output is being
                               ## produced on this connection (a WebSocket read
                               ## batch, an outbox drain). Producers still append
@@ -466,7 +472,8 @@ type
                               ## drained, so a level-triggered fd never reports
                               ## readable for those bytes again: the loop owes
                               ## this connection another read once the block
-                              ## clears (see eventloop Loop.turns, #366).
+                              ## clears (see eventloop Loop.turns, #366), and it
+                              ## is noted here until that read.
     bodyReadPaused*: bool     ## reads paused: bodyUnacked hit the high-water, so
                               ## the socket recv loop stops pulling (kernel holds
                               ## the rest as TCP backpressure) until ackBody drains
@@ -530,6 +537,7 @@ type
                               ## type as Connection for one code path
     held*: HeldWork           ## what the workers of the connection hold
     holding*: bool            ## at that bound: the client gets no more credit
+    asyncRunning*: int32      ## as in Connection
     stallSkipped*: bool       ## the last stall sweep found the slot pinned
     closeReq*: bool           ## free deferred until unpinned
 
@@ -557,6 +565,8 @@ type
     compress*: bool           ## gzip/brotli eligible responses (needs the flags)
     decompressRequest*: bool  ## decode gzip/br/zstd request bodies into req.body
     maxDecompressedBody*: int ## cap on a decoded request body (decompression bomb)
+    maxHandlers*: int         ## async handlers a connection may have running at once
+                              ## (maxConcurrentStreams; 0 = no limit)
     trustedProxies*: seq[string]  ## CIDR/IP allowlist; forwarded headers
                                   ## (X-Forwarded-*, RFC 7239) are honored only
                                   ## from a peer in this list (empty = none)
@@ -786,6 +796,10 @@ type
     runningKept: int          ## how many of `running` have such an entry
     awaited: Table[ReqKey, int]
       ## Those whose async handler is suspended, with the number of such futures.
+      ## Message tasks of a WebSocket count with its handler.
+    unheld*: seq[(int32, uint32)]
+      ## The (fd, gen) of connections that are no longer at maxHandlers, for
+      ## driveUnheld. While non-empty the selector does not wait.
     kept*: Table[ReqKey, KeptEntry]
       ## What is left of requests that ended before their async handler: see `keep`.
     keptAnswered*, keptLeft*: int
@@ -1671,7 +1685,6 @@ proc isRunning(core: ptr LoopCore, key: ReqKey): bool =
 
 proc putAwaited(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
   if core.count(entry): core.kept[key] = entry
-  else: core.awaited.del key           # nothing to let go of when it is done
 
 proc putKept*(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
   ## Internal, for `keepRequest`. Without room for it the request reads as empty from
@@ -1742,18 +1755,45 @@ template handling*(core: ptr LoopCore, key: ReqKey, call: untyped) =
   try: call
   finally: core.doneRunning handled
 
+func full*(core: ptr LoopCore, asyncRunning: int32): bool {.inline.} =
+  ## Must the connection's next request wait for a handler to end?
+  core.config.maxHandlers > 0 and asyncRunning >= core.config.maxHandlers
+
+template withRunning(core: ptr LoopCore, key: ReqKey, n, body: untyped) =
+  ## Nothing if the connection has gone: the slot may be another client's by now.
+  let (fd, gen) = (key[0], key[1])
+  if fd < 0:
+    let idx = h3SlotOf(fd)
+    if idx in 0 ..< core.h3slots.len and core.h3slots[idx].gen == gen:
+      template n: untyped = core.h3slots[idx].asyncRunning
+      body
+  else:
+    let c = core.conn(fd, gen)
+    if c != nil:
+      template n: untyped = c.asyncRunning
+      body
+
 proc handlerWaits*(core: ptr LoopCore, key: ReqKey) =
   ## A future of the request's handler is not finished yet: `handlerDone` follows.
-  inc core.awaited.mgetOrPut(key, 0)
+  let futures = addr core.awaited.mgetOrPut(key, 0)
+  inc futures[]
+  if futures[] == 1: core.withRunning(key, n): inc n
+
+proc futuresOf*(core: ptr LoopCore, key: ReqKey): int {.inline.} =
+  ## How many futures of the request's handler are not finished yet.
+  core.awaited.getOrDefault(key)
 
 proc handlerDone*(core: ptr LoopCore, key: ReqKey) =
   var last = false
-  core.awaited.withValue(key, n):
-    dec n[]
-    last = n[] == 0
-  if last:
-    core.awaited.del key
-    core.release key
+  core.awaited.withValue(key, futures):
+    dec futures[]
+    last = futures[] == 0
+  if not last: return
+  core.awaited.del key
+  core.withRunning(key, n):
+    dec n
+    if n == core.config.maxHandlers - 1: core.unheld.add (key[0], key[1])
+  core.release key
 
 const maxCallDepth* = 16
   ## How deep the callbacks that streams, responses and connections get at their end,
@@ -2180,6 +2220,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.alpn = ""
   c.h2 = nil
   c.h2Held = default(HeldWork)
+  c.asyncRunning = 0
   c.ws = nil
   c.upgraded = nil
   c.deadline = 0

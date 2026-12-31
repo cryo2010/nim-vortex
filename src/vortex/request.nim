@@ -94,15 +94,6 @@ type
     gen*: uint32
     stream*: uint32
     serial*: uint32           ## HTTP/1 request serial; see Request.serial
-    relKind*: PinRelease      ## the pin release the first outbox message this
-                              ## handle emits from a worker must carry. Set
-                              ## once by the owning trampoline (prBlocking for
-                              ## sync tasks, prFileChunk for chunk reads,
-                              ## prNone for awaitable bodies -- their release
-                              ## rides omBlockingDone); prNone (the default)
-                              ## everywhere a Response is rebuilt on the loop
-                              ## thread, where sends apply directly and no
-                              ## worker pin is in play.
 
   RequestHandler* = proc (req: Request, res: Response) {.gcsafe.}
 
@@ -369,7 +360,7 @@ template offLoopNoSnap(req: Request): bool =
 
 var workerTaskKey {.threadvar.}: ReqKey
 var workerTaskSet {.threadvar.}: bool
-var workerTaskRelease {.threadvar.}: PinRelease   ## its Response's relKind
+var workerTaskRelease {.threadvar.}: PinRelease
 var workerTaskAnswered {.threadvar.}: bool
   ## The off-loop first-send latch, scoped to the worker task's OWN handle
   ## (#409): the ReqKey of the request the task running on this thread
@@ -383,10 +374,11 @@ var workerTaskAnswered {.threadvar.}: bool
   ## happens and it hangs forever; a body that answered must not get a second
   ## push, which would release that pin twice.
   ##
-  ## Only the task's own handle is latched. Its Response carries the task's
-  ## pin release (relKind), so it must reach the outbox at most once from the
-  ## task: that is the pin-release invariant. Any OTHER handle (a kept
-  ## Response a worker body answers, or any send from a thread the
+  ## Only the task's own handle is latched. Its answer carries the task's pin
+  ## release (workerTaskRelease: prBlocking for a sync task, whose first answer
+  ## ends it, prNone for an awaitable one, whose omBlockingDone does), so it must
+  ## reach the outbox at most once: that is the pin-release invariant. Any OTHER
+  ## handle (a kept Response a worker body answers, or any send from a thread the
   ## application owns, where no task is running) always pushes: such handles
   ## carry prNone, so a duplicate never touches a pin, and the loop drops a
   ## duplicate response (the responded guard, the HTTP/1 request serial, h2/h3
@@ -397,10 +389,10 @@ var workerTaskAnswered {.threadvar.}: bool
   ## also what keeps a body that answers its own request and then a kept one
   ## from looking unanswered and getting a second, pin-releasing 500.
 
-proc beginWorkerTask(res: Response) {.inline.} =
+proc beginWorkerTask(res: Response, release: PinRelease) {.inline.} =
   ## Worker task start: latch `res` (the task's own handle) as unanswered.
   workerTaskKey = reqKey(res.fd, res.gen, res.stream, res.serial)
-  workerTaskRelease = res.relKind
+  workerTaskRelease = release
   workerTaskSet = true
   workerTaskAnswered = false
 
@@ -1520,6 +1512,11 @@ proc request(res: Response): Request =
       workerSnapshot != nil and workerSnapshot.present:
     result.snap = workerSnapshot
 
+proc pinRelease(res: Response): PinRelease {.inline.} =
+  ## What an answer sent from here releases: the running task's pin if `res` names
+  ## its request, whichever copy of the handle it is.
+  if res.isWorkerTaskHandle: workerTaskRelease else: prNone
+
 proc markWorkerAnswered(res: Response) {.inline.} =
   ## Record an outbox answer for `res`; only the task's own handle latches.
   if res.isWorkerTaskHandle: workerTaskAnswered = true
@@ -1646,11 +1643,10 @@ proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
   let code = finalCode(code)
   if currentThreadId() != res.core.threadId:
     # Off-loop (a worker or an app-owned thread): pack protocol-neutrally; the
-    # loop serializes. Each push is one OutMsg carrying res.relKind as its pin
-    # release. A worker task's OWN handle carries the task's pin release, so
-    # it is answered at most once from that task (R3): a blocking: body that
-    # calls send twice, or raises after answering, must not push a second
-    # response, which would release the pin twice (an AssertionDefect that
+    # loop serializes. Each push is one OutMsg carrying res.pinRelease. A worker
+    # task's OWN handle carries the task's pin release, so it is answered at most
+    # once from that task (R3): a blocking: body that calls send twice, or
+    # raises after answering, must not push a second response, which would release the pin twice (an AssertionDefect that
     # aborts the rest of the outbox batch, or on h3 a theft of another
     # stream's pin). First send of the own handle wins, later ones are dropped
     # -- which is what makes "exactly one non-prNone release per sync task"
@@ -1662,7 +1658,7 @@ proc sendRaw(res: Response, code: HttpCode, body: openArray[char],
     push(res.core.outbox, OutMsg(
       fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
       code: int32(code), data: packResponse(contentType, headers, body),
-      answer: answer, release: res.relKind))
+      answer: answer, release: res.pinRelease))
     res.markWorkerAnswered()
     return
   # On HTTP/1.1 and HTTP/2 the request is looked up once: whether there is a response
@@ -1683,7 +1679,7 @@ proc failTask(res: Response) =
     push(res.core.outbox, OutMsg(
       fd: res.fd, gen: res.gen, stream: res.stream, serial: res.serial,
       code: 500, data: packResponse("text/plain", [], msg), answer: akFailed,
-      release: res.relKind))
+      release: res.pinRelease))
     res.markWorkerAnswered()
 
 when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
@@ -2889,6 +2885,13 @@ proc write*(res: Response, data: openArray[char]): bool {.discardable,
   noteWrite(res, data.len)
   if result and res.turnSpent: result = false
 
+proc answerDue*(res: Response): bool {.raises: [].} =
+  ## Internal, for the adapters: the response has ended, or will without the
+  ## handler, as it is a file that workers read. Loop thread only.
+  if res.ended: return true
+  let rs = try: reqState(res) except Exception: nil
+  rs != nil and rs.fileAnswer
+
 proc endedByApp(res: Response) =
   ## `finish` or `abort` of a response under way: no onDisconnect after it.
   let rs = reqState(res)
@@ -3851,13 +3854,6 @@ proc workerReq(lc: ptr LoopCore, fd: int32, gen: uint32, stream: uint32,
   Request(core: lc, fd: fd, gen: gen, stream: stream, serial: serial,
           snap: snap)
 
-proc workerResponse(req: Request, rel: PinRelease): Response =
-  ## The Response for a worker task, carrying the pin release its first outbox
-  ## message must stamp (Response.relKind). Each trampoline constructs a fresh
-  ## Response, so worker-thread reuse cannot leak a previous task's kind.
-  Response(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream,
-           serial: req.serial, relKind: rel)
-
 template runWorkerBody(lc: ptr LoopCore, req: Request, res: Response,
                        body: untyped) =
   ## The shared invariant of the synchronous worker trampolines: on the pool path
@@ -3873,7 +3869,7 @@ template runWorkerBody(lc: ptr LoopCore, req: Request, res: Response,
   ## the latch, and answering OTHER handles (kept ones) does not count as
   ## answering this one (#409).
   let onWorker = currentThreadId() != lc.threadId
-  if onWorker: beginWorkerTask(res)
+  if onWorker: beginWorkerTask(res, prBlocking)     # the first answer releases
   try:
     try:
       body
@@ -3893,7 +3889,7 @@ proc blockingTrampoline(user, core: pointer, fd: int32, gen: uint32,
   let fn = cast[BlockingProc](user)
   let lc = cast[ptr LoopCore](core)
   let req = workerReq(lc, fd, gen, stream, serial)
-  let res = workerResponse(req, prBlocking)   # sync task: first send releases
+  let res = response(req)
   runWorkerBody(lc, req, res):
     fn(req, res)
 
@@ -3978,7 +3974,7 @@ proc blockingDataTrampoline(user, core: pointer, fd: int32, gen: uint32,
   let fn = cast[BlockingDataProc](user)
   let lc = cast[ptr LoopCore](core)
   let req = workerReq(lc, fd, gen, stream, serial)
-  let res = workerResponse(req, prBlocking)
+  let res = response(req)
   runWorkerBody(lc, req, res):
     fn(req, res, data)
 
@@ -4001,12 +3997,11 @@ proc dispatchBlockingData*(req: Request, fn: BlockingDataProc,
       let res = response(req)
       if res.isWorkerTaskHandle:
         if workerTaskAnswered: return              # as sendRaw
-        let own = workerResponse(req, workerTaskRelease)
         try:
           fn(workerReq(req.core, req.fd, req.gen, req.stream, req.serial),
-             own, data)
+             res, data)
         except Exception:
-          own.failTask()
+          res.failTask()
       else:
         push(req.core.outbox, OutMsg(
           kind: omSendFile, fd: req.fd, gen: req.gen, stream: req.stream,
@@ -4046,7 +4041,7 @@ proc blockingArgsTrampoline[T](user, core: pointer, fd: int32, gen: uint32,
   let box = cast[BlockingArgsBox[T]](user)
   let lc = cast[ptr LoopCore](core)
   let req = workerReq(lc, fd, gen, stream, serial)
-  let res = workerResponse(req, prBlocking)   # sync task: first send releases
+  let res = response(req)
   runWorkerBody(lc, req, res):
     box.body(req, res, box.data)
   GC_unref(box)
@@ -4133,10 +4128,10 @@ proc blockingResultTrampoline[A, R](user, core: pointer, fd: int32, gen: uint32,
   let req = workerReq(lc, fd, gen, stream, serial)
   # This task owns a pkAwait pin and releases it via the omBlockingDone pushed
   # below (release: prAwait). Any response the body emits itself must carry
-  # prNone (res.relKind) so its apply path leaves the pin alone -- releasing
+  # prNone (res.pinRelease) so its apply path leaves the pin alone -- releasing
   # there too would dec the pin twice and could free/reuse the slot under this
   # still-running worker (use-after-free).
-  let res = workerResponse(req, prNone)
+  let res = response(req)
   # Latch the task's own handle like the sync trampolines do, so a body that
   # answers it twice pushes one response (sendRaw's duplicate guard).
   #
@@ -4149,7 +4144,7 @@ proc blockingResultTrampoline[A, R](user, core: pointer, fd: int32, gen: uint32,
   # CatchableError, so a Defect travels as a BlockingDefectError; the
   # `finally` keeps the latch close and the push unconditional.
   let onWorker = currentThreadId() != lc.threadId
-  if onWorker: beginWorkerTask(res)
+  if onWorker: beginWorkerTask(res, prNone)
   try:
     try:
       when R is void:
@@ -4279,7 +4274,7 @@ proc emitFileStart*(res: Response, status: int, contentType: string,
                     firstChunk: openArray[char], file: sink FileSource) =
   ## Worker-side: send the head (with Content-Length) plus the first chunk back
   ## to the loop. `file` supplies the rest; nil if there is none. Marks the task
-  ## as having responded (no fallback 500). Releases res.relKind -- prBlocking
+  ## as having responded (no fallback 500). Releases res.pinRelease -- prBlocking
   ## for the initial-read task (serveResolved), whose pin this message ends. The
   ## task's own handle is answered at most once, as in sendRaw.
   if res.isWorkerTaskHandle and workerTaskAnswered: return
@@ -4288,7 +4283,7 @@ proc emitFileStart*(res: Response, status: int, contentType: string,
     serial: res.serial,
     code: int32(status), data: packResponse(contentType, headers, firstChunk),
     file: file, n64: totalLen,
-    release: res.relKind))
+    release: res.pinRelease))
   res.markWorkerAnswered()
 
 const fileChunkFailed* = -1

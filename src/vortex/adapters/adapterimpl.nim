@@ -97,6 +97,20 @@ proc reportFailure(ws: WebSocket, fut: Future[void]) =
   if ws.core.ordinaryFailure(fut.error):
     reportWsError(ws.core, ws.fd, ws.stream, fut.error)
 
+proc brokeOff(req: Request, fut: Future[void], counted: int): bool =
+  ## Did the body end without having done its part? One that was cancelled (chronos)
+  ## has failed only if the request is still open and nobody is known to answer it:
+  ## neither another body of the request that still runs, which may have cancelled
+  ## this one, nor a worker with a file. Nor has it if the request is a WebSocket by
+  ## now, whose callbacks go on. `counted`: this one's own part of futuresOf.
+  when compiles(fut.cancelled):
+    if fut.cancelled:
+      let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+      if req.ownsConnection and WebSocket(core: req.core, fd: req.fd, gen: req.gen,
+                                          stream: req.stream).isAlive: return false
+      return req.core.futuresOf(key) == counted and not response(req).answerDue
+  fut.failed
+
 proc watch(req: Request, fut: Future[void]) =
   ## Attach completion handling to a running future: 500 on failure,
   ## then flush/resume the connection.
@@ -110,7 +124,7 @@ proc watch(req: Request, fut: Future[void]) =
     # Completed without suspending (httpbeast's nil-future case): any
     # send already ran inline during dispatch, so skip the callback
     # queue and the kick.
-    if fut.failed:
+    if req.brokeOff(fut, counted = 0):
       req.reportFailure(fut)
       req.failRequest()
     return
@@ -119,11 +133,12 @@ proc watch(req: Request, fut: Future[void]) =
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
   req.core.handlerWaits key          # the request stays readable (#492)
   onCompleted(watched):
-    if watched.failed:
+    let failed = target.brokeOff(watched, counted = 1)
+    if failed:
       forgetReported()
       target.reportFailure(watched)
     target.core.handlerDone key
-    complete(target, watched.failed)
+    complete(target, failed)
 
 template doAsync*(req: Request, body: untyped) =
   ## Run `body` asynchronously on the loop thread; it must eventually
@@ -146,7 +161,13 @@ proc watchWs(ws: WebSocket, fut: Future[void], accepts = Request()) =
     return
   let watched = fut
   let target = ws
+  # One key, and so one place (asyncRunning), for all that runs for this WebSocket.
+  let key = if accepts.core != nil: reqKey(accepts.fd, accepts.gen,
+                                           accepts.stream, accepts.serial)
+            else: reqKey(ws.fd, ws.gen, ws.stream, 0)
+  ws.core.handlerWaits key
   onCompleted(watched):
+    target.core.handlerDone key
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)

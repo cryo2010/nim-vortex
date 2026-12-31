@@ -28,8 +28,8 @@
 ## bytes it consumed, must never be torn down (regressing that is what #335
 ## had to repair).
 
-import std/[unittest, net, httpcore, strutils, monotimes, times]
-import vortex/[settings, request, server]
+import std/[atomics, os, unittest, net, httpcore, strutils, monotimes, times]
+import vortex/[settings, request, server, routing, staticfiles]
 import vortex/http2/frames
 import ./h2client
 import ./wsclient
@@ -95,6 +95,81 @@ var srvReset = newVortex(RequestHandler(handler),
                          initVortexConfig(numThreads = 1,
                                           maxResetStreams = resetCap,
                                           maxControlFrames = budget)).start(0)
+
+const uploadCap = 10
+
+var calls: Atomic[int]        # of hold, by the server under test
+
+proc hold(req: Request, res: Response) {.gcsafe.} =       # never answers
+  discard calls.fetchAdd(1)
+
+let served = newRouter()
+served.get("/hold", hold)
+served.post("/hold", hold, streaming = true)
+served.post("/streamed", hold, streaming = true, maxBodySize = uploadCap)
+served.post("/buffered", hold, maxBodySize = uploadCap)
+served.post("/answered", proc(req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, "early"), streaming = true, maxBodySize = uploadCap)
+let bigFile = getTempDir() / "vortex_h2_budget_file"
+writeFile(bigFile, 'f'.repeat(4 shl 20))
+served.post("/file", proc(req: Request, res: Response) {.gcsafe.} =
+  {.gcsafe.}: res.sendFile(bigFile), streaming = true, maxBodySize = uploadCap)
+served.post("/open", proc(req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http200, "text/plain")
+  discard res.write("x"), streaming = true, maxBodySize = uploadCap)
+served.get("/abort", proc(req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http200, "text/plain")
+  discard res.write("x")
+  res.abort())
+served.get("/parked", proc(req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, 'z'.repeat(parkedResp)))
+served.addRoute(HttpConnect, "/ws", proc(req: Request, res: Response) {.gcsafe.} =
+  req.acceptWebSocket().onMessage =
+    proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} = ws.abort())
+
+const
+  streamWindow = 65535        # the least there is, one byte less than four DATA frames
+  connWindow = 2 * 65536
+  headerCap = 4096
+
+proc serve(responseTimeout = 0, bodyTimeout = 30, maxResets = resetCap): Vortex =
+  newVortex(served.toHandler,
+            initVortexConfig(numThreads = 1, maxResetStreams = maxResets,
+                             responseTimeout = responseTimeout,
+                             bodyTimeout = bodyTimeout,
+                             maxHeaderSize = headerCap,
+                             h2StreamWindow = streamWindow,
+                             h2ConnWindow = connWindow),
+            served.streamPredicate).start(0)
+
+var srvServed = serve()
+
+var sibling {.threadvar.}: Response
+var sinkReady: Atomic[int]
+
+proc feed(req: Request, res: Response) {.gcsafe.} =
+  res.sendHead(Http200, "text/event-stream")
+  discard res.write("x")
+  sibling = res
+  discard sinkReady.fetchAdd(1)
+
+proc sink(req: Request, res: Response) {.gcsafe.} =
+  discard sinkReady.fetchAdd(1)
+  req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+    if not last: return
+    for _ in 0 ..< 4:
+      discard sibling.write('y'.repeat(60_000))
+      sleep(60)
+    discard sinkReady.fetchAdd(1)
+
+let dead = newRouter()
+dead.get("/feed", feed)
+dead.get("/", proc(req: Request, res: Response) {.gcsafe.} = res.send(Http200, "ok"))
+dead.post("/sink", sink, streaming = true)
+var srvDead = newVortex(dead.toHandler,
+                        initVortexConfig(numThreads = 1, maxConnections = 1,
+                                         maxResetStreams = 1),
+                        dead.streamPredicate).start(0)
 
 proc get(path: string): seq[(string, string)] =
   @[(":method", "GET"), (":scheme", "http"), (":path", path),
@@ -574,6 +649,395 @@ suite "HTTP/2 repeated RST_STREAM on a closed stream":
     check frames.goawayError() == int(errEnhanceYourCalm)
     c.close()
 
+suite "HTTP/2 requests the peer makes the server end":
+  # The server's own RST_STREAM or 413 frees the slot while the handler runs on, so
+  # a peer that provokes it is resetting the stream itself (CVE-2025-8671).
+
+  proc provoke(name: string, frame: proc(b: var string, sid: uint32)) =
+    test name & " counts towards maxResetStreams, once":
+      var c = newH2TestConn(srvReset.port)
+      var frames: seq[Frame]
+      var sid = 1'u32
+      for i in 0 .. resetCap:
+        var f = ""
+        f.addRequest(sid, get("/open"), endStream = true)
+        c.sendAll(f)
+        frames.add c.readUntilResponse(sid)
+        check frames.hasResponse(sid)
+        check frames.goawayError() == -1        # not before the cap
+        f = ""
+        frame(f, sid)
+        f.addRstStream(sid, errCancel)          # the client's end of the same one
+        c.sendAll(f)
+        sid += 2
+      frames.add c.readUntilGoaway()
+      check frames.goawayError() == int(errEnhanceYourCalm)
+      c.close()
+
+  provoke("a zero WINDOW_UPDATE", proc(b: var string, sid: uint32) =
+    b.addWindowUpdate(sid, 0))
+  provoke("a WINDOW_UPDATE past the maximum window", proc(b: var string, sid: uint32) =
+    b.addWindowUpdate(sid, 0x7fffffff))
+  provoke("a self-dependent PRIORITY", proc(b: var string, sid: uint32) =
+    b.addPriorityFrame(sid, sid))
+  provoke("DATA after END_STREAM", proc(b: var string, sid: uint32) =
+    b.addData(sid, "x"))
+  provoke("HEADERS after END_STREAM", proc(b: var string, sid: uint32) =
+    b.addHeaders(sid))
+
+  proc addPost(b: var string, sid: uint32, path: string,
+               more: seq[(string, string)] = @[]) =
+    b.addRequest(sid, @[(":method", "POST"), (":scheme", "http"),
+                        (":path", path), (":authority", "localhost")] & more,
+                 endStream = false)
+
+  proc awaitCalls(n: int) =
+    for _ in 0 ..< 2000:
+      if calls.load == n: break
+      sleep(5)
+    doAssert calls.load == n, "the handler was not called"
+
+  template survives(c: var H2TestConn, frames: var seq[Frame], sid: uint32) =
+    ## The connection takes another request, so nothing has ended it. A template,
+    ## as a `check` in a proc does not fail the test.
+    var last = ""
+    last.addRequest(sid, get("/none"), endStream = true)
+    c.sendAll(last)
+    frames.add c.readUntilResponse(sid)
+    check frames.hasResponse(sid)
+    check frames.goawayError() == -1
+
+  const fiveBytes = @[("content-length", "5")]
+  type Provocation = tuple[name: string, more: seq[(string, string)],
+                           frame: proc(b: var string, sid: uint32)]
+  let provocations: seq[Provocation] = @[
+    ("trailers over maxHeaderSize", @[],
+        proc(b: var string, sid: uint32) =
+          b.addRequest(sid, [("a", 'a'.repeat(headerCap + 100))])),
+    ("trailers without END_STREAM", @[],
+        proc(b: var string, sid: uint32) =
+          b.addRequest(sid, [("a", "b")], endStream = false)),
+      ("a trailer field that is not allowed", @[],
+        proc(b: var string, sid: uint32) = b.addRequest(sid, [("te", "gzip")])),
+    ("trailers after too short a body", fiveBytes,
+        proc(b: var string, sid: uint32) =
+          b.addData(sid, "1234")
+          b.addRequest(sid, [("a", "b")])),
+      ("a body past its content-length", fiveBytes,
+        proc(b: var string, sid: uint32) = b.addData(sid, "123456")),
+      ("a body short of its content-length", fiveBytes,
+        proc(b: var string, sid: uint32) =
+          b.addData(sid, "1234", endStream = true)),
+      ("a body past the stream's window", @[],
+        proc(b: var string, sid: uint32) =
+          for _ in 1 .. 4: b.addData(sid, 'x'.repeat(16384)))]
+  for (name, more, frame) in provocations:
+    test name & " counts while the handler runs, once":
+      calls.store(0)
+      var c = newH2TestConn(srvServed.port)
+      var frames: seq[Frame]
+      var sid = 1'u32
+      for i in 1 .. resetCap + 1:
+        if i > resetCap:                        # not before the cap
+          c.survives(frames, sid)
+          sid += 2
+        var f = ""
+        f.addPost(sid, "/hold", more)
+        c.sendAll(f)
+        awaitCalls(i)
+        f = ""
+        frame(f, sid)
+        f.addRstStream(sid, errCancel)          # the client's end of the same one
+        c.sendAll(f)
+        sid += 2
+      frames.add c.readFrames(2000)
+      check frames.goawayError() == int(errEnhanceYourCalm)
+      check frames.rstError(sid - 2) >= 0       # the stream error itself
+      check frames[^1].typ == uint8(ftGoaway)
+      c.close()
+
+  proc oversized(c: var H2TestConn, path: string, n: int, size = uploadCap + 1,
+                 viaRst = true): seq[Frame] =
+    ## `n` uploads, one after another, each over its limit without having said so.
+    calls.store(0)
+    var sid = 1'u32
+    for i in 1 .. n:
+      var f = ""
+      f.addPost(sid, path)
+      c.sendAll(f)
+      if path == "/streamed": awaitCalls(i)
+      elif path == "/open": result.add c.readUntilResponse(sid)
+      f = ""
+      f.addData(sid, 'x'.repeat(size))
+      if viaRst: f.addRstStream(sid, errCancel) # must not count once more
+      else: f.addWindowUpdate(sid, 0)           # nor a stream error
+      c.sendAll(f)
+      result.add c.readUntilResponse(sid)
+      doAssert result.hasResponse(sid) or result.goawayError() >= 0
+      sid += 2
+
+  for path in ["/streamed", "/open"]:
+    test "a body over its limit while the handler runs counts, once: " & path:
+      var c = newH2TestConn(srvServed.port)
+      var frames = c.oversized(path, resetCap)
+      c.survives(frames, 101)                   # not before the cap
+      c.close()
+      c = newH2TestConn(srvServed.port)
+      frames = c.oversized(path, resetCap + 1)
+      frames.add c.readUntilGoaway()
+      check frames.goawayError() == int(errEnhanceYourCalm)
+      c.close()
+
+  test "a body over its limit while a file, the whole answer, goes out does not":
+    var c = newH2TestConn(srvServed.port)
+    var frames: seq[Frame]
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      var f = ""
+      f.addPost(sid, "/file")
+      c.sendAll(f)
+      frames.add c.readUntilResponse(sid)
+      check frames.hasResponse(sid)
+      f = ""
+      f.addData(sid, 'x'.repeat(uploadCap + 1))
+      c.sendAll(f)
+      sid += 2
+    c.survives(frames, sid)
+    c.close()
+
+  test "nothing follows the GOAWAY that a refused upload brings about":
+    # Together the bodies are half the connection's window, at which credit is due,
+    # only with the last one.
+    const size = 14_000
+    doAssert resetCap * size * 2 < connWindow and
+             (resetCap + 1) * size * 2 >= connWindow
+    var c = newH2TestConn(srvServed.port)
+    var frames = c.oversized("/streamed", resetCap + 1, size)
+    frames.add c.readFrames(2000)
+    check frames.goawayError() == int(errEnhanceYourCalm)
+    check frames[^1].typ == uint8(ftGoaway)
+    c.close()
+
+  for viaRst in [true, false]:
+    test "a 413 that waits for the client's window counts once, then " &
+        (if viaRst: "RST_STREAM" else: "a stream error"):
+      # The stream is still there then, and what ends it ends no request.
+      var c = newH2TestConn(srvServed.port)
+      var f = ""
+      f.addSettingFrame(uint16(setInitialWindowSize), 0)
+      c.sendAll(f)
+      var frames = c.oversized("/streamed", resetCap, viaRst = viaRst)
+      check frames.dataBytes(1) == 0
+      c.survives(frames, 101)
+      c.close()
+
+  test "the client's reset of a 413 that did not count does":
+    # As any reset of an open stream: the handler was never called.
+    var c = newH2TestConn(srvServed.port)
+    var f = ""
+    f.addSettingFrame(uint16(setInitialWindowSize), 0)
+    c.sendAll(f)
+    var frames = c.oversized("/buffered", resetCap + 1)
+    frames.add c.readUntilGoaway()
+    check frames.goawayError() == int(errEnhanceYourCalm)
+    c.close()
+
+  test "maxResetStreams = 0 sets no limit":
+    var srvNoCap = serve(maxResets = 0)
+    var c = newH2TestConn(srvNoCap.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      f.addRequest(sid, get("/hold"), endStream = true)
+      f.addRstStream(sid, errCancel)
+      sid += 2
+    c.sendAll(f)
+    var frames: seq[Frame]
+    c.survives(frames, sid)
+    c.close()
+    srvNoCap.close()
+
+  test "a 413 on a buffered route, whose handler never starts, does not count":
+    var c = newH2TestConn(srvServed.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      f.addPost(sid, "/buffered")
+      f.addData(sid, 'x'.repeat(uploadCap + 1))
+      sid += 2
+    c.sendAll(f)
+    var frames = c.readUntilResponse(sid - 2)
+    c.survives(frames, sid)
+    c.close()
+
+  test "a request that ends while its handler is only queued does not count":
+    calls.store(0)
+    var c = newH2TestConn(srvServed.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      f.addPost(sid, "/streamed")
+      f.addData(sid, 'x'.repeat(uploadCap + 1))
+      f.addRequest(sid + 2, get("/hold"), endStream = true)
+      f.addWindowUpdate(sid + 2, 0)
+      sid += 4
+    c.sendAll(f)
+    var frames: seq[Frame]
+    c.survives(frames, sid)
+    check calls.load <= resetCap            # a turn may have ended in between
+    c.close()
+
+  test "a 501 does not count":
+    var c = newH2TestConn(srvServed.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      f.addExtendedConnect(sid, [(":method", "CONNECT"), (":protocol", "other"),
+                                 (":scheme", "http"), (":path", "/ws"),
+                                 (":authority", "x")])
+      sid += 2
+    c.sendAll(f)
+    var frames = c.readUntilResponse(sid - 2)
+    check decodeHeaders(frames.headerPayload(1))[0] == (":status", "501")
+    c.survives(frames, sid)
+    c.close()
+
+  for window in [0'u32, 65535]:
+    test "an upload that goes on after its answer does not count, window " & $window:
+      # With no window the answer is still queued, and its stream there.
+      var c = newH2TestConn(srvServed.port)
+      var f = ""
+      f.addSettingFrame(uint16(setInitialWindowSize), window)
+      c.sendAll(f)
+      var frames: seq[Frame]
+      var sid = 1'u32
+      for _ in 0 ..< 3 * resetCap:
+        f = ""
+        f.addPost(sid, "/answered")
+        c.sendAll(f)
+        frames.add c.readUntilResponse(sid)
+        f = ""
+        for _ in 0 ..< 3: f.addData(sid, 'x'.repeat(uploadCap))
+        c.sendAll(f)
+        sid += 2
+      c.survives(frames, sid)
+      c.close()
+
+  test "a handler's own abort does not count":
+    var c = newH2TestConn(srvServed.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      f.addRequest(sid, get("/abort"), endStream = true)
+      sid += 2
+    c.sendAll(f)
+    var frames: seq[Frame]
+    c.survives(frames, sid)
+    check frames.count(ftRstStream) == 3 * resetCap
+    check frames.rstError(1) == int(errInternal)
+    c.close()
+
+  test "a WebSocket the server aborts does not count":
+    var c = newH2TestConn(srvServed.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      check c.extendedConnect(sid, "/ws") == "200"
+      f.addData(sid, buildFrame(1, "hi"))
+      sid += 2
+    c.sendAll(f)
+    var frames = c.readFrames(2000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftRstStream) == 3 * resetCap or fs.goawayError() >= 0)
+    check frames.count(ftRstStream) == 3 * resetCap
+    check frames.rstError(1) == int(errCancel)
+    c.survives(frames, sid)
+    c.close()
+
+  test "a 503 of responseTimeout does not count":
+    var srvTimeout = serve(responseTimeout = 1)
+    var c = newH2TestConn(srvTimeout.port)
+    var f = ""
+    var sid = 1'u32
+    for _ in 0 ..< 3 * resetCap:
+      f.addRequest(sid, get("/hold"), endStream = true)
+      sid += 2
+    c.sendAll(f)
+    var frames = c.readFrames(10_000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftHeaders) == 3 * resetCap or fs.goawayError() >= 0)
+    check frames.count(ftHeaders) == 3 * resetCap
+    check decodeHeaders(frames.headerPayload(1))[0] == (":status", "503")
+    c.survives(frames, sid)
+    c.close()
+    srvTimeout.close()
+
+  test "a response the server cuts because the client's window stays shut does not count":
+    var srvStall = serve(bodyTimeout = 1)
+    var c = newH2TestConn(srvStall.port)
+    var f = ""
+    f.addSettingFrame(uint16(setInitialWindowSize), 0)
+    f.addRequest(1, get("/hold"), endStream = true)    # or the connection would go
+    var sid = 3'u32
+    for _ in 0 ..< 3 * resetCap:
+      f.addRequest(sid, get("/parked"), endStream = true)
+      sid += 2
+    c.sendAll(f)
+    var frames = c.readFrames(15_000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftRstStream) == 3 * resetCap or fs.goawayError() >= 0)
+    check frames.count(ftRstStream) == 3 * resetCap
+    c.survives(frames, sid)
+    c.close()
+    srvStall.close()
+
+  for viaRst in [true, false]:
+    test "a reset whose callback finds the socket dead closes it once, " &
+        (if viaRst: "RST_STREAM" else: "stream error"):
+      # The sink of the stream being reset writes to a sibling, which closes the
+      # connection; the reset is then the one over the cap. Closed twice, the
+      # connection would be counted down twice, and maxConnections = 1 admit two.
+      sinkReady.store(0)
+      var c = newH2TestConn(srvDead.port)
+      proc post(path: string): seq[(string, string)] =
+        @[(":method", "POST"), (":scheme", "http"), (":path", path),
+          (":authority", "localhost"), ("content-length", "3")]
+      var f = ""
+      f.addSettingFrame(uint16(setInitialWindowSize), 16'u32 shl 20)
+      f.addWindowUpdate(0, 16 shl 20)
+      f.addRequest(1, get("/feed"), endStream = true)
+      f.addRequest(3, post("/sink"), endStream = false)
+      c.sendAll(f)
+      for _ in 0 ..< 1000:
+        if sinkReady.load == 2: break
+        sleep(5)
+      check sinkReady.load == 2
+      sleep(100)
+      f = ""
+      f.addRequest(5, post("/none"), endStream = false)
+      f.addRstStream(5, errCancel)              # the one the cap allows
+      if viaRst: f.addRstStream(3, errCancel)
+      else: f.addData(3, "12345")               # past its content-length
+      c.sendAll(f)
+      c.close()
+      for _ in 0 ..< 1000:
+        if sinkReady.load == 3: break
+        sleep(5)
+      check sinkReady.load == 3
+      sleep(300)
+      var a = newH2TestConn(srvDead.port)
+      a.sendHeaders(1)
+      check a.readUntilResponse(1).hasResponse(1)
+      var b = newH2TestConn(srvDead.port)
+      var second: seq[Frame]
+      try:
+        b.sendHeaders(1)
+        second = b.readFrames(400)
+      except CatchableError: discard            # refused, as it should be
+      check not second.hasResponse(1)
+      b.close()
+      a.close()
+      sleep(200)
+
+srvServed.close()
+srvDead.close()
 srv.close()
 srvDefault.close()
 srvReset.close()

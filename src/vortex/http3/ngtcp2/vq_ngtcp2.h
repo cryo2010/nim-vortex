@@ -291,8 +291,13 @@ void   vq_stream_finish(VqConn *conn, int64_t stream_id);       /* FIN */
 size_t vq_stream_backlog(VqConn *conn, int64_t stream_id);
 /* Body bytes written that the peer has not acknowledged yet (0 if gone). */
 size_t vq_stream_unacked(VqConn *conn, int64_t stream_id);
-/* vq_stream_reset for a response that the client did not take in time. */
+/* vq_stream_reset for a reason of our own (an abort, a deadline): the close does not
+ * count towards the rapid-reset budget, unless the client had reset the stream or
+ * stopped reading it before. */
 void   vq_stream_cut(VqConn *conn, int64_t stream_id, uint64_t app_error);
+/* Charge the rapid-reset budget for a request that the client made the server give
+ * up without a reset. Over the budget, the connection is set to close. */
+void   vq_conn_note_reset(VqConn *conn);
 /* What the peer's stream flow control still lets us send on this stream. */
 uint64_t vq_stream_window(VqConn *conn, int64_t stream_id);
 /* Mark a stream as an accepted WebSocket: it takes turns with the

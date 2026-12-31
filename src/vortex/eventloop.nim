@@ -549,6 +549,7 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
   result.core.config.decompressRequest = settings.decompressRequest
   result.core.config.trustedProxies = settings.trustedProxies
   result.core.config.maxDecompressedBody = settings.maxBodySize
+  result.core.config.maxHandlers = settings.maxConcurrentStreams
   result.core.nowSec = monoSec()
   result.sweptSec = result.core.nowSec
   result.core.pool = pool
@@ -736,16 +737,14 @@ proc queueTurn(loop: Loop, c: ptr Connection) =
 proc noteSslPending(loop: Loop, c: ptr Connection) =
   ## Settle what OpenSSL still holds after the recv loop stopped early. Drivable
   ## now: queue it. Still read-paused or held by a worker (the two conditions the
-  ## recv loop breaks on): remember it on the connection and let the resume paths
-  ## queue it once the block clears, so the loop never spins on a connection it
-  ## is not allowed to read yet.
+  ## recv loop breaks on): let the resume paths queue it once the block clears, so
+  ## the loop never spins on a connection it is not allowed to read yet. Either way
+  ## it stays noted on the connection until the next read, as the turn may go to a
+  ## pipelined request (takeTurn).
   when not defined(plainHttp):
     if c.ssl == nil or c.state != csActive: return
-    if not tlsPending(c.ssl):
-      c.sslPending = false
-      return
-    c.sslPending = loop.recvHeld(c)
-    if not c.sslPending: loop.queueTurn(c)
+    c.sslPending = tlsPending(c.ssl)
+    if c.sslPending and not loop.recvHeld(c): loop.queueTurn(c)
 
 proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## Re-check the debt from a resume path (a body ack, a worker unpin, a deferred
@@ -758,9 +757,7 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   if loop.recvHeld(c): return
   loop.unparkReads(c)
   when not defined(plainHttp):
-    if c.sslPending and c.state == csActive:
-      c.sslPending = false       # the debt is now the queue's, not the flag's
-      loop.queueTurn(c)
+    if c.sslPending and c.state == csActive: loop.queueTurn(c)
 
 template leftOpen(c: ptr Connection): bool =
   ## An HTTP/1 request is with its handler, which has not completed the response.
@@ -1410,12 +1407,15 @@ proc h2Input(loop: Loop, c: ptr Connection) =
   c.inputLeft = h2Feed(c)
   if not c.inputLeft: h2NoteHead(c, loop.core.nowSec)
   while h2.ready.len > 0 and c.state notin {csClosing, csFree}:
+    if loop.core.addr.full(c.asyncRunning):
+      h2HoldReady(c)                   # driveUnheld goes on with it
+      break
     let sid = h2.ready.popFirst()
     # Rapid Reset: a stream can be RST in the same read batch after it was
     # queued as ready. Skip it so the handler (and any blocking: worker
     # task) never runs for an already-cancelled request.
     var whole = false
-    if not h2Dispatchable(c, sid, whole): continue
+    if not h2Start(c, sid, whole): continue
     let req = Request(core: addr loop.core, fd: c.fd, gen: c.gen,
                       stream: sid, bodyWhole: whole)
     try:
@@ -1685,6 +1685,11 @@ proc processInput(loop: Loop, c: ptr Connection) =
       return
   var answered = 0               # requests, in this call
   while true:
+    if c.rlen > 0 and not c.parser.started and loop.core.addr.full(c.asyncRunning):
+      # Until driveUnheld. The request has responseTimeout for that, as over HTTP/2.
+      c.pipeHeld = true
+      c.setDeadline(loop, dkResponse)
+      return
     if c.rlen > 0 and not c.parser.started and
         (answered == pipelineBatch or c.outputFull or
          (answered > 0 and loop.core.addr.turnOver)):
@@ -2512,6 +2517,22 @@ proc driveTurns(loop: Loop) =
         loop.closeConn(c, RequestOutcome.Aborted)
     if loop.phaseOver: break
 
+proc driveUnheld(loop: Loop) =
+  ## Connections that had as many async handlers running as they may, until one
+  ## ended (asyncRunning): have those with a request that waits go on, in their turn.
+  if loop.core.unheld.len == 0: return
+  for (fd, gen) in loop.core.unheld:
+    if fd < 0:
+      when not defined(plainHttp):
+        let h3c = h3ConnOf(addr loop.core, fd, gen)
+        if h3c != nil: h3c.queueReady()          # for the h3Drive of this pass
+      continue
+    let c = conn(addr loop.core, fd, gen)
+    if c == nil or c.state != csActive: continue
+    if c.h2 != nil: c.inputLeft = true
+    if c.h2 != nil or c.pipeHeld: loop.queueTurn(c)
+  loop.core.unheld.setLen(0)
+
 proc startTls(loop: Loop, c: ptr Connection): bool =
   ## Begin TLS for a TLS listener (leave plaintext otherwise). Returns false if
   ## the session could not be created. Called at accept, or after a PROXY header
@@ -2748,6 +2769,7 @@ when not defined(plainHttp):
     clearRespHeaders(addr loop.core, h3SlotFd(idx), slot.gen)
     inc slot.gen
     slot.closeReq = false
+    slot.asyncRunning = 0
 
   proc h3Drive(loop: Loop) =
     ## Advance the QUIC stack: the ngtcp2/nghttp3 shim accepts connections and
@@ -2798,7 +2820,7 @@ when not defined(plainHttp):
         try:
           let req = Request(core: addr loop.core, fd: h3SlotFd(slot),
                             gen: gen, stream: uint32(sid),
-                            bodyWhole: h3BodyWhole(ready, sid))
+                            bodyWhole: h3Start(ready, sid))
           try:
             {.gcsafe.}:
               loop.callHandler(req, response(req))
@@ -3640,7 +3662,8 @@ proc sweepTimeouts(loop: Loop) =
       loop.sweepWsPing(c)          # idle: ping, then wait for the pong
     elif c.dlKind == dkResponse:
       # A deferred/async response never arrived within responseTimeout: answer
-      # 503 and close instead of hanging. A late response arriving afterward is
+      # 503 and close instead of hanging. So for a request that waited as long to
+      # be started (pipeHeld). A late response arriving afterward is
       # dropped by the generation check on the (by then torn-down) connection.
       loop.respondError(c, Http503)
       loop.flushOut(c)
@@ -4247,6 +4270,7 @@ proc run*(loop: Loop) =
       timeoutMs = 0
     if loop.core.wsDue.len > 0: timeoutMs = 0     # see driveWsDue
     if loop.core.resumes.len > 0: timeoutMs = 0
+    if loop.core.unheld.len > 0: timeoutMs = 0
     if loop.pumpOwed:
       # The last pump's held flushes ran after it computed pumpCap, and one of
       # them may have completed a Future (a WebSocket onDrain turned into one, an
@@ -4359,6 +4383,7 @@ proc run*(loop: Loop) =
     # Connections with input that no event announces. Anything queued after this
     # point (an ack from the async pump, a worker unpinning) rides the next pass,
     # which does not wait.
+    loop.driveUnheld()
     loop.driveTurns()
     loop.driveWsDue()
     # Fire the res.onDrain registrations that are already drained (#403). Ahead

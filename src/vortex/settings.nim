@@ -148,9 +148,14 @@ type
 
     # DoS budgets (0 disables the check)
     maxConnections*: int          ## live connections per loop thread
-    maxConcurrentStreams*: int    ## open h2/h3 streams per connection
-    maxResetStreams*: int         ## resets of open streams an h2/h3 peer may send
-                                  ## before its connection is closed (rapid reset)
+    maxConcurrentStreams*: int    ## open h2/h3 streams per connection, and async
+                                  ## handlers one may have running (h1 too): at that
+                                  ## number its next request waits for one to end
+    maxResetStreams*: int         ## requests an h2/h3 peer may end early before its
+                                  ## connection is closed (rapid reset): by a reset,
+                                  ## or by an error or an upload over its limit once
+                                  ## the handler has started. Over h3 a malformed
+                                  ## request always counts
     maxControlFrames*: int        ## h2 PING/SETTINGS/etc. between stream progress
     maxRequestsPerSocket*: int    ## HTTP/1 keep-alive requests before close
     h2StreamWindow*: int          ## h2 receive window advertised per stream
