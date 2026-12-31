@@ -165,6 +165,7 @@ type
     peerGoneAway*: bool       ## peer sent GOAWAY (informational; no push)
     maxBody*: int
     maxHeaderList*: int
+    headsMax: int                    ## for Connection.headBytes, see there
     activeStreams*: int
     # DoS budgets (0 disables). rstStreamCount / controlFrameCount are
     # per-connection cumulative; controlFrameCount only decays (partially) on
@@ -360,6 +361,7 @@ proc newH2Conn*(core: ptr LoopCore, maxBody, maxHeaderList,
     peerInitialWindow: defaultInitialWindow,
     maxBody: maxBody,
     maxHeaderList: maxHeaderList,
+    headsMax: headsMax(maxHeaderList, maxConcurrentStreams),
     maxConcurrentStreams: maxConcurrentStreams,
     maxResetStreams: maxResetStreams,
     maxControlFrames: maxControlFrames,
@@ -2204,13 +2206,28 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
   if not fits:                       # larger than maxHeaderList (#466)
     h2.streamError(c, sid, errEnhanceYourCalm)
     return
+  var meth, path, scheme, authority, protocol: string
+  var klass = rhInvalid
   var cookies = 0
-  let cost = headCost(fields, cookies)
-  if c.headBytes > headsMax(h2.maxHeaderList, h2.maxConcurrentStreams) - cost:
+  if st.headersDone: cookies = countCookies(fields)
+  else:
+    # Shared machine (fieldrules.classifyRequestHead, also the h3 backend's):
+    # pseudo-header dedup/ordering, unknown pseudo names, field name/value
+    # byte validation (RFC 9113 8.2.1), the authority-or-Host rule
+    # (RFC 9113 8.3.1), and RFC 8441 Extended CONNECT classification (the
+    # stream stays open for WebSocket framing after dispatch).
+    klass = classifyRequestHead(fields, meth, path, scheme, authority, protocol,
+                                cookies)
+    if klass == rhInvalid:
+      st.headers = move(fields)                 # for onComplete
+      h2.streamError(c, sid, errProtocol)
+      return
+  let cost = headCost(fields.len, h2.decoder.listSize, cookies)
+  if c.headBytes > h2.headsMax - cost:
     # Not processed, so the client may send it again (RFC 9113 8.7). As for other
-    # streams that are refused there is a charge. It ends no client, as opening the stream has just taken
-    # more off that count (noteControlProgress): one that goes on has its fields
-    # decoded and dropped, which is no more work than a request that is served.
+    # streams that are refused there is a charge. It ends no client, as opening the
+    # stream has just taken more off that count (noteControlProgress): one that goes on
+    # has its fields decoded and dropped, which is less work than a request is.
     h2.noteControlFrame(c)
     if not c.closing:
       if endStream: h2.noteEndStream(st[])
@@ -2258,19 +2275,8 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     # A buffered route falls through: the dispatch tail runs the handler now
     # that endStreamSeen is set.
   else:
-    # Shared machine (fieldrules.classifyRequestHead, also the h3 backend's):
-    # pseudo-header dedup/ordering, unknown pseudo names, field name/value
-    # byte validation (RFC 9113 8.2.1), the authority-or-Host rule
-    # (RFC 9113 8.3.1), and RFC 8441 Extended CONNECT classification (the
-    # stream stays open for WebSocket framing after dispatch).
+    if cookies > 1: joinCookies(fields)
     st.headers = move(fields)
-    var meth, path, scheme, authority, protocol: string
-    let klass = classifyRequestHead(st.headers, meth, path, scheme, authority,
-                                    protocol)
-    if klass == rhInvalid:
-      h2.streamError(c, sid, errProtocol)
-      return
-    if cookies > 1: joinCookies(st.headers)
     if klass in {rhProtocol, rhMethod}:
       st.headersDone = true
       st.bodyRefused = true          # and what follows is not read

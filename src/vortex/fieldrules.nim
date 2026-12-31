@@ -237,6 +237,11 @@ func validPath(path, meth: string): bool =
   if path == "*": return meth == "OPTIONS"
   path.len > 0 and path[0] == '/' and ' ' notin path and '\t' notin path
 
+func countCookies*(fields: openArray[(string, string)]): int =
+  ## For joinCookies, in a trailer section.
+  for (name, _) in fields:
+    if name == "cookie": inc result
+
 func joinCookies*(fields: var seq[(string, string)]) =
   ## Make one field, where the first is, of all `cookie` fields: a client may send one
   ## for each cookie, as browsers do, and an application is to see them as over
@@ -271,8 +276,8 @@ type RequestHeadClass* = enum
   rhMethod     ## a method that this server does not have: likewise
 
 proc classifyRequestHead*(headers: openArray[(string, string)];
-                          meth, path, scheme, authority,
-                          protocol: var string): RequestHeadClass =
+                          meth, path, scheme, authority, protocol: var string;
+                          cookies: var int): RequestHeadClass =
   ## Validate a decoded h2/h3 request field list (RFC 9113 8.3 / RFC 9114
   ## 4.3): pseudo-header dedup and ordering (none after a regular field),
   ## unknown pseudo names, field name/value byte validation, the
@@ -280,7 +285,8 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
   ## `:authority` (two targets, of which an application may check one and a proxy
   ## in front have checked the other), connection-specific fields, and
   ## Extended CONNECT classification. Extracts the pseudo-header values into
-  ## the out-params. Pure (no live connection), so it is unit-testable.
+  ## the out-params, and counts the `cookie` fields (joinCookies). Pure (no live
+  ## connection), so it is unit-testable.
   ##
   ## On HTTP/3 this runs ahead of nghttp3, to which a malformed request is an
   ## error of the whole connection. So it must refuse all that nghttp3 refuses
@@ -317,6 +323,7 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
       if name == "host":
         if host >= 0 or not validAuthority(val): return rhInvalid
         host = i
+      elif name == "cookie": inc cookies
       # RFC 9113 8.2.2 / RFC 9114 4.2: connection-specific fields.
       if isConnectionField(name) or name == "te" and val != "trailers":
         return rhInvalid

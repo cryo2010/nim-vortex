@@ -418,7 +418,8 @@ proc classifyH3Headers*(headers: openArray[(string, string)]): RequestHeadClass 
   ## classifyRequestHead (fieldrules, shared with the h2 codec), for a caller that
   ## needs no more than the class.
   var meth, path, scheme, authority, protocol: string
-  classifyRequestHead(headers, meth, path, scheme, authority, protocol)
+  var cookies = 0
+  classifyRequestHead(headers, meth, path, scheme, authority, protocol, cookies)
 
 # --- shim callbacks (all loop-thread) ---------------------------------------
 const h3NoError = 0x0100'u64                   # RFC 9114 8.1
@@ -634,11 +635,12 @@ proc rejectHead(h3c: H3Conn, usid: uint64) =
   h3c.forget(usid)
   vqStreamReset(h3c.vq, int64(usid), 0x010e)     # H3_MESSAGE_ERROR
 
-proc holdHead(h3c: H3Conn, usid: uint64, fields: openArray[(string, string)],
-              cookies: var int): bool =
+proc holdHead(h3c: H3Conn, st: var H3Stream, fields: openArray[(string, string)],
+              cookies: int): bool =
   ## Count the fields of a request towards headsMax. Past that it is refused.
-  template st: H3Stream = h3c.streams[usid]
-  let cost = headCost(fields, cookies)
+  var size = 0
+  for i in 0 ..< fields.len: size += fields[i][0].len + fields[i][1].len + 32
+  let cost = headCost(fields.len, size, cookies)
   result = h3c.headBytes <= gHeadsMax - cost
   if result:
     st.headHeld += cost
@@ -661,7 +663,6 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
   let usid = uint64(sid)
   h3c.openStream(usid)
   template st: H3Stream = h3c.streams[usid]
-  var cookies = 0
   if st.headersDone:
     # A header block after the request head is the trailer section (RFC 9114
     # 4.1). Capture it for req.trailers, dropping pseudo-headers (not allowed
@@ -687,20 +688,25 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
         dropStream(h3c, usid, RequestOutcome.Aborted)   # may be a WebSocket
         return
       st.trailers.add (name, val)
-    if not h3c.holdHead(usid, st.trailers, cookies):
+    let cookies = countCookies(st.trailers)
+    if not h3c.holdHead(st, st.trailers, cookies):
       rejectStream(h3c, usid, if st.started: 0x010c else: 0x010b, counts = st.started)
     elif cookies > 1: joinCookies(st.trailers)
     return
   let arr = cast[ptr UncheckedArray[VqHeader]](hdrs)
+  var fields = newSeqOfCap[(string, string)](int(n))
   for i in 0 ..< int(n):
-    st.headers.add (toStr(arr[i].name, arr[i].name_len),
-                    toStr(arr[i].value, arr[i].value_len))
-  if not h3c.holdHead(usid, st.headers, cookies):
+    fields.add (toStr(arr[i].name, arr[i].name_len),
+                toStr(arr[i].value, arr[i].value_len))
+  let cookies = countCookies(fields)
+  let fits = h3c.holdHead(st, fields, cookies)
+  let class = classifyH3Headers(fields)
+  if cookies > 1: joinCookies(fields)
+  st.headers = move(fields)
+  if not fits:
     h3c.forget(usid)                       # it was not processed: may be sent again
     vqStreamCut(h3c.vq, sid, 0x010b)       # H3_REQUEST_REJECTED
     return
-  let class = classifyH3Headers(st.headers)
-  if cookies > 1: joinCookies(st.headers)
   case class
   of rhInvalid:
     rejectHead(h3c, usid)

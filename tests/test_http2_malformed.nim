@@ -190,9 +190,11 @@ suite "HTTP/2 conformance follow-ups (#240)":
     proc class(scheme, authority, host: string, more: seq[(string, string)] = @[]):
         RequestHeadClass =
       var meth, path, s, a, protocol: string
+      var cookies = 0
       let first = @[(":method", if more.len > 0: "CONNECT" else: "GET"), (":path", "/"),
                     (":authority", authority), (":scheme", scheme)] & more
-      classifyRequestHead(first & @[("host", host)], meth, path, s, a, protocol)
+      classifyRequestHead(first & @[("host", host)], meth, path, s, a, protocol,
+                          cookies)
     for (scheme, a, b) in [("https", "a.test", "A.Test"), ("https", "a.test", "a.test:443"),
                            ("HTTPS", "a.test:443", "a.test"), ("http", "a.test:80", "a.test:"),
                            ("http", "[::1]", "[::1]:80"), ("https", "a.test:81", "a.TEST:81")]:

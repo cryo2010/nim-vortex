@@ -19,6 +19,7 @@ type
     maxSize*: int             ## current limit (after size-update instr.)
     settingsMax*: int         ## cap we advertised via SETTINGS
     maxDecoded*: int          ## cap on total decoded field-list size (bomb guard)
+    listSize*: int            ## that size, for the last block (RFC 9113 6.5.2)
 
 proc initHpackDecoder*(settingsMax = 4096, maxDecoded = 64 * 1024): HpackDecoder =
   HpackDecoder(maxSize: settingsMax, settingsMax: settingsMax,
@@ -202,6 +203,7 @@ proc decodeHeaderBlock*(d: var HpackDecoder, buf: openArray[char],
       decodeString(buf, pos, endPos, value)
       keep(name, value)
       seenHeader = true
+  d.listSize = decoded
 
 # --- encoding (static table + raw literals only) --------------------------
 

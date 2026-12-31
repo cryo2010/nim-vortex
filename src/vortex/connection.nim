@@ -1535,16 +1535,13 @@ func headsMax*(maxHeaderSize, maxStreams: int): int =
   max(12 * 1024 * min(streams, high(int) div (12 * 1024)),
       8 * min(maxHeaderSize, high(int) div 8))
 
-func headCost*(fields: openArray[(string, string)], cookies: var int): int =
-  ## What the fields take in memory, roughly. Not RFC 9113 6.5.2, which counts 32
-  ## bytes for a field beside its text: two strings take more, up to 2.6 times that
-  ## count for short ones. `cookies`: how many of them are for joinCookies, and are
-  ## counted as it leaves them.
-  for (n, v) in fields:
-    result += n.len + v.len + 96
-    if n.len == 6 and n == "cookie":
-      inc cookies
-      if cookies > 1: result -= n.len + 96 - 2
+func headCost*(fields, listSize, cookies: int): int {.inline.} =
+  ## What so many fields take in memory, roughly: 96 bytes each beside their text.
+  ## `listSize` is their size by RFC 9113 6.5.2, which counts 32: two strings take
+  ## more, up to 2.6 times that size for short ones. `cookies` of them are for
+  ## joinCookies, and are counted as it leaves them.
+  result = listSize + (96 - 32) * fields
+  if cookies > 1: result -= (cookies - 1) * ("cookie".len + 96 - "; ".len)
 
 func pinKindOf*(r: PinRelease): PinKind =
   ## The pin kind a non-prNone release names. Callers gate on prNone first.
@@ -2137,7 +2134,7 @@ proc dropGone*(core: ptr LoopCore, rs: var RequestState) {.inline.} =
     core.events.add RequestLife(onGone: move rs.life.onGone, dropped: true)
 
 proc fillHead*(core: ptr LoopCore, rs: var RequestState,
-               headers: seq[(string, string)]) =
+               headers: seq[(string, string)]) {.inline.} =
   ## An HTTP/2 or HTTP/3 request is about to end: its life gets a copy of the head,
   ## for onComplete. Not before, or each open request would hold two.
   if rs.life != nil and core.config.onComplete.prc != nil and
