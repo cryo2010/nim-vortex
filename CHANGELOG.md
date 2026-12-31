@@ -455,6 +455,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loop raised and the one that had published was closed with 1011; if it took a lock that
   the broadcast held, the event loop hung. `ws.close` could do the same. The request can
   still be read in it. (#588)
+- An HTTP/2 connection that opened no new request was ended with `ENHANCE_YOUR_CALM` at its
+  1000th PING, however slowly they came and though WebSocket messages or events went to
+  and fro. A tenth of `maxControlFrames` now comes back each second, and a PING for each
+  frame of data costs nothing. (#575)
 - An HTTP/2 client with 250 responses waiting for its window cost the server up to 3 ms of
   CPU with every `SETTINGS_INITIAL_WINDOW_SIZE`, though it let nothing be sent. Such a
   change now costs microseconds, and counts more towards `maxControlFrames` the more

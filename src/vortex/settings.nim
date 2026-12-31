@@ -170,7 +170,8 @@ type
                                   ## or by an error or an upload over its limit once
                                   ## the handler has started. Over h3 a malformed
                                   ## request always counts
-    maxControlFrames*: int        ## h2 PING/SETTINGS/etc. between stream progress
+    maxControlFrames*: int        ## h2 PING/SETTINGS/etc. between stream progress; a
+                                  ## tenth comes back each second
     maxRequestsPerSocket*: int    ## HTTP/1 keep-alive requests before close
     h2StreamWindow*: int          ## h2 receive window advertised per stream
                                   ## (SETTINGS_INITIAL_WINDOW_SIZE): the upload

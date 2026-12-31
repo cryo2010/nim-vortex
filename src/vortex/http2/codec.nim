@@ -164,13 +164,14 @@ type
     activeStreams*: int
     # DoS budgets (0 disables). rstStreamCount / controlFrameCount are
     # per-connection cumulative; controlFrameCount only decays (partially) on
-    # real progress, so it is a cap over the connection's life, not a per-request
+    # real progress and with time (noteControlFrame), so it is not a per-request
     # ratio (#234).
     maxConcurrentStreams*: int
     maxResetStreams*: int
     maxControlFrames*: int
     rstStreamCount*: int
     controlFrameCount*: int
+    controlSince: int64       ## nowSec up to which time has been credited to it
     dataSinceDecay*: int      ## response DATA bytes emitted since the last
                               ## control-budget decay. Outbound progress decays
                               ## the budget just as an accepted request does: a
@@ -182,9 +183,10 @@ type
                               ## still send uncharged: one per DATA frame we
                               ## sent (see handleRstStream). Needs no cap: one
                               ## buys a 13-byte frame that costs a table lookup
-    windowCredit*: int        ## no-progress WINDOW_UPDATEs the peer has earned
-                              ## by consuming response DATA (one per
-                              ## windowCreditBytes sent, capped); a benign
+    frameCredit*: int         ## no-progress WINDOW_UPDATEs and PINGs the peer has
+                              ## earned by consuming response DATA (three per frame
+                              ## and one per windowCreditBytes sent, capped) and by
+                              ## sending DATA (one per frame); a benign
                               ## update spends one, and only an update with no
                               ## credit behind it is charged to the budget, so
                               ## a peer's flood capacity is proportional to the
@@ -724,9 +726,18 @@ const
     ## crediting under 256 bytes.
   minWindow = 1024'i32
     ## A window smaller than this may be worth waiting on (tinyWindow).
-  windowCreditCap = 4
-    ## windowCredit is capped at this many times maxControlFrames, so a long
+  frameCreditCap = 4
+    ## frameCredit is capped at this many times maxControlFrames, so a long
     ## quiet download cannot bank an unbounded flood allowance.
+
+proc noteControlProgress(h2: H2Conn, times = 1) =
+  ## An accepted request partially forgives the control-frame budget instead of
+  ## zeroing it. Zeroing made maxControlFrames a per-request ratio (interleaving
+  ## one minimal request per ~maxControlFrames control frames sustained a flood
+  ## forever); a bounded decay caps the sustained ratio instead (#234).
+  if h2.maxControlFrames <= 0: return
+  let forgive = max(1, h2.maxControlFrames div 10)
+  h2.controlFrameCount = max(0, h2.controlFrameCount - forgive * times)
 
 proc noteControlFrame(h2: H2Conn, c: ptr Connection, n = 1) =
   ## Budget control/overhead frames (PING incl. ACK, SETTINGS per entry,
@@ -738,18 +749,21 @@ proc noteControlFrame(h2: H2Conn, c: ptr Connection, n = 1) =
   ## it forces (e.g. SETTINGS charges per entry). A real request only *decays*
   ## the counter (noteControlProgress), so a genuine few-frames-per-request ratio
   ## never trips while a flood with negligible real progress does.
+  ##
+  ## Time forgives as well, a tenth of the budget each second: keep-alive PINGs on a
+  ## connection that opens no request for hours are no flood (#575). Not in
+  ## the first second, so a burst never gets more than the budget.
+  let now = h2.core.nowSec
+  if h2.controlFrameCount == 0: h2.controlSince = now
+  elif now - h2.controlSince >= 2:
+    h2.noteControlProgress(int(min(now - h2.controlSince - 1, 10)))
+    h2.controlSince = now - 1
   h2.controlFrameCount += n
   if h2.maxControlFrames > 0 and h2.controlFrameCount > h2.maxControlFrames:
     h2.connError(c, errEnhanceYourCalm)
 
-proc noteControlProgress(h2: H2Conn) =
-  ## An accepted request partially forgives the control-frame budget instead of
-  ## zeroing it. Zeroing made maxControlFrames a per-request ratio (interleaving
-  ## one minimal request per ~maxControlFrames control frames sustained a flood
-  ## forever); a bounded decay caps the sustained ratio instead (#234).
-  if h2.maxControlFrames <= 0: return
-  let forgive = max(1, h2.maxControlFrames div 10)
-  h2.controlFrameCount = max(0, h2.controlFrameCount - forgive)
+proc earnCredit(h2: H2Conn, n: int) {.inline.} =
+  h2.frameCredit = min(h2.frameCredit + n, frameCreditCap * h2.maxControlFrames)
 
 proc noteDataProgress(h2: H2Conn, n: int, frames = 1) {.inline.} =
   ## Outbound DATA is real progress too, so decay the control-frame budget on
@@ -766,13 +780,14 @@ proc noteDataProgress(h2: H2Conn, n: int, frames = 1) {.inline.} =
   ## emits a whole run of frames in one call.
   if h2.maxControlFrames <= 0 or n <= 0: return
   # Earn credit for the no-progress WINDOW_UPDATEs this DATA will provoke (see
-  # noteIdleWindowUpdate). Credit survives a zero counter, unlike the decay
+  # noteIdleFrame). Credit survives a zero counter, unlike the decay
   # below: the updates for these bytes arrive AFTER we send them, typically in
   # a burst while the counter is still zero, and they must not be charged then.
   #
-  # Every frame earns a floor of two credits on top of the per-windowCreditBytes
+  # Every frame earns a floor of three credits on top of the per-windowCreditBytes
   # rate: one stream-level and one connection-level WINDOW_UPDATE per DATA frame
-  # is the finest acknowledgement granularity a correct client can have, and WE
+  # is the finest acknowledgement granularity a correct client can have, some send a
+  # PING with them to measure the bandwidth (#575), and WE
   # choose the frame size. An SSE producer flushing 16-byte events used to earn
   # credit per 256 bytes while spending it per frame acked, so a perfectly
   # behaved client was torn down after ~1000 events; the floor makes the credit
@@ -780,8 +795,8 @@ proc noteDataProgress(h2: H2Conn, n: int, frames = 1) {.inline.} =
   h2.windowCreditBytes += n
   var earned = h2.windowCreditBytes div windowCreditBytes
   h2.windowCreditBytes -= earned * windowCreditBytes
-  earned += 2 * max(frames, 1)
-  h2.windowCredit = min(h2.windowCredit + earned, windowCreditCap * h2.maxControlFrames)
+  earned += 3 * max(frames, 1)
+  h2.earnCredit(earned)
   h2.resetCredit += max(frames, 1)
   if h2.controlFrameCount == 0:
     h2.dataSinceDecay = 0          # nothing owed: don't carry decay forward
@@ -791,7 +806,7 @@ proc noteDataProgress(h2: H2Conn, n: int, frames = 1) {.inline.} =
     h2.dataSinceDecay -= respHighWater
     h2.noteControlProgress()
 
-proc noteIdleWindowUpdate(h2: H2Conn, c: ptr Connection) =
+proc noteIdleFrame(h2: H2Conn, c: ptr Connection) =
   ## A WINDOW_UPDATE that unblocked nothing (connection-level credit while no
   ## stream was waiting on the connection window, or credit for a stream that
   ## is already closed). Legitimate clients send these all the time on a long
@@ -805,14 +820,14 @@ proc noteIdleWindowUpdate(h2: H2Conn, c: ptr Connection) =
   ## nothing therefore still trips ENHANCE_YOUR_CALM after maxControlFrames,
   ## exactly as before #335, while a client returning credit in pieces as small
   ## as windowCreditBytes never does, nor does one acking every DATA frame we
-  ## emit on both the stream and the connection (noteDataProgress earns two
-  ## credits per frame for exactly that shape).
+  ## emit on both the stream and the connection (noteDataProgress earns the
+  ## credits for exactly that shape). A PING is paid for in the same way.
   ##
   ## This is the charge for an update that unblocked nothing. An update that
   ## unblocks a *sliver* is charged by isWindowDribble instead, straight to the
   ## budget.
-  if h2.windowCredit > 0:
-    dec h2.windowCredit
+  if h2.frameCredit > 0:
+    dec h2.frameCredit
   else:
     h2.noteControlFrame(c)
 
@@ -2303,6 +2318,8 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       dataStart += 1
       dataLen -= 1 + padLen
     template st: H2Stream = h2.streams[sid]
+    if dataLen > 0 and not st.bodyRefused:
+      h2.earnCredit(1)                    # an upload or a WebSocket: likewise progress
     if dataLen > 0 and st.ws == nil and not st.isWsConnect:
       c.stall.moved = true                # an upload in progress (h2SweepStall)
     if st.ws != nil:
@@ -2687,7 +2704,9 @@ proc handlePing(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   if fh.length != 8: h2.connError(c, errFrameSize); return
   # Budget PING AND its ACK: a PING-ACK flood (we never solicit one) is pure
   # overhead that the ACK-only guard used to let through unbudgeted (#234).
-  h2.noteControlFrame(c)
+  # A PING that a client sends with its data, or in answer to ours, has its credit.
+  if (fh.flags and flagAck) == 0: h2.noteIdleFrame(c)
+  else: h2.noteControlFrame(c)
   if c.closing: return
   if (fh.flags and flagAck) == 0:
     c.wbuf.addPingAck(c.rbuf.toOpenArray(payloadPos, payloadPos + 7))
@@ -2729,7 +2748,7 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
                tinyWindow(h2.connSendWindow, h2.connWindowTop)
     let dribble = not tiny and isWindowDribble(int(inc32), int(h2.connSendWindow),
                                                h2.backlogStreams > 0)
-    if tiny: h2.noteIdleWindowUpdate(c)
+    if tiny: h2.noteIdleFrame(c)
     elif dribble: h2.noteControlFrame(c)
     if c.closing: return
     if h2.h2NextUrgency() >= 0 or (wasBlocked and h2.connSendWindow > 0):
@@ -2748,7 +2767,7 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # is resumed by the socket drain (h2DrainResume) or by the scheduler pass
       # the branch above runs. Connection credit that unblocks nothing frees
       # neither.
-      h2.noteIdleWindowUpdate(c)
+      h2.noteIdleFrame(c)
       if c.closing: return
   elif fh.streamId in h2.streams:
     template st: H2Stream = h2.streams[fh.streamId]
@@ -2771,7 +2790,7 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
                                          # the connection window, so a stream
                                          # queued here is what a later
                                          # connection WINDOW_UPDATE finds ready
-    if tiny: h2.noteIdleWindowUpdate(c)
+    if tiny: h2.noteIdleFrame(c)
     elif dribble: h2.noteControlFrame(c)
     if c.closing: return
     if h2.h2Sendable(st):
@@ -2785,7 +2804,7 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
         # bytes earned; past that they are the cheapest unbudgeted flood there
         # was, 13 bytes per frame against an open stream, so charge them exactly
         # like the connection-level and closed-stream updates (#234, #335).
-        h2.noteIdleWindowUpdate(c)
+        h2.noteIdleFrame(c)
         if c.closing: return
       h2.h2ResumeProducers(c)            # the skipped pass would have run this
   elif fh.streamId > h2.lastStreamId:
@@ -2797,7 +2816,7 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     # tolerating them for a period after close), so they ride the credit the
     # stream's DATA earned; a flood of them beyond that is pure overhead and is
     # budgeted (#234, #335).
-    h2.noteIdleWindowUpdate(c)
+    h2.noteIdleFrame(c)
 
 proc handleRstStream(h2: H2Conn, c: ptr Connection, fh: FrameHeader) =
   if fh.streamId == 0: h2.connError(c, errProtocol); return

@@ -433,6 +433,64 @@ suite "HTTP/2 control-frame budget (#234)":
       for _ in 0 ..< budget div 2: f.addPingAckFrame()
     check floodOf(f).goawayError() == int(errEnhanceYourCalm)
 
+  test "the budget comes back with time (#575)":
+    # A keep-alive PING now and then on a connection with a long poll is no flood.
+    # A tenth of the budget comes back each second after the first.
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, post("/", 100), endStream = false)
+    for _ in 0 ..< budget - 5: f.addPing()
+    c.sendAll(f)
+    sleep(3200)
+    f = ""
+    for _ in 0 ..< 7: f.addPing()
+    c.sendAll(f)
+    var frames = c.readFrames(2000, until = proc(fs: seq[Frame]): bool =
+      fs.count(ftPing) == budget + 2 or fs.goawayError() >= 0)
+    check frames.goawayError() == -1
+    check frames.count(ftPing) == budget + 2
+    # And no more than that: a flood still ends it.
+    f = ""
+    for _ in 0 ..< flood: f.addPing()
+    c.sendAll(f)
+    check c.readUntilGoaway().goawayError() == int(errEnhanceYourCalm)
+    c.close()
+
+  test "a PING with each WebSocket message or piece of an upload is none (#575)":
+    # As a client sends that measures the bandwidth, with its window updates.
+    var c = newH2TestConn(srv.port)
+    check c.extendedConnect(1, "/ws") == "200"
+    var frames: seq[Frame]
+    for i in 1 .. flood:
+      var f = ""
+      f.addData(1, buildFrame(1, "message"))
+      c.sendAll(f)
+      frames = c.readFrames(2000, until = proc(fs: seq[Frame]): bool =
+        fs.dataBytes(1) > 0 or fs.goawayError() >= 0)
+      f = ""
+      f.addWindowUpdate(1, 9)
+      f.addWindowUpdate(0, 9)
+      f.addPing()
+      c.sendAll(f)
+      frames.add c.readFrames(2000, until = proc(fs: seq[Frame]): bool =
+        fs.count(ftPing) > 0 or fs.goawayError() >= 0)
+      if frames.goawayError() >= 0 or frames.count(ftPing) == 0:
+        checkpoint "message " & $i
+        break
+    check frames.goawayError() == -1
+    check frames.count(ftPing) == 1
+    var f = ""
+    f.addRequest(3, post("/", flood), endStream = false)
+    for i in 1 .. flood:
+      f.addData(3, "x", endStream = i == flood)
+      f.addPing()
+    c.sendAll(f)
+    frames = c.readFrames(2000, until = proc(fs: seq[Frame]): bool =
+      fs.hasResponse(3) and fs.count(ftPing) == flood or fs.goawayError() >= 0)
+    check frames.hasResponse(3)
+    check frames.goawayError() == -1
+    c.close()
+
   test "a request with a few control frames is answered":
     # The budget must not fire on the benign ratio it exists to bound.
     var c = newH2TestConn(srv.port)
