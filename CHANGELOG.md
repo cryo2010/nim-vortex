@@ -2924,6 +2924,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `writeTimeout` or `wsPingInterval` included: 0 turns those off. (#553)
   - `Forwarded` from a trusted proxy is ignored unless `forwardedHeaders` is set to it, and
     the last `X-Forwarded-Host` / `-Proto` value counts, not the first. (#552)
+  - `req.clientIp` never has a port or brackets, whatever the proxy writes; lines of
+    `X-Forwarded-For` after the first count, in `req.forwardedFor` too. (#552)
+  - An HTTP/1.1 request is answered 400 if its `Host` is not a host and port, if its
+    target does not start with `/`, or if its `Transfer-Encoding: chunked` has a
+    parameter. (#555)
+  - An absolute-form target, `GET http://host/path`, now reaches the route `/path`. Its
+    host replaces `Host`, in `req.host` and `req.headers`. (#555)
+  - The router answers `OPTIONS *` with 204 itself. A route like `/*` no longer gets it.
+    (#555)
+  - An HTTP/2 or HTTP/3 request is reset if its `host` names another target than its
+    `:authority`, or if either has a port that is no number. (#545)
+  - `req.url` has only a path and a query, never a host or an anchor. `req.url.path` keeps
+    a leading `//` and a `#`: do not redirect to it without a host of your own in front.
+    (#550)
+  - `staticHandler` answers 404 to a path with a `.` or `..` segment or an escaped `/`,
+    which it resolved. Links to files must be written without them. (#550)
+  - On macOS `staticHandler` answers 404 also to a name in other upper and lower case, or
+    in another Unicode form, than on the disk, as it always did on Linux.
+    (#550)
+  - `req.json` and `parseClientJson` raise `JsonParsingError` for all that is not strict
+    JSON: comments, a comma behind the last element, `01`, a NUL character, text that is
+    not UTF-8. (#571)
+  - `req.form` raises `FormLimitError` for an urlencoded body with over 10,000 fields and
+    one more for every 16 bytes. Catch it to answer 413; uncaught it is a 500. (#551)
+  - `req.form` and `req.query` have no empty field for nothing between two `&`.
+    (#551)
+  - In a multipart part the first `name`, the first `filename` and the first header of a
+    name count, not the last. (#573)
+  - A multipart `name` or `filename` has the escapes `\"` and `\\` decoded, and a part with
+    only a `filename*` is in `req.files`, no longer in `req.form`. (#573)
+  - `res.headers["Vary"] = v` adds to the `Vary` that is there, and so does one passed to
+    `res.send`. Call `res.headers.del("Vary")` first to replace it. (#583)
+  - `cors()` with a plain `*` sends its headers with every response, also to a request
+    without an `Origin`. Otherwise every response has `Vary: Origin`. (#583)
+  - With `compress`, responses that go out uncompressed have `Vary: Accept-Encoding` too,
+    if another client would get them compressed. (#584)
+  - A conditional request with a date in the RFC 850 or asctime form is no longer taken for
+    an unconditional one, so it may get a 304 or 412. (#549)
+  - `close()` and `waitFor()` return at once in a handler, a `blocking:` body or a hook.
+    There `close()` only asks the server to stop: call `close` or `waitFor` on another
+    thread as well, which frees it. (#576)
+  - After `close()`, `reloadTls` returns false, and `lastTlsReloadError` says that the
+    server is closed. (#576)
+  - With an async adapter `start` raises if there are fewer free file descriptors than the
+    event loops take: 3 for each on Linux (4 with chronos 4.6), 5 to 7 on macOS. Raise
+    the limit (`ulimit -n`) or lower `numThreads`. (#547)
   - `res.write` returns false also to give other connections a turn, and `onDrain`
     follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
     (#502, #505)
