@@ -1918,6 +1918,15 @@ when defined(vortexChronos):
         work.cancelSoon()
         await work
 
+  proc hCancelledWs(req: Request, res: Response) {.async.} =
+    ## The callbacks go on without the handler.
+    req.acceptWebSocket().onMessage =
+      proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} = ws.send(data)
+    let work = newFuture[void]("cancelled")
+    await sleepMs(5)
+    work.cancelSoon()
+    await work
+
   let cancelledFile = getTempDir() / "vortex_adapter_cancelled"
   writeFile(cancelledFile, "a file".repeat(1_000_000))
   proc hCancelledFile(req: Request, res: Response) {.async.} =
@@ -1936,6 +1945,7 @@ when defined(vortexChronos):
     router.get("/all", hAllCancelled)
     router.get("/file", hCancelledFile)
     router.get("/file-begun", hCancelledFile)
+    router.get("/ws", hCancelledWs)
     var srv = newVortex(router.toHandler, initVortexConfig(numThreads = 1)).start(0)
     suite suiteName & " (a cancelled handler)":
       test "answers 500, unless it had answered":
@@ -1956,6 +1966,14 @@ when defined(vortexChronos):
               $srv.port & path)
             checkpoint version & " " & path
             check got.strip == answer
+
+      test "leaves a WebSocket it has accepted to its callbacks":
+        let (s, _) = openWs(srv.port, "/ws")
+        defer: s.close()
+        sleep(100)
+        s.sendText("still here")
+        let echo = s.recvFrame()
+        check echo.op == 1 and echo.payload == "still here"
     srv.close()
     removeFile(cancelledFile)
 

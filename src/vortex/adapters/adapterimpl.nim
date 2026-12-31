@@ -101,10 +101,13 @@ proc brokeOff(req: Request, fut: Future[void], counted: int): bool =
   ## Did the body end without having done its part? One that was cancelled (chronos)
   ## has failed only if the request is still open and nobody is known to answer it:
   ## neither another body of the request that still runs, which may have cancelled
-  ## this one, nor a worker with a file. `counted`: this one's own part of futuresOf.
+  ## this one, nor a worker with a file. Nor has it if the request is a WebSocket by
+  ## now, whose callbacks go on. `counted`: this one's own part of futuresOf.
   when compiles(fut.cancelled):
     if fut.cancelled:
       let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+      if req.ownsConnection and WebSocket(core: req.core, fd: req.fd, gen: req.gen,
+                                          stream: req.stream).isAlive: return false
       return req.core.futuresOf(key) == counted and not response(req).answerDue
   fut.failed
 
