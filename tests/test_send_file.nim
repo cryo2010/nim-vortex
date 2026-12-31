@@ -240,8 +240,8 @@ suite "sendFile holds one descriptor (#429)":
         writeHuge(huge, 'a')
 
       test "a file replaced mid-download arrives as it was " & proto:
-        writeHuge(huge & ".new", 'b')          # first: the download takes 2 s
-        let p = download(srv.port, proto, "12M", outFile)
+        writeHuge(huge & ".new", 'b')          # first: the download takes 4 s
+        let p = download(srv.port, proto, "6M", outFile)
         check waitOpen(1)
         moveFile(huge & ".new", huge)
         check p.peekExitCode() == -1           # replaced under the transfer
