@@ -819,15 +819,13 @@ proc handlerLeft(ws: WebSocket) =
   ## An async handler has ended. If it was the last one of a WebSocket, and nobody
   ## waits in `receive`, the message taken last is dealt with, and those to come are
   ## nobody's: a close of the client's does not wait for them. Costs nothing to those
-  ## that serve no WebSocket.
-  if wsReaders.len == 0 and ws.core.wsWaits.len == 0: return
-  if not ws.handlersEnded: return
+  ## that read no WebSocket.
+  if wsReaders.len == 0: return
   let r = wsReaders.getOrDefault((ws.fd, ws.gen, ws.stream))
-  if r != nil and r.reading != nil:
-    if r.waiter != nil and not r.waiter.finished: return    # in a task of its own
-    r.reading.left = true
-    r.reading.busy = false
-  ws.noteReading()
+  if r == nil or r.reading == nil or not ws.handlersEnded: return
+  if r.waiter != nil and not r.waiter.finished: return    # a task of its own reads
+  r.reading.left = true
+  r.noteBusy(ws, false)
 
 proc receive*(ws: WebSocket): Future[WsMessage] =
   ## Await the next WebSocket message; the result's `closed` is true (carrying

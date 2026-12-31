@@ -803,8 +803,7 @@ proc wsSettle*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   w.settleDue = false
   if not w.isHeld: return
   if not w.settleNow:
-    if (w.early.len > 0 and (w.heard or handlerRuns(core, w))) or
-        (w.reading != nil and w.reading.busy) or pinned(c, w):
+    if w.early.len > 0 or (w.reading != nil and w.reading.busy) or pinned(c, w):
       wsWaitLater(core, w)
       return
   w.early = default(Deque[(string, WsKind)])
@@ -1674,7 +1673,7 @@ proc noteReading*(ws: WebSocket) {.raises: [].} =
   ## Internal, for the async adapters: a loop that is `held` got on, or has ended.
   withWsConn(ws, _, w):
     w.settleAt = ws.core.nowSec
-    if w.isHeld and not (w.reading != nil and w.reading.busy): wsQueueSettle(ws.core, w)
+    if w.isHeld and not w.reading.busy: wsQueueSettle(ws.core, w)
 
 proc handlersEnded*(ws: WebSocket): bool {.raises: [].} =
   ## Internal, for the async adapters: does no async handler or `doAsync` body of this
