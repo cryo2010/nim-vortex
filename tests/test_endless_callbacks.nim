@@ -8,8 +8,12 @@ import std/[unittest, net, os, osproc, strutils, httpcore, atomics, monotimes, t
 import vortex/[settings, server, routing]
 when defined(vortexChronos):
   import vortex/chronos
+  template detach(f: untyped) = asyncSpawn cast[Future[void].Raising([])](f)
+  template pause(ms: int): untyped = sleepAsync(chronos.milliseconds(ms))
 else:
   import vortex/asyncdispatch
+  template detach(f: untyped) = asyncCheck f
+  template pause(ms: int): untyped = sleepAsync(ms)
 import ./helper
 import ./wsclient
 from std/posix import nil
@@ -71,6 +75,21 @@ proc hBomb(req: Request, res: Response) {.gcsafe.} =
       else: res.send(Http200, "survived")
   next()
 
+proc hLater(req: Request, res: Response) {.gcsafe.} =
+  ## Answered by a task that the server knows nothing of. In ten steps, as a single
+  ## timer would be due right after a stall of the loop.
+  let ms = if req.path == "/later/6s": 600 else: 300
+  proc later() {.async.} =
+    try:
+      for _ in 1 .. 10: await pause(ms)
+      res.send(Http200, "later")
+    except CatchableError: doAssert false
+  detach later()
+
+proc hStall(req: Request, res: Response) {.gcsafe.} =
+  sleep 4000
+  res.send(Http200, "stalled")
+
 proc hForgets(req: Request, res: Response) {.gcsafe.} = discard
 
 proc hDrains(req: Request, res: Response) {.gcsafe.} =
@@ -103,6 +122,9 @@ rt.post("/count", hCount)
 rt.post("/drains", hDrains)
 rt.post("/bomb", hBomb)
 rt.post("/forgets", hForgets)
+rt.post("/later/3s", hLater)
+rt.post("/later/6s", hLater)
+rt.post("/stall", hStall)
 rt.get("/mem", hMem)
 rt.ws("/receive", hReceive)
 
@@ -206,6 +228,28 @@ suite "HTTP/1.1 clients that close their side (#574)":
       check waits.recvAvailable(200) == ""               # it has not closed
       s.close()
       waits.close()
+    srv.close()
+
+  test "a longer responseTimeout counts until there is an answer (#582)":
+    var patient = cfg
+    patient.writeTimeout = 2
+    patient.responseTimeout = 20
+    let srv = newVortex(rt.toHandler, patient, rt.streamPredicate).start(0)
+    let s = srv.port.ask("/later/6s")
+    s.halfClose()
+    check s.readHttpResponse(10_000).body == "later"
+    s.close()
+    srv.close()
+
+  test "a stall of the loop is not the client's (#582)":
+    let srv = newVortex(rt.toHandler, cfg, rt.streamPredicate).start(0)
+    let s = srv.port.ask("/later/3s")
+    s.halfClose()
+    sleep 1200
+    let other = srv.port.ask("/stall")
+    check s.readHttpResponse(15_000).body == "later"
+    s.close()
+    other.close()
     srv.close()
 
   test "its calls are few, and stop at once with a reset":

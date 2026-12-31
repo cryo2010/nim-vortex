@@ -3550,6 +3550,7 @@ proc creditStall(loop: Loop, gap: int64) =
       c.writeDeadline = min(c.writeDeadline + gap,
                             deadlineIn(loop.settings.writeTimeout))
     c.stall.credit(gap)
+    if c.quietSince != 0: c.quietSince += gap
     h2CreditStall(c, gap)
     if c.h2 != nil and h2Conn(c).headAt != 0: h2Conn(c).headAt += gap
   when not defined(plainHttp):
@@ -3679,7 +3680,8 @@ proc leftOver(loop: Loop, c: ptr Connection): bool =
   ## An HTTP/1 request that is not answered in full, of a client that has closed its
   ## side: that may still be reading, or be gone, and then nothing else would end the
   ## request. Nor can we know whether somebody holds the response to write on. So it
-  ## gets writeTimeout from the last byte. Not while its handler or a worker is at
+  ## gets writeTimeout from the last byte, and until its first one a responseTimeout
+  ## that is longer. Not while its handler or a worker is at
   ## work or its body is awaited, nor for events, which may be hours apart. An onDrain
   ## is no reason to wait: with nothing queued it is called, and could have written.
   if not c.peerHalfClosed or not c.leftOpen or c.ws != nil or c.state != csActive or
@@ -3692,7 +3694,9 @@ proc leftOver(loop: Loop, c: ptr Connection): bool =
     c.quietAt = written
     c.quietSince = loop.core.nowSec
     return false
-  loop.core.nowSec - c.quietSince > loop.settings.writeTimeout
+  let patience = if c.rs.responded: loop.settings.writeTimeout
+                 else: max(loop.settings.writeTimeout, loop.settings.responseTimeout)
+  loop.core.nowSec - c.quietSince > patience
 
 proc sweepTimeouts(loop: Loop) =
   for c in loop.core.conns.slots:

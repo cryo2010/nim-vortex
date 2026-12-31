@@ -3158,9 +3158,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     streamed response open; before, that cut it. (#581)
   - Over HTTP/1.1 such a response ends, as if the client had left, once the client has
     closed its side and nothing has been written for `writeTimeout`. A request that is
-    not answered yet gets a `503` then. Not while its async handler or a `blocking:`
-    body runs or `onBody` waits for the body, nor for `text/event-stream`: send
-    heartbeats there. So a client that closes its sending side alone is lost to an
+    not answered yet gets a `503` then, or after a longer `responseTimeout`. Not while
+    its async handler or a `blocking:` body runs or `onBody` waits for the body, nor
+    for `text/event-stream`: send heartbeats there. So a client that closes its sending side alone is lost to an
     answer that a detached task, a timer or another thread takes longer for. With
     `writeTimeout = 0` it stays until it is answered. (#582)
   - `res.send`, `res.sendHead` or an exception right after `res.sendFile` no longer
