@@ -3675,17 +3675,18 @@ proc sweepH2(loop: Loop, c: ptr Connection): bool =
   true
 
 proc leftOver(loop: Loop, c: ptr Connection): bool =
-  ## An HTTP/1 response begun and never ended, for a client that has closed: nobody
-  ## waits for it, and nothing else would end it. Its FIN alone does not say that it
-  ## has gone, nor can we know that nobody holds the response to write on, so it gets
-  ## writeTimeout from the last byte. Not while something of the request is there that
-  ## is known to act yet, nor for events, which may be hours apart.
-  if not c.peerHalfClosed or not c.rs.respStreaming or c.h2 != nil or c.ws != nil or
-      c.state != csActive or loop.settings.writeTimeout <= 0: return false
+  ## An HTTP/1 request that is not answered in full, of a client that has closed its
+  ## side: that may still be reading, or be gone, and then nothing else would end the
+  ## request. Nor can we know whether somebody holds the response to write on. So it
+  ## gets writeTimeout from the last byte. Not while its handler or a worker is at
+  ## work or its body is awaited, nor for events, which may be hours apart. An onDrain
+  ## is no reason to wait: with nothing queued it is called, and could have written.
+  if not c.peerHalfClosed or not c.leftOpen or c.ws != nil or c.state != csActive or
+      loop.settings.writeTimeout <= 0: return false
   let written = c.stall.taken + c.pendingOut
   if c.quietSince == 0 or written != c.quietAt or c.pendingOut > 0 or
-      c.eventStream or c.rs.fileAnswer or c.totalPins > 0 or
-      c.rs.onRespDrain != nil or c.rs.onBodyCb != nil or
+      (c.rs.respStreaming and c.eventStream) or c.totalPins > 0 or
+      c.rs.onBodyCb != nil or
       loop.core.addr.futuresOf(reqKey(c.fd, c.gen, 0, c.reqSerial)) > 0:
     c.quietAt = written
     c.quietSince = loop.core.nowSec
@@ -3703,7 +3704,10 @@ proc sweepTimeouts(loop: Loop) =
       loop.closeConn(c, RequestOutcome.Aborted)
       continue
     if loop.leftOver(c):
-      loop.closeConn(c)
+      if c.rs.responded: loop.closeConn(c)
+      else:                          # as for responseTimeout: it may be reading
+        loop.respondError(c, Http503)
+        loop.flushOut(c)
       continue
     if c.h2 != nil and c.state == csActive and not loop.sweepH2(c): continue
     if (c.deadline == 0 or c.dlKind == dkBody) and c.state == csActive and
@@ -4178,7 +4182,7 @@ proc drainComplete(loop: Loop): bool =
   ## workers as well, under the same hard timeout.
   loop.drainOnWorkers = false
   if loop.core.events.len > 0: return false       # onComplete is still owed
-  if loop.core.nextPass.len > 0: return false
+  if loop.core.nextPass.len > 0 or loop.core.slowPass.len > 0: return false
   if not loop.drainDone() or not loop.asyncDrained(): return false
   loop.drainOnWorkers = loop.workerTasks() > 0
   not loop.drainOnWorkers
@@ -4379,6 +4383,7 @@ proc run*(loop: Loop) =
     if loop.core.resumes.len > 0: timeoutMs = 0
     if loop.core.unheld.len > 0: timeoutMs = 0
     if loop.core.nextPass.len > 0: timeoutMs = 0
+    if loop.core.addr.isSlow: timeoutMs = min(timeoutMs, loop.core.addr.slowWait)
     if loop.pumpOwed:
       # The last pump's held flushes ran after it computed pumpCap, and one of
       # them may have completed a Future (a WebSocket onDrain turned into one, an
@@ -4500,6 +4505,7 @@ proc run*(loop: Loop) =
     loop.driveResumes()
     let resumed = runDrainKicks(addr loop.core)
     runNextPass(addr loop.core)
+    runSlow(addr loop.core, runDrainKicks)
     when not defined(plainHttp):
       # Drive QUIC on datagrams, timer expiry, and every wakeup: the stack owns
       # its own retransmission/idle timers.

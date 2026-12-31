@@ -370,7 +370,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#570).
 - Over HTTP/1.1 a streamed response that an async handler left without `finish` kept its
   connection for good after the client had closed. It ends once nothing has been written
-  for `writeTimeout` (#582).
+  for `writeTimeout`. So does a request that is not answered at all, with a `503`
+  (#582).
 - An exception that was handled inside a `res.stream`, `res.withSse` or async `req.stream`
   block, or around it, and then raised again out of the block, ended the response as if it
   were complete. It cuts the response like any other (#577).
@@ -439,9 +440,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reading the end of a body (`await req.read()`) or of a WebSocket (`await
   ws.receive()`), held the event loop's thread, and with it every other connection and
   the shutdown. After 16 calls in a row a sink gets one on each pass of the loop, only
-  the newest if it registers several, and none once the request is over or its client
-  has left. A read after the one that told the end completes on the next turn
-  (#580).
+  the newest if it registers several, and none once the request is over. A read after
+  the one that told the end completes on the next turn (#580).
 - A Defect in the destructor of something that such a sink captured ended the event
   loop's thread. It is reported to `config.onError` (#580).
 - Over HTTP/1.1 a `res.onDrain` callback that was registered while nothing was queued,
@@ -450,9 +450,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the responses before it have left. If it raises before there is a head, the request
   is answered `500` instead of never (#574).
 - Over HTTP/1.1 a `res.onDrain` callback that registers itself again before `sendHead`
-  went on for ever after its client had left. It gets 16 more calls once the client has
-  closed its side of the connection, which is all that HTTP/1.1 shows of a client that
-  leaves (#574).
+  went on for ever, at full speed, after its client had left. Once the client has closed
+  its side of the connection, which is all that HTTP/1.1 shows of a client that leaves,
+  it is called every 10 ms, until `writeTimeout` ends the request (#574).
 - An HTTP/1.1 response that is cut (`res.abort`, a handler that raises after the
   head, a file that ends early) no longer takes the end of the responses before it
   along, when the client is slow to read a pipeline: those arrive whole, and then
@@ -3150,11 +3150,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Over HTTP/1.1 too, an async handler that returns without `res.finish` leaves its
     streamed response open; before, that cut it. (#581)
   - Over HTTP/1.1 such a response ends, as if the client had left, once the client has
-    closed its side and nothing has been written for `writeTimeout`. Not while its async
-    handler or a `blocking:` body runs, nor with an `onDrain` or `onBody` callback
-    registered, nor for `text/event-stream`: send heartbeats there. A detached task that
-    is silent for longer than that loses a client that closes its sending side alone.
-    With `writeTimeout = 0` it stays until `finish`. (#582)
+    closed its side and nothing has been written for `writeTimeout`. A request that is
+    not answered yet gets a `503` then. Not while its async handler or a `blocking:`
+    body runs or `onBody` waits for the body, nor for `text/event-stream`: send
+    heartbeats there. So a client that closes its sending side alone is lost to an
+    answer that a detached task, a timer or another thread takes longer for. With
+    `writeTimeout = 0` it stays until it is answered. (#582)
   - `res.send`, `res.sendHead` or an exception right after `res.sendFile` no longer
     replaces the file, and `res.ended` is true from that call on. To answer something
     else, decide before it. (#578)
@@ -3165,9 +3166,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     HTTP/3. A producer that sends the head later has to register again, or after it.
     (#574)
   - Over HTTP/1.1 a client that closes only its sending side looks like one that has
-    left. A handler that waits by registering `res.onDrain` again and again before
-    `sendHead`, or a body sink again and again after the body, is not called any more
-    after 16 calls. Wait on a timer or a post to the loop instead. (#574)
+    left. A handler that waits by registering `res.onDrain` again and again without
+    writing, or a body sink again and again after the body, is called every 10 ms then,
+    after the first 16 calls, and for `writeTimeout` at most. (#574)
   - `return` in a `res.stream`, `res.withSse` or async `req.stream` block ends the
     response in full. To cut it, raise or call `res.abort()`. (#577)
   - `GET https://host/path` over plaintext HTTP/1.1 is answered 421, unless the peer is in

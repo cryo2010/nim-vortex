@@ -297,8 +297,9 @@ type
                               ## LoopCore.drainKicks, so a burst of onDrain
                               ## registrations queues one kick, not one each
                               ## (cleared when runDrainKicks consumes it, #403)
-    drainsForNobody*: int     ## HTTP/1: onDrain calls before a head, since the
-                              ## client closed its side
+    idleKicks*: int           ## HTTP/1: onDrain calls in a row that wrote nothing,
+                              ## since the client closed its side
+    idleAt*: int              ## what the connection had written at the last one
     reqStreaming*: bool       ## dispatched early; body flows to onBody
     onBodyCb*: BodyCb         ## inbound streaming sink (req.onBody). Cleared
                               ## as its last=true call is made, so a sink sees
@@ -822,6 +823,12 @@ type
     nextPass*: seq[LaterCall]
       ## Calls into the application left for the next pass of the loop, which does
       ## not wait (`runNextPass`): callbacks that would otherwise go on for ever.
+    slowPass*: seq[LaterCall]
+    slowKicks*: seq[ReqKey]
+      ## Of these two one each at a time, every `slowNs` (`runSlow`): over HTTP/1 a
+      ## client that closed its side may read on, or may be gone for good.
+    slowAt*: int64            ## when they are due, in ticks
+    inSlow*: bool
     inLaters*: bool
     clientLefts*: HashSet[ReqKey]
       ## Requests whose client went away before the response was complete, the
@@ -1993,21 +2000,49 @@ proc runLaters*(core: ptr LoopCore) {.raises: [].} =
   core.inLaters = false
   core.callDepth = depth
 
-proc runNextPass*(core: ptr LoopCore) {.raises: [].} =
-  ## Make the calls of `nextPass`, each a turn; what they add waits for the pass
-  ## after, and those the phase has no time for keep their place.
-  if core.nextPass.len == 0: return
-  var due = move core.nextPass
+proc runCalls(core: ptr LoopCore, queue: var seq[LaterCall]) {.raises: [].} =
+  ## Make the calls of `queue`, each a turn; what they add waits for the next time,
+  ## and those the phase has no time for keep their place.
+  if queue.len == 0: return
+  var due = move queue
   core.beginPhase()
   for i in 0 ..< due.len:
     if i > 0 and core.phaseOver:
-      core.nextPass = due[i .. ^1] & core.nextPass
+      queue = due[i .. ^1] & queue
       break
     core.beginTurn()
     try:
       let next = move due[i]         # freed here, as in runLaters
       next.call()
     except Exception as e: core.reportError(RequestInfo(), e)
+
+proc runNextPass*(core: ptr LoopCore) {.raises: [].} = core.runCalls(core.nextPass)
+
+const slowNs = 10_000_000
+
+proc isSlow*(core: ptr LoopCore): bool {.inline.} =
+  core.slowPass.len > 0 or core.slowKicks.len > 0
+
+proc noteSlow*(core: ptr LoopCore) =
+  ## Called ahead of an addition.
+  if not core.isSlow: core.slowAt = getMonoTime().ticks + slowNs
+
+proc slowWait*(core: ptr LoopCore): int =
+  ## Milliseconds until they are due.
+  int(clamp((core.slowAt - getMonoTime().ticks + 999_999) div 1_000_000, 0, 1000))
+
+proc runSlow*(core: ptr LoopCore,
+              kick: proc (core: ptr LoopCore): int {.nimcall, raises: [], gcsafe.}) =
+  if not core.isSlow or getMonoTime().ticks < core.slowAt: return
+  core.slowAt = getMonoTime().ticks + slowNs
+  if core.slowKicks.len > 0:
+    let others = move core.drainKicks
+    core.drainKicks = move core.slowKicks
+    core.inSlow = true
+    discard core.kick()
+    core.inSlow = false
+    core.drainKicks.add others
+  core.runCalls(core.slowPass)
 
 template nested*(core: ptr LoopCore, call: untyped) =
   ## Make `call`, one of those callbacks, a level deeper.
@@ -2342,7 +2377,7 @@ proc resetRequest*(rs: var RequestState) =
   rs.responded = false
   rs.fileAnswer = false
   rs.waitSince = 0
-  rs.drainsForNobody = 0
+  rs.idleKicks = 0
   rs.urlCached = false
   rs.queryCached = false
   rs.jsonCached = false

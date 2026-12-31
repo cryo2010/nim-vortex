@@ -352,7 +352,8 @@ proc endSink(req: Request, cb: BodyCb, made = 0) {.gcsafe.} =
   ## ever. So after `maxCallDepth` of them the next has to wait for the next pass of
   ## the loop, which makes one, and the one after it for the pass after that. Of
   ## several only the last is kept, or they could multiply, and none once the
-  ## request is over or its client has left, or it would go on for nobody.
+  ## request is over, or it would go on for nobody. An HTTP/1.1 client that has closed
+  ## its side may be gone, or may be reading: then they are made slowly (`runSlow`).
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
   if endingSink and endingSinkKey == key:
     sinksToEnd.add cb
@@ -370,17 +371,19 @@ proc endSink(req: Request, cb: BodyCb, made = 0) {.gcsafe.} =
       if sinksToEnd.len == 0: break
       inc made
       if made >= maxCallDepth:
-        # Over HTTP/1.1 a client that has gone may show only by its FIN.
-        let c = if req.fd >= 0 and req.stream == 0: liveConn(req) else: nil
-        if (c == nil or not c.peerHalfClosed) and
-            not Response(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream,
-                         serial: req.serial).ended:
+        if not Response(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream,
+                        serial: req.serial).ended:
           let last = sinksToEnd.pop
-          req.core.nextPass.add LaterCall(call: proc () {.gcsafe, raises: [].} =
+          let call = LaterCall(call: proc () {.gcsafe, raises: [].} =
             req.core.nested:
               noteDrainFire(req.core)
               try: req.endSink(last, maxCallDepth - 1)
               except Exception: discard)      # attachSink's do not raise
+          let c = if req.fd >= 0 and req.stream == 0: liveConn(req) else: nil
+          if c != nil and c.peerHalfClosed:
+            req.core.noteSlow()
+            req.core.slowPass.add call
+          else: req.core.nextPass.add call
         for dropped in sinksToEnd.mitems: req.core.letGo dropped
         break
       next = sinksToEnd[0]
@@ -2491,7 +2494,7 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## the request is gone, gets a single empty `last` call with
   ## `req.bodyComplete` false (one made in such a call, once that has returned, or
   ## on a later pass of the loop if there is no end to them, and then not at all once
-  ## the request is over or the client has left).
+  ## the request is over).
   ## What a replaced `manualAck` sink had not
   ## acknowledged is credited to the peer then; its later acks count for nothing
   ## over HTTP/2 and HTTP/3.
@@ -3245,9 +3248,9 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## its own callback without recursing; but it can fire synchronously inside a
   ## LATER `res.write` on the same response, whose flush runs the drain path. A
   ## producer that re-registers from its callback without writing is fired
-  ## again on every loop pass while drained (effectively a setImmediate), but over
-  ## HTTP/1.1 only a few times more once the client has closed its side and there is
-  ## no head yet. A
+  ## again on every loop pass while drained (effectively a setImmediate). Over
+  ## HTTP/1.1, once the client has closed its side, one that writes nothing is called
+  ## every 10 ms only, and after `writeTimeout` without output the request is ended. A
   ## later registration replaces an unfired one, but no `await res.drained()`.
   ##
   ## Ending the response fires one still pending, on every protocol (#408):
@@ -3366,13 +3369,17 @@ proc runDrainKicks*(core: ptr LoopCore): int {.discardable, raises: [].} =
         c.respBackedUp = true
         continue
       c.respBackedUp = false
-      if c.peerHalfClosed and not c.rs.respStreaming and
-          c.rs.onRespDrain.waiters.len == 0:
-        # One that registers itself again each time would go on for a client that
-        # has gone, which over HTTP/1.1 may show only by its FIN.
-        inc c.rs.drainsForNobody
-        if c.rs.drainsForNobody > maxCallDepth:
-          core.letGo c.rs.onRespDrain
+      if c.peerHalfClosed and not core.inSlow:
+        # One that registers itself again each time and writes nothing would keep the
+        # thread busy for a client that may be gone. It may also be reading, so it is
+        # called on, but slowly, until eventloop.leftOver ends the request.
+        if c.stall.taken != c.rs.idleAt: c.rs.idleKicks = 0
+        c.rs.idleAt = c.stall.taken
+        inc c.rs.idleKicks
+        if c.rs.idleKicks > maxCallDepth:
+          core.noteSlow()
+          core.slowKicks.add (fd, gen, stream, serial)
+          c.rs.drainKickQueued = true
           continue
       if not core.callDrain(c.rs.onRespDrain, fd, gen, 0): cut()
     except Exception: cut()
@@ -3636,7 +3643,8 @@ proc onDisconnect*(req: Request, cb: proc(req: Request) {.gcsafe.}) {.raises: []
   ## On HTTP/1.1 a client that closes only its sending side looks the same as one
   ## that left, so `cb` runs for it as well. The response can still be sent, and
   ## such a client receives it. Until it is, the connection stays open, also for a
-  ## client that did leave: end the request, in `cb` or soon after.
+  ## client that did leave: end the request, in `cb` or soon after. If nothing of the
+  ## request is at work any more, `writeTimeout` ends it.
   ##
   ## Loop thread only, asserted: in a `blocking:` body it fails. Register before
   ## the block; `cb` can run while the body does.

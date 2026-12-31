@@ -245,12 +245,12 @@ has not taken by then is dropped, while `finish` waits for it.
 Nothing ends the response for you while the client is there, so every path of the
 producer has to reach `finish` or `abort`. Over HTTP/1.1 a client that leaves shows only
 as one that has closed its sending side, and such a client may still be reading. Its
-response goes on while the async handler or a `blocking:` body runs, or with an `onDrain`
-or `onBody` callback registered. With none of these, a detached task or a timer for
-example, it is ended once nothing has been written for `writeTimeout` (30 s by default;
-0 = never). Event streams are not: a heartbeat finds out that their client has gone. Over
-HTTP/2 and HTTP/3 the response ends as soon as the client closes the connection or resets
-the stream.
+response goes on while the async handler or a `blocking:` body runs, or `onBody` waits for
+the rest of the body. Without these, with a detached task, a timer or an `onDrain` that
+writes nothing for example, it is ended once nothing has been written for `writeTimeout`
+(30 s by default; 0 = never); a request with no response yet is answered `503`. Event
+streams are not ended: a heartbeat finds out that their client has gone. Over HTTP/2 and
+HTTP/3 the response ends as soon as the client closes the connection or resets the stream.
 
 A body that declared a `contentLength` and then ends at a different length is
 treated as that same truncation, whichever way `finish` was reached: the server

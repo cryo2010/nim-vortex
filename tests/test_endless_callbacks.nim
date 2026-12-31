@@ -12,6 +12,7 @@ else:
   import vortex/asyncdispatch
 import ./helper
 import ./wsclient
+from std/posix import nil
 
 var calls, bombs: Atomic[int]
 
@@ -70,6 +71,17 @@ proc hBomb(req: Request, res: Response) {.gcsafe.} =
       else: res.send(Http200, "survived")
   next()
 
+proc hForgets(req: Request, res: Response) {.gcsafe.} = discard
+
+proc hDrains(req: Request, res: Response) {.gcsafe.} =
+  ## The first of hCount with onDrain.
+  var left = 50
+  proc drained(res: Response) {.gcsafe.} =
+    dec left
+    if left > 0: res.onDrain(drained)
+    else: res.send(Http200, "all")
+  res.onDrain(drained)
+
 proc hCount(req: Request, res: Response) {.gcsafe.} =
   ## A chain that ends gets every call, however long it is.
   var left = 50
@@ -88,13 +100,16 @@ rt.post("/answered", hAnswered)
 rt.post("/drain", hDrain)
 rt.post("/read", hRead, streaming = true)
 rt.post("/count", hCount)
+rt.post("/drains", hDrains)
 rt.post("/bomb", hBomb)
+rt.post("/forgets", hForgets)
 rt.get("/mem", hMem)
 rt.ws("/receive", hReceive)
 
 # The hard limit is far from the time that an orderly end takes: at most 6 s, for a
 # coroutine that never ends (asyncDrained).
-var cfg = initVortexConfig(numThreads = 1, shutdownGrace = 1, shutdownHardTimeout = 20)
+var cfg = initVortexConfig(numThreads = 1, shutdownGrace = 1, shutdownHardTimeout = 20,
+                           writeTimeout = 2)
 var protocols = @[("HTTP/1.1", requireCurl() & " --http1.1", "http"),
                   ("HTTP/2", requireCurl() & " --http2-prior-knowledge", "http")]
 when not defined(plainHttp):
@@ -134,7 +149,7 @@ for (name, curl, scheme) in protocols:
         check after < before + 200_000
         check client.waitForExit(10_000) == 28        # curl had no answer
         if path != "/read":                           # nobody can end that loop
-          check waitUntil((let n = calls.load; sleep 100; calls.load == n), 5000)
+          check waitUntil((let n = calls.load; sleep 100; calls.load == n), 8000)
         check other("/count", "-d hello") == "all"
 
       test path & ": the server shuts down":
@@ -149,7 +164,7 @@ for (name, curl, scheme) in protocols:
 
     test "it ends with its request":
       check other("/answered", "-d hello") == "answered"
-      check waitUntil((let n = calls.load; sleep 100; calls.load == n), 5000)
+      check waitUntil((let n = calls.load; sleep 100; calls.load == n), 8000)
       check other("/count", "-d hello") == "all"
 
     test "a sink whose destructor raises takes nothing along":
@@ -157,6 +172,63 @@ for (name, curl, scheme) in protocols:
       check other("/bomb", "-d hello") == "survived"
       check waitUntil(bombs.load > 0, 5000)
       check other("/count", "-d hello") == "all"
+
+suite "HTTP/1.1 clients that close their side (#574)":
+  proc ask(port: Port, path: string): Socket =
+    result = connectTimeout(port, 10_000)
+    result.send("POST " & path & " HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")
+  proc halfClose(s: Socket) =
+    discard posix.shutdown(posix.SocketHandle(s.getFd), posix.SHUT_WR)
+  setup:
+    cfg.certFile = ""
+    cfg.keyFile = ""
+
+  test "a chain of callbacks goes on to its answer":
+    let srv = newVortex(rt.toHandler, cfg, rt.streamPredicate).start(0)
+    for path in ["/count", "/drains"]:
+      checkpoint path
+      let s = srv.port.ask(path)
+      s.halfClose()
+      check s.readHttpResponse(10_000).body == "all"
+      s.close()
+    srv.close()
+
+  test "one without end is ended, after writeTimeout":
+    let srv = newVortex(rt.toHandler, cfg, rt.streamPredicate).start(0)
+    for path in ["/sink", "/drain", "/forgets"]:
+      checkpoint path
+      let waits = srv.port.ask(path)
+      let s = srv.port.ask(path)
+      s.halfClose()
+      let t0 = getMonoTime()
+      check "503" in s.recvAvailable(10_000)
+      check (getMonoTime() - t0).inMilliseconds in 1500 .. 6000
+      check waits.recvAvailable(200) == ""               # it has not closed
+      s.close()
+      waits.close()
+    srv.close()
+
+  test "its calls are few, and stop at once with a reset":
+    var patient = cfg
+    patient.writeTimeout = 60
+    let srv = newVortex(rt.toHandler, patient, rt.streamPredicate).start(0)
+    for path in ["/sink", "/drain"]:
+      checkpoint path
+      let s = srv.port.ask(path)
+      s.halfClose()
+      sleep 300
+      let before = calls.load
+      sleep 1000
+      check calls.load - before in 5 .. 110
+      var linger = posix.TLinger(l_onoff: 1, l_linger: 0)
+      discard posix.setsockopt(posix.SocketHandle(s.getFd), posix.SOL_SOCKET,
+        posix.SO_LINGER, addr linger, posix.SockLen(sizeof(linger)))
+      s.close()
+      sleep 300
+      let after = calls.load
+      sleep 300
+      check calls.load == after
+    srv.close()
 
 suite "a loop that receives from a closed WebSocket (#580)":
   test "others are answered, and the server shuts down":
