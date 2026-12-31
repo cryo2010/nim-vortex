@@ -1167,7 +1167,9 @@ proc retireCore*(core: ptr LoopCore) =
   copyMem(cast[pointer](cast[int](addr rest) + kept), owned,
           sizeof(LoopCore) - kept)
   zeroMem(owned, sizeof(LoopCore) - kept)
-  {.cast(gcsafe).}: `=destroy`(rest)
+  try: {.cast(gcsafe).}: `=destroy`(rest)
+  except Exception: discard        # of something a callback captured, on a loop that
+                                   # an exception ended: it was not all called
   wasMoved(rest)
   var head = retiredCores.load(moRelaxed)
   while true:
@@ -1995,14 +1997,17 @@ proc runNextPass*(core: ptr LoopCore) {.raises: [].} =
   ## Make the calls of `nextPass`, each a turn; what they add waits for the pass
   ## after, and those the phase has no time for keep their place.
   if core.nextPass.len == 0: return
-  let due = move core.nextPass
+  var due = move core.nextPass
   core.beginPhase()
   for i in 0 ..< due.len:
     if i > 0 and core.phaseOver:
       core.nextPass = due[i .. ^1] & core.nextPass
       break
     core.beginTurn()
-    due[i].call()
+    try:
+      let next = move due[i]         # freed here, as in runLaters
+      next.call()
+    except Exception as e: core.reportError(RequestInfo(), e)
 
 template nested*(core: ptr LoopCore, call: untyped) =
   ## Make `call`, one of those callbacks, a level deeper.

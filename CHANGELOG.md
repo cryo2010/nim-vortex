@@ -442,6 +442,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the newest if it registers several, and none once the request is over or its client
   has left. A read after the one that told the end completes on the next turn
   (#580).
+- A Defect in the destructor of something that such a sink captured ended the event
+  loop's thread. It is reported to `config.onError` (#580).
 - Over HTTP/1.1 a `res.onDrain` callback that was registered while nothing was queued,
   before `sendHead`, was never called, so a response that the callback begins never
   came. It is called on the next pass of the loop, as over HTTP/2 and HTTP/3, or once

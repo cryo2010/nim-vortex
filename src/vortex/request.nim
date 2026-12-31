@@ -366,6 +366,7 @@ proc endSink(req: Request, cb: BodyCb, made = 0) {.gcsafe.} =
     var made = made
     while true:
       next(toOpenArray("", 0, -1), true)
+      req.core.letGo next
       if sinksToEnd.len == 0: break
       inc made
       if made >= maxCallDepth:
@@ -374,12 +375,13 @@ proc endSink(req: Request, cb: BodyCb, made = 0) {.gcsafe.} =
         if (c == nil or not c.peerHalfClosed) and
             not Response(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream,
                          serial: req.serial).ended:
-          let last = sinksToEnd[^1]
+          let last = sinksToEnd.pop
           req.core.nextPass.add LaterCall(call: proc () {.gcsafe, raises: [].} =
             req.core.nested:
               noteDrainFire(req.core)
               try: req.endSink(last, maxCallDepth - 1)
               except Exception: discard)      # attachSink's do not raise
+        for dropped in sinksToEnd.mitems: req.core.letGo dropped
         break
       next = sinksToEnd[0]
       sinksToEnd.delete 0

@@ -13,7 +13,15 @@ else:
 import ./helper
 import ./wsclient
 
-var calls, answered: Atomic[int]
+var calls, bombs: Atomic[int]
+
+type Bomb = object
+  armed: bool
+
+proc `=destroy`(b: Bomb) =
+  if b.armed:
+    bombs.atomicInc
+    {.cast(raises: []).}: raise newException(AssertionDefect, "from a destructor")
 
 proc again(req: Request, sinks: int) {.gcsafe.} =
   for _ in 1 .. sinks:
@@ -50,6 +58,18 @@ proc hReceive(req: Request, res: Response) {.async.} =
 proc hMem(req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, $getOccupiedMem())
 
+proc hBomb(req: Request, res: Response) {.gcsafe.} =
+  ## Each sink registers the next, and freeing one raises.
+  var left = 30
+  proc next() {.gcsafe.} =
+    let bomb = (ref Bomb)(armed: left < 5)          # freed by the loop
+    req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      doAssert bomb != nil
+      dec left
+      if left > 0: next()
+      else: res.send(Http200, "survived")
+  next()
+
 proc hCount(req: Request, res: Response) {.gcsafe.} =
   ## A chain that ends gets every call, however long it is.
   var left = 50
@@ -68,6 +88,7 @@ rt.post("/answered", hAnswered)
 rt.post("/drain", hDrain)
 rt.post("/read", hRead, streaming = true)
 rt.post("/count", hCount)
+rt.post("/bomb", hBomb)
 rt.get("/mem", hMem)
 rt.ws("/receive", hReceive)
 
@@ -129,6 +150,12 @@ for (name, curl, scheme) in protocols:
     test "it ends with its request":
       check other("/answered", "-d hello") == "answered"
       check waitUntil((let n = calls.load; sleep 100; calls.load == n), 5000)
+      check other("/count", "-d hello") == "all"
+
+    test "a sink whose destructor raises takes nothing along":
+      bombs.store 0
+      check other("/bomb", "-d hello") == "survived"
+      check waitUntil(bombs.load > 0, 5000)
       check other("/count", "-d hello") == "all"
 
 suite "a loop that receives from a closed WebSocket (#580)":
