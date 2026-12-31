@@ -66,10 +66,10 @@ when not defined(plainHttp):
         [(":method", "CONNECT"), (":scheme", "https"), (":path", "/"),
          (":authority", "example.com")]) == rhInvalid
 
-    test "an unknown method is invalid, never a silent GET (#240.4)":
+    test "an unknown method is for a 501, never a silent GET (#240.4, #572)":
       check classifyH3Headers(
         [(":method", "PURGE"), (":scheme", "https"), (":path", "/"),
-         (":authority", "x")]) == rhInvalid
+         (":authority", "x")]) == rhMethod
       check classifyH3Headers(
         [(":method", "GET X"), (":scheme", "https"), (":path", "/"),
          (":authority", "x")]) == rhInvalid

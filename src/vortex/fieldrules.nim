@@ -66,14 +66,20 @@ func validFieldValue*(val: string): bool =
 
 func isKnownMethod*(m: string): bool =
   ## An exact-match check against the HTTP methods this server can route
-  ## (std/httpcore's HttpMethod set). Unknown or mis-cased methods have no
-  ## handler and must NOT silently fall back to GET: that lets `PURGE` (or a
+  ## (std/httpcore's HttpMethod set). Unknown or mis-cased methods get a 501: they
+  ## have no handler and must NOT silently fall back to GET: that lets `PURGE` (or a
   ## method carrying a space) execute the GET handler, a method-ACL-bypass
   ## differential with the h1 parser, which 501s them (#240.4).
   case m
   of "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE",
      "CONNECT": true
   else: false
+
+func isToken(s: string): bool =
+  ## RFC 9110 5.6.2.
+  for ch in s:
+    if ch <= ' ' or ch >= '\x7f' or ch in tokenDelims: return false
+  s.len > 0
 
 func validFieldName*(name: string): bool =
   ## RFC 9113 8.2.1 / RFC 9114 4.2: a regular field name must be a valid
@@ -150,9 +156,7 @@ func isFramingField(name: string): bool =
 func sendableField*(name: string): bool =
   ## May a response, or its trailer section, have a field of this name from the
   ## application? Case-insensitive and allocation-free.
-  for ch in name:
-    if ch <= ' ' or ch >= '\x7f' or ch in tokenDelims: return false
-  name.len > 0 and not isFramingField(name)
+  isToken(name) and not isFramingField(name)
 
 func wireValue*(val: string): string =
   ## `val` as it may go out. To save the copy, a caller on the hot path first asks
@@ -238,6 +242,7 @@ type RequestHeadClass* = enum
   rhRequest    ## a normal request (:method/:path/:scheme present, authority ok)
   rhWebSocket  ## RFC 8441/9220 Extended CONNECT with :protocol == "websocket"
   rhProtocol   ## an Extended CONNECT for another protocol: well-formed, answer 501
+  rhMethod     ## a method that this server does not have: likewise
 
 proc classifyRequestHead*(headers: openArray[(string, string)];
                           meth, path, scheme, authority,
@@ -309,12 +314,13 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
     # old generic check rejected the legal form and let the malformed one through
     # (#240.5).
     return rhInvalid
-  if not isKnownMethod(meth): return rhInvalid  # no silent GET fallback (#240.4)
+  let known = isKnownMethod(meth)               # no silent GET fallback (#240.4)
+  if not known and not isToken(meth): return rhInvalid
   if not validPath(path, meth) or not validScheme(scheme): return rhInvalid
   # RFC 9113 8.3.1 / RFC 9110 7.2: a request needs a target authority, from
   # :authority or a Host field.
   if not seenAuthority and host < 0: return rhInvalid
-  rhRequest
+  if known: rhRequest else: rhMethod
 
 # --- values with quoted strings (RFC 9110 5.6.4) -----------------------------
 

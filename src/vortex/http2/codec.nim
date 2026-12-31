@@ -2165,7 +2165,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     if klass == rhInvalid:
       h2.streamError(c, sid, errProtocol)
       return
-    if klass == rhProtocol:
+    if klass in {rhProtocol, rhMethod}:
       st.headersDone = true
       st.bodyRefused = true          # and what follows is not read
       if endStream: h2.noteEndStream(st[])

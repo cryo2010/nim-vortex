@@ -77,7 +77,7 @@ when not defined(plainHttp):
     "userinfo in the authority": changed(":authority", "u@localhost"),
     "a port that is none": changed(":authority", "localhost:x"),
     "a scheme that is none": changed(":scheme", "1https"),
-    "an unknown method": changed(":method", "G T"),
+    "a method that is no token": changed(":method", "G T"),
     "two hosts": good & @[("host", "a"), ("host", "a")],
     "a host other than the authority": good & @[("host", "other")],
     "an empty host": good & @[("host", "")],
@@ -126,6 +126,20 @@ when not defined(plainHttp):
     for (what, fields) in badHeads:
       test what:
         beside(headers(fields), messageError)
+
+    test "an unknown method is answered 501 (#572)":
+      let c = h3Connect(uncountedPort)
+      let slow = c.start(headers(request("GET", "/slow")))
+      for verb in ["PURGE", "delete", "M-SEARCH", "!#$%&'*+-.^_`|~9"]:
+        checkpoint verb
+        for body in ["", data("a body")]:
+          let got = c.finish(c.start(headers(request(verb, "/echo")) & body))
+          check got.status == 501
+          check got.body == "501 Not Implemented"
+          check c.closed == -1
+      check c.finish(slow).body == "slow"
+      check c.get("/").body == "ok"
+      c.close()
 
     test "an empty header section":
       beside(frame(1, ""), messageError)

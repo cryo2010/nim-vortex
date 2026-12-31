@@ -614,7 +614,7 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
     rejectHead(h3c, usid)
     return
   of rhWebSocket: st.isWsConnect = true
-  of rhProtocol:                   # as in the h2 codec (#488)
+  of rhProtocol, rhMethod:         # as in the h2 codec (#488)
     st.headersDone = true
     st.refused = true
     h3c.answerOver(usid, Http501)

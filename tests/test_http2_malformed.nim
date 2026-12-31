@@ -157,14 +157,24 @@ suite "HTTP/2 conformance follow-ups (#240)":
     c.close()
     s2.close()
 
-  test "an unknown method is rejected, not routed as GET (#240.4)":
+  test "an unknown method is answered 501, not routed as GET (#240.4, #572)":
     # `else: HttpGet` used to run the GET handler for PURGE, a method-ACL
     # bypass differential with the h1 parser.
-    check sendReq(@[(":method", "PURGE"), (":scheme", "http"), (":path", "/"),
-                    (":authority", "localhost")]).rstError(1) == int(errProtocol)
+    for verb in ["PURGE", "delete", "M-SEARCH", "!#$%&'*+-.^_`|~9"]:
+      checkpoint verb
+      let head = @[(":method", verb), (":scheme", "http"), (":path", "/"),
+                   (":authority", "localhost")]
+      for got in [sendReq(head), sendReqBody(head, "a body")]:
+        check (":status", "501") in decodeHeaders(got.headerPayload(1))
+        check got.goawayError() == -1
 
   test "a non-token method value is rejected (#240.4)":
     check sendReq(@[(":method", "GET X"), (":scheme", "http"), (":path", "/"),
+                    (":authority", "localhost")]).rstError(1) == int(errProtocol)
+    check sendReq(@[(":method", ""), (":scheme", "http"), (":path", "/"),
+                    (":authority", "localhost")]).rstError(1) == int(errProtocol)
+    # Nor does a method that would get a 501 hide what else is wrong.
+    check sendReq(@[(":method", "PURGE"), (":scheme", "http"), (":path", "x"),
                     (":authority", "localhost")]).rstError(1) == int(errProtocol)
 
   test "a CONNECT carrying :scheme and :path is malformed (#240.5)":

@@ -455,6 +455,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loop raised and the one that had published was closed with 1011; if it took a lock that
   the broadcast held, the event loop hung. `ws.close` could do the same. The request can
   still be read in it. (#588)
+- HTTP/2 and HTTP/3 answer 501 to a request whose method this server does not have, such
+  as `PROPFIND` or `delete`, as HTTP/1.1 does. They reset it as malformed. A method that
+  is not a token still is. (#572)
 - `maxResetStreams` also counts the requests that a client makes the server end early.
   A stream error over HTTP/2 (#535), or an upload over its route's limit over HTTP/2 and
   HTTP/3 (#536), freed the request's place on the connection while its handler could
@@ -3027,6 +3030,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `ws.onClose` runs after the `ws.send` or `ws.close` that ended the WebSocket has
     returned, not inside it, and `ws.isAlive` is false from the moment that
     a WebSocket is closing, not only once it is gone. (#588)
+  - An unknown method is answered 501 over HTTP/2 and HTTP/3 too, no longer with a reset.
+    (#572)
   - A negative value is refused at start for every numeric setting, a negative
     `writeTimeout` or `wsPingInterval` included: 0 turns those off. (#553)
   - `Forwarded` from a trusted proxy is ignored unless `forwardedHeaders` is set to it, and
