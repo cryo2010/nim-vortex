@@ -85,6 +85,20 @@ app.get("/accept", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok"))
 app.post("/early", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http403, "no"), streaming = true)
+app.get("/size/:n", proc (req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, repeat('w', parseInt(req.param("n")))))
+app.get("/cut/:how/:n", proc (req: Request, res: Response) {.gcsafe.} =
+  ## A response that is begun, and cut.
+  if req.param("how") == "file":
+    {.gcsafe.}: res.sendFile(filePath)
+  else:
+    res.sendHead(Http200, "text/plain")
+    res.write(repeat('c', parseInt(req.param("n"))))
+    if req.param("how") == "raise": raise newException(ValueError, "as a test")
+    if req.param("how") == "later":
+      req.loop.post(res, proc (res: Response) {.nimcall, gcsafe.} = res.abort())
+      return
+  res.abort())
 app.get("/held", proc (req: Request, res: Response) {.gcsafe.} =
   ## What the server holds in memory for the largest other connection: the bytes of
   ## its responses, of its requests, and the reports it still owes.
@@ -185,6 +199,56 @@ template checkAnswers(readSome: untyped) =
       buf = buf[at + bigLen .. ^1]
       inc bodies
   check bodies == depth
+
+suite "a response that is cut leaves the ones before it whole (#544)":
+  # They wait in the server: the client's window and the kernel's buffer are small.
+  # The last request is never read by the server, which must not make its close a reset.
+  for tls in [false, true]:
+    for size in [6_000, 30_000, 60_000]:
+      test $size & " bytes before it" & (if tls: ", over TLS" else: ""):
+        var srv = serve(tls)
+        for path in ["/cut/abort/10", "/cut/abort/300000", "/cut/raise/40000",
+                     "/cut/later/90000", "/cut/file/0"]:
+          checkpoint path
+          let requests = get("/narrow") & get("/size/" & $size) & get(path) &
+                         get("/big").repeat(40)
+          var got = ""
+          let t0 = getMonoTime()
+          if tls:
+            let c = connectTls(srv.port)
+            c.send(requests)
+            sleep(150)
+            got = c.recvUntilClose()
+            c.close()
+          else:
+            let s = smallWindow(srv.port)
+            s.send(requests)
+            sleep(150)
+            got = s.recvUntilClose(10_000)
+            s.close()
+          let whole = "\r\n\r\n" & repeat('w', size) in got
+          check whole
+          check bigBody[0 ..< 100] notin got or path == "/cut/file/0"
+          check not got.endsWith("\r\n0\r\n\r\n")
+          check (getMonoTime() - t0).inMilliseconds < 4000
+        srv.close()
+
+  test "what a client that does not read holds of the cut one is given back":
+    var srv = serve()
+    let s = smallWindow(srv.port)
+    s.send(get("/narrow") & get("/size/60000") & get("/cut/abort/4000000"))
+    var h = held(srv.port)
+    for _ in 0 ..< 100:
+      if calls.load == 0 and h.output in 1 .. 70_000: break
+      sleep(20)
+      h = held(srv.port)
+    checkpoint $h
+    check h.output in 1 .. 70_000
+    let got = s.recvUntilClose(10_000)
+    let whole = "\r\n\r\n" & repeat('w', 60_000) in got
+    check whole
+    s.close()
+    srv.close()
 
 suite "a client that pipelines and does not read costs one response (#453)":
   for path in ["/big", "/chunks", "/file", "/worker"]:

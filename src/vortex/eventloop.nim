@@ -1160,6 +1160,32 @@ proc noteSocketTook(loop: Loop, c: ptr Connection, n: int) {.inline.} =
   if c.ending.len > 0: releaseEnding(addr loop.core, c)
   if c.pipeHeld and c.pendingOut == 0: loop.queueTurn(c)
 
+proc dropCut(c: ptr Connection) =
+  ## Forget what is left of a response that was cut, but nothing before it.
+  let stop = max(c.respStart, c.wpos)
+  if stop < c.wbuf.len:
+    c.wbuf = c.wbuf[c.wpos ..< stop]      # not setLen, which keeps the memory
+    c.respStart = c.wbuf.len
+    c.wpos = 0
+
+proc cutOutput(loop: Loop, c: ptr Connection): bool =
+  ## The socket takes no more, and the response in wbuf was cut (cutShort): drop what
+  ## is left of it. Not the end of the responses before it, which are complete. True
+  ## if there is none, so that the connection is closed.
+  if c.wpos >= c.respStart:
+    if c.requestCount <= ord(c.rs.bodyEnded):      # the connection's first request
+      loop.closeConn(c, RequestOutcome.Aborted)
+    else:
+      # An earlier response may still be in the kernel, which drops it at a close
+      # that leaves requests of the client's unread.
+      c.wbuf = ""
+      c.wpos = 0
+      loop.disarmWrite(c)
+      loop.beginLingerClose(c)
+    return true
+  # OpenSSL wants all of what it could not write again: later, then (flushOut).
+  if c.ssl == nil: dropCut(c)
+
 proc flushOut(loop: Loop, c: ptr Connection) =
   ## Write as much pending output as the socket accepts; arm write
   ## interest only when the kernel buffer is full.
@@ -1201,11 +1227,10 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             c.wpos += n
             loop.noteSocketTook(c, n)
             progress = true
+            if c.cutShort and c.writeArmed: dropCut(c)
             continue
           of tlsWantWrite:
-            if c.cutShort:
-              loop.closeConn(c, RequestOutcome.Aborted)
-              return
+            if c.cutShort and loop.cutOutput(c): return
             if c.ws != nil: wsBackpressure(addr loop.core, c)
             loop.armWrite(c, progress)
             if c.h2 != nil and c.pendingOut < respHighWater:
@@ -1221,9 +1246,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             # the peer's bytes arrive; the write-stall deadline stays armed, for
             # this flush *is* stalled. The parked producers are notified exactly as
             # the WANT_WRITE arm does: to them this is the same stall.
-            if c.cutShort:
-              loop.closeConn(c, RequestOutcome.Aborted)
-              return
+            if c.cutShort and loop.cutOutput(c): return
             if c.ws != nil: wsBackpressure(addr loop.core, c)
             loop.dropWriteInterest(c)
             loop.armWriteDeadline(c, progress)
@@ -1243,9 +1266,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         let err = cint(osLastError())
         if err == EINTR: continue
         if err == EAGAIN or err == EWOULDBLOCK:
-          if c.cutShort:
-            loop.closeConn(c, RequestOutcome.Aborted)
-            return
+          if c.cutShort and loop.cutOutput(c): return
           if c.ws != nil: wsBackpressure(addr loop.core, c)
           loop.armWrite(c, progress)
           if c.h2 != nil and c.pendingOut < respHighWater:
@@ -1255,6 +1276,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
         return
     c.wbuf.setLen(0)
     c.wpos = 0
+    c.respStart = 0
     if c.ws != nil and WsConn(c.ws).takeWaiting(c.wbuf): continue
     if not c.sslReadWantsWrite or c.readParked:
       # No-op once already disarmed, so looping is free. Held while the SSL

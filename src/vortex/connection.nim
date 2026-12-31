@@ -355,6 +355,8 @@ type
     rlen*: int                ## valid bytes in rbuf
     wbuf*: string             ## pending output
     wpos*: int                ## bytes of wbuf already written to the socket
+    respStart*: int           ## HTTP/1: where in wbuf the output of the current
+                              ## request begins, behind earlier responses
     parser*: RequestParser
     chunkBody*: string        ## decoded chunked request body (reused)
     bodyDecoded*: string      ## decompressed request body (Content-Encoding); used
@@ -434,7 +436,8 @@ type
     awaitingResponse*: bool   ## handler deferred; parsing is paused
     closeAfterFlush*: bool
     cutShort*: bool           ## with closeAfterFlush: `abort` ended the response, so
-                              ## output the socket does not take is dropped
+                              ## output of it that the socket does not take is
+                              ## dropped (see cutOutput)
     lingerClose*: bool        ## drain peer before close (reliable error delivery)
     tlsCloseNotified*: bool   ## TLS close_notify already handed to OpenSSL by the
                               ## lingering close, so closeConn must not run a
@@ -2202,6 +2205,7 @@ proc resetForNextRequest*(c: var Connection) =
   else:
     moveMem(addr c.rbuf[0], addr c.rbuf[consumed], c.rlen - consumed)
     c.rlen -= consumed
+  c.respStart = c.wbuf.len
   c.resetRequestState()
 
 proc clear*(c: var Connection, initialBufSize: int) =
@@ -2215,6 +2219,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.remoteAddr = ""
   c.rlen = 0
   c.wpos = 0
+  c.respStart = 0
   c.ssl = nil                # owner (closeConn) frees before recycling
   c.handshaking = false
   c.awaitingProxy = false

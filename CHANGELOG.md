@@ -398,6 +398,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
   none for the life of the connection. (#561)
+- An HTTP/1.1 response that is cut (`res.abort`, a handler that raises after the
+  head, a file that ends early) no longer takes the end of the responses before it
+  along, when the client is slow to read a pipeline: those arrive whole, and then
+  the connection ends (#544).
 - After `res.sendFile` the response belongs to the file, as documented. A later
   `res.write`, `res.sse` or `res.stream`, or an `onDrain` callback, put its bytes inside
   the file, and `res.finish`, a second `sendFile`, an exception or a `res.send` from
