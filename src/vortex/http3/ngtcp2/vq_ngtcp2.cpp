@@ -252,7 +252,6 @@ struct Conn {
   uint64_t ackedTunnel = 0;           // the same for WebSocket streams
   std::vector<int64_t> turnsTaken;    // the streams with `turns` that have had
                                       // theirs, see takeTurn. Only open ones
-  bool turnsAtTop = false;            // one with `turns` had urgency 0
   std::vector<int64_t> inPacket;      // whose data the packet being written has
   bool trial = false;                 // send no packets over 1200 bytes: as a
   uint64_t smallUntil = 0;            // trial, or since that has worked. See
@@ -1806,8 +1805,9 @@ void setUrgency(Conn *c, int64_t sid, uint32_t urgency) {
 // got neither its handshake answered nor a ping or a close out until that was
 // over. So WebSockets take turns with ordinary responses: one is served a level
 // ahead of its urgency, then a level behind it until an ordinary stream has sent
-// something. At urgency 0 there is no level ahead, so there the ordinary responses
-// are made incremental, which has all of them take turns.
+// something. (At urgency 0 there is no level ahead: it waits among its equals.
+// Changing the ordinary response instead would have nghttp3 ignore what the client says
+// of its priority from then on.)
 // Called after each write on stream `sid`.
 void takeTurn(Conn *c, int64_t sid) {
   if (sid & 3) return;                  // control and QPACK streams
@@ -1825,11 +1825,6 @@ void takeTurn(Conn *c, int64_t sid) {
       }
     c->turnsTaken.clear();
   }
-  nghttp3_pri pri;
-  if (c->turnsAtTop && s && !s->turns &&
-      nghttp3_conn_get_stream_priority(c->h3, &pri, sid) == 0 && pri.urgency == 0 &&
-      !pri.inc)
-    setUrgency(c, sid, 0);
 }
 
 // The packet being built took `taken` bytes of what nghttp3 offered on `sid`.
@@ -3153,7 +3148,6 @@ void vq_stream_take_turns(VqConn *conn, int64_t stream_id) {
   nghttp3_pri pri;
   if (c->h3 && nghttp3_conn_get_stream_priority(c->h3, &pri, stream_id) == 0) {
     s->urgency = pri.urgency;
-    if (pri.urgency == 0) c->turnsAtTop = true;
     setUrgency(c, stream_id, pri.urgency > 0 ? pri.urgency - 1 : 0);
   }
 }

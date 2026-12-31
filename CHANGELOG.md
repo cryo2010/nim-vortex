@@ -379,14 +379,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leaves in the buffer now always gets a flush of its own (#556).
 - `ws.messages(msg, k)` compiles whatever the second name is. Only `kind` did.
   (#587)
-- Server-sent events (`res.sse`, or any `text/event-stream` response) take turns with the
-  other responses of their connection, over HTTP/2 and HTTP/3, as WebSockets do. Beside a
-  download of the same urgency none arrived until that was over, over HTTP/3 not even the
-  response head. (#564)
 - Server-sent events (`res.sse`, or any streamed `text/event-stream` response) take turns
   with the other responses of their connection, over HTTP/2 and HTTP/3, as WebSockets
   do. Beside a download of the same urgency none arrived until that was over, over HTTP/3
-  not even the response head. (#564)
+  not even the response head. That is still so over HTTP/3 if the client asks for both at
+  the highest urgency, 0. (#564)
 - HTTP/3: a new process that takes the port over from an old one tells the old one's
   clients that their connections are gone, if both have the same new `h3ResetKey`. The
   kernel gives the new process the packets of half of the connections that are open, if

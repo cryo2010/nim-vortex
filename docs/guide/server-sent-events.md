@@ -46,6 +46,10 @@ stream any more (see [Heartbeats](#heartbeats)). The callback runs once, on the 
 thread, and not after your own `s.close` or `s.abort`.
 See `req.onDisconnect` in [Requests](/guide/requests#when-the-client-leaves) for the rules.
 
+Over HTTP/2 and HTTP/3 the events take turns with the other responses of the connection,
+a download for example. Over HTTP/3 they wait for its end if the client asked for both at
+urgency 0, the highest.
+
 ## Heartbeats
 
 Send a heartbeat on a stream that can go quiet, every 15 to 30 seconds say. Over
