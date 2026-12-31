@@ -62,10 +62,10 @@ proc handler(req: Request, res: Response) =
 |--------|------|-------------|
 | `req.remoteAddress` | `string` | direct peer IP (real client IP under PROXY protocol) |
 | `req.clientIp` | `string` | origin client IP behind a trusted proxy chain; peels only trusted hops (spoof-resistant); falls back to `req.remoteAddress`. Requires `trustedProxies` |
-| `req.forwardedFor` | `seq[string]` | parsed `X-Forwarded-For` chain, client → nearest proxy |
-| `req.forwardedProto` / `req.forwardedHost` | `string` | client-facing proto / host from `Forwarded` or `X-Forwarded-*`, only from a trusted proxy; "" otherwise (folded into `req.scheme` / `req.host`) |
+| `req.forwardedFor` | `seq[string]` | parsed `X-Forwarded-For` chain, client → nearest proxy, over all lines of the header; a client can forge it, `req.clientIp` is what to trust |
+| `req.forwardedProto` / `req.forwardedHost` | `string` | client-facing proto / host from `X-Forwarded-Proto` / `-Host`, or from `Forwarded` with `forwardedHeaders = ForwardedHeaders.Forwarded`, only from a trusted proxy; "" otherwise (folded into `req.scheme` / `req.host`) |
 | `req.fromTrustedProxy` | `bool` | is the direct peer in `trustedProxies`? (forwarded headers are believed only then) |
-| `req.host` | `string` | forwarded host behind a trusted proxy (`X-Forwarded-Host` / RFC 7239 `Forwarded`), else `:authority` (h2/h3), or `Host` (h1), which the authority of an absolute-form target replaces |
+| `req.host` | `string` | forwarded host behind a trusted proxy (see `req.forwardedHost`), else `:authority` (h2/h3), or `Host` (h1), which the authority of an absolute-form target replaces |
 | `req.scheme` | `string` | `"https"` / `"http"` for the original request; the trusted proxy's forwarded proto if any, else the connection's own scheme (for absolute URLs / redirects behind a TLS terminator) |
 | `req.isSecure` | `bool` | arrived over TLS/HTTPS or QUIC; behind a trusted proxy, reflects the forwarded proto (so Secure cookies / HSTS gate correctly after termination) |
 | `req.origin` | `string` | `Origin` header |

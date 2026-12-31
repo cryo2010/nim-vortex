@@ -295,9 +295,23 @@ initVortexConfig(proxyProtocol = ProxyProtocol.Require,   # or ProxyProtocol.Opt
 direct client. A header from an untrusted peer is never believed. The setting is for the TCP listener:
 HTTP/3 has no such header, is served without one under `Require` too, and `req.remoteAddress` is the
 sender of the QUIC packets there. If every request has to come through the balancer, do not let the UDP
-port be reached, or turn HTTP/3 off with `http3 = false`. Behind an L7
-proxy that sets `X-Forwarded-For`, recover the origin client from
-`req.forwardedFor` under a trust policy you control (see [Requests](#requests)).
+port be reached, or turn HTTP/3 off with `http3 = false`.
+
+Behind an L7 proxy, which speaks HTTP to vortex and names the client in a header, list
+the proxy in `trustedProxies` and use `req.clientIp`, `req.host` and `req.scheme`
+(see [Requests](#requests)):
+
+```nim
+initVortexConfig(trustedProxies = @["10.0.0.0/8"])       # X-Forwarded-For, -Host, -Proto
+initVortexConfig(trustedProxies = @["10.0.0.0/8"],       # RFC 7239 Forwarded instead
+                 forwardedHeaders = ForwardedHeaders.Forwarded)
+```
+
+Only the headers of the one family are read, as most proxies pass the other on just as the
+client sent it. The proxy has to append to `X-Forwarded-For`, or overwrite it, and to
+overwrite `X-Forwarded-Host` and `X-Forwarded-Proto`, or remove them; the
+[hardening guide](HARDENING.md#behind-a-proxy-that-sets-x-forwarded-headers) has the settings for nginx
+and HAProxy.
 
 #### Compression
 
@@ -768,14 +782,14 @@ The `Request` object passed into the handler contains the content and metadata r
 | `req.mediaType` | `string` | Content-Type media type without parameters (`"application/json"`); "" if absent |
 | `req.contentLength` | `int` | body length in bytes |
 | `req.accepts(offered…)` | `string` | best of `offered` per `Accept` (q-values, `type/*`, `*/*`); "" if none, first offer if no header. Also `req.acceptsLanguage` / `req.acceptsCharset` |
-| `req.host` | `string` | forwarded host behind a trusted proxy (`X-Forwarded-Host` / RFC 7239 `Forwarded`), else `:authority` (h2/h3), or `Host` (h1), which the authority of an absolute-form target replaces |
+| `req.host` | `string` | forwarded host behind a trusted proxy (see `req.forwardedHost`), else `:authority` (h2/h3), or `Host` (h1), which the authority of an absolute-form target replaces |
 | `req.scheme` | `string` | `"https"` / `"http"` for the original request — the trusted proxy's forwarded proto if any, else the connection's own scheme (for absolute URLs / redirects behind a TLS terminator) |
 | `req.origin` | `string` | `Origin` header |
 | `req.originAllowed(allowed, allowMissing = false)` | `bool` | Origin allowlist check (CSWSH defense) |
 | `req.remoteAddress` | `string` | direct peer IP (real client IP under PROXY protocol) |
-| `req.forwardedFor` | `seq[string]` | parsed `X-Forwarded-For` chain, client → nearest proxy |
+| `req.forwardedFor` | `seq[string]` | parsed `X-Forwarded-For` chain, client → nearest proxy, over all lines of the header; a client can forge it, `req.clientIp` is what to trust |
 | `req.clientIp` | `string` | origin client IP behind a trusted proxy chain — peels only trusted hops (spoof-resistant); falls back to `req.remoteAddress`. Requires `trustedProxies` |
-| `req.forwardedProto` / `req.forwardedHost` | `string` | client-facing proto / host from `Forwarded` or `X-Forwarded-*`, only from a trusted proxy; "" otherwise (folded into `req.scheme` / `req.host`) |
+| `req.forwardedProto` / `req.forwardedHost` | `string` | client-facing proto / host from `X-Forwarded-Proto` / `-Host`, or from `Forwarded` with `forwardedHeaders = ForwardedHeaders.Forwarded`, only from a trusted proxy; "" otherwise (folded into `req.scheme` / `req.host`) |
 | `req.fromTrustedProxy` | `bool` | is the direct peer in `trustedProxies`? (forwarded headers are believed only then) |
 | `req.clientCertSubject` | `string` | mTLS client-cert subject DN in one-line form, for logs; "" if none |
 | `req.clientCert` | `ClientCert` | verified mTLS client certificate: `present`, `subject`, `issuer`, `serial`, `fingerprint` (SHA-256), `san`; parsed at each call |

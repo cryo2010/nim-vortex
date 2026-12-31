@@ -262,7 +262,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec).
 | `test_shutdown_threads.nim` | `close()` on a thread that ends, a loop detached by the hard timeout, a loop that died under a worker, a server that is dropped without `close()`, and `ws.send` / `res.send` from an application thread during and after `close()`. Built with `-d:useMalloc`; also run under ASan (the `sanitize` job) and TSan (`nimble testrace`) |
 | `test_multi_server.nim` | Multiple `Server` instances in one process are independent. A second one on a port already served is refused, but not once the first was asked to stop, nor when another process shares the port (#501). One on a specific address beside one on the wildcard gets all connections to its address (#501) |
 | `test_remote_address.nim` | `req.remoteAddress` (peer IP) and `req.forwardedFor` (SEC1) |
-| `test_forwarded.nim` | X-Forwarded-Proto/-Host/-For and RFC 7239 Forwarded believed only from `settings.trustedProxies`, ignored otherwise (fail-safe) |
+| `test_forwarded.nim` | X-Forwarded-Proto/-Host/-For, or RFC 7239 Forwarded with `settings.forwardedHeaders`, believed only from `settings.trustedProxies`, ignored otherwise (fail-safe). Forged ones that a proxy appended to, on the same line or another, do not count, nor does the family that is not configured, over h1 and h2 (#552) |
 | `test_proxy_protocol.nim` | PROXY protocol v1/v2 parsing + trust gating; overrides `req.remoteAddress` (SEC1) |
 
 ### Security

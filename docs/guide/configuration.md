@@ -53,9 +53,23 @@ initVortexConfig(proxyProtocol = ProxyProtocol.Require,   # or ProxyProtocol.Opt
 direct client. A header from an untrusted peer is never believed. The setting is for the TCP listener:
 HTTP/3 has no such header, is served without one under `Require` too, and `req.remoteAddress` is the
 sender of the QUIC packets there. If every request has to come through the balancer, do not let the UDP
-port be reached, or turn HTTP/3 off with `http3 = false`. Behind an L7
-proxy that sets `X-Forwarded-For`, recover the origin client from
-`req.forwardedFor` under a trust policy you control (see [Requests](/guide/requests)).
+port be reached, or turn HTTP/3 off with `http3 = false`.
+
+Behind an L7 proxy, which speaks HTTP to vortex and names the client in a header, list
+the proxy in `trustedProxies` and use `req.clientIp`, `req.host` and `req.scheme`
+(see [Requests](/guide/requests)):
+
+```nim
+initVortexConfig(trustedProxies = @["10.0.0.0/8"])       # X-Forwarded-For, -Host, -Proto
+initVortexConfig(trustedProxies = @["10.0.0.0/8"],       # RFC 7239 Forwarded instead
+                 forwardedHeaders = ForwardedHeaders.Forwarded)
+```
+
+Only the headers of the one family are read, as most proxies pass the other on just as the
+client sent it. The proxy has to append to `X-Forwarded-For`, or overwrite it, and to
+overwrite `X-Forwarded-Host` and `X-Forwarded-Proto`, or remove them; the
+[hardening guide](https://github.com/cryo2010/nim-vortex/blob/main/HARDENING.md#behind-a-proxy-that-sets-x-forwarded-headers) has the settings for nginx
+and HAProxy.
 
 ## More configuration
 

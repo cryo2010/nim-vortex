@@ -15,6 +15,8 @@ import ./connection
 from ./fieldrules import wireValue, splitFromEnd, splitOutsideQuotes, unquoted
 import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
+from ./settings import ForwardedHeaders
+from ./serverstate import forwardedHeaders
 from ./oplog import opLog
 import ./multipart
 import ./clientjson
@@ -808,23 +810,49 @@ proc clientCert*(req: Request): ClientCert =
     if snap != nil: tlscodec.certIdentity(snap.clientCertDer)
     else: tlscodec.peerCertIdentity(req.clientSsl)
 
+proc fieldValue(req: Request, name: string): string =
+  ## Every line of the header `name`, as the one list that they are (RFC 9110 5.3).
+  ## A proxy may add its element to a list as a line of its own (HAProxy does), so
+  ## `header`, the first line, can be all the client's. `name` is lowercase.
+  var lines = 0
+  template line(value: untyped) =
+    if lines > 0: result.add ", "
+    result.add value
+    inc lines
+  withCarrier(req, c, h3c):
+    for (n, v) in snap.headers:
+      if cmpIgnoreCase(n, name) == 0: line(v)
+  do:
+    let st = h3StreamPtr(h3c, uint64(req.stream))
+    if st != nil:
+      for (n, v) in st.headers:
+        if n == name: line(v)
+  do:
+    let st = h2Stream(c, req.stream)
+    if st != nil:
+      for (n, v) in st.headers:
+        if n == name: line(v)
+  do:
+    for h in c.parser.headers:
+      if h1NameMatches(c, h, name):
+        line(c.rbuf.substr(int(h.valStart), int(h.valStart + h.valLen) - 1))
+
 proc forwardedFor*(req: Request): seq[string] =
   ## The X-Forwarded-For chain parsed left (origin client) to right (nearest
-  ## proxy), trimmed; empty if the header is absent. A client can forge this
-  ## header, so trust an entry only for the hops you actually control: combine
-  ## it with remoteAddress and a known-proxy policy before treating the leftmost
-  ## value as the client IP.
-  let xff = req.header("x-forwarded-for")
-  if xff.len == 0: return @[]
-  for part in xff.split(','):
+  ## proxy), trimmed, over all lines of the header; empty if it is absent. A
+  ## client can forge this header, so trust an entry only for the hops you
+  ## actually control: `clientIp` does that for the proxies in
+  ## `settings.trustedProxies`.
+  for part in req.fieldValue("x-forwarded-for").split(','):
     let p = part.strip
     if p.len > 0: result.add p
 
 proc fromTrustedProxy*(req: Request): bool =
   ## True when the direct peer is in `settings.trustedProxies` (which must be
-  ## non-empty). Forwarding headers (`X-Forwarded-*`, RFC 7239 Forwarded) are
-  ## believed only from such a peer -- a request straight from a client can forge
-  ## them, so with no trustedProxies configured this is always false (fail safe).
+  ## non-empty). Forwarding headers (`X-Forwarded-*` or RFC 7239 Forwarded, see
+  ## `settings.forwardedHeaders`) are believed only from such a peer -- a request
+  ## straight from a client can forge them, so with no trustedProxies configured
+  ## this is always false (fail safe).
   req.core != nil and req.core.config.trustedProxies.len > 0 and
     isTrustedProxy(req.remoteAddress, req.core.config.trustedProxies)
 
@@ -832,8 +860,12 @@ type ForwardedElem = tuple[forr, proto, host: string]
 
 proc parseForwarded(hdr: string): seq[ForwardedElem] =
   ## RFC 7239 Forwarded -> its elements (client-most first), each with the for /
-  ## proto / host params (surrounding quotes stripped, keys lowercased).
+  ## proto / host params (surrounding quotes stripped, keys lowercased). One without
+  ## any of them counts as well: it is still what some proxy said. `hdr` may be of
+  ## several lines: a quote left open on the client's hides no later one, as the
+  ## quotes are paired from the end.
   for elem in splitFromEnd(hdr, ','):
+    if elem.strip.len == 0: continue
     var e: ForwardedElem
     for param in splitOutsideQuotes(elem, ';'):
       let eq = param.find('=')
@@ -845,21 +877,22 @@ proc parseForwarded(hdr: string): seq[ForwardedElem] =
       of "proto": e.proto = v
       of "host": e.host = v
       else: discard
-    if e.forr.len > 0 or e.proto.len > 0 or e.host.len > 0: result.add e
+    result.add e
 
 proc forwardedElems(req: Request): seq[ForwardedElem] =
-  ## parseForwarded(req.header("forwarded")), cached once per request so a
+  ## The parsed Forwarded header, cached once per request so a
   ## handler reading several of forwardedProto / forwardedHost / clientIp /
   ## scheme / isSecure parses the header only once. On the worker path there is
   ## no live cache to reuse (the same rule as url/query), so parse directly.
-  ## Off the loop with no snapshot `header` reads "" (#413), so this is empty
+  ## Off the loop with no snapshot `fieldValue` reads "" (#413), so this is empty
   ## without touching the loop's request state (#420).
-  if req.snap != nil or req.offLoopNoSnap:
-    return parseForwarded(req.header("forwarded"))
+  template parsed(): seq[ForwardedElem] =
+    parseForwarded(req.fieldValue("forwarded"))
+  if req.snap != nil or req.offLoopNoSnap: return parsed()
   let rs = reqState(req)
-  if rs == nil: return parseForwarded(req.header("forwarded"))
+  if rs == nil: return parsed()
   if not rs.fwdCached:
-    rs.cachedForwarded = parseForwarded(req.header("forwarded"))
+    rs.cachedForwarded = parsed()
     rs.fwdCached = true
   rs.cachedForwarded
 
@@ -873,52 +906,74 @@ proc fwdIp(s: string): string =
   if v.count(':') == 1: return v[0 ..< v.find(':')]   # ipv4:port
   v
 
+type ClientView = object
+  ## What the trusted proxies say about the client's request; "" = nothing.
+  ip, proto, host: string
+
+proc fromForwarded(req: Request): ClientView =
+  ## Each element was written by the hop that the one to its right names, and the
+  ## last one by the direct peer. So go left for as long as those are trusted: the
+  ## last element read is by the outermost trusted proxy, about the client. Of the
+  ## proto and host, the outermost that a trusted proxy gave counts.
+  result.ip = req.remoteAddress
+  let elems = req.forwardedElems
+  for i in countdown(elems.high, 0):
+    let e = elems[i]
+    if e.proto.len > 0: result.proto = e.proto
+    if e.host.len > 0: result.host = e.host
+    if e.forr.len == 0: break        # by whom the next one is, nobody says
+    result.ip = fwdIp(e.forr)
+    if not isTrustedProxy(result.ip, req.core.config.trustedProxies): break
+
+proc lastElement(list: string): string =
+  ## Even when it is empty: what is before it was there when the proxy came to it.
+  list[list.rfind(',') + 1 .. ^1].strip
+
+proc usesForwarded(req: Request): bool =
+  req.core.shared.forwardedHeaders == ForwardedHeaders.Forwarded
+
 proc forwardedProto*(req: Request): string =
-  ## The client-facing scheme ("https"/"http") the outermost trusted proxy saw,
-  ## from RFC 7239 Forwarded (proto=) or X-Forwarded-Proto; "" when not behind a
-  ## trusted proxy or unset. Prefer `req.scheme` / `req.isSecure`, which fold it
-  ## in.
+  ## The client-facing scheme ("https"/"http") that a trusted proxy saw, from
+  ## X-Forwarded-Proto, or from RFC 7239 Forwarded (proto=) if
+  ## `settings.forwardedHeaders` says so; "" when not behind a trusted proxy or
+  ## unset. Prefer `req.scheme` / `req.isSecure`, which fold it in.
+  ##
+  ## Of several X-Forwarded-Proto values the last counts, the only one that is sure
+  ## to be from a proxy: nothing in the header tells whose the others are.
   if not req.fromTrustedProxy: return ""
-  let fwd = req.forwardedElems
-  if fwd.len > 0 and fwd[0].proto.len > 0: return fwd[0].proto.toLowerAscii
-  let xfp = req.header("x-forwarded-proto")
-  if xfp.len > 0: return xfp.split(',')[0].strip.toLowerAscii
+  if req.usesForwarded: req.fromForwarded.proto.toLowerAscii
+  else: req.fieldValue("x-forwarded-proto").lastElement.toLowerAscii
 
 proc forwardedHost*(req: Request): string =
-  ## The Host the client sent to a trusted proxy, from RFC 7239 Forwarded
-  ## (host=) or X-Forwarded-Host; "" when not behind a trusted proxy or unset.
-  ## Folded into `req.host`.
+  ## The Host the client sent to a trusted proxy, from X-Forwarded-Host, or from
+  ## RFC 7239 Forwarded (host=) if `settings.forwardedHeaders` says so; "" when not
+  ## behind a trusted proxy or unset. Of several X-Forwarded-Host values the last
+  ## counts, as for `forwardedProto`. Folded into `req.host`.
   if not req.fromTrustedProxy: return ""
-  let fwd = req.forwardedElems
-  if fwd.len > 0 and fwd[0].host.len > 0: return fwd[0].host
-  let xfh = req.header("x-forwarded-host")
-  if xfh.len > 0: return xfh.split(',')[0].strip
+  if req.usesForwarded: req.fromForwarded.host
+  else: req.fieldValue("x-forwarded-host").lastElement
 
 proc clientIp*(req: Request): string =
   ## The origin client's IP behind a trusted proxy chain. Walks the forwarded
-  ## chain (RFC 7239 for= elements, else X-Forwarded-For) from the nearest proxy
+  ## chain (X-Forwarded-For, or RFC 7239 for= elements if
+  ## `settings.forwardedHeaders` says so) from the nearest proxy
   ## outward and returns the first address that is NOT itself a trusted proxy --
   ## what the outermost trusted proxy actually saw. Only trusted hops are peeled,
   ## so a client-forged prefix can't move the result. Falls back to
   ## `remoteAddress` when not behind a trusted proxy.
-  if not req.fromTrustedProxy: return req.remoteAddress
-  var chain: seq[string]
-  let fwd = req.forwardedElems
-  if fwd.len > 0:
-    for e in fwd:
-      if e.forr.len > 0: chain.add fwdIp(e.forr)   # left = client-most
-  else:
-    chain = req.forwardedFor
+  result = req.remoteAddress
+  if not req.fromTrustedProxy: return
+  if req.usesForwarded: return req.fromForwarded.ip
+  let chain = req.forwardedFor
   for i in countdown(chain.high, 0):
-    if not isTrustedProxy(chain[i], req.core.config.trustedProxies): return chain[i]
-  if chain.len > 0: return chain[0]
-  req.remoteAddress
+    result = chain[i]
+    if not isTrustedProxy(result, req.core.config.trustedProxies): return
 
 proc isSecure*(req: Request): bool =
   ## True if the request arrived over TLS (HTTPS, or HTTP/2 over TLS) or QUIC
   ## (HTTP/3 is always encrypted). Use it to gate Secure cookies, HSTS, and a
   ## plaintext->HTTPS redirect. Behind a trusted proxy it reflects the forwarded
-  ## proto (X-Forwarded-Proto / Forwarded), so termination at the proxy is seen
+  ## proto (see `forwardedProto`), so termination at the proxy is seen
   ## as secure. Off the loop thread with no request snapshot it is false
   ## (#420), like the other accessors.
   let fp = req.forwardedProto
@@ -990,7 +1045,7 @@ proc originAllowed*(req: Request, allowed: openArray[string],
 
 proc host*(req: Request): string =
   ## The request's host: behind a trusted proxy the forwarded host
-  ## (X-Forwarded-Host / RFC 7239 Forwarded host=); otherwise the :authority
+  ## (see `forwardedHost`); otherwise the :authority
   ## pseudo-header for HTTP/2 and HTTP/3, or the Host header for HTTP/1.1 ("" if
   ## absent). Use it to build an absolute URL, e.g. a plaintext -> HTTPS redirect.
   let fwd = req.forwardedHost

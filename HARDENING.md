@@ -192,7 +192,8 @@ about two seconds late.
 | `securityHeaders` | `false` | Auto-inject the OWASP baseline (nosniff, DENY, no-referrer, + HSTS on TLS) on every response |
 | `serverHeader` | "vortex" | `Server` header value; set "" to omit |
 | `proxyProtocol` | `Disabled` | HAProxy PROXY header: `Disabled` / `Optional` / `Require`. TCP only: HTTP/3 is served without one under `Require` too, so close the UDP port or turn HTTP/3 off if every client has to come through the balancer |
-| `trustedProxies` | `@[]` | IPs/CIDRs allowed to supply a PROXY header, and whose `X-Forwarded-*` / RFC 7239 `Forwarded` headers `req.scheme` / `req.host` / `req.clientIp` will believe. Empty = a PROXY header is trusted from any direct peer (safe only if the listener isn't public), but forwarded **headers** are ignored entirely (fail-safe), so `req.clientIp` can't be spoofed without a configured proxy |
+| `trustedProxies` | `@[]` | IPs/CIDRs allowed to supply a PROXY header, and whose forwarded headers (`forwardedHeaders`) `req.scheme` / `req.host` / `req.clientIp` will believe. Empty = a PROXY header is trusted from any direct peer (safe only if the listener isn't public), but forwarded **headers** are ignored entirely (fail-safe), so `req.clientIp` can't be spoofed without a configured proxy |
+| `forwardedHeaders` | `XForwarded` | Which headers of a trusted proxy count: `X-Forwarded-For` / `-Host` / `-Proto`, or with `Forwarded` the RFC 7239 header. The other family is ignored, as a proxy that does not know it passes on what the client sent. See [what the proxy has to do](#behind-a-proxy-that-sets-x-forwarded-headers) |
 | `decompressRequest` | `false` | Decode gzip/br/zstd request bodies, bounded by `maxBodySize`, and to 1000 gzip members or zstd frames plus one for every 16 KiB of it. Buffered routes only: a streaming route's handler reads the encoded bytes, and must bound what it decodes itself |
 | `compress` | `false` | gzip/brotli-compress eligible responses |
 
@@ -378,6 +379,48 @@ proc handler(req: Request, res: Response) =
   res.send(Http200, "ok")
 ```
 
+### Behind a proxy that sets X-Forwarded headers
+
+An L7 proxy (nginx, HAProxy in HTTP mode, a CDN) names the client in request headers.
+vortex reads them only from a peer in `trustedProxies`:
+
+```nim
+var cfg = initVortexConfig(trustedProxies = @["10.0.0.0/24"])
+# req.clientIp, req.host and req.scheme now speak of the client's request.
+```
+
+A client can send the same headers, and vortex cannot tell a line that the proxy wrote
+from one that it passed on. So the proxy must write all of them, on every request:
+
+| Header | The proxy must | What vortex takes |
+|--------|----------------|-------------------|
+| `X-Forwarded-For` | append its peer's address, on the same line or a new one, or overwrite the header | from the right, the first address not in `trustedProxies` |
+| `X-Forwarded-Host`, `X-Forwarded-Proto` | overwrite them, or remove them if it does not set them | the last value, also of several lines |
+| `Forwarded` (only with `forwardedHeaders = ForwardedHeaders.Forwarded`) | append an element with `for`, `host` and `proto`, or overwrite the header | `for` as in `X-Forwarded-For`; `host` and `proto` of the outermost trusted proxy that gives them |
+
+nginx:
+
+```nginx
+proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Host  $http_host;
+proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+HAProxy, whose `option forwardfor` alone leaves a client's `X-Forwarded-Host` and
+`X-Forwarded-Proto` in place:
+
+```
+option forwardfor
+http-request set-header X-Forwarded-Host  %[req.hdr(host)]
+http-request set-header X-Forwarded-Proto %[ssl_fc,iif(https,http)]
+```
+
+With several proxies in a row, the outermost one overwrites `X-Forwarded-Host` and
+`X-Forwarded-Proto` and the inner ones leave them alone; an inner one that appends or
+overwrites reports its own hop instead, which is wrong but nothing a client controls. List
+all of them in `trustedProxies`, and do not let clients reach vortex past the proxy from an
+address in that list.
+
 ### Public edge (no proxy in front)
 
 Rate-limit on the direct peer and enable the baseline headers. `rateLimit` counts
@@ -473,7 +516,7 @@ sixteen times that, so think of it before you raise the limit.
 at the top of the handler, on the loop thread, **before any `req.blocking:`**
 (the bucket state is thread-local and not visible from a worker). Key it on the
 real client IP: `req.remoteAddress` when you use PROXY protocol from a trusted
-proxy, otherwise validate `req.forwardedFor()` yourself, or the direct peer if
+proxy, `req.clientIp` behind a proxy that sets forwarded headers, or the direct peer if
 there is no proxy. It returns `false` (deny, reply 429) when over budget; passing
 `ratePerSec <= 0` or `burst <= 0` disables it. Buckets are pruned when idle and
 their number is capped, so memory stays bounded. Because the state is per loop

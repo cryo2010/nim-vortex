@@ -406,6 +406,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   204 by the router; it was a 404, or went to a route like `/*`. (#555)
 - `Transfer-Encoding: chunked` with a parameter, as in `chunked;a=b`, is answered 400.
   (#555)
+- Behind a trusted proxy, a client could forge `req.clientIp`, `req.host` and `req.scheme`.
+  Only the first line of `X-Forwarded-For` or `Forwarded` was read, which is the client's
+  where the proxy adds a line of its own, as HAProxy does; and a `Forwarded` from the
+  client, which HAProxy and nginx pass on, beat the `X-Forwarded-*` that they set. All
+  lines now count as one list, in `req.forwardedFor` too, and one family of headers is
+  read: `X-Forwarded-*`, or `Forwarded` with the new setting `forwardedHeaders =
+  ForwardedHeaders.Forwarded`. **A server behind a proxy that sends only `Forwarded` needs
+  that setting.** Of several `X-Forwarded-Host` or `X-Forwarded-Proto` values the last
+  counts, not the first, and of several `Forwarded` elements the outermost trusted
+  proxy's. The proxy must overwrite or remove those two headers; HARDENING.md shows how.
+  (#552)
 - `cors()` sends `Vary: Origin` with every response that would have other headers for
   another `Origin`, preflights included. It did so only for an allowed origin, so a cache
   could keep the copy of another client, which has no CORS headers, and give it to that
@@ -2860,6 +2871,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - What may need a look when upgrading, each described under Fixed:
+  - `Forwarded` from a trusted proxy is ignored unless `forwardedHeaders` is set to it, and
+    the last `X-Forwarded-Host` / `-Proto` value counts, not the first. (#552)
   - `res.write` returns false also to give other connections a turn, and `onDrain`
     follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
     (#502, #505)

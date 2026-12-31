@@ -12,7 +12,7 @@ when defined(nimdoc):
   const osInvalidSocket = SocketHandle(-1)
 else:
   import std/[posix, nativesockets, net]
-import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs
+import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs, ./serverstate
 when not defined(plainHttp):
   import ./transport/tls
   import ./http3/handover
@@ -392,7 +392,7 @@ proc startServer(handler: RequestHandler, settings: VortexConfig,
   result.streamRoute = cast[RawClosure](streamRoute)   # see abandon
   result.onComplete = cast[RawClosure](settings.onComplete)
   result.onError = cast[RawClosure](settings.onError)
-  result.shared = createShared(ServerShared)     # never freed, see its type
+  result.shared = newServerShared(settings)      # never freed, see its type
   result.drainDelay = settings.drainDelay
   var numLoops =
     if settings.numThreads > 0: settings.numThreads

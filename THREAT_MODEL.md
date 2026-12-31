@@ -20,11 +20,14 @@ a safe default, configurable in `initVortexConfig`.
   and where most defenses live.
 - **Fronting proxy or CDN (optional, semi-trusted).** When present, vortex can
   recover the real client IP and the client-facing scheme/host from a HAProxy
-  PROXY header or the `X-Forwarded-*` / RFC 7239 `Forwarded` headers — but only
+  PROXY header or from the `X-Forwarded-*` headers (or RFC 7239 `Forwarded`
+  instead, whichever `forwardedHeaders` names, never both), but only
   from a peer in the `trustedProxies` allowlist. With no trusted proxies
   configured, forwarded headers are ignored entirely (fail-safe), and
   `req.clientIp` peels only trusted hops, so a client cannot forge its apparent
-  address.
+  address. That rests on the proxy writing these headers: what no trusted proxy
+  overwrites, appends to or removes reaches vortex as the client sent it, and
+  cannot be told from the proxy's own.
 - **Loop thread and worker pool (internal).** Blocking work runs on a worker
   pool. A `req.blocking:` worker reads a value-only snapshot of the request
   captured on the loop thread, never live loop-owned memory, so a handler on a
@@ -43,7 +46,7 @@ names the test/fuzz/conformance coverage (see the Verification section).
 | Threat | Defense | Verified by |
 |--------|---------|-------------|
 | Forged client IP behind a proxy | Real client IP recovered from a PROXY header only from a `trustedProxies` peer (`proxyProtocol`), and from no header whose fields contradict each other. HTTP/3 carries no PROXY header: there the address is the sender's, under `Require` too | `test_proxy_protocol` |
-| Spoofed `X-Forwarded-*` / RFC 7239 `Forwarded` headers | Believed only from a peer in `trustedProxies`; ignored entirely when none is configured (fail-safe). `req.clientIp` walks the chain and returns the first non-trusted hop, peeling only trusted proxies, so a forged prefix can't move the result | `test_forwarded` |
+| Spoofed `X-Forwarded-*` / RFC 7239 `Forwarded` headers | Believed only from a peer in `trustedProxies`; ignored entirely when none is configured (fail-safe). Only one family is read (`forwardedHeaders`, `X-Forwarded-*` by default), as a proxy that writes the one passes on the client's own copy of the other. All lines of a header are one list, so a line the proxy adds after the client's counts. `req.clientIp` walks the chain from its right end and returns the first non-trusted hop, peeling only trusted proxies, so a forged prefix can't move the result. `req.host` and `req.scheme` take the last value of `X-Forwarded-Host` / `-Proto`, or the outermost trusted proxy's `Forwarded` element. Left to the operator: a trusted proxy must write every header of the family, or remove it (HARDENING.md) | `test_forwarded` |
 | Cross-site WebSocket hijacking (CSWSH) | `req.originAllowed(allowed)` gates the upgrade on an Origin allowlist; a cross-site page sends its own Origin, which is not in the list | `test_ws_origin` |
 | Host-header confusion (HTTP/1.1) | A request with no `Host`, or more than one, or with one that is not a host and port (`user@host`, `a/b`, `a:b`), is rejected with 400 (RFC 9112 3.2), by the rule that `:authority` has on HTTP/2 and HTTP/3. The authority of an absolute-form target replaces `Host`, in `req.headers` too, and its scheme is ignored | `test_http1_parser`, `test_router_features` |
 | Unauthenticated client (when auth is required) | Optional mutual TLS: `verifyClient = Optional/Require` makes OpenSSL validate the client cert during the handshake; `req.clientCert` identifies the client by subject, SAN entries, issuer, serial and SHA-256 fingerprint, with names made to mislead (an embedded NUL, a line break) escaped or set apart, and the CA rotates through `reloadTls` without old sessions outliving it | `test_tls_advanced`, `test_tls_key_options`, `test_tls_client_identity`, `test_tls_client_ca_reload`, `test_h3_tls_ctx` |
@@ -67,7 +70,8 @@ names the test/fuzz/conformance coverage (see the Verification section).
 
 vortex exposes the data needed to attribute a request: `req.remoteAddress` (the
 direct peer, or the real client IP when a trusted PROXY header is honored) and
-`req.forwardedFor()` (the parsed `X-Forwarded-For` hops, untrusted by default).
+`req.forwardedFor()` (the parsed `X-Forwarded-For` hops, untrusted by default),
+or `req.clientIp` where proxies are trusted.
 Access logging and audit trails are the application's responsibility; structured
 request/lifecycle logging hooks are a known gap (see Residual risk).
 

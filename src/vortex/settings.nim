@@ -44,6 +44,14 @@ type
     Require    ## require a valid PROXY header from a trusted peer; drop
                ## the connection otherwise
 
+  ForwardedHeaders* {.pure.} = enum
+    ## Which headers of a trusted proxy (`trustedProxies`) say who the client is and
+    ## what it asked for. Only one family is ever read, for a proxy that writes the
+    ## one passes the other on as the client sent it. The proxy must overwrite these
+    ## headers, or append to them; see HARDENING.md.
+    XForwarded,  ## X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto (default)
+    Forwarded    ## RFC 7239 Forwarded
+
   SniCertEntry* = object
     ## A per-hostname certificate for SNI. `host` selects it; the cert/key come
     ## from one source (files, in-memory PEM, or PKCS#12), like the defaults.
@@ -120,7 +128,13 @@ type
     proxyProtocol*: ProxyProtocol  ## accept a HAProxy PROXY header (see enum)
     trustedProxies*: seq[string]   ## IPs/CIDRs allowed to send a PROXY header;
                                    ## empty trusts any direct peer (safe only when
-                                   ## the listener is not publicly reachable)
+                                   ## the listener is not publicly reachable).
+                                   ## Also whose forwarded headers are believed,
+                                   ## where empty means nobody's
+    forwardedHeaders*: ForwardedHeaders  ## which ones those are, for
+                                   ## `req.clientIp`, `req.host`, `req.scheme` and
+                                   ## `req.isSecure`; the other family is ignored
+                                   ## (see enum)
 
     # Limits (bytes unless noted)
     maxHeaderSize*: int       ## request line + headers, 431 when exceeded
@@ -335,6 +349,7 @@ proc initVortexConfig*(
     reusePort = true,
     proxyProtocol = ProxyProtocol.Disabled,
     trustedProxies: seq[string] = @[],
+    forwardedHeaders = ForwardedHeaders.XForwarded,
     maxHeaderSize = 16 * 1024,
     maxHeaderCount = 100,
     maxBodySize = 8 * 1024 * 1024,
