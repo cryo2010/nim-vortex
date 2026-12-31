@@ -388,7 +388,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The key is not to be used on more than one host, see HARDENING.md. (#565)
 - `reloadTls()`: HTTP/3 serves the same certificates as TCP. It opened the files again up
   to a second after the reload had returned, and so got other ones, or none, if they had
-  been replaced in the meantime. Now each file is read once. (#562)
+  been replaced in the meantime. Now a reload reads each file once, and wipes the private
+  keys and passwords it has read when they are loaded. (#562)
 - HTTP/3: IP never fragments the server's packets, as RFC 9000 requires. Linux did once it
   had been told of a smaller path MTU, so that a big response could not find out what the
   path takes and lost a whole packet with each fragment. (#558)

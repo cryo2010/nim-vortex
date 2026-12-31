@@ -565,7 +565,7 @@ proc startServer(handler: RequestHandler, config: VortexConfig,
         # (which loads the cert) in newLoop, and a valid udpFd is the loops'
         # "h3 enabled" signal.
         result.quicReload = createShared(CertReload)
-        initCertReload(cast[ptr CertReload](result.quicReload))
+        initCertReload(cast[ptr CertReload](result.quicReload), numLoops)
         if numLoops > 1: result.handover = newHandover(numLoops)
 
     result.threads = newSeq[Thread[LoopThreadArg]](numLoops)

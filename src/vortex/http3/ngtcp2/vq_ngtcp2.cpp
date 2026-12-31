@@ -295,16 +295,6 @@ struct Conn {
   }
 };
 
-// An owned copy of one certificate's material. The caller's VqConfig /
-// VqSniCert strings are borrowed for the vq_engine_new call only, and a per-host
-// context must stay rebuildable on a certificate reload, so the engine keeps its
-// own copies. Same sources and precedence as VqConfig's default cert fields.
-struct Material {
-  std::string host;   // "" for the default certificate
-  std::string cert_file, key_file, cert_pem, key_pem, key_password, pkcs12_file;
-  std::string pkcs12;  // PKCS#12 DER bytes
-};
-
 // What is left of a connection we closed: enough to tell the client again (RFC
 // 9000 10.2.1). It may not have got the packet that said so, and would go on
 // sending until its idle timeout (#485).
@@ -328,15 +318,12 @@ struct Engine {
   std::string last_error;  // why the last certificate reload was refused (#352)
   std::string cipher_suites;  // ditto for the TLS 1.3 suite list (#359)
   std::string client_ca_file, client_ca_pem;   // ... and the mTLS CA (#351)
-  // Per-host certificates (SNI, #374): the material and the contexts built from
-  // it, parallel arrays. The contexts are freed with the Engine; a connection
-  // that already switched to one keeps it alive through its own reference.
-  std::vector<Material> sni;
+  // Per-host certificates (SNI, #374): the names and their contexts, parallel
+  // arrays. The contexts are freed with the Engine; a connection that already
+  // switched to one keeps it alive through its own reference. The material they
+  // and ssl_ctx were made from is not kept: a reload brings it all.
+  std::vector<std::string> sni_hosts;
   std::vector<SslCtxPtr> sni_ctx;
-  // The DEFAULT certificate's material, kept for the same reason (#353): a
-  // reload with no paths means "re-read what was configured", which needs the
-  // configured sources, not just the bytes they produced at startup.
-  Material def_material;
   // Every CID that routes to a conn (our SCIDs + the client's original DCID). Not an
   // unordered_map: the client picks that DCID, std::hash has no secret, and ids that
   // hash alike would be compared one by one for each packet (#522).
@@ -2583,86 +2570,55 @@ static SslCtxPtr makeCtx(const VqConfig *cfg, std::string *err = nullptr) {
 
 // --- SNI: one context per host, switched by the servername callback (#374) ---
 
-static Material materialOf(const VqSniCert *s) {
-  auto str = [](const char *p) { return std::string(p ? p : ""); };
-  Material m;
-  m.host = str(s->host);
-  m.cert_file = str(s->cert_file);
-  m.key_file = str(s->key_file);
-  m.cert_pem = str(s->cert_pem);
-  m.key_pem = str(s->key_pem);
-  m.key_password = str(s->key_password);
-  m.pkcs12_file = str(s->pkcs12_file);
-  if (s->pkcs12 && s->pkcs12_len)
-    m.pkcs12.assign(reinterpret_cast<const char *>(s->pkcs12), s->pkcs12_len);
-  return m;
-}
-
-// Same, for the default certificate's material in a VqConfig.
-static Material materialOfConfig(const VqConfig *c) {
-  auto str = [](const char *p) { return std::string(p ? p : ""); };
-  Material m;
-  m.cert_file = str(c->cert_file);
-  m.key_file = str(c->key_file);
-  m.cert_pem = str(c->cert_pem);
-  m.key_pem = str(c->key_pem);
-  m.key_password = str(c->key_password);
-  m.pkcs12_file = str(c->pkcs12_file);
-  if (c->pkcs12 && c->pkcs12_len)
-    m.pkcs12.assign(reinterpret_cast<const char *>(c->pkcs12), c->pkcs12_len);
-  return m;
-}
-
 // A VqConfig view over the engine's retained TLS policy, `client_ca_pem` (a
 // reload stages a new one before the engine adopts it) and `m`'s certificate
-// material: what makeCtx needs to build a per-host context, or rebuild one after
-// the caller's pointers are gone. Going through makeCtx is the point -- a host
-// context inherits the client verification, cipher suites and TLS 1.3 pinning of
-// the default one instead of drifting from it.
-static VqConfig ctxConfig(const Engine *e, const Material &m,
+// material: what makeCtx needs to build a per-host context, or any at a reload.
+// Going through makeCtx is the point -- a host context inherits the client
+// verification, cipher suites and TLS 1.3 pinning of the default one instead of
+// drifting from it.
+static VqConfig ctxConfig(const Engine *e, const VqSniCert &m,
                           const std::string &client_ca_pem) {
   VqConfig c = e->cfg;    // policy fields (its string pointers were cleared)
   c.tls_cipher_suites = e->cipher_suites.c_str();
   c.client_ca_file = e->client_ca_file.c_str();
   c.client_ca_pem = client_ca_pem.c_str();
-  c.cert_file = m.cert_file.c_str();
-  c.key_file = m.key_file.c_str();
-  c.cert_pem = m.cert_pem.c_str();
-  c.key_pem = m.key_pem.c_str();
-  c.key_password = m.key_password.c_str();
-  c.pkcs12_file = m.pkcs12_file.c_str();
-  c.pkcs12 = m.pkcs12.empty()
-                 ? nullptr
-                 : reinterpret_cast<const uint8_t *>(m.pkcs12.data());
-  c.pkcs12_len = m.pkcs12.size();
+  c.cert_file = m.cert_file;
+  c.key_file = m.key_file;
+  c.cert_pem = m.cert_pem;
+  c.key_pem = m.key_pem;
+  c.key_password = m.key_password;
+  c.pkcs12_file = m.pkcs12_file;
+  c.pkcs12 = m.pkcs12;
+  c.pkcs12_len = m.pkcs12_len;
   c.sni = nullptr;
   c.sni_len = 0;
   return c;
 }
 
-// (Re)build a per-host context for every entry in `mats` into `out`. All or
-// nothing: nothing is written unless every host built, so a broken per-host
-// certificate cannot quietly drop that host back to the default certificate.
-// Writing into a caller-supplied vector is what lets a reload stage the
-// per-host contexts alongside the new default one and publish both together
-// (#352), and taking the material as a parameter is what lets it stage a
-// REPLACEMENT host set the same way (#356).
-static bool buildSniCtxs(Engine *e, const std::vector<Material> &mats,
+// Build a per-host context for each of the `n` entries at `sni` into `hosts` and
+// `out`. All or nothing: nothing is written unless every host built, so a broken
+// per-host certificate cannot quietly drop that host back to the default
+// certificate. Writing into caller-supplied vectors is what lets a reload stage
+// the per-host contexts alongside the new default one and publish both together
+// (#352).
+static bool buildSniCtxs(Engine *e, const VqSniCert *sni, size_t n,
                          const std::string &client_ca_pem,
-                         std::vector<SslCtxPtr> &out,
-                         std::string *err = nullptr) {
+                         std::vector<std::string> &hosts,
+                         std::vector<SslCtxPtr> &out, std::string *err) {
+  std::vector<std::string> names;
   std::vector<SslCtxPtr> built;
-  built.reserve(mats.size());
-  for (const auto &m : mats) {
-    VqConfig c = ctxConfig(e, m, client_ca_pem);
+  for (size_t i = 0; i < n; i++) {
+    names.push_back(sni[i].host ? sni[i].host : "");
+    VqConfig c = ctxConfig(e, sni[i], client_ca_pem);
     std::string why;
     SslCtxPtr hc = makeCtx(&c, &why);
     if (!hc) {
-      if (err) *err = "per-host certificate for \"" + m.host + "\": " + why;
+      *err = "per-host certificate for \"" + names.back() + "\": " + why;
       return false;
     }
     built.push_back(std::move(hc));
   }
+  hosts = std::move(names);
   out = std::move(built);
   return true;
 }
@@ -2708,10 +2664,10 @@ static int servernameCb(SSL *ssl, int * /*al*/, void *arg) {
     size_t n = e->sni_ctx.size();
     size_t idx = n;
     for (size_t i = 0; i < n; i++)
-      if (hostEq(name, e->sni[i].host)) { idx = i; break; }
+      if (hostEq(name, e->sni_hosts[i])) { idx = i; break; }
     if (idx == n)
       for (size_t i = 0; i < n; i++)
-        if (hostWildMatch(name, e->sni[i].host)) { idx = i; break; }
+        if (hostWildMatch(name, e->sni_hosts[i])) { idx = i; break; }
     if (idx < n) SSL_set_SSL_CTX(ssl, e->sni_ctx[idx].get());
   }
   return SSL_TLSEXT_ERR_OK;
@@ -2793,9 +2749,6 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   e->client_ca_pem = cfg->client_ca_pem ? cfg->client_ca_pem : "";
   e->cfg.tls_cipher_suites = nullptr;
   e->cfg.client_ca_file = e->cfg.client_ca_pem = nullptr;
-  e->def_material = materialOfConfig(cfg);
-  for (size_t i = 0; i < cfg->sni_len; i++)
-    e->sni.push_back(materialOf(&cfg->sni[i]));
   e->cfg.sni = nullptr;
   e->cfg.sni_len = 0;
   e->cfg.cid_key = nullptr;
@@ -2813,9 +2766,9 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   // certificate per engine, so a client asking for an SNI host over h3 was
   // served the default certificate and aborted, while the same request over TCP
   // got the right one (#374).
-  if (!e->sni.empty()) {
-    if (!buildSniCtxs(e.get(), e->sni, e->client_ca_pem, e->sni_ctx,
-                      &gEngineError))
+  if (cfg->sni_len) {
+    if (!buildSniCtxs(e.get(), cfg->sni, cfg->sni_len, e->client_ca_pem,
+                      e->sni_hosts, e->sni_ctx, &gEngineError))
       return nullptr;
     SSL_CTX_set_tlsext_servername_callback(e->ssl_ctx.get(), servernameCb);
     SSL_CTX_set_tlsext_servername_arg(e->ssl_ctx.get(), e.get());
@@ -2853,37 +2806,28 @@ int vq_engine_reload_cert(VqEngine *eng, const VqSniCert *def,
   //
   // ctxConfig carries over the verify policy, cipher suites, version pinning
   // and client CA, so the replacement is the same context with new material.
-  const Material m = def ? materialOf(def) : e->def_material;
   const std::string caPem =
       client_ca_pem && client_ca_pem[0] ? client_ca_pem : e->client_ca_pem;
-  VqConfig c = ctxConfig(e, m, caPem);
+  VqConfig c = ctxConfig(e, *def, caPem);
   SslCtxPtr fresh = makeCtx(&c, &e->last_error);
   if (!fresh) return -1;
   // The per-host rebuild joins the same transaction: a per-host certificate
   // rotated on disk by the same renewal is picked up with the default one
   // (#374), and a failure anywhere leaves EVERY context untouched.
   //
-  // A non-empty `sni` REPLACES the per-host set wholesale, host names
-  // included, which is the override reloadTlsConfig takes on the TCP side.
-  // Before this it reached the TCP listener alone: the loops were signalled
-  // with the cert/key paths only and rebuilt their host contexts from the
-  // material vq_engine_new was given, so a host added through the override was
-  // served the DEFAULT certificate over h3 and every client that followed
-  // Alt-Svc failed on a name mismatch, while a host removed from it kept being
-  // served over h3 for the life of the process (#356, the #374 bug for any
-  // host configured after startup). An empty set still means "rebuild the
-  // configured per-host material, re-reading its files"; there is deliberately
-  // no spelling for "drop every host", matching the TCP path.
-  const std::vector<Material> sniM = [&] {
-    if (!sni_len) return e->sni;
-    std::vector<Material> v;
-    v.reserve(sni_len);
-    for (size_t i = 0; i < sni_len; i++) v.push_back(materialOf(&sni[i]));
-    return v;
-  }();
+  // `sni` REPLACES the per-host set wholesale, host names included, which is the
+  // override reloadTlsConfig takes on the TCP side. Before this it reached the TCP
+  // listener alone: the loops were signalled with the cert/key paths only and
+  // rebuilt their host contexts from the material vq_engine_new was given, so a
+  // host added through the override was served the DEFAULT certificate over h3 and
+  // every client that followed Alt-Svc failed on a name mismatch, while a host
+  // removed from it kept being served over h3 for the life of the process (#356,
+  // the #374 bug for any host configured after startup).
+  std::vector<std::string> freshHosts;
   std::vector<SslCtxPtr> freshSni;
-  if (!sniM.empty()) {
-    if (!buildSniCtxs(e, sniM, caPem, freshSni, &e->last_error)) return -1;
+  if (!buildSniCtxs(e, sni, sni_len, caPem, freshHosts, freshSni, &e->last_error))
+    return -1;
+  if (sni_len) {
     SSL_CTX_set_tlsext_servername_callback(fresh.get(), servernameCb);
     SSL_CTX_set_tlsext_servername_arg(fresh.get(), e);
   }
@@ -2894,14 +2838,9 @@ int vq_engine_reload_cert(VqEngine *eng, const VqSniCert *def,
   // its SSL is freed. The same goes for a per-host context a connection already
   // switched to: SSL_set_SSL_CTX up-refs what it is handed, so a host dropped
   // by the override here cannot pull the context out from under it.
-  if (!sniM.empty()) {
-    e->sni = sniM;
-    e->sni_ctx = std::move(freshSni);
-  }
+  e->sni_hosts = std::move(freshHosts);
+  e->sni_ctx = std::move(freshSni);
   e->ssl_ctx = std::move(fresh);
-  // Remember what was actually loaded, for a reload without material of its own.
-  // Nothing is persisted on a rejection, matching reloadTlsConfig.
-  e->def_material = m;
   e->client_ca_pem = caPem;
   return 0;
 }

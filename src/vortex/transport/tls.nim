@@ -5,7 +5,7 @@
 ## Build with -d:plainHttp to exclude TLS (and the libssl runtime
 ## requirement) entirely.
 
-import std/[locks, sequtils, strutils]
+import std/[locks, strutils]
 from std/net import IpAddress, IpAddressFamily, `$`
 import ../clientcert
 import ./ossl_link   # pkg-config compile/link flags and rpaths for OpenSSL
@@ -543,6 +543,19 @@ proc attachOcsp(ctx: SslCtxPtr, der: string) =
                                 cast[pointer](statusCb))
   discard SSL_CTX_ctrl(ctx, SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG, 0, blob)
 
+proc wipe*(s: var string) =
+  ## Overwrite a secret that is no longer needed: a freed string keeps its bytes.
+  if s.len > 0:
+    prepareMutation(s)                 # it may be a literal
+    OPENSSL_cleanse(addr s[0], csize_t(s.len))
+    s.setLen(0)
+
+proc wipe*(m: var TlsMaterial) =
+  wipe m.certPem                       # a PEM file may hold both halves
+  wipe m.keyPem
+  wipe m.pkcs12
+  wipe m.keyPassword
+
 proc loadPkcs12(ctx: SslCtxPtr, data, password: string): bool =
   ## Load cert + key (+ any bundled CA chain) from PKCS#12 (.pfx/.p12) bytes.
   ## Clears the error queue on entry like the PEM loaders do, so a rejected
@@ -633,7 +646,10 @@ proc readMaterialFile(path, what: string): string =
   ## material used to report. Say what is missing instead.
   if path.len == 0:
     raise newException(CatchableError, "no " & what & " configured")
-  try: readFile(path)
+  try:
+    let f = open(path, bufSize = 0)    # a buffer would keep a part of the key
+    defer: f.close()
+    f.readAll()
   except CatchableError as e:
     raise newException(CatchableError,
       "cannot read " & what & " " & path & ": " & e.msg)
@@ -664,8 +680,9 @@ proc loadCertKey(ctx: SslCtxPtr, m: TlsMaterial): bool =
   ## Returns false when OpenSSL rejects the material (the reason is left on its
   ## error queue); raises when a file named by `m` cannot be read at all.
   if m.pkcs12.len > 0 or m.pkcs12File.len > 0:
-    let data = if m.pkcs12.len > 0: m.pkcs12
-               else: readMaterialFile(m.pkcs12File, "PKCS#12 bundle")
+    if m.pkcs12.len > 0: return loadPkcs12(ctx, m.pkcs12, m.keyPassword)
+    var data = readMaterialFile(m.pkcs12File, "PKCS#12 bundle")
+    defer: wipe data
     return loadPkcs12(ctx, data, m.keyPassword)
   let certOk = if m.certPem.len > 0: loadCertChainMem(ctx, m.certPem)
                else: SSL_CTX_use_certificate_chain_file(ctx, m.certFile.cstring) == 1
@@ -679,7 +696,9 @@ proc loadCertKey(ctx: SslCtxPtr, m: TlsMaterial): bool =
   if m.keyPem.len > 0:
     loadKeyMem(ctx, m.keyPem, m.keyPassword)
   else:
-    loadKeyMem(ctx, readMaterialFile(m.keyFile, "private key"), m.keyPassword)
+    var key = readMaterialFile(m.keyFile, "private key")
+    defer: wipe key
+    loadKeyMem(ctx, key, m.keyPassword)
 
 template printed(bio, print: untyped): string =
   ## What `print` (true on success) writes to the memory BIO `bio`, "" on failure.
@@ -1067,10 +1086,9 @@ proc installDefaultCbs(cfg: ptr TlsConfig, ctx: SslCtxPtr, ocsp: string,
                                   cast[pointer](servernameCb))
     discard SSL_CTX_ctrl(ctx, SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, cfg)
 
-proc buildSniCtxs(cfg: ptr TlsConfig, hosts: openArray[string],
-                  mats: openArray[TlsMaterial],
+proc buildSniCtxs(cfg: ptr TlsConfig, sni: openArray[SniCert],
                   clientCa: string): seq[SslCtxPtr] =
-  ## One ctx per SNI host, built from `mats` and `clientCa` with the build
+  ## One ctx per SNI host, built from `sni` and `clientCa` with the build
   ## parameters already stored on `cfg` (method, verify mode, version range,
   ## ciphers), each carrying the ALPN callback: servernameCb switches the
   ## connection to the per-host ctx, which then negotiates ALPN on its own.
@@ -1080,20 +1098,20 @@ proc buildSniCtxs(cfg: ptr TlsConfig, hosts: openArray[string],
   ## reload can leave a half-built set behind or drop a configured host silently
   ## back to the default certificate. Shared by both paths so the two cannot
   ## disagree about what a per-host ctx needs.
-  result = newSeqOfCap[SslCtxPtr](mats.len)
-  for i in 0 ..< mats.len:
+  result = newSeqOfCap[SslCtxPtr](sni.len)
+  for e in sni:
     var hctx: SslCtxPtr
     try:
-      hctx = buildTlsCtx(cfg.meth, mats[i], cfg.verify, clientCa,
+      hctx = buildTlsCtx(cfg.meth, e.material, cfg.verify, clientCa,
                          cfg.minProtoVersion, cfg.maxProtoVersion,
                          cfg.cipherList, cfg.cipherSuites,
                          h2 = h2InProtos(cfg.protos))
-    except CatchableError as e:
+    except CatchableError as err:
       for c in result: SSL_CTX_free(c)
       # buildTlsCtx only ever sees the material, so without the host name an
       # operator with several SNI entries cannot tell which one is broken.
       raise newException(CatchableError,
-        "SNI host \"" & hosts[i] & "\": " & e.msg)
+        "SNI host \"" & e.host & "\": " & err.msg)
     SSL_CTX_set_alpn_select_cb(hctx, alpnSelect, cfg)
     result.add hctx
 
@@ -1128,8 +1146,7 @@ proc newTlsConfigWith*(meth: pointer, m: TlsMaterial, protos: string,
   installDefaultCbs(result, ctx, ocsp, sni.len > 0)
   # SNI: one ctx per host, selected by the servername callback on the default.
   try:
-    result.sniCtx = buildSniCtxs(result, result.sniHosts, result.sniMaterial,
-                                 clientCa)
+    result.sniCtx = buildSniCtxs(result, sni, clientCa)
   except CatchableError:
     # Unwind everything built so far -- the default ctx, the shared block and
     # its locks -- rather than letting the exception escape from a
@@ -1223,17 +1240,30 @@ type
     ## two overlapping reloads.
     lock: Lock
     gen: int
-    blob: pointer           ## the latest request, serialised; freed by the next
-    blobLen: int            ## one and by deinitCertReload
+    blob: pointer           ## the latest request, serialised; nil once all have it
+    blobLen: int
+    loops, taken: int       ## how many loops will ask for a request, and have
 
-proc initCertReload*(r: ptr CertReload) = initLock(r.lock)
+proc initCertReload*(r: ptr CertReload, loops = 0) =
+  ## `loops` is how many call pendingCertReload; 0 if that is not known.
+  initLock(r.lock)
+  r.loops = loops
 
 # The blob is a list of strings, each a 4-byte length plus its bytes: the client CA,
-# then five for the default certificate and for every per-host one, see sniFields.
-# It has private keys in it.
+# then those of the default certificate's material, then for every per-host one its
+# name and material. It has private keys in it.
 
-proc sniFields(host: string, m: TlsMaterial): array[5, string] =
-  [host, m.certPem, m.keyPem, m.keyPassword, m.pkcs12]
+iterator parts(req: CertReloadRequest): lent string =
+  template material(m: TlsMaterial) =
+    yield m.certPem
+    yield m.keyPem
+    yield m.keyPassword
+    yield m.pkcs12
+  yield req.clientCa
+  material req.material
+  for e in req.sni:
+    yield e.host
+    material e.material
 
 proc putU32(buf: ptr UncheckedArray[byte], off: var int, v: int) =
   buf[off] = byte(v and 0xff)
@@ -1248,14 +1278,11 @@ proc getU32(buf: ptr UncheckedArray[byte], off: var int): int =
   off += 4
 
 proc encode(req: CertReloadRequest): (pointer, int) =
-  var fields = @[req.clientCa]
-  fields.add sniFields("", req.material)
-  for e in req.sni: fields.add sniFields(e.host, e.material)
   var total = 0
-  for f in fields: total += 4 + f.len
+  for f in req.parts: total += 4 + f.len
   let buf = cast[ptr UncheckedArray[byte]](allocShared(total))
   var off = 0
-  for f in fields:
+  for f in req.parts:
     putU32(buf, off, f.len)
     if f.len > 0: copyMem(addr buf[off], unsafeAddr f[0], f.len)
     off += f.len
@@ -1269,13 +1296,11 @@ proc decode(blob: pointer, len: int): CertReloadRequest =
     result = newString(n)
     if n > 0: copyMem(addr result[0], addr buf[off], n)
     off += n
-  proc nextCert(): SniCert =
-    result.host = next()
-    result.material = TlsMaterial(certPem: next(), keyPem: next(),
-                                  keyPassword: next(), pkcs12: next())
+  proc nextMaterial(): TlsMaterial =
+    TlsMaterial(certPem: next(), keyPem: next(), keyPassword: next(), pkcs12: next())
   result.clientCa = next()
-  result.material = nextCert().material
-  while off < len: result.sni.add nextCert()
+  result.material = nextMaterial()
+  while off < len: result.sni.add SniCert(host: next(), material: nextMaterial())
 
 proc dropBlob(r: ptr CertReload) =
   if r.blob == nil: return
@@ -1298,17 +1323,26 @@ proc requestCertReload*(r: ptr CertReload, req: CertReloadRequest) =
   r.dropBlob()              # the previous request's, now stale
   r.blob = blob
   r.blobLen = blobLen
+  r.taken = 0
   inc r.gen
 
 proc pendingCertReload*(r: ptr CertReload, seen: int,
                         req: var CertReloadRequest): int =
   ## Loop thread: returns the current reload generation. When it differs from
   ## `seen`, fills `req` with the latest request, one consistent snapshot under
-  ## the lock. The caller advances its own `seen` once it has acted on it.
+  ## the lock. The caller advances its own `seen` once it has acted on it, and wipes
+  ## `req`. The last loop to ask takes the only copy there is.
   acquire(r.lock)
   defer: release(r.lock)           # decode allocates: a raise must not hold it
   result = r.gen
-  if result != seen: req = decode(r.blob, r.blobLen)
+  if result != seen:
+    req = decode(r.blob, r.blobLen)
+    inc r.taken
+    if r.taken == r.loops: r.dropBlob()
+
+proc wipe*(req: var CertReloadRequest) =
+  wipe req.material
+  for e in req.sni.mitems: wipe e.material
 
 proc reloadTlsConfig*(cfg: ptr TlsConfig, certFile = "", keyFile = "",
                       ocspFile = "", ocspResponse = "",
@@ -1377,12 +1411,15 @@ proc reloadTlsConfig*(cfg: ptr TlsConfig, certFile = "", keyFile = "",
   # Explicit file paths override any stored in-memory/PKCS#12 material; empty
   # means "reuse what was last loaded" (files, PEM, or p12).
   var m = cfg.material
+  defer: wipe m                         # what this ends with is not in use: see the swap
   # Per-host material: an explicit `sni` replaces the configured set wholesale
   # (hosts may be added or removed), otherwise the stored material is reused,
   # which is what makes a bare reload re-read renewed per-host files. Built into
   # locals and swapped in only on success, so a rejection persists nothing.
   var newHosts = @(cfg.sniHosts)
   var newSniMaterial = @(cfg.sniMaterial)
+  defer:
+    for old in newSniMaterial.mitems: wipe old
   if sni.len > 0:
     newHosts = @[]
     newSniMaterial = @[]
@@ -1448,6 +1485,7 @@ proc reloadTlsConfig*(cfg: ptr TlsConfig, certFile = "", keyFile = "",
   var newCa: string
   var newCtx: SslCtxPtr
   var live = CertReloadRequest()        # what is served from now on
+  defer: wipe live
   try:
     live.material = m.resolved()
     for i, host in newHosts:
@@ -1473,13 +1511,13 @@ proc reloadTlsConfig*(cfg: ptr TlsConfig, certFile = "", keyFile = "",
   # the default certificate, which the client would reject as a name mismatch.
   var newSniCtx: seq[SslCtxPtr]
   try:
-    newSniCtx = buildSniCtxs(cfg, newHosts, live.sni.mapIt(it.material), newCa)
+    newSniCtx = buildSniCtxs(cfg, live.sni, newCa)
   except CatchableError as e:
     SSL_CTX_free(newCtx)   # nothing published yet, and no staple attached to
                            # it either: installDefaultCbs has not run
     return reloadFailed(cfg, e.msg)
   installDefaultCbs(cfg, newCtx, newOcsp, newHosts.len > 0)
-  cfg.material = m
+  swap(cfg.material, m)
   cfg.ocsp = newOcsp            # bytes/path for the *next* build (reload-thread)
   cfg.ocspFile = newOcspFile
   cfg.clientCaFile = newCaFile
@@ -1611,6 +1649,8 @@ proc freeTlsConfig*(cfg: ptr TlsConfig) =
   for c in cfg.sniCtx: SSL_CTX_free(c)
   cfg.sniCtx = @[]
   cfg.sniHosts = @[]
+  wipe cfg.material
+  for m in cfg.sniMaterial.mitems: wipe m
   cfg.sniMaterial = @[]   # the per-host material a reload rebuilds from (#356)
   cfg.protos = ""
   cfg.material = TlsMaterial()

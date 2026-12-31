@@ -78,10 +78,12 @@ when not defined(plainHttp):
         pkcs12File: e.pkcs12File, pkcs12: e.pkcs12,
         keyPassword: e.keyPassword)
 
-  proc toH3SniCert(e: SniCert): H3SniCert =
+  proc toH3SniCert(e: sink SniCert): H3SniCert =
     ## The same, for the material a reload carries over to the loop threads (#356).
-    H3SniCert(host: e.host, certPem: e.material.certPem, keyPem: e.material.keyPem,
-              pkcs12: e.material.pkcs12, keyPassword: e.material.keyPassword)
+    ## Moves it: it has a private key.
+    H3SniCert(host: move e.host, certPem: move e.material.certPem,
+              keyPem: move e.material.keyPem, pkcs12: move e.material.pkcs12,
+              keyPassword: move e.material.keyPassword)
 
   proc tlsMaxVer*(v: TlsVersion): clong =
     ## Map the max-version enum to an OpenSSL version number (0 = no cap).
@@ -3852,15 +3854,20 @@ proc applyQuicReload(loop: Loop) =
       # ...) override replaces the engine's per-host set, hosts included (#356).
       var ok = false
       var why = ""
+      var certs: seq[H3SniCert]          # the default one, then those of the hosts
       try:
-        var hosts: seq[H3SniCert]
-        for e in req.sni: hosts.add toH3SniCert(e)
-        ok = ngReloadCert(toH3SniCert(SniCert(material: req.material)), hosts,
-                          req.clientCa)
+        certs.add toH3SniCert(SniCert(material: move req.material))
+        for e in req.sni.mitems: certs.add toH3SniCert(move e)
+        ok = ngReloadCert(certs[0], certs.toOpenArray(1, certs.high), req.clientCa)
         if not ok: why = ngLastError()
       except CatchableError as err:
         ok = false
         why = err.msg
+      for c in certs.mitems:
+        wipe c.certPem
+        wipe c.keyPem
+        wipe c.pkcs12
+        wipe c.keyPassword
       if not ok:
         # The reason comes from the shim (makeCtx's own diagnosis, or the
         # per-host context that refused to build), so the operator learns what

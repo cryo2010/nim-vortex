@@ -186,7 +186,7 @@ WebSocket client: upgrade handshake + full RFC 6455 frame codec), `tests/wspeer.
 | `test_tls_advanced.nim` | PKCS#12 bundles, mTLS client-cert verification, and SNI |
 | `test_tls_polish.nim` | Wildcard SNI, max TLS version cap, OCSP stapling |
 | `test_tls_reload.nim` | Certificate hot-reload for new h1/h2 connections (`reloadTls`) |
-| `test_tls_reload_h3.nim` | Certificate hot-reload for HTTP/3 (QUIC), cross-thread reload signal |
+| `test_tls_reload_h3.nim` | Certificate hot-reload for HTTP/3 (QUIC), cross-thread reload signal, no copies of the keys left in memory |
 | `test_tls_client_ca_reload.nim` | Client CA (mTLS) rotation through `reloadTls` (#432) over h1, h2 and h3: from memory and from a file, default and SNI contexts, rejected bundles, and saved TCP sessions of a dropped CA. The h3 session half is in `test_h3_tls_ctx.nim` |
 | `test_tls_client_identity.nim` | `req.clientCert` / `req.clientCertSubject` (#432) over h1, h2 and h3, in the handler and in a `blocking:` body: every SAN kind, long subjects, embedded NULs and malformed names, resumed sessions |
 | `test_tls_h3_material.nim` | TLS key/cert material matrix (files, in-memory PEM, encrypted keys) actually reaching the HTTP/3 (QUIC) engine, not just h1 |

@@ -1522,9 +1522,8 @@ proc ngTimeoutMs*(): int =
 proc ngReloadCert*(default: H3SniCert, sni: openArray[H3SniCert],
                    clientCaPem: string): bool =
   ## Rotate this loop's QUIC certificate. `default` is the material of the default
-  ## certificate, whatever its host. A non-empty `sni` replaces the per-host set
-  ## wholesale, host names included, which is the reloadTls(sni = ...) override
-  ## (#356); empty means "rebuild the configured per-host material". A non-empty
+  ## certificate, whatever its host, and `sni` that of all per-host ones, host names
+  ## included (#356): the engine keeps none that it could use instead. A non-empty
   ## `clientCaPem` replaces the client CA in every context (#432). The shim
   ## builds the replacement contexts and installs them only if everything
   ## loaded, so false means nothing changed; ngLastError says why.

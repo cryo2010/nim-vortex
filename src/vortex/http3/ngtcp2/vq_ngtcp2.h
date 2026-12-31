@@ -223,15 +223,11 @@ void      vq_engine_free(VqEngine *e);
  * same transaction, and a failure anywhere leaves every context as it was.
  *
  * `def` is the material of the default certificate, both halves of it (its `host` is
- * not used); NULL rebuilds from what the engine has, reading files again. reloadTls()
- * always gives it, as the bytes that the TCP listener took (requestCertReload): read
- * here, a loop and a tick later, the files could have changed again.
- *
- * `sni`/`sni_len`, when non-empty, REPLACE the per-host set wholesale, host names
- * included. An empty set rebuilds the configured per-host material instead; there is
- * no spelling for "drop every host", matching the TCP path. All entries are borrowed
- * for the call; the shim copies what it keeps, and keeps nothing unless the whole
- * reload succeeded.
+ * not used), and `sni`/`sni_len` that of every per-host one: the set there is from now
+ * on, host names included. reloadTls() gives the bytes that the TCP listener took
+ * (requestCertReload): read here, a loop and a tick later, the files could have
+ * changed again. All is borrowed for the call. The engine keeps no material, only the
+ * contexts and the names, and nothing at all unless the whole reload succeeded.
  *
  * `client_ca_pem`, when non-empty, replaces the client CA bundle of the default
  * and every per-host context (#432); NULL/empty rebuilds from the configured one,

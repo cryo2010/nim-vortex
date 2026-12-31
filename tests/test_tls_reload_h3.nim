@@ -270,8 +270,47 @@ suite "reloadTls(sni = ...) rotates the h3 per-host set too (#356)":
       # instead of being served its retired certificate indefinitely.
       check "default.vortex" in h3HostSubject(srv.port, "one.example.com")
       check "default.vortex" in h3Subject(srv.port)
+      # A bare reload keeps that set, for the loops too.
+      check srv.reloadTls()
+      sleep(1500)
+      check "two.vortex" in h3HostSubject(srv.port, "two.example.com")
     else:
       echo "    (h3 assertions skipped: no HTTP/3-capable curl)"
+
+when (defined(macosx) or defined(linux)) and not defined(useMalloc):
+  # (With that, a sanitizer maps more memory than can be searched.)
+  {.compile: "vq_memscan.cpp".}
+  proc memscan(masked: ptr char, n: cint): cint {.importc: "vq_memscan", cdecl.}
+
+  suite "private keys in memory":
+    test "a reload leaves no more copies of the key than there were":
+      let certM = dir / "m.pem"
+      let keyM = dir / "mkey.pem"
+      genCert(certM, keyM, "memory.vortex")
+      genCert(dir / "mhost.pem", dir / "mhost.key", "host.vortex")
+      proc needle(path: string): string =
+        ## 40 characters from the middle of the key.
+        var pem = readFile(path)
+        for i in 0 ..< 40: result.add char(ord(pem[pem.len div 2 + i]) xor 0xa5)
+        wipe pem
+      var keys = [needle(keyM), needle(dir / "mhost.key")]
+      proc copies(): int =
+        for k in keys.mitems: result += int(memscan(addr k[0], cint(k.len)))
+      var srv = newVortex(RequestHandler(proc(req: Request, res: Response) {.gcsafe.} =
+                        res.send(Http200, "ok")),
+                        initVortexConfig(numThreads = 3, certFile = certM,
+                          keyFile = keyM, sni = @[SniCertEntry(
+                            host: "host.example.com", certFile: dir / "mhost.pem",
+                            keyFile: dir / "mhost.key")])).start(0)
+      sleep 300
+      let before = copies()            # give or take what freed blocks still hold
+      check before > 0                 # OpenSSL leaves some when it reads a file
+      for _ in 1 .. 3:
+        check srv.reloadTls()
+        sleep 1500
+      check copies() <= before + 3
+      srv.close()
+      check copies() <= before + 3
 
 removeDir(dir)
 echo "h3 cert reload ok"
