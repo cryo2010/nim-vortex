@@ -368,6 +368,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   running: 100,000 after 0.2 seconds. At the limit the next request, over HTTP/1.1 too,
   waits until a handler of its connection ends. The rest of the connection goes on.
   (#CAP)
+- chronos: a Defect that an `{.async.}` handler raises after an `await` is answered 500,
+  or closes the WebSocket with 1011, and `onError` gets it as an `AsyncBodyDefect`, as
+  with asyncdispatch. The handler never ended before, and the client got no answer. This
+  replaces what #423 says of such handlers below. (#DEF)
+- chronos: a handler that is cancelled before it has answered is answered 500. Its client
+  got no answer. (#DEF)
+- HTTP/1.1 over TLS: pipelined requests could be left unread, and the connection stall,
+  if they arrived in one piece behind a request that others had to wait for. (#TLS)
 - A request that `responseTimeout` had answered 503 while it was queued could still have
   its handler called. (#CAP)
 - HTTP/3: a connection that is about to be closed for what its client did no longer

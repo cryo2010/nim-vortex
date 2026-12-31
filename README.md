@@ -1928,8 +1928,9 @@ let config = initVortexConfig(
 - An exception from the hook is logged and dropped.
 - An error the application catches itself is not reported, and neither is a
   `RequestGoneError` because the client left.
-- chronos never hands a Defect raised after an `await` to the future that awaits
-  it. That one is only logged, without its request, whose client gets an answer only
+- With chronos, a Defect raised after an `await` arrives as an `AsyncBodyDefect` whose
+  `parent` is the Defect. One in a detached task, or behind a combinator such as
+  `allFutures`, is only logged, without its request, whose client gets an answer only
   if `responseTimeout` is set.
 
 ### Server lifecycle

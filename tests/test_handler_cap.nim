@@ -141,7 +141,7 @@ proc config(tls: bool, streams = cap, responseTimeout = 0, bodyTimeout = 30,
                             responseTimeout = responseTimeout,
                             keepAliveTimeout = keepAliveTimeout,
                             onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
-    if e.msg != "as a test":
+    if "as a test" notin e.msg:
       echo "    reported: ", e.name, ": ", e.msg
       discard faults.fetchAdd(1))
   when not defined(plainHttp):

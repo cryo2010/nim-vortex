@@ -97,6 +97,13 @@ proc reportFailure(ws: WebSocket, fut: Future[void]) =
   if ws.core.ordinaryFailure(fut.error):
     reportWsError(ws.core, ws.fd, ws.stream, fut.error)
 
+proc brokeOff(req: Request, fut: Future[void]): bool =
+  ## Did the body end without having done its part? One that was cancelled (chronos)
+  ## has failed only if the request is still open, as nobody else answers it then.
+  when compiles(fut.cancelled):
+    if fut.cancelled: return not response(req).ended
+  fut.failed
+
 proc watch(req: Request, fut: Future[void]) =
   ## Attach completion handling to a running future: 500 on failure,
   ## then flush/resume the connection.
@@ -110,7 +117,7 @@ proc watch(req: Request, fut: Future[void]) =
     # Completed without suspending (httpbeast's nil-future case): any
     # send already ran inline during dispatch, so skip the callback
     # queue and the kick.
-    if fut.failed:
+    if req.brokeOff(fut):
       req.reportFailure(fut)
       req.failRequest()
     return
@@ -119,11 +126,12 @@ proc watch(req: Request, fut: Future[void]) =
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
   req.core.handlerWaits key          # the request stays readable (#492)
   onCompleted(watched):
-    if watched.failed:
+    let failed = target.brokeOff(watched)
+    if failed:
       forgetReported()
       target.reportFailure(watched)
     target.core.handlerDone key
-    complete(target, watched.failed)
+    complete(target, failed)
 
 template doAsync*(req: Request, body: untyped) =
   ## Run `body` asynchronously on the loop thread; it must eventually

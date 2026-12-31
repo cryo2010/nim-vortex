@@ -1886,6 +1886,33 @@ block:
       # bound leaves headroom for a loaded host.
       check (getMonoTime() - t0).inMilliseconds < 2500
 
+# --- a handler that is cancelled (chronos) ------------------------------------
+
+when defined(vortexChronos):
+  proc hCancelled(req: Request, res: Response) {.async.} =
+    ## What it awaits is cancelled: at once, after an await, or once it has answered.
+    let how = req.param("how")
+    if how == "answered": res.send(Http200, "answered")
+    let work = sleepAsync(60_000.milliseconds)
+    if how != "now": await sleepMs(5)
+    work.cancelSoon()
+    await work
+
+  block:
+    let router = newRouter()
+    router.get("/cancelled/:how", hCancelled)
+    var srv = newVortex(router.toHandler, initVortexConfig(numThreads = 1)).start(0)
+    suite suiteName & " (a cancelled handler)":
+      test "answers 500, unless it had answered":
+        let s = connectTimeout(srv.port, 3000)
+        defer: s.close()
+        for (how, status) in {"now": "500", "later": "500", "answered": "200"}:
+          s.send("GET /cancelled/" & how & " HTTP/1.1\r\nHost: x\r\n\r\n")
+          let r = s.readHttpResponse(2000)
+          check r.ok
+          check r.head.startsWith("HTTP/1.1 " & status)
+    srv.close()
+
 # --- an idle loop thread with live long timers (#417) -------------------------
 #
 # A timer nobody waits on (a detached heartbeat, the leftover timer of a
