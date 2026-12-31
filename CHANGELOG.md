@@ -426,6 +426,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   came. It is called on the next pass of the loop, as over HTTP/2 and HTTP/3, or once
   the responses before it have left. If it raises before there is a head, the request
   is answered `500` instead of never (#574).
+- Over HTTP/1.1 a `res.onDrain` callback that registers itself again before `sendHead`
+  went on for ever after its client had left. It gets 16 more calls once the client has
+  closed its side of the connection, which is all that HTTP/1.1 shows of a client that
+  leaves (#574).
 - An HTTP/1.1 response that is cut (`res.abort`, a handler that raises after the
   head, a file that ends early) no longer takes the end of the responses before it
   along, when the client is slow to read a pipeline: those arrive whole, and then
@@ -3124,6 +3128,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     nothing queued the callback runs on the next pass of the loop, as over HTTP/2 and
     HTTP/3. A producer that sends the head later has to register again, or after it.
     (#574)
+  - Over HTTP/1.1 a client that closes only its sending side looks like one that has
+    left. A handler that waits by registering `res.onDrain` again and again before
+    `sendHead`, or a body sink again and again after the body, is not called any more
+    after 16 calls. Wait on a timer or a post to the loop instead. (#574)
   - `return` in a `res.stream`, `res.withSse` or async `req.stream` block ends the
     response in full. To cut it, raise or call `res.abort()`. (#577)
   - `GET https://host/path` over plaintext HTTP/1.1 is answered 421, unless the peer is in

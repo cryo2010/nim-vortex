@@ -297,6 +297,8 @@ type
                               ## LoopCore.drainKicks, so a burst of onDrain
                               ## registrations queues one kick, not one each
                               ## (cleared when runDrainKicks consumes it, #403)
+    drainsForNobody*: int     ## HTTP/1: onDrain calls before a head, since the
+                              ## client closed its side
     reqStreaming*: bool       ## dispatched early; body flows to onBody
     onBodyCb*: BodyCb         ## inbound streaming sink (req.onBody). Cleared
                               ## as its last=true call is made, so a sink sees
@@ -2302,6 +2304,7 @@ proc resetRequest*(rs: var RequestState) =
   rs.responded = false
   rs.fileAnswer = false
   rs.waitSince = 0
+  rs.drainsForNobody = 0
   rs.urlCached = false
   rs.queryCached = false
   rs.jsonCached = false

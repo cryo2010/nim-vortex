@@ -3238,7 +3238,9 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## its own callback without recursing; but it can fire synchronously inside a
   ## LATER `res.write` on the same response, whose flush runs the drain path. A
   ## producer that re-registers from its callback without writing is fired
-  ## again on every loop pass while drained (effectively a setImmediate). A
+  ## again on every loop pass while drained (effectively a setImmediate), but over
+  ## HTTP/1.1 only a few times more once the client has closed its side and there is
+  ## no head yet. A
   ## later registration replaces an unfired one, but no `await res.drained()`.
   ##
   ## Ending the response fires one still pending, on every protocol (#408):
@@ -3357,6 +3359,14 @@ proc runDrainKicks*(core: ptr LoopCore): int {.discardable, raises: [].} =
         c.respBackedUp = true
         continue
       c.respBackedUp = false
+      if c.peerHalfClosed and not c.rs.respStreaming and
+          c.rs.onRespDrain.waiters.len == 0:
+        # One that registers itself again each time would go on for a client that
+        # has gone, which over HTTP/1.1 may show only by its FIN.
+        inc c.rs.drainsForNobody
+        if c.rs.drainsForNobody > maxCallDepth:
+          core.letGo c.rs.onRespDrain
+          continue
       if not core.callDrain(c.rs.onRespDrain, fd, gen, 0): cut()
     except Exception: cut()
   int(core.drainFires - fires)

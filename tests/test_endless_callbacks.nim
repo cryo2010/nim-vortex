@@ -99,7 +99,7 @@ for (name, curl, scheme) in protocols:
     teardown:
       srv.close()
 
-    for path in ["/sink", "/sinks", "/read"]:
+    for path in ["/sink", "/sinks", "/drain", "/read"]:
       test path & ": others are answered, and no memory is lost":
         let client = startProcess("/bin/sh", args = ["-c", "exec " &
           command(path, "-m 3 -d hello")], options = {})
