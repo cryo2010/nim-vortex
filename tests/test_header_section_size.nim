@@ -134,7 +134,7 @@ suite "maxHeaderSize on HTTP/2":
     check fs.count(ftRstStream) == 0
     c.close()
 
-  test "a field for each cookie, as browsers send them (#569)":
+  test "a field for each cookie, as browsers send them (#548)":
     var c = newH2TestConn(srv.port)
     var f = ""
     f.addRequest(1, head("POST", "/fields") & split, endStream = false)
@@ -282,7 +282,7 @@ when not defined(plainHttp):
         check c.closed == -1
       c.close()
 
-    test "a field for each cookie, as browsers send them (#569)":
+    test "a field for each cookie, as browsers send them (#548)":
       let c = h3Connect(port)
       check c.finish(c.start(headers(request("POST", "/fields", split)) &
                              headers(split))).body == splitTold

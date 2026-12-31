@@ -508,7 +508,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   twice. (#569)
 - The `cookie` fields of an HTTP/2 or HTTP/3 request, of which browsers send one for each
   cookie, are joined to one, as RFC 9113 requires: `req.header("cookie")` had the first
-  cookie only. `req.cookies` was right. (#569)
+  cookie only. `req.cookies` was right. (#548)
 - An HTTP/2 connection that opened no new request was ended with `ENHANCE_YOUR_CALM` at its
   1000th PING, however slowly they came and though WebSocket messages or events went to
   and fro. A tenth of `maxControlFrames` now comes back each second, and a PING for each
