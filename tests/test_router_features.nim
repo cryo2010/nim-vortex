@@ -118,6 +118,7 @@ suite "router: targets that are not a plain path":
       if f.typ == 0: body.add f.payload        # DATA
     checkpoint body
     check "|http|false|" in body
+    check seen.recv == ("/where/loop", "", "")      # its host is in :authority
 
   test "absolute-form over HTTP/1.0 gives a request the Host that it lacks":
     for how in ["loop", "worker"]:
