@@ -406,6 +406,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   204 by the router; it was a 404, or went to a route like `/*`. (#555)
 - `Transfer-Encoding: chunked` with a parameter, as in `chunked;a=b`, is answered 400.
   (#555)
+- `high(int)` means unlimited for every limit and timeout, as documented. With it as
+  `shutdownGrace` or `listenBacklog` the server did not start (`OverflowDefect`,
+  `RangeDefect`); as `h3StreamWindow`, `h3ConnWindow` or `maxConcurrentStreams` the first
+  HTTP/3 connection ended the process; and as `h2StreamWindow` it sent HTTP/2 clients a
+  window size that they refuse. A negative value is now refused at start for every numeric
+  setting, by name; it was for some, while a negative `writeTimeout` or `wsPingInterval`
+  silently turned the timeout off. (#553)
 - `reloadTls` or `lastTlsReloadError` on one thread while another closed the server read the
   TLS configuration that `close()` had freed, which could crash the process. A reload that
   has begun now completes first; once the server is closed `reloadTls` returns false and
@@ -2880,6 +2887,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - What may need a look when upgrading, each described under Fixed:
+  - A negative value is refused at start for every numeric setting, a negative
+    `writeTimeout` or `wsPingInterval` included: 0 turns those off. (#553)
   - `Forwarded` from a trusted proxy is ignored unless `forwardedHeaders` is set to it, and
     the last `X-Forwarded-Host` / `-Proto` value counts, not the first. (#552)
   - `res.write` returns false also to give other connections a turn, and `onDrain`

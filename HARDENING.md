@@ -153,7 +153,8 @@ that answers. For many sockets with little to compress, leave the flag out or se
 ### Timeouts
 
 In seconds, on a clock that counts whole ones: a timeout is never early, and up to
-about two seconds late.
+about two seconds late. `high(int)`, here and for the limits above, means unlimited. A
+negative value is refused at start, for every numeric setting.
 
 | Setting | Default | Purpose |
 |---------|---------|---------|

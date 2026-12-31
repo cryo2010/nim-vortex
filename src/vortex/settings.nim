@@ -194,6 +194,7 @@ type
                                   ## Should be >= h3StreamWindow.
 
     # Timeouts (seconds; 0 disables). Never early, up to about two seconds late.
+    # Here and above high(int) means unlimited; no number may be negative.
     headerTimeout*: int       ## from first byte of a request to end of headers
     bodyTimeout*: int         ## from end of headers to end of body
     keepAliveTimeout*: int    ## idle time between requests, not counting the time a

@@ -320,21 +320,33 @@ proc validateConfig(s: VortexConfig) =
       "maxTlsVersion (TLS 1.2) cannot be served over HTTP/3, which requires " &
       "TLS 1.3. Set http3 = false to keep the TLS 1.2 ceiling, or raise " &
       "maxTlsVersion.")
-  # Report the first offending field by name rather than a bare "a setting is
-  # negative", and add new numeric settings here as they appear.
-  for (name, val) in [
-      ("maxHeaderSize", s.maxHeaderSize), ("maxBodySize", s.maxBodySize),
-      ("maxWsMessageSize", s.maxWsMessageSize), ("headerTimeout", s.headerTimeout),
-      ("maxWsSendBacklog", s.maxWsSendBacklog),
-      ("maxWsReceiveQueue", s.maxWsReceiveQueue),
-      ("bodyTimeout", s.bodyTimeout), ("keepAliveTimeout", s.keepAliveTimeout),
-      ("responseTimeout", s.responseTimeout), ("shutdownGrace", s.shutdownGrace),
-      ("drainDelay", s.drainDelay),
-      ("maxConnections", s.maxConnections), ("numThreads", s.numThreads),
-      ("workerThreads", s.workerThreads)]:
-    if val < 0:
-      raise newException(CatchableError,
-        "setting '" & name & "' must not be negative (got " & $val & ")")
+  # Whatever is a number: no setting has a use for a negative one.
+  for name, val in fieldPairs(s):
+    when val is int:
+      if val < 0:
+        raise newException(CatchableError,
+          "setting '" & name & "' must not be negative (got " & $val & ")")
+
+proc withinBounds(s: VortexConfig): VortexConfig =
+  ## A value like high(int) says unlimited, but what the loops and the protocols do
+  ## with it has its bounds: a time is added to the clock, or multiplied to
+  ## nanoseconds, and a window has only so many bits on the wire. So it is replaced by
+  ## one that nothing overflows and that nobody will tell from no limit (#553).
+  result = s
+  for name, val in fieldPairs(result):
+    when val is int:
+      const limit = case name
+        of "headerTimeout", "bodyTimeout", "keepAliveTimeout", "responseTimeout",
+           "writeTimeout", "wsPingInterval", "wsPongTimeout", "shutdownGrace",
+           "drainDelay", "shutdownHardTimeout":
+          1_000_000_000                      # seconds, 31 years
+        of "listenBacklog", "maxConcurrentStreams", "maxResetStreams",
+           "maxControlFrames", "h2StreamWindow", "h2ConnWindow":
+          int(high(int32))                   # listen(2); RFC 9113 6.5.2, 6.9
+        of "h3StreamWindow", "h3ConnWindow":
+          1 shl 60                           # RFC 9000 16: a varint has 62 bits
+        else: high(int)
+      val = min(val, limit)
 
 proc teardownResources(server: var Server) =
   ## Free every shared resource a Server owns, in one place, and null the handles
@@ -378,14 +390,15 @@ proc teardownResources(server: var Server) =
       free(cast[ptr Handover](server.handover))
       server.handover = nil
 
-proc startServer(handler: RequestHandler, settings: VortexConfig,
+proc startServer(handler: RequestHandler, config: VortexConfig,
                  streamRoute: StreamRouteCb,
                  closures: openArray[ptr pointer]): Server =
   ## Internal: bind, start loops + workers in the background, return immediately.
   ## The public entry point is the `Vortex` object (`newVortex`, `serve`,
   ## `start`) at the bottom of this module. `closures` are where the
   ## environments of the application's are kept, for `share`.
-  validateConfig(settings)
+  validateConfig(config)
+  let settings = config.withinBounds
   signal(SIGPIPE, SIG_IGN)   # a mid-response client reset must not kill us
                              # (OpenSSL's raw write on Linux has no MSG_NOSIGNAL)
   result.handler = cast[RawClosure](handler)     # `handler` outlives the loops:
