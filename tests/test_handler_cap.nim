@@ -47,6 +47,10 @@ proc work(gate: int) {.async.} =
 proc gateOf(req: Request): int =
   parseInt(req.query.getOrDefault("gate", "0"))
 
+proc defective() {.async.} =
+  await nap(1)
+  raise newException(IndexDefect, "as a test")
+
 proc streamed(req: Request, res: Response) {.async.} =
   let gate = req.gateOf
   res.sendHead(Http200, "text/plain")
@@ -54,6 +58,8 @@ proc streamed(req: Request, res: Response) {.async.} =
   if req.path == "/raise": raise newException(ValueError, "as a test")
   when defined(vortexChronos):
     if req.path == "/cancel": raise newException(CancelledError, "as a test")
+  if req.path == "/defect": raise newException(IndexDefect, "as a test")
+  if req.path == "/nested": await defective()
   res.finish()
 
 proc after(req: Request, res: Response) {.async.} =
@@ -114,6 +120,8 @@ let app = newVortex()
 app.get("/streamed", streamed)
 app.get("/raise", streamed)
 app.get("/cancel", streamed)
+app.get("/defect", streamed)
+app.get("/nested", streamed)
 app.get("/after", after)
 app.post("/after", after)
 app.get("/now", now)
@@ -428,7 +436,7 @@ for h3 in [false, true]:
           open[2].store(false)
           quick.store(0)
 
-    for path in ["/raise", "/cancel"]:
+    for path in ["/raise", "/cancel", "/defect", "/nested"]:
       if path == "/cancel" and not defined(vortexChronos): continue
       test "handlers that end by " & path:
         withPeer(h3, config(h3)):

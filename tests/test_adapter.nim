@@ -2428,11 +2428,10 @@ block:
 #
 # chronos's async transform does not catch a Defect (not even under
 # handleException): one raised after an await leaves the continuation inside
-# the pump's poll and the body's future never completes. The pump catches it
-# like a detached task's failure, but must say what it is, since the request it
-# was answering gets nothing until its timeout. A doAsync: body is the
-# adapter's own closure, which turns the Defect into a failed future and so a
-# 500, as the asyncdispatch transform does for any async body.
+# the pump's poll and the body's future never completes. The pump finds that body
+# and has it fail, so that whoever awaits it goes on and the request gets its 500,
+# as the asyncdispatch transform does for any async body. One it cannot find, in a
+# detached task or behind a combinator's future, it reports as what it is.
 
 proc hGoneFuture(req: Request, res: Response) {.async.} =
   # The await ends with the client, not with a timer.
@@ -2509,6 +2508,28 @@ proc hDefectAfterAwait(req: Request, res: Response) {.async.} =
   await sleepMs(1)
   raise newException(IndexDefect, "handler defect (#423)")
 
+proc defective(): Future[int] {.async.} =
+  await sleepMs(1)
+  raise newException(IndexDefect, "nested defect")
+
+proc hNestedDefect(req: Request, res: Response) {.async.} =
+  ## Whoever awaits the body gets to clean up, and may catch it.
+  var cleaned = 0
+  try:
+    try: discard await defective()
+    finally: inc cleaned
+  except CatchableError, Defect: inc cleaned
+  res.send(Http200, "cleaned " & $cleaned)
+
+proc hDefectWs(req: Request, res: Response) {.async.} =
+  let ws = req.acceptWebSocket()
+  ws.messages(msg): discard await defective()
+
+proc hDetachedDefect(req: Request, res: Response) {.async.} =
+  let task = defective()
+  await sleepMs(20)
+  res.send(Http200, "detached " & $task.finished)
+
 proc hDoAsyncDefect(req: Request, res: Response) {.gcsafe.} =
   req.doAsync:
     await sleepMs(1)
@@ -2535,10 +2556,13 @@ block:
   let defRouter = newRouter()
   defRouter.get("/defect", hDefectAfterAwait)
   defRouter.get("/doasync", hDoAsyncDefect)
+  defRouter.get("/nested", hNestedDefect)
+  defRouter.get("/detached", hDetachedDefect)
+  defRouter.ws("/ws", hDefectWs)
   defRouter.get("/alive", hAlive)
   var defSrv = newVortex(defRouter.toHandler,
                          initVortexConfig(numThreads = 1)).start(0)
-  defer: defSrv.close()   # chronos: waits out the 3 s drain for the lost future
+  defer: defSrv.close()
 
   proc defGet(path: string, ms = 2000): HttpResp =
     try:
@@ -2555,21 +2579,33 @@ block:
       check r.ok and r.head.startsWith("HTTP/1.1 500")
       check defGet("/alive").body == "alive"
 
-    test "a handler's Defect after an await is reported and the loop serves on (#423)":
+    test "a handler's Defect after an await answers 500 (#423)":
       var r: HttpResp
       let log = captureStderr:
-        r = defGet("/defect", 300)
+        r = defGet("/defect")
         sleep(50)
-      when defined(vortexChronos):
-        # The handler's future never completes: no response, but the loop says
-        # why, under its own line rather than as a detached task's failure.
-        check not r.ok
-        check "async adapter: an async body raised a Defect past an await" in log
-        check "IndexDefect: handler defect (#423)" in log
-        check "a detached task failed" notin log
-      else:
-        check r.ok and r.head.startsWith("HTTP/1.1 500")
+      check r.ok and r.head.startsWith("HTTP/1.1 500")
+      check "GET /defect failed: " in log
+      check "handler defect (#423)" in log
+      check "async adapter" notin log
       check defGet("/alive").body == "alive"
+
+    test "a Defect in what a handler awaits goes to that handler":
+      check defGet("/nested").body == "cleaned 2"
+      let s = openWs(defSrv.port, "/ws").sock
+      s.sendText("hi")
+      let f = s.recvFrame()
+      check f.op == 0x8 and f.payload.startsWith("\x03\xf3")    # 1011
+      s.close()
+
+    test "a Defect that nobody awaits is reported":
+      var r: HttpResp
+      let log = captureStderr: r = defGet("/detached")
+      when defined(vortexChronos):
+        check r.body == "detached false"
+        check "async adapter: an async body raised a Defect past an await" in log
+        check "IndexDefect: nested defect" in log
+      else: check r.body == "detached true"
 
 suite suiteName & " (failure summary, #423)":
   test "the log line stops at the runtime's traceback and is capped":

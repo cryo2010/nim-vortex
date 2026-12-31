@@ -56,19 +56,19 @@
 ## future, not even under `-d:chronosHandleException` or
 ## `{.async: (handleException: true).}` (both cover `Exception`, and chronos
 ## re-raises a Defect ahead of that). A Defect raised after an `await` leaves
-## the continuation inside the pump's poll, and that future never completes. In
-## a `doAsync:` body the adapter catches it and answers 500 (1011 on a
-## WebSocket). In a router-registered `{.async.}` handler, which is the app's
-## own proc, it cannot: the loop logs it (`vortex: async adapter: an async body
-## raised a Defect past an await ...`) and carries on, but that request gets no
-## response until its timeout, and a graceful shutdown waits out its 3 s async
-## drain for it. Catch a Defect you can expect (an IndexDefect from a bounds
-## check) in the handler, or run that code in a `doAsync:` block.
+## the continuation inside the pump's poll, and that future never completes. The
+## adapter fails it then (failRaised), with an `AsyncBodyDefect`: whoever awaits
+## it goes on, and a handler that does not catch that answers 500 (1011 on a
+## WebSocket). It finds the body by following what the handler awaits, so not one
+## behind a future of another kind (`withTimeout`, `allFutures`) or in a detached
+## task: that Defect is logged (`vortex: async adapter: an async body raised a
+## Defect past an await ...`), and its future stays unfinished. Catch a Defect
+## that you can expect there.
 
 import pkg/chronos
 import pkg/chronos/selectors2 as chronosSelectors   # close(Selector) for teardown
 import pkg/chronos/config as chronosConfig          # chronosStrictReentrancy
-import std/[httpcore, tables, deques, macros, heapqueue]
+import std/[httpcore, tables, sets, deques, macros, heapqueue]
 import ../connection
 import ../loops
 import ../request
@@ -88,6 +88,8 @@ var pendingOps {.threadvar.}: int
 # (an inbound WebSocket message, a request-body chunk) rather than on anything
 # chronos itself drives. See trackParked and the pump's early exit.
 var parkedOps {.threadvar.}: int
+# The futures that pendingOps counts, by address: see failRaised.
+var watched {.threadvar.}: Table[pointer, FutureBase]
 
 proc noop(arg: pointer) {.gcsafe, raises: [].} = discard
 
@@ -160,6 +162,36 @@ proc onIoReady() {.nimcall, gcsafe.} =
   ## LoopCore.hooks.ioReadyHook.
   {.gcsafe.}: ioReady = true
 
+type AsyncBodyDefect* = object of CatchableError
+  ## A Defect that an async body raised, as the failure of that body's future
+  ## (`parent` holds the Defect). See runAsyncBody and failRaised.
+
+proc asyncBodyDefect(e: ref Exception): ref AsyncBodyDefect =
+  (ref AsyncBodyDefect)(msg: $e.name & ": " & e.msg, parent: e)
+
+proc failRaised(e: ref Exception): bool =
+  ## A body raised the Defect `e` after an await, and its future is left pending:
+  ## fail that, so that the handler ends. It would hold its place in AsyncHandlers
+  ## for as long as its connection lives. False if no watched future waits for it.
+  ##
+  ## The body is the one at the end of a chain of awaits that waits for nothing any
+  ## more, with no continuation queued either.
+  var queued: HashSet[pointer]
+  for callback in getThreadDispatcher().callbacks: queued.incl callback.udata
+  for handler in watched.values:
+    var fut = handler
+    while fut.internalChild != nil and not fut.internalChild.finished:
+      fut = fut.internalChild
+    if fut.finished or fut.internalClosure == nil or cast[pointer](fut) in queued:
+      continue
+    # `fail` is for a Future[T] only, and touches nothing of the T.
+    cast[Future[void]](fut).fail(asyncBodyDefect(e))
+    try:
+      fut.internalClosure = nil        # as chronos does with one that has ended
+      fut.internalChild = nil
+    except Exception: discard          # from the destructor of what it captured
+    return true
+
 proc pollOnce() =
   ## One non-blocking chronos pass. chronos derives its backend-poll timeout
   ## from the next timer, so queue a callback first: a pending callback forces
@@ -177,10 +209,9 @@ proc pollOnce() =
   ## Any other raise is a Defect an `{.async.}` body raised after an await:
   ## chronos's async transform re-raises a Defect instead of failing the
   ## future (with or without `handleException`), so it leaves the
-  ## continuation's callback here and that future never completes. It is
-  ## logged as what it is (noteAsyncDefect); a router-registered `{.async.}`
-  ## handler is the app's own proc, so the adapter cannot turn it into a 500
-  ## as it does for a doAsync: body (runAsyncBody).
+  ## continuation's callback here and that future never completes: failRaised
+  ## has it fail. One that it cannot find is logged as what it is
+  ## (noteAsyncDefect).
   ioReady = false
   callSoon(noop)
   try:
@@ -188,7 +219,7 @@ proc pollOnce() =
   except FutureDefect as e:
     noteDetachedFailure(e)
   except Exception as e:
-    noteAsyncDefect(e)
+    if not failRaised(e): noteAsyncDefect(e)
 
 proc ioRegistered(): bool =
   ## Without a pollable selector fd (not nestedSelector): the dispatcher watches
@@ -341,18 +372,22 @@ proc teardown() {.nimcall, gcsafe.} =
       pollOnce()
       inc spins
     releaseDispatcher()
+    reset(watched)
     dispatcherLive = false
     GC_fullCollect()
 
 # --- backend primitives for the shared adapter body (adapterimpl.nim) --------
 
-proc trackPending() {.inline.} =
+proc trackPending(fut: FutureBase) {.inline.} =
   ## Count one future as outstanding so the pump keeps spinning chronos each pass
   ## until it completes. Paired with untrackPending.
   noteDispatcher()
   inc pendingOps
-proc untrackPending() {.inline.} = dec pendingOps
+  watched[cast[pointer](fut)] = fut
+proc untrackPending(fut: pointer) {.inline.} =
   ## The completion half of trackPending.
+  dec pendingOps
+  watched.del fut
 
 proc trackParked() {.inline.} = inc parkedOps
   ## Contract shared with the asyncdispatch backend: one outstanding future has
@@ -374,9 +409,10 @@ template onCompleted(fut, body: untyped) =
   ## shutdown's watchedPending (its pump reads the dispatcher's own state).
   ## Callers in adapterimpl rely only on the "run body on completion" half;
   ## this pump-scheduling side is the backend's.
-  trackPending()
+  trackPending(fut)
+  let tracked = cast[pointer](fut)
   fut.addCallback proc (arg: pointer) {.gcsafe, raises: [].} =
-    untrackPending()
+    untrackPending(tracked)
     try:
       body
     except Exception:
@@ -392,13 +428,6 @@ proc completeSoon(fut: Future[void]) =
   noteDispatcher()
   callSoon(proc (arg: pointer) {.gcsafe, raises: [].} =
     if not fut.finished: fut.complete())
-
-type AsyncBodyDefect* = object of CatchableError
-  ## A Defect a doAsync: body raised, as the failure of that body's future
-  ## (`parent` holds the Defect). See runAsyncBody.
-
-proc asyncBodyDefect(e: ref Defect): ref AsyncBodyDefect =
-  (ref AsyncBodyDefect)(msg: $e.name & ": " & e.msg, parent: e)
 
 template runAsyncBody(body: untyped): untyped =
   ## Immediately-invoked async closure (chronos's `{.async.}` procs are

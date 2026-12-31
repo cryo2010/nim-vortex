@@ -15,7 +15,7 @@
 ## catch a Defect (it re-raises it eagerly, even under `handleException`), so a
 ## Defect an `{.async.}` body raises after an `await` leaves the continuation's
 ## callback, inside the same poll, and that body's future never completes. The
-## pump cannot tell which future it was, so it reports that one under its own
+## pump has it fail if a handler awaits it, and otherwise reports it under its own
 ## line (noteAsyncDefect).
 
 import std/[monotimes, strutils]
@@ -83,15 +83,13 @@ proc noteDetachedFailure*(e: ref Exception) {.gcsafe.} =
       failureSummary(e) & " [" & $detached.count & " on this loop thread so far]")
 
 proc noteAsyncDefect*(e: ref Exception) {.gcsafe.} =
-  ## Report a Defect chronos let out of an async body's continuation (#423):
-  ## not a detached task's FutureDefect, so it came from a watched handler or a
-  ## task the app awaits, whose future now never completes.
+  ## Report a Defect chronos let out of an async body's continuation (#423) that no
+  ## handler was found to await: its future now never completes.
   {.gcsafe.}:
     if not due(asyncDefects): return
     opLog("async adapter: an async body raised a Defect past an await " &
       "(the loop carries on): " & $e.name & ": " & failureSummary(e) &
       " -- chronos does not catch Defects, so that body's future never " &
-      "completes and a request it was answering gets no response until its " &
-      "timeout; catch it in the body, or run the code in a doAsync: block, " &
-      "which answers 500 [" & $asyncDefects.count &
+      "completes, nor does what waits for it; catch it in the body [" &
+      $asyncDefects.count &
       " on this loop thread so far]")
