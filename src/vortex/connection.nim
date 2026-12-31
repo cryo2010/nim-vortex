@@ -2031,6 +2031,8 @@ proc fillH1(c: ptr Connection) =
   if c.parser.minor == 0: info.protocol = HttpProtocol.Http10
   for h in c.parser.headers:
     info.headers.add (slice(h.nameStart, h.nameLen), slice(h.valStart, h.valLen))
+  let added = c.parser.addedHost
+  if added.len > 0: info.headers.add ("host", slice(added.start, added.len))
 
 proc endH1*(core: ptr LoopCore, c: ptr Connection,
             outcome = RequestOutcome.Completed) {.raises: [].} =

@@ -87,7 +87,7 @@ suite "router: targets that are not a plain path":
                                      " HTTP/1.0\r\nX: y\r\n" & fields & "\r\n")
         checkpoint r
         check r.endsWith(["", host, "http", "false", host, host, "", " " & host].join("|"))
-        discard seen.recv
+        check seen.recv == ("/where/" & how, "", host)
       let r = rawExchange(s5.port, "GET /where/" & how & " HTTP/1.0\r\nX: y\r\n\r\n")
       checkpoint r
       check r.endsWith("||http|false||||")          # none, and none left over

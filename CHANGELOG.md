@@ -398,6 +398,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
   none for the life of the connection. (#561)
+- `onComplete` and `onError` get the host of an HTTP/1.0 request in absolute form without
+  a `Host` among the headers, as `req.headers` has it (#555).
 - With `securityHeaders = true` the HTTP/1.1 answers that no handler makes (`400`, `413`,
   `414`, `431`, `501`, `503`, `505`) have the security headers too, as over HTTP/2 and
   HTTP/3, and `Alt-Svc` (#554).
