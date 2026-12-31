@@ -455,6 +455,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loop raised and the one that had published was closed with 1011; if it took a lock that
   the broadcast held, the event loop hung. `ws.close` could do the same. The request can
   still be read in it. (#588)
+- The async handlers of one HTTP/2 or HTTP/3 connection could hold request bodies without
+  a limit: with `decompressRequest`, 250 requests of 8 KB of gzip that decode to 8 MB each
+  took 2 GB if the handler awaited something. Once they hold more than `max(h2ConnWindow, maxBodySize)`
+  (HTTP/3: `h3ConnWindow`), the next request with a body that is not small waits until some
+  of them have ended, and the rest of the connection goes on. (#546)
 - An HTTP/2 or HTTP/3 client could make the server hold 8.7 MB of header fields for 10 KB
   sent, by naming a large one of its HPACK or QPACK table in 250 requests at once. The
   open requests of a connection may now hold 12 KiB for each stream it may have, 3 MiB
@@ -3044,6 +3049,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `ws.onClose` runs after the `ws.send` or `ws.close` that ended the WebSocket has
     returned, not inside it, and `ws.isAlive` is false from the moment that
     a WebSocket is closing, not only once it is gone. (#588)
+  - A request with a body of more than 32 KB, or a compressed one, waits while the handlers
+    of its HTTP/2 or HTTP/3 connection hold more than 8 MB of bodies. Raise `h2ConnWindow`
+    and `h3ConnWindow` if a proxy sends many large uploads to slow handlers over one
+    connection. (#546)
   - An HTTP/2 or HTTP/3 request is refused, to be sent again, if the header fields of all
     open requests of its connection take over 12 KiB for each of `maxConcurrentStreams`.
     (#569)

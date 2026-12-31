@@ -335,6 +335,18 @@ type
     bytes*: int                     ## their sum
     maxBytes*, maxTasks*: int       ## input pauses at either; maxTasks 0 = no limit
 
+  HeldBodies* = object
+    ## The request bodies that the handlers of an HTTP/2 or HTTP/3 connection hold,
+    ## decoded: each from the call of its handler until the stream is gone and the
+    ## handler has ended, as that may have its own copy. Over `maxBytes`, the next
+    ## request with a body waits for some of them to end (bodyWaits), and all else
+    ## goes on.
+    list: seq[tuple[stream: uint32, bytes: int, over: bool]]  ## over: no stream now
+    bytes: int                      ## their sum
+    maxBytes*: int
+    waits*: bool                    ## a request does wait: tell driveUnheld
+    overs: int                      ## how many are `over`
+
   Connection* = object
     fd*: int32
     gen*: uint32              ## bumped on close; part of the Request handle
@@ -408,6 +420,7 @@ type
                               ## while it is mid-stream, instead of starving
                               ## them until the read unpins. Loop-thread only.
     h2Held*: HeldWork         ## what the workers of an HTTP/2 connection hold
+    bodies*: HeldBodies       ## what the handlers of an HTTP/2 connection hold
     headBytes*: int           ## what the request header fields and trailers it holds
                               ## take, HTTP/2 only: see headsMax
     asyncRunning*: int32      ## its requests whose async handler was called and has
@@ -546,6 +559,7 @@ type
                               ## type as Connection for one code path
     held*: HeldWork           ## what the workers of the connection hold
     holding*: bool            ## at that bound: the client gets no more credit
+    bodies*: HeldBodies       ## what its handlers hold
     asyncRunning*: int32      ## as in Connection
     stallSkipped*: bool       ## the last stall sweep found the slot pinned
     closeReq*: bool           ## free deferred until unpinned
@@ -815,8 +829,8 @@ type
       ## Those whose async handler is suspended, with the number of such futures.
       ## Message tasks of a WebSocket count with its handler.
     unheld*: seq[(int32, uint32)]
-      ## The (fd, gen) of connections that are no longer at maxHandlers, for
-      ## driveUnheld. While non-empty the selector does not wait.
+      ## The (fd, gen) of connections that are no longer at maxHandlers, or over what
+      ## HeldBodies allows, for driveUnheld. While non-empty the selector does not wait.
     kept*: Table[ReqKey, KeptEntry]
       ## What is left of requests that ended before their async handler: see `keep`.
     keptAnswered*, keptLeft*: int
@@ -1778,11 +1792,14 @@ proc startRunning*(core: ptr LoopCore, key: ReqKey) {.inline.} =
   ## Internal, for `handling`.
   core.running.add (key, nil)
 
+proc letBodyGo(core: ptr LoopCore, key: ReqKey) {.gcsafe, raises: [].}
+
 proc doneRunning*(core: ptr LoopCore, key: ReqKey) =
   ## Internal, for `handling`.
   if core.running.len == 0: return
   let entry = move core.running[^1].kept
   core.running.setLen(core.running.len - 1)
+  core.letBodyGo key
   if entry == nil:
     core.release key
     return
@@ -1802,25 +1819,89 @@ func full*(core: ptr LoopCore, asyncRunning: int32): bool {.inline.} =
   ## Must the connection's next request wait for a handler to end?
   core.config.maxHandlers > 0 and asyncRunning >= core.config.maxHandlers
 
-template withRunning(core: ptr LoopCore, key: ReqKey, n, body: untyped) =
-  ## Nothing if the connection has gone: the slot may be another client's by now.
+template withRunning(core: ptr LoopCore, key: ReqKey, carrier, body: untyped) =
+  ## `body` with the Connection or the H3SlotEntry of the request. Nothing if the
+  ## connection has gone: the slot may be another client's by now.
   let (fd, gen) = (key[0], key[1])
   if fd < 0:
     let idx = h3SlotOf(fd)
     if idx in 0 ..< core.h3slots.len and core.h3slots[idx].gen == gen:
-      template n: untyped = core.h3slots[idx].asyncRunning
+      let carrier = addr core.h3slots[idx]
       body
   else:
-    let c = core.conn(fd, gen)
-    if c != nil:
-      template n: untyped = c.asyncRunning
+    let carrier = core.conn(fd, gen)
+    if carrier != nil:
       body
+
+# What the handlers of one connection hold of request bodies. A few KB of gzip stand
+# for maxBodySize, and a handler that awaits something keeps its request, so without a
+# bound 250 requests on one connection were 2 GB (#546). What the tasks of
+# `blocking:` have, copies of their own, counts apart (HeldWork).
+
+func full*(b: HeldBodies): bool {.inline.} = b.bytes > b.maxBytes
+
+proc bodyWaits*(core: ptr LoopCore, b: HeldBodies, body: string,
+                headers: openArray[(string, string)]): bool =
+  ## Must this request, its body complete, wait until others have ended? Not a small
+  ## body: all the handlers a connection may have, with one each, hold no more than
+  ## `maxBytes` once more, and one of them may be what a handler is waiting for.
+  if not b.full or body.len == 0: return false
+  let most = if core.config.maxHandlers > 0: core.config.maxHandlers else: 256
+  if body.len > b.maxBytes div most: return true
+  if core.config.decompressRequest:
+    for (name, _) in headers:
+      if name == "content-encoding": return true        # it may grow
+  false
+
+proc remove(core: ptr LoopCore, b: var HeldBodies, i: int, fd: int32, gen: uint32) =
+  b.bytes -= b.list[i].bytes
+  if b.list[i].over: dec b.overs
+  b.list.del i
+  if b.waits and not b.full:
+    b.waits = false
+    core.unheld.add (fd, gen)
+
+proc holdBody*(core: ptr LoopCore, key: ReqKey, bytes: int) =
+  ## The request's handler is to be called, with a body of so many bytes. Again once
+  ## that is decoded.
+  core.withRunning(key, carrier):
+    let b = addr carrier.bodies
+    for held in b.list.mitems:
+      if held.stream == key[2] and not held.over:
+        b.bytes += bytes - held.bytes
+        held.bytes = bytes
+        return
+    b.list.add (key[2], bytes, false)
+    b.bytes += bytes
+
+proc endBody*(core: ptr LoopCore, key: ReqKey) =
+  ## The request's stream is gone. If its handler is not, that may have the body.
+  core.withRunning(key, carrier):
+    let b = addr carrier.bodies
+    for i in 0 ..< b.list.len:
+      if b.list[i].stream == key[2]:
+        if core.isRunning(key) or key in core.awaited:
+          if not b.list[i].over: inc b.overs
+          b.list[i].over = true
+        else: core.remove(b[], i, key[0], key[1])
+        return
+
+proc letBodyGo(core: ptr LoopCore, key: ReqKey) =
+  ## A handler has ended, or its call: is it done with a request whose stream is gone?
+  if key[0] >= 0 and key[2] == 0: return                       # HTTP/1.1
+  core.withRunning(key, carrier):
+    let b = addr carrier.bodies
+    if b.overs == 0 or core.isRunning(key) or key in core.awaited: return
+    for i in 0 ..< b.list.len:
+      if b.list[i].over and b.list[i].stream == key[2]:
+        core.remove(b[], i, key[0], key[1])
+        return
 
 proc handlerWaits*(core: ptr LoopCore, key: ReqKey) =
   ## A future of the request's handler is not finished yet: `handlerDone` follows.
   let futures = addr core.awaited.mgetOrPut(key, 0)
   inc futures[]
-  if futures[] == 1: core.withRunning(key, n): inc n
+  if futures[] == 1: core.withRunning(key, carrier): inc carrier.asyncRunning
 
 proc futuresOf*(core: ptr LoopCore, key: ReqKey): int {.inline.} =
   ## How many futures of the request's handler are not finished yet.
@@ -1833,9 +1914,11 @@ proc handlerDone*(core: ptr LoopCore, key: ReqKey) =
     last = futures[] == 0
   if not last: return
   core.awaited.del key
-  core.withRunning(key, n):
-    dec n
-    if n == core.config.maxHandlers - 1: core.unheld.add (key[0], key[1])
+  core.withRunning(key, carrier):
+    dec carrier.asyncRunning
+    if carrier.asyncRunning == core.config.maxHandlers - 1:
+      core.unheld.add (key[0], key[1])
+  core.letBodyGo key
   core.release key
 
 const maxCallDepth* = 16
@@ -2283,6 +2366,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.alpn = ""
   c.h2 = nil
   c.h2Held = default(HeldWork)
+  c.bodies = default(HeldBodies)
   c.headBytes = 0
   c.asyncRunning = 0
   c.ws = nil

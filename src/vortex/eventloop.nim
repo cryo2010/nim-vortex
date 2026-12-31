@@ -1428,11 +1428,12 @@ proc h2Input(loop: Loop, c: ptr Connection) =
   let h2 = h2Conn(c)
   c.inputLeft = h2Feed(c)
   if not c.inputLeft: h2NoteHead(c, loop.core.nowSec)
-  while h2.ready.len > 0 and c.state notin {csClosing, csFree}:
+  while c.state notin {csClosing, csFree} and h2HasReady(c):
     if loop.core.addr.full(c.asyncRunning):
       h2HoldReady(c)                   # driveUnheld goes on with it
       break
-    let sid = h2.ready.popFirst()
+    var sid: uint32
+    if not h2NextReady(c, sid): break
     # Rapid Reset: a stream can be RST in the same read batch after it was
     # queued as ready. Skip it so the handler (and any blocking: worker
     # task) never runs for an already-cancelled request.
@@ -1444,7 +1445,7 @@ proc h2Input(loop: Loop, c: ptr Connection) =
       {.gcsafe.}:
         loop.callHandler(req, response(req))
     except Exception: req.failRequest()
-    if h2.ready.len > 0 and loop.core.addr.turnOver:
+    if h2HasReady(c) and loop.core.addr.turnOver:
       c.inputLeft = true
       break
   if c.state == csActive:
@@ -1478,6 +1479,7 @@ proc initH2(loop: Loop, c: ptr Connection) =
   c.h2Held = HeldWork(maxTasks: loop.settings.maxConcurrentStreams,
                       maxBytes: max(max(loop.settings.h2ConnWindow,
                                         loop.settings.maxBodySize), 65535))
+  c.bodies.maxBytes = c.h2Held.maxBytes            # and for what handlers have
 
 proc dropRawChunks(c: ptr Connection) =
   ## Compact the raw receive buffer under a chunked body. The parser copied the
@@ -2051,7 +2053,7 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
     loop.sslResumeCheck(c)         # the peer's close frame is still to be read
     return true
   if c.inputPausePins == 0 and
-      (c.rlen > 0 or (c.h2 != nil and h2Conn(c).ready.len > 0) or c.wsMoreEarly):
+      (c.rlen > 0 or (c.h2 != nil and h2HasReady(c)) or c.wsMoreEarly):
     loop.processInput(c)
     if c.state == csClosing and c.closeAfterFlush and c.pendingOut == 0:
       loop.flushOut(c)           # ended with nothing left to write: no message
@@ -2551,7 +2553,8 @@ proc driveTurns(loop: Loop) =
 
 proc driveUnheld(loop: Loop) =
   ## Connections that had as many async handlers running as they may, until one
-  ## ended (asyncRunning): have those with a request that waits go on, in their turn.
+  ## ended (asyncRunning), or held more of bodies than they may (HeldBodies): have those
+  ## with a request that waits go on, in their turn.
   if loop.core.unheld.len == 0: return
   for (fd, gen) in loop.core.unheld:
     if fd < 0:
@@ -2802,6 +2805,7 @@ when not defined(plainHttp):
     inc slot.gen
     slot.closeReq = false
     slot.asyncRunning = 0
+    slot.bodies = default(HeldBodies)
 
   proc h3Drive(loop: Loop) =
     ## Advance the QUIC stack: the ngtcp2/nghttp3 shim accepts connections and

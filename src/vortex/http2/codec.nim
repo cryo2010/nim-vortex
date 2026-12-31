@@ -75,6 +75,7 @@ type
     bufferedCounted*: int            ## bytes this un-dispatched buffered body
                                      ## currently contributes to H2Conn.bufferedBytes
                                      ## (the per-connection memory cap, #235)
+    takesInput: bool                 ## counted in H2Conn.inputStreams
     connDeferred*: int               ## connection-window bytes debited from
                                      ## connRecvRemaining on receipt but not yet
                                      ## returned via creditConn (a streaming
@@ -102,6 +103,8 @@ type
   H2Conn* = ref object of RootObj
     core*: ptr LoopCore              ## owning loop core (for WS callbacks)
     streams*: Table[uint32, H2Stream]
+    waiting: Deque[uint32]           ## those of `ready` that have to wait until less
+                                     ## is held of other bodies (HeldBodies)
     ready*: Deque[uint32]            ## streams whose handler is to be called
     decoder*: HpackDecoder
     parsePos*: int                   ## consumed offset in conn.rbuf
@@ -215,6 +218,12 @@ type
                               ## eagerly (a body larger than the window must, or it
                               ## could never arrive), so this independent aggregate
                               ## is what caps per-connection buffered memory (#235).
+    queuedBodies: int         ## complete requests that have part of it, as their
+                              ## handler is yet to be called
+    withheld: int             ## of the connection's window, not credited as
+                              ## bufferedBytes is at its bound (settleCredit)
+    inputStreams: int         ## WebSockets and streaming uploads the client has not
+                              ## ended
     # Per-connection write scheduler (RFC 9218): one round-robin ready-queue per
     # urgency level (0 highest .. 7). The scheduler serves the lowest non-empty
     # urgency, popping a stream and emitting one frame; incremental streams
@@ -547,6 +556,9 @@ proc noteEndStream(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## drops out of awaitingClientStreams (#339). Idempotent.
   st.endStreamSeen = true
   stopAwaiting(h2, st)
+  if st.takesInput:
+    st.takesInput = false
+    dec h2.inputStreams
 
 proc attachWs(h2: H2Conn, st: var H2Stream, w: WsConn) =
   ## The stream is an accepted WebSocket from here on. It has no request body
@@ -569,14 +581,42 @@ proc dropStreamCounters(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## table (#339). Idempotent, so every removal path can call it blindly; it
   ## must run AFTER teardownStream's recordEarlyClosed, which still needs to see
   ## the real endStreamSeen.
-  st.endStreamSeen = true
-  stopAwaiting(h2, st)
+  h2.noteEndStream(st)
   if st.hadBacklog:
     st.hadBacklog = false
     dec h2.backlogStreams
   if st.wasWindowBlocked:
     st.wasWindowBlocked = false
     dec h2.windowBlockedStreams
+
+proc bufferedMax(h2: H2Conn): int =
+  ## Of bodies whose handler is not called yet, those still arriving included.
+  max(h2.connRecvWindow, max(h2.maxBody, h2.routeCap))
+
+proc settleCredit(h2: H2Conn, c: ptr Connection) =
+  ## Give back what handleData has withheld of the connection's window, unless that is
+  ## still what is to be done.
+  if h2.withheld > 0 and (h2.queuedBodies == 0 or h2.inputStreams > 0 or
+                          h2.bufferedBytes <= h2.bufferedMax):
+    let n = h2.withheld
+    h2.withheld = 0
+    h2.creditConn(c, n)
+
+proc unreserve(h2: H2Conn, c: ptr Connection, st: var H2Stream) =
+  ## The stream's body leaves bufferedBytes: its handler is called, or never will be.
+  if st.bufferedCounted == 0: return
+  h2.bufferedBytes -= st.bufferedCounted
+  st.bufferedCounted = 0
+  if st.dispatched: dec h2.queuedBodies
+  h2.settleCredit(c)
+
+proc queueBody(h2: H2Conn, sid: uint32, st: var H2Stream) =
+  ## A buffered request is complete. What it has of bufferedBytes it keeps until its
+  ## handler is called, which may take a while (asyncRunning, HeldBodies).
+  st.rs.bodyEnded = true
+  st.dispatched = true
+  if st.bufferedCounted > 0: inc h2.queuedBodies
+  h2.ready.addLast sid
 
 proc noteIfClientLeft(h2: H2Conn, c: ptr Connection, sid: uint32,
                       st: H2Stream) =
@@ -625,9 +665,9 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
     if st.connDeferred > 0:
       h2.creditConn(c, st.connDeferred)
       st.connDeferred = 0
-    if st.bufferedCounted > 0:            # release its buffered-memory reservation
-      h2.bufferedBytes -= st.bufferedCounted
-      st.bufferedCounted = 0
+    h2.unreserve(c, st[])                 # release its buffered-memory reservation
+    if st.started and not st.rs.reqStreaming:   # see h2Start
+      h2.core.endBody reqKey(c.fd, c.gen, sid, 0)
     noteIfClientLeft(h2, c, sid, st[])
     let w = detachWs(h2, st[])
     if w != nil: wsStreamClosed(h2.core, c, w)    # ahead of `keep`, for its onClose
@@ -2066,9 +2106,7 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   let counts = st.started and not st.rs.responded
   st.resetCounted = counts
   st.bodyRefused = true
-  if st.bufferedCounted > 0:
-    h2.bufferedBytes -= st.bufferedCounted
-    st.bufferedCounted = 0
+  h2.unreserve(c, st)
   st.body.setLen(0)
   h2.answerOver(c, sid, Http413)
   if counts: h2.noteReset(c)
@@ -2100,8 +2138,39 @@ proc h2Start*(c: ptr Connection, sid: uint32, whole: var bool): bool =
   if st == nil or st.bodyRefused or st.rs.responded: return false
   whole = st.rs.bodyEnded and not st.rs.reqStreaming
   st.started = true
+  h2.unreserve(c, st[])
+  if st.body.len > 0 and not st.rs.reqStreaming and not st.isWsConnect:
+    h2.core.holdBody(reqKey(c.fd, c.gen, sid, 0), st.body.len)
   if st.isWsConnect: h2.creditGiven = true     # to be accepted: see h2BodyStillMoving
   true
+
+proc h2HasReady*(c: ptr Connection): bool =
+  ## Is there a stream that h2NextReady would name, but for maxHandlers? Not on a
+  ## connection that a handler has just closed.
+  let h2 = h2Conn(c)
+  h2 != nil and (h2.ready.len > 0 or (h2.waiting.len > 0 and not c.bodies.full))
+
+proc h2NextReady*(c: ptr Connection, sid: var uint32): bool =
+  ## The next stream whose handler is to be called. Those that waited for bodies to go
+  ## come first.
+  let h2 = h2Conn(c)
+  while true:
+    if h2.waiting.len > 0:
+      if not c.bodies.full:
+        sid = h2.waiting.popFirst()
+        return true
+      c.bodies.waits = true
+    if h2.ready.len == 0: return false
+    sid = h2.ready.popFirst()
+    let st = h2.findStream(sid)
+    if st == nil: continue
+    if st.rs.reqStreaming or st.isWsConnect or
+        not h2.core.bodyWaits(c.bodies, st.body, st.headers): return true
+    h2.waiting.addLast sid
+    if h2.waiting.len div 2 > max(h2.maxConcurrentStreams, 256):  # as in h2HoldReady
+      for _ in 0 ..< h2.waiting.len:
+        let id = h2.waiting.popFirst()
+        if id in h2.streams: h2.waiting.addLast id
 
 proc h2HoldReady*(c: ptr Connection) =
   ## No handler can be called now (asyncRunning), and `ready` keeps the ids of
@@ -2237,6 +2306,11 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       return
     if st.rs.bodyLimit.isSome and not st.rs.reqStreaming:
       h2.routeCap = max(h2.routeCap, st.rs.bodyLimit.get)
+      c.bodies.maxBytes = max(c.bodies.maxBytes, h2.routeCap)
+    if not st.endStreamSeen and (st.isWsConnect or st.rs.reqStreaming):
+      st.takesInput = true
+      inc h2.inputStreams
+      h2.settleCredit(c)
   if st.isWsConnect and not st.dispatched:
     # Dispatch as soon as the headers are in; DATA becomes WebSocket framing.
     st.rs.bodyEnded = true         # a handshake has no request body to wait for
@@ -2260,17 +2334,11 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     st.dispatched = true
     h2.ready.addLast sid
   elif st.endStreamSeen and not st.dispatched:
-    # Dispatched (END_STREAM reached here, e.g. on the initial HEADERS or via a
-    # trailer section): release any un-dispatched buffered-body reservation (#235).
-    if st.bufferedCounted > 0:
-      h2.bufferedBytes -= st.bufferedCounted
-      st.bufferedCounted = 0
+    # END_STREAM reached here, e.g. on the initial HEADERS or via a trailer section.
     if st.contentLength >= 0 and int64(st.body.len) != st.contentLength:
       h2.streamError(c, sid, errProtocol)
       return
-    st.rs.bodyEnded = true
-    st.dispatched = true
-    h2.ready.addLast sid
+    h2.queueBody(sid, st[])
 
 # --- frame ingestion --------------------------------------------------------
 
@@ -2308,6 +2376,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # to consumption (set below); 0 means credit the whole frame eagerly.
   var streamingConnDefer = 0
   var wsHeld = false             # a paused WebSocket: see wsHoldsCredit
+  var withheld = 0               # of the connection's credit, see below
   if sid notin h2.streams and
       h2.absorbAfterReset(sid, fh.length, (fh.flags and flagEndStream) != 0):
     # We reset this stream with NO_ERROR after its complete response, and the
@@ -2421,23 +2490,27 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # aggregate does. cap >= the largest limit, so any single upload fits;
       # concurrent trickled bodies that together exceed it get the offender
       # REFUSED_STREAM (retryable) instead of pinning ~2 GiB (#235).
+      #
+      # Not so while complete requests wait for their handler's turn: then the client
+      # gets no more credit for the connection, as from a server that is slow, and is
+      # refused nothing (#546). A window's worth comes on top. If a
+      # WebSocket or a streaming upload shares that window, its handler may wait for
+      # input, and may be what the others wait for: that one must get it.
       st.bufferedCounted += dataLen
       h2.bufferedBytes += dataLen
-      if h2.bufferedBytes > max(h2.connRecvWindow, max(h2.maxBody, h2.routeCap)):
+      let over = dataLen > 0 and h2.bufferedBytes > h2.bufferedMax
+      let wait = over and h2.queuedBodies > 0 and h2.inputStreams == 0
+      if wait:
+        withheld = fh.length
+        h2.withheld += withheld
+      if over and not wait:
         h2.streamError(c, sid, errRefusedStream)
       elif (fh.flags and flagEndStream) != 0:
         h2.noteEndStream(st)
-        # Dispatched now: it leaves the un-dispatched aggregate (the handler
-        # will consume st.body and complete). Release its reservation.
-        h2.bufferedBytes -= st.bufferedCounted
-        st.bufferedCounted = 0
         if st.contentLength >= 0 and
             int64(st.body.len) != st.contentLength:
           h2.streamError(c, sid, errProtocol)
-        elif not st.dispatched:
-          st.rs.bodyEnded = true
-          st.dispatched = true
-          h2.ready.addLast sid
+        elif not st.dispatched: h2.queueBody(sid, st)
   # Replenish the connection window eagerly (so a slow stream can't starve
   # the others), EXCEPT a streaming body's DATA payload, which is credited on
   # consumption (h2DeliverBody / ackBody) so the connection window bounds the
@@ -2445,7 +2518,7 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   # eager too, except a streaming request defers it to consumption likewise.
   # Not after a GOAWAY of ours: nothing more is read.
   if fh.length > 0 and not c.closing:
-    let connNow = fh.length - streamingConnDefer
+    let connNow = fh.length - streamingConnDefer - withheld
     if connNow > 0:
       h2.creditConn(c, connNow)
     if fh.streamId in h2.streams and
@@ -3075,7 +3148,8 @@ proc h2BodyStillMoving*(c: ptr Connection): bool =
   ## this is no more lenient than a connection without a WebSocket.
   let h2 = h2Conn(c)
   if h2 == nil: return false
-  if h2.creditGiven or (h2.peerHeard and h2.bodyProgress): return true
+  if h2.creditGiven or h2.withheld > 0 or
+      (h2.peerHeard and h2.bodyProgress): return true
   # Scanned once per bodyTimeout at most.
   var uploads = 0
   for st in h2.streams.mvalues:
@@ -3103,7 +3177,7 @@ proc h2CheckCounters*(c: ptr Connection) =
     if c.h2 == nil: return
     let h2 = h2Conn(c)
     var awaiting, backlogged, blocked, websockets = 0
-    var buffered, heads = 0
+    var buffered, heads, queued, inputs = 0
     var orphaned, unoffered = -1
     for sid, st in h2.streams.mpairs:   # mpairs: no per-stream value copy
       if not st.endStreamSeen and st.ws == nil: inc awaiting
@@ -3133,9 +3207,16 @@ proc h2CheckCounters*(c: ptr Connection) =
         unoffered = int(sid)
       buffered += st.bufferedCounted
       heads += st.headHeld
+      if st.dispatched and st.bufferedCounted > 0: inc queued
+      if (st.isWsConnect or st.rs.reqStreaming) and st.headersDone and
+          not st.endStreamSeen: inc inputs
     for life in c.ending: heads += life.headHeld
     assert heads == c.headBytes,
       "h2 headBytes drift: " & $c.headBytes & " vs " & $heads
+    assert queued == h2.queuedBodies,
+      "h2 queuedBodies drift: " & $h2.queuedBodies & " vs " & $queued
+    assert inputs == h2.inputStreams,
+      "h2 inputStreams drift: " & $h2.inputStreams & " vs " & $inputs
     assert awaiting == h2.awaitingClientStreams,
       "h2 awaitingClientStreams drift: " & $h2.awaitingClientStreams & " vs " & $awaiting
     assert websockets == h2.wsStreams,

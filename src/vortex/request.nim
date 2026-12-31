@@ -2095,6 +2095,8 @@ when defined(httpGzip) or defined(httpBrotli) or defined(httpZstd):
       else:
         res.send(HttpCode(400), "400 Bad Request")
       return false
+    if req.fd < 0 or req.stream != 0:
+      req.core.holdBody(reqKey(req.fd, req.gen, req.stream, req.serial), r.data.len)
     # Store the decoded body so req.body returns it (h2/h3 overwrite st.body;
     # h1 uses a dedicated field since its body is a slice of the read buffer).
     if req.fd < 0:

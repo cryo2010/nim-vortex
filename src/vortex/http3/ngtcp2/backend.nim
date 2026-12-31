@@ -217,6 +217,7 @@ type
                              ## credited to QUIC flow control
     bufferedCounted: int     ## bytes this un-dispatched buffered body currently
                              ## contributes to H3Conn.bufferedBytes (#254)
+    takesInput: bool         ## counted in H3Conn.inputStreams
     owedAt: int64            ## nowSec of the sweep that first saw the client owed
                              ## body bytes, or its window shut or opened since;
                              ## 0 = it is owed none
@@ -239,6 +240,8 @@ type
     ready: Deque[uint64]    ## streams whose handler is to be called; while it has
                             ## any, the connection is in gReady, or has as many
                             ## running as it may (asyncRunning)
+    waiting: Deque[uint64]  ## those of `ready` that have to wait until less is held
+                            ## of other bodies (HeldBodies)
     inReady: bool           ## it is in gReady
     resumeQ: Deque[uint64]  ## streams whose onDrain is due, but the turn was over
                             ## (h3ResumeProducers); while it has any, the connection
@@ -253,6 +256,9 @@ type
                             ## aggregate is what caps per-connection memory (#254)
     headBytes: int          ## what the header fields and trailers of the streams in
                             ## the table take, see headsMax
+    queuedBodies: int       ## as in H2Conn, all three
+    withheld: int
+    inputStreams: int
     lastStreamId: uint64
     goneAway: bool          ## initial GOAWAY notice sent
     stall*: StallClock      ## output the client does not take, see h3SweepStall
@@ -369,6 +375,28 @@ proc h3Drained*(conn: H3Conn): bool =
         vqStreamWriteShut(conn.vq, int64(sid)) == 0: return false
   true
 
+proc bufferedMax(h3c: H3Conn): int =
+  ## As in the h2 codec, as are the three below.
+  max(int(gConnWindow), max(gMaxBody, h3c.routeCap))
+
+proc settleCredit(h3c: H3Conn) =
+  if h3c.withheld > 0 and (h3c.queuedBodies == 0 or h3c.inputStreams > 0 or
+                           h3c.bufferedBytes <= h3c.bufferedMax):
+    if h3c.vq != nil: vqConnConsume(h3c.vq, csize_t(h3c.withheld))
+    h3c.withheld = 0
+
+proc unreserve(h3c: H3Conn, st: var H3Stream) =
+  if st.bufferedCounted == 0: return
+  h3c.bufferedBytes -= st.bufferedCounted
+  st.bufferedCounted = 0
+  if st.dispatched: dec h3c.queuedBodies
+  h3c.settleCredit()
+
+proc endInput(h3c: H3Conn, st: var H3Stream) =
+  if st.takesInput:
+    st.takesInput = false
+    dec h3c.inputStreams
+
 proc h3Start*(conn: H3Conn, sid: uint64): bool =
   ## The handler of `sid` is about to be called. Whether nothing more of its body is
   ## to come: it is a buffered request, or a WebSocket handshake (Request.bodyWhole,
@@ -376,6 +404,10 @@ proc h3Start*(conn: H3Conn, sid: uint64): bool =
   let st = h3StreamPtr(conn, sid)
   if st == nil: return false
   st.started = true
+  conn.unreserve(st[])
+  if st.body.len > 0 and not st.rs.reqStreaming and not st.isWsConnect:
+    conn.core.holdBody(reqKey(h3SlotFd(conn.slot), conn.core.h3slots[conn.slot].gen,
+                              uint32(sid), 0), st.body.len)
   st.rs.bodyEnded and not st.rs.reqStreaming
 
 # --- header validation (RFC 9114 pseudo-header rules; pure) -----------------
@@ -431,6 +463,7 @@ proc cbAccept(user: pointer, conn: ptr VqConn, peerIp: cstring): pointer {.cdecl
   core.h3slots[idx].holding = false
   core.h3slots[idx].held = HeldWork(maxTasks: gMaxStreams,
                                     maxBytes: max(int(gConnWindow), gMaxBody))
+  core.h3slots[idx].bodies = HeldBodies(maxBytes: core.h3slots[idx].held.maxBytes)
   cast[pointer](h3c)
 
 proc toStr(p: cstring, n: csize_t): string =
@@ -487,6 +520,7 @@ proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64, counts = true) =
   template st: H3Stream = h3c.streams[usid]
   noteIfClientLeft(h3c, usid, st)
   st.rejected = true
+  h3c.unreserve(st)
   st.rs.responded = true
   st.rs.respStreaming = false
   st.body.setLen(0)
@@ -523,8 +557,7 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   # but takes one that was answered in full for a completed request.
   let counts = st.started and not st.rs.responded
   st.refused = true
-  h3c.bufferedBytes -= st.bufferedCounted        # release its reservation (#254)
-  st.bufferedCounted = 0
+  h3c.unreserve(st)                              # (#254)
   st.body.setLen(0)
   h3c.answerOver(usid, Http413)
   if counts and h3c.vq != nil: vqConnNoteReset(h3c.vq)
@@ -550,10 +583,33 @@ proc openStream(h3c: H3Conn, usid: uint64) =
                                  respDeclaredLen: -1)
     beginLife(h3c.core, h3c.streams[usid].rs, HttpProtocol.Http3, h3c.remoteAddr)
 
+template bodies(h3c: H3Conn): HeldBodies = h3c.core.h3slots[h3c.slot].bodies
+
 proc queueReady*(h3c: H3Conn) =
-  if h3c.inReady or h3c.ready.len == 0: return
+  if h3c.inReady or
+      (h3c.ready.len == 0 and (h3c.waiting.len == 0 or h3c.bodies.full)): return
   h3c.inReady = true
   gReady.addLast (h3c.slot, h3c.core.h3slots[h3c.slot].gen)
+
+proc nextReady(h3c: H3Conn, usid: var uint64): bool =
+  ## h3 twin of h2NextReady.
+  while true:
+    if h3c.waiting.len > 0:
+      if not h3c.bodies.full:
+        usid = h3c.waiting.popFirst()
+        return true
+      h3c.bodies.waits = true
+    if h3c.ready.len == 0: return false
+    usid = h3c.ready.popFirst()
+    let st = h3StreamPtr(h3c, usid)
+    if st == nil: continue
+    if st.rs.reqStreaming or st.isWsConnect or
+        not h3c.core.bodyWaits(h3c.bodies, st.body, st.headers): return true
+    h3c.waiting.addLast usid
+    if h3c.waiting.len div 2 > max(gMaxStreams, 256):
+      for _ in 0 ..< h3c.waiting.len:
+        let id = h3c.waiting.popFirst()
+        if id in h3c.streams: h3c.waiting.addLast id
 
 proc noteReady(h3c: H3Conn, usid: uint64) =
   ## This stream's handler is to be called, see ngNextReady.
@@ -566,6 +622,8 @@ proc forget(h3c: H3Conn, usid: uint64) =
   fillHead(h3c.core, st.rs, st.headers)
   endLife(h3c.core, st.rs, RequestOutcome.Aborted)
   h3c.headBytes -= st.headHeld
+  h3c.unreserve(st)
+  h3c.endInput(st)
   h3c.streams.del(usid)
 
 proc rejectHead(h3c: H3Conn, usid: uint64) =
@@ -673,9 +731,13 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
       return
     if st.rs.bodyLimit.isSome and not st.rs.reqStreaming:
       h3c.routeCap = max(h3c.routeCap, st.rs.bodyLimit.get)
+      h3c.bodies.maxBytes = max(h3c.bodies.maxBytes, h3c.routeCap)
   if (st.isWsConnect or st.rs.reqStreaming) and not st.dispatched:
     if st.isWsConnect: st.rs.bodyEnded = true   # no request body to wait for
     st.dispatched = true
+    st.takesInput = true
+    inc h3c.inputStreams
+    h3c.settleCredit()
     noteReady(h3c, usid)
 
 proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) {.gcsafe.}
@@ -795,17 +857,23 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     # guard above, mirroring the h2 buffered path) so a body up to maxBodySize
     # flows and cumulative body bytes across requests do not exhaust the
     # connection's MAX_DATA window and stall the peer (QUIC code 1).
-    vqStreamConsume(h3c.vq, sid, len)
+    vqStreamExtend(h3c.vq, sid, len)
     # The eager connection-window credit above means MAX_DATA does NOT bound
     # buffered memory; an independent per-connection aggregate does. cap >=
     # the largest limit, so any single upload fits; concurrent trickled bodies that
     # together exceed it get the offender reset with H3_REQUEST_REJECTED (it was not
     # processed, so it may be retried, as over h2) rather than pinning maxBody x
-    # streams of memory (#254).
+    # streams of memory (#254). While complete requests wait for their handler's turn
+    # the connection's credit is withheld instead, as over h2 (#546). Here
+    # new requests wait for that too, as at the bound of `blocking:` (h3SyncHold).
     st.bufferedCounted += int(len)
     h3c.bufferedBytes += int(len)
-    if h3c.bufferedBytes > max(int(gConnWindow), max(gMaxBody, h3c.routeCap)):
-      h3c.bufferedBytes -= st.bufferedCounted
+    let over = h3c.bufferedBytes > h3c.bufferedMax
+    if over and h3c.queuedBodies > 0 and h3c.inputStreams == 0:
+      h3c.withheld += int(len)
+      return
+    vqConnConsume(h3c.vq, len)
+    if over:
       h3c.forget(usid)
       vqStreamCut(h3c.vq, sid, 0x010b)     # H3_REQUEST_REJECTED
 
@@ -815,6 +883,7 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
   if usid notin h3c.streams or h3c.failed: return
   template st: H3Stream = h3c.streams[usid]
   st.finSeen = true
+  h3c.endInput(st)
   if st.rejected or st.refused:
     return                   # already reset or answered: this FIN completes
                              # nothing (#434)
@@ -826,10 +895,8 @@ proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
     containing(h3c, usid): deliverBody(h3c, usid, true)
   elif not st.dispatched and st.headersDone:
     st.rs.bodyEnded = true
-    # Dispatched: the buffered body leaves the un-dispatched aggregate (#254).
-    h3c.bufferedBytes -= st.bufferedCounted
-    st.bufferedCounted = 0
     st.dispatched = true
+    if st.bufferedCounted > 0: inc h3c.queuedBodies     # (#254), until h3Start
     noteReady(h3c, usid)
 
 proc creditRemainder(h3c: H3Conn, st: var H3Stream) =
@@ -890,7 +957,11 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
   endCut(h3c, usid, st, outcome)
   var bodyCb = move st.rs.onBodyCb
   var drainCb = move st.rs.onRespDrain
-  h3c.bufferedBytes -= st.bufferedCounted      # release any buffered reservation (#254)
+  h3c.unreserve(h3c.streams[usid])             # any buffered reservation (#254)
+  h3c.endInput(h3c.streams[usid])
+  if st.started and not st.rs.reqStreaming:    # see h3Start
+    h3c.core.endBody reqKey(h3SlotFd(h3c.slot), h3c.core.h3slots[h3c.slot].gen,
+                            uint32(usid), 0)
   creditRemainder(h3c, h3c.streams[usid])
   h3c.streams.del(usid)
   h3c.core.endSink(bodyCb)
@@ -977,7 +1048,7 @@ proc creditSpent(conn: H3Conn, holding: bool): bool =
   ## The client may be out of the connection's credit. `holding`: the server
   ## withholds it (h3SyncHold).
   if holding: return true
-  var held = 0
+  var held = conn.withheld
   for st in conn.streams.values: held += st.uncredited
   gConnWindow > 0 and held.spent(int(gConnWindow))
 
@@ -1477,9 +1548,10 @@ proc ngNextReady*(next: var tuple[slot: int, gen: uint32, sid: uint64]): bool =
           let sid = h3c.ready.popFirst()
           if sid in h3c.streams: h3c.ready.addLast sid
       continue
-    next = (slot, gen, h3c.ready.popFirst())
+    next = (slot, gen, 0'u64)
+    let some = h3c.nextReady(next.sid)
     h3c.queueReady()
-    return true
+    if some: return true
 proc ngAnyReady*(): bool = gReady.len > 0
 
 proc leaveHandover*() =

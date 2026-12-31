@@ -21,9 +21,9 @@ rejection when exceeded, and the handler never runs for a rejected request:
 | `maxResetStreams` | 512 | requests an HTTP/2 or HTTP/3 peer may end early over a connection's life before it is closed (rapid-reset defense): by a reset, or by an error or an upload over its limit once the handler has started. Over HTTP/3 a malformed request always counts |
 | `maxControlFrames` | 1000 | HTTP/2 PING/SETTINGS/etc. between stream progress (flood defense); a tenth comes back each second |
 | `h2StreamWindow` | 1 MiB | HTTP/2 per-stream receive window (`SETTINGS_INITIAL_WINDOW_SIZE`); upload flow control; larger raises upload throughput on higher-latency links |
-| `h2ConnWindow` | 1 MiB | HTTP/2 per-connection receive window; caps total un-consumed upload buffer across all streams (≥ `h2StreamWindow`) |
+| `h2ConnWindow` | 1 MiB | HTTP/2 per-connection receive window; caps total un-consumed upload buffer across all streams (≥ `h2StreamWindow`). If larger than `maxBodySize`, also how much of request bodies its handlers may hold before the next request with one waits |
 | `h3StreamWindow` | 1 MiB | HTTP/3 (QUIC) per-stream receive window for request bodies (the h3 analog of `h2StreamWindow`) |
-| `h3ConnWindow` | 4 MiB | HTTP/3 (QUIC) per-connection receive window; aggregate flow-control limit across streams (≥ `h3StreamWindow`) |
+| `h3ConnWindow` | 4 MiB | HTTP/3 (QUIC) per-connection receive window; aggregate flow-control limit across streams (≥ `h3StreamWindow`). If larger than `maxBodySize`, also how much of request bodies its handlers may hold before the next request with one waits |
 
 ```nim
 app.serve(8080, config = initVortexConfig(

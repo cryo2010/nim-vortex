@@ -1,7 +1,8 @@
 ## One connection has at most `maxConcurrentStreams` async handlers running, also
 ## those whose stream has ended before them: a HEAD on a streamed route, or a
 ## WebSocket the client has closed. The next request waits for one to end, and the
-## rest of the connection goes on. Built for asyncdispatch, and with -d:vortexChronos
+## rest of the connection goes on. The same for as much as one connection's handlers
+## may hold of request bodies (#546). Built for asyncdispatch, and with -d:vortexChronos
 ## for chronos.
 
 import std/[unittest, net, os, strutils, tables, times, atomics, httpcore, deques,
@@ -17,6 +18,7 @@ else:
   proc nap(ms: int): Future[void] = sleepAsync(ms)
   const backend = "asyncdispatch"
 import vortex/http2/frames
+when defined(httpGzip): import vortex/gzip
 from vortex/connection import conn
 from vortex/http2/codec import h2Conn
 import ./helper, ./h2client, ./wsclient
@@ -107,6 +109,14 @@ proc both(req: Request, res: Response) {.async.} =
     ws.doAsync: await work(0)
   await work(1)
 
+proc body(req: Request, res: Response) {.async.} =
+  let mine = req.body
+  let gate = req.gateOf
+  let first = req.path == "/bodyafter"
+  if first: res.send(Http200, $mine.len)
+  await work(gate)
+  if not first: res.send(Http200, $mine.len)
+
 proc upload(req: Request, res: Response) {.async.} =
   var n = 0
   discard started.fetchAdd(1)
@@ -133,6 +143,8 @@ app.addRoute(HttpConnect, "/both", toHandler(both))
 app.addRoute(HttpGet, "/tasks", RequestHandler(tasks))
 app.addRoute(HttpConnect, "/tasks", RequestHandler(tasks))
 app.post("/upload", upload, streaming = true)
+app.post("/body", body)
+app.post("/bodyafter", body)
 
 proc config(tls: bool, streams = cap, responseTimeout = 0, bodyTimeout = 30,
             keepAliveTimeout = 60): VortexConfig =
@@ -161,10 +173,13 @@ type Peer = ref object
   answers: Table[int64, tuple[status: int, body: string, ended: bool]]
   goaway, closed: bool
   pongs: int
+  unsent: OrderedTable[int64, string]   ## HTTP/2 uploads that wait for credit
+  windows: Table[int64, int]            ## what the server allows, 0: in all
+  resets: Table[int64, int]
 
 proc newPeer(port: Port, h3: bool, shut = false): Peer =
   ## `shut`: its window lets no response through.
-  result = Peer(h3: h3, sid: 1)
+  result = Peer(h3: h3, sid: 1, windows: {0'i64: 65535}.toTable)
   when not defined(plainHttp):
     if h3:
       result.three = h3Connect(int(port), window = int(shut))
@@ -186,6 +201,19 @@ proc raw(p: Peer, id: int64, bytes: string, fin = false) =
   f.addData(uint32(id), bytes, endStream = fin)
   p.two.sendRaw(f)
 
+proc sendUploads(p: Peer) =
+  ## As much of `unsent` as the server's windows allow, one after the other.
+  var f = ""
+  for id, rest in p.unsent.mpairs:
+    while rest.len > 0:
+      let n = min(min(p.windows[0], p.windows[id]), min(rest.len, 16_384))
+      if n <= 0: break
+      f.addData(uint32(id), rest[0 ..< n], endStream = n == rest.len)
+      p.windows[0] -= n
+      p.windows[id] -= n
+      rest = rest[n .. ^1]
+  if f.len > 0: p.two.sendRaw(f)
+
 proc request(p: Peer, verb, path: string, fin = true): int64 =
   when not defined(plainHttp):
     if p.h3:
@@ -198,6 +226,25 @@ proc request(p: Peer, verb, path: string, fin = true): int64 =
   f.addRequest(uint32(result), [(":method", verb), (":scheme", "http"),
     (":path", path), (":authority", "localhost")], endStream = fin)
   p.two.sendRaw(f)
+
+proc post(p: Peer, path, body: string, encoding = ""): int64 =
+  ## A POST that is sent as the server gives credit for it, by `pump`.
+  let more = if encoding.len > 0: @[("content-encoding", encoding)] else: @[]
+  when not defined(plainHttp):
+    if p.h3:
+      result = p.three.start(headers(h3client.request("POST", path, more)) &
+                             data(body), true)
+      p.three.poll(0)
+      return
+  result = int64(p.sid)
+  p.sid += 2
+  var f = ""
+  f.addRequest(uint32(result), @[(":method", "POST"), (":scheme", "http"),
+    (":path", path), (":authority", "localhost")] & more, endStream = false)
+  p.two.sendRaw(f)
+  p.unsent[result] = body
+  p.windows[result] = 65535
+  p.sendUploads()
 
 proc connect(p: Peer, path: string): int64 =
   when not defined(plainHttp):
@@ -235,9 +282,20 @@ proc pump(p: Peer, ms = 5) =
       p.answers.mgetOrPut(id).status = parseInt(decodeHeaders(f.payload)[0][1])
     elif f.typ == uint8(ftData): p.answers.mgetOrPut(id).body.add f.payload
     elif f.typ == uint8(ftGoaway): p.goaway = true
+    elif f.typ == uint8(ftWindowUpdate):
+      p.windows.mgetOrPut(id, 0).inc int(get32(f.payload, 0))
+    elif f.typ == uint8(ftRstStream):
+      discard p.resets.hasKeyOrPut(id, int(get32(f.payload, 0)))
+      p.unsent.del id
     elif f.typ == uint8(ftPing) and (f.flags and flagAck) != 0: inc p.pongs
     if f.typ in {uint8(ftHeaders), uint8(ftData)} and (f.flags and flagEndStream) != 0:
       p.answers.mgetOrPut(id).ended = true
+  p.sendUploads()
+
+proc resetCode(p: Peer, id: int64): int =
+  when not defined(plainHttp):
+    if p.h3: return int(p.three.answer(id).reset)
+  p.resets.getOrDefault(id, -1)
 
 proc answer(p: Peer, id: int64): tuple[status: int, body: string, ended: bool] =
   when not defined(plainHttp):
@@ -739,6 +797,123 @@ suite "running handlers, HTTP/1.1 (" & backend & ")":
       check waitUntil(quick.load == more, 5000)
       s.close()
       srv.close()
+
+const
+  most = 100_000               # what the handlers of one connection may hold
+  large = repeat('x', 60_000)  # so two of these: at the first there is room yet
+
+proc bodies(h3: bool, streams = 64): VortexConfig =
+  result = config(h3, streams = streams)
+  result.maxBodySize = most
+  when defined(httpGzip): result.decompressRequest = true
+  result.h2StreamWindow = 65535
+  result.h2ConnWindow = 65535
+  result.h3StreamWindow = most
+  result.h3ConnWindow = most
+
+for h3 in [false, true]:
+  if h3 and defined(plainHttp): continue
+  suite "held bodies, HTTP/" & (if h3: "3" else: "2") & " (" & backend & "):":
+    test "the next waits until one is done, the rest goes on (#546)":
+      withPeer(h3, bodies(h3)):
+        var ids: seq[int64]
+        for _ in 1 .. 3: ids.add p.post("/body", large)
+        check p.gets(started.load == 2)
+        p.settle(300)
+        check started.load == 2
+        let get = p.request("GET", "/now")
+        check p.gets(p.answer(get).body == "ok")
+        # More than may wait as well: the rest is not refused but gets no credit.
+        for _ in 4 .. 12: ids.add p.post("/body", large)
+        p.settle(300)
+        for n in 3 .. 6:                            # one by one
+          discard passes.fetchAdd(1)
+          check p.gets(started.load == n)
+          p.settle(50)
+          check started.load == n
+        open[0].store(true)
+        for id in ids:
+          check p.gets(p.answer(id).body == $large.len)
+          check p.resetCode(id) == -1
+        check not p.goaway
+
+    test "a small one does not wait":
+      withPeer(h3, bodies(h3)):
+        for _ in 1 .. 3: discard p.post("/body", large)
+        check p.gets(started.load == 2)
+        let id = p.post("/body?gate=1", "small")
+        open[1].store(true)
+        check p.gets(p.answer(id).body == "5")
+        check started.load == 3
+
+    test "a handler that goes on without its stream has its body still":
+      withPeer(h3, bodies(h3)):
+        for path in ["/bodyafter", "/body"]:
+          let first = p.post(path, large)
+          check p.gets(started.load == 1)
+          if path == "/bodyafter": check p.gets(p.answer(first).ended)
+          else: p.reset(first)
+          discard p.post("/body", large)
+          check p.gets(started.load == 2)
+          let third = p.post("/body", large)
+          p.settle()
+          check started.load == 2
+          open[0].store(true)
+          check p.gets(p.answer(third).ended)
+          check waitUntil(running.load == 0)
+          open[0].store(false)
+          started.store(0)
+
+    test "one whose client leaves while it waits makes room for the next":
+      withPeer(h3, bodies(h3)):
+        for _ in 1 .. 2: discard p.post("/body", large)
+        check p.gets(started.load == 2)
+        let gone = p.post("/body", large)
+        p.settle()
+        p.reset(gone)
+        let next = p.post("/body", large)
+        p.settle()
+        open[0].store(true)
+        check p.gets(p.answer(next).body == $large.len)
+        check started.load == 3
+
+    test "a handler that reads its upload is not starved":
+      withPeer(h3, bodies(h3)):
+        let up = p.request("POST", "/upload", fin = false)
+        check p.gets(started.load == 1)
+        var ids: seq[int64]
+        for _ in 1 .. 8: ids.add p.post("/body", large)
+        # With an upload that needs the window, what does not fit is refused, and may
+        # be sent again. That is not what an ordinary client meets, but it goes on.
+        check p.gets(started.load == 3)
+        p.settle(300)
+        when not defined(plainHttp):
+          if h3: p.three.send(up, data(repeat('u', 90_000)), true)
+        if not h3:
+          p.unsent[up] = repeat('u', 90_000)
+          p.windows[up] = 65535
+        check p.gets(p.answer(up).body == "90000")
+        check started.load == 3
+        open[0].store(true)
+        for id in ids:
+          check p.gets(p.answer(id).ended or p.resetCode(id) != -1)
+          if p.resetCode(id) != -1:
+            check p.resetCode(id) == (if h3: 0x010b else: int(errRefusedStream))
+        check not p.goaway
+
+    when defined(httpGzip):
+      test "it is the decoded size that counts":
+        # 90000 times 'x', by gzip.
+        let packed = gzip(repeat('x', 90_000))
+        check packed.len < most div 64
+        withPeer(h3, bodies(h3)):
+          var ids: seq[int64]
+          for _ in 1 .. 20: ids.add p.post("/body", packed, "gzip")
+          check p.gets(started.load == 2)
+          p.settle(300)
+          check started.load == 2
+          open[0].store(true)
+          for id in ids: check p.gets(p.answer(id).body == "90000")
 
 suite "running handlers, limits (" & backend & ")":
   test "none with maxConcurrentStreams = 0":
