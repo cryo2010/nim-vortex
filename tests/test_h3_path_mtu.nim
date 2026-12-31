@@ -5,6 +5,8 @@ import std/[unittest, httpcore, strutils, monotimes, times, posix, nativesockets
 import vortex
 from vortex/eventloop import boundPort
 import ./helper
+when not defined(plainHttp):
+  import vortex/http3/ngtcp2/backend {.all.}
 
 when not defined(plainHttp):
   import ./h3client
@@ -110,6 +112,21 @@ when not defined(plainHttp):
         address = "127.0.0.1", certFile = certs.cert, keyFile = certs.key)).start(0)
       check quicSocket(srv4.port).option(IPPROTO_IP, ipOpt) == want
       srv4.close()
+
+    test "one that sendto refuses for its size does not hold up the next":
+      let s = createNativeSocket(posix.AF_INET, posix.SOCK_DGRAM, 0)
+      var to: Sockaddr_in
+      to.sin_family = typeof(to.sin_family)(posix.AF_INET)
+      to.sin_port = nativesockets.htons(uint16(port))
+      to.sin_addr.s_addr = inet_addr("127.0.0.1")
+      proc send(size: int): cint =
+        var packet = newSeq[uint8](size)
+        cbSend(nil, nil, addr packet[0], csize_t(size), addr to, csize_t(sizeof to))
+      gUdpFd = cint(s)                             # this thread's, which has no loop
+      check send(100) == 0
+      check send(70_000) == 0
+      s.close()
+      check send(100) < 0                          # nothing goes out: stop
 
     test "a packet too big for the interface is a lost one":
       # A send buffer that small makes sendto fail the same way, on macOS.
