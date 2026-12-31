@@ -483,7 +483,7 @@ proc startServer(handler: RequestHandler, config: VortexConfig,
   result.streamRoute = cast[RawClosure](streamRoute)   # see abandon
   result.onComplete = cast[RawClosure](settings.onComplete)
   result.onError = cast[RawClosure](settings.onError)
-  result.shared = newServerShared(settings)      # never freed, see its type
+  result.shared = createShared(ServerShared)     # never freed, see its type
   result.drainDelay = settings.drainDelay
   var numLoops =
     if settings.numThreads > 0: settings.numThreads

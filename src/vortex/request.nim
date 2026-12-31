@@ -15,8 +15,6 @@ import ./connection
 from ./fieldrules import wireValue, fieldParams, splitFromEnd, splitOutsideQuotes
 import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
-from ./settings import ForwardedHeaders
-from ./serverstate import forwardedHeaders
 from ./oplog import opLog
 import ./multipart
 import ./clientjson
@@ -958,7 +956,7 @@ proc lastElement(list: string): string =
   list[list.rfind(',') + 1 .. ^1].strip
 
 proc usesForwarded(req: Request): bool =
-  req.core.shared.forwardedHeaders == ForwardedHeaders.Forwarded
+  req.core.config.usesForwarded
 
 proc forwardedProto*(req: Request): string =
   ## The client-facing scheme ("https"/"http") that a trusted proxy saw, from

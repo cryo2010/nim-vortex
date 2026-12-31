@@ -1,45 +1,23 @@
-## What there is once per server start beyond `ServerShared`, in the same memory
-## and, like that, never freed: every handle finds it, on any thread, at any time.
+## Who takes a server down, once, and who still uses its TLS config meanwhile: what
+## `ServerShared` holds for that.
 
 import std/[atomics, os]
-import ./connection, ./settings
-
-type ServerState = object
-  shared: ServerShared            ## first: a ptr to this is a ptr to the whole
-  forwardedHeaders: ForwardedHeaders
-  closer: Atomic[int]             ## the thread that takes it down, see claimTeardown
-  over: Atomic[bool]              ## it is done
-  tlsUsers: Atomic[int]           ## see useTls
-  tlsGone: Atomic[bool]
-
-static: doAssert offsetOf(ServerState, shared) == 0
-
-proc newServerShared*(config: VortexConfig): ptr ServerShared =
-  ## The only way a server may get one, or `state` reads past its end.
-  let s = createShared(ServerState)
-  s.forwardedHeaders = config.forwardedHeaders
-  addr s.shared
-
-proc state(shared: ptr ServerShared): ptr ServerState =
-  cast[ptr ServerState](shared)
-
-proc forwardedHeaders*(shared: ptr ServerShared): ForwardedHeaders =
-  shared.state.forwardedHeaders
+import ./connection
 
 proc claimTeardown*(shared: ptr ServerShared): bool =
   ## True for the one thread that is to take the server down. For any other,
   ## `awaitTeardown` returns when that is done.
   var none = 0
-  shared.state.closer.compareExchange(none, getThreadId())
+  shared.closer.compareExchange(none, getThreadId())
 
 proc teardownOver*(shared: ptr ServerShared) =
-  shared.state.over.store(true, moRelease)
+  shared.closed.store(true, moRelease)
 
 proc awaitTeardown*(shared: ptr ServerShared) =
   ## Not on the thread that is at it, which a signal handler (`setControlCHook`)
   ## may have interrupted.
-  while not shared.state.over.load(moAcquire) and
-      shared.state.closer.load != getThreadId(): sleep(1)
+  while not shared.closed.load(moAcquire) and
+      shared.closer.load != getThreadId(): sleep(1)
 
 var tlsHeld {.threadvar.}: int
 
@@ -53,7 +31,7 @@ else:
   template tlsStep() = discard
 
 proc doneWithTls*(shared: ptr ServerShared) =
-  discard shared.state.tlsUsers.fetchSub(1)
+  discard shared.tlsUsers.fetchSub(1)
   tlsStep()
   dec tlsHeld
 
@@ -64,14 +42,14 @@ proc useTls*(shared: ptr ServerShared): bool =
   ## `tlsHeld` goes up first and down last: a signal handler that closes the server can
   ## come between any two steps, and would wait for ever for a user below itself.
   inc tlsHeld
-  discard shared.state.tlsUsers.fetchAdd(1)
+  discard shared.tlsUsers.fetchAdd(1)
   tlsStep()
-  result = not shared.state.tlsGone.load
+  result = not shared.tlsGone.load
   if not result: shared.doneWithTls()
 
 proc endTls*(shared: ptr ServerShared, wait: bool) =
   ## Let nobody in any more, and with `wait` see the last one out: a reload that is
   ## under way completes first. Whoever that is waits for none of the server's
   ## threads, so this ends.
-  shared.state.tlsGone.store(true)
-  while wait and shared.state.tlsUsers.load != 0: sleep(1)
+  shared.tlsGone.store(true)
+  while wait and shared.tlsUsers.load != 0: sleep(1)

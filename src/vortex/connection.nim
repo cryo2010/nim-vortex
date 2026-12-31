@@ -577,6 +577,7 @@ type
     trustedProxies*: seq[string]  ## CIDR/IP allowlist; forwarded headers
                                   ## (X-Forwarded-*, RFC 7239) are honored only
                                   ## from a peer in this list (empty = none)
+    usesForwarded*: bool          ## of those, RFC 7239's (config.forwardedHeaders)
     onComplete*, onError*: RawClosure   ## config.onComplete and onError, see
                                   ## RawClosure (#430)
     tracksRequests*: bool         ## either is set: requests have a `life`
@@ -672,6 +673,11 @@ type
     # The worker pool's gauges. The pool writes them under its lock.
     workers*, busy*, queued*, shed*: Atomic[int]
     quicLoops*: Atomic[int]   ## loops not done with HTTP/3, see leaveQuic
+    # Taking the server down, see serverstate.nim.
+    closer*: Atomic[int]      ## the thread that does, see claimTeardown
+    closed*: Atomic[bool]     ## it is done
+    tlsUsers*: Atomic[int]    ## see useTls
+    tlsGone*: Atomic[bool]
 
   WorkerStats* = object
     ## The worker pool at one moment. Each figure is current; taken one after the

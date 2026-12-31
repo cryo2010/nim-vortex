@@ -543,6 +543,8 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
   result.core.config.compress = settings.compress
   result.core.config.decompressRequest = settings.decompressRequest
   result.core.config.trustedProxies = settings.trustedProxies
+  result.core.config.usesForwarded =
+    settings.forwardedHeaders == ForwardedHeaders.Forwarded
   result.core.config.maxDecompressedBody = settings.maxBodySize
   result.core.config.maxHandlers = settings.maxConcurrentStreams
   result.core.nowSec = monoSec()
