@@ -432,6 +432,11 @@ let laters: seq[(string, Later)] = @[
       res.write("STRAY"))),
   ("send", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
     res.send(Http201, "STRAY")),
+  ("fields", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    res.headers["X-Mine"] = "STRAY"
+    res.headers.add("X-Stray", "1")
+    res.trailers["X-Stray"] = "1"
+    res.informational(Http103, {"X-Stray": "1"})),
   ("empty", proc (req: Request, res: Response) {.nimcall, gcsafe.} = res.send(Http204)),
   ("other", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
     {.cast(gcsafe).}: res.sendFile(dir / "small.ts")),
@@ -482,6 +487,7 @@ suite "calls after sendFile do nothing (#578)":
           let whole = g.body == (if f == "big": big else: small)
           check whole                      # without 3 MB of it in the log
           if path.startsWith("/now"): check g.header("x-mine") == "kept"
+          check g.header("x-stray") == "<0 values>"      # nor a trailer, nor a 103
       test "made at once " & proto:
         for (name, _) in laters: checkFile("/now/" & name & "/")
         check fetch(srv.port, proto, "/now/send/none").status == 404

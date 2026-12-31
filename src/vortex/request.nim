@@ -548,7 +548,8 @@ proc headers*(res: Response): var ResponseHeaders =
   ## Response headers to send with the eventual `res.send`. Set them from
   ## middleware or a handler, e.g. `res.headers["X-Request-Id"] = id` or
   ## `res.headers.add("Set-Cookie", c)`; the `send` call's own `headers`
-  ## argument overrides these per name, and `sendHead` takes them too.
+  ## argument overrides these per name, and `sendHead` takes them too. After
+  ## `res.sendFile` it is too late: what is set then is discarded.
   ## Loop-thread only: do not touch from inside `req.blocking`
   ## (pass headers to `send` there instead). Off the loop thread it fails
   ## closed (#420): it hands back a thread-local scratch table, cleared on
@@ -567,6 +568,7 @@ proc headers*(res: Response): var ResponseHeaders =
     return staleScratch()             # off the loop: a sink (#420)
   if res.fd >= 0 and res.stream == 0 and liveConn(res) == nil:
     return staleScratch()             # finished h1 request: a sink (#407)
+  if res.leftToFile: return staleScratch()     # sendFile took what was there
   res.core.respHeaders.mgetOrPut(reqKey(res.fd, res.gen, res.stream, res.serial),
                                  ResponseHeaders())
 
@@ -586,6 +588,7 @@ proc trailers*(res: Response): var ResponseHeaders =
     return staleScratch()             # off the loop: a sink (#420)
   if res.fd >= 0 and res.stream == 0 and liveConn(res) == nil:
     return staleScratch()             # finished h1 request: a sink (#407)
+  if res.leftToFile: return staleScratch()     # as above
   res.core.respTrailers.mgetOrPut(reqKey(res.fd, res.gen, res.stream, res.serial),
                                   ResponseHeaders())
 
@@ -2140,7 +2143,8 @@ proc informational*(res: Response, code: HttpCode,
   ## Send a 1xx informational response (e.g. 103 Early Hints) NOW, ahead of the
   ## final response; the handler then continues and later calls `send`. May be
   ## called several times. Loop-thread only (a sync or async handler, before any
-  ## `blocking:`); a no-op once the final response is sent. Implemented for
+  ## `blocking:`); a no-op once the final response is sent, or left to `sendFile`.
+  ## Implemented for
   ## HTTP/1.1 and HTTP/2; over HTTP/3 it is currently a no-op (pending an nghttp3
   ## submit_info binding), so treat early hints as best-effort. Also a no-op for
   ## an HTTP/1.0 client, which would take the first head for the response, and for
@@ -2148,7 +2152,7 @@ proc informational*(res: Response, code: HttpCode,
   let ci = int(code)
   if ci < 100 or ci > 199 or ci == 101: return
   if currentThreadId() != res.core.threadId: return   # loop-thread only
-  if res.fd < 0: return                                # h3: not yet supported
+  if res.fd < 0 or res.leftToFile: return              # h3: not yet supported
   let c = liveConn(res)
   if c == nil: return
   if res.stream != 0:

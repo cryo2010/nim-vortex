@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After `res.sendFile`, changes to `res.headers` and `res.trailers` and a call of
+  `res.informational` or `res.earlyHints` still took effect, or not, depending on how
+  fast the file was read. They do nothing, like the other calls (#578).
 - A trusted proxy that uses the PROXY protocol got 421 for an `https://` target over
   plaintext HTTP/1.1: it was the client's address that was looked up in `trustedProxies`
   (#570).
@@ -3142,6 +3145,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `res.send`, `res.sendHead` or an exception right after `res.sendFile` no longer
     replaces the file, and `res.ended` is true from that call on. To answer something
     else, decide before it. (#578)
+  - Middleware that sets `res.headers` after the handler has run is too late for a
+    `sendFile`, as it always was for a `send`: set them before. (#578)
   - Over HTTP/1.1 `res.onDrain` before `sendHead` no longer waits for the head: with
     nothing queued the callback runs on the next pass of the loop, as over HTTP/2 and
     HTTP/3. A producer that sends the head later has to register again, or after it.
