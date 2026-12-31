@@ -120,22 +120,18 @@ proc headerTag(tag: string): string =
 # --- path safety -----------------------------------------------------------
 
 proc resolveTail(raw: string): (bool, string) =
-  ## Decode + normalize the wildcard tail into a relative path with no `.`/`..`
-  ## segments. Returns (false, "") on any escape above the root, NUL byte, or
-  ## bad percent-encoding. The router captures `*` raw (undecoded) precisely so
-  ## an encoded `%2e%2e`/`%2f` is normalized here, not silently turned into path
-  ## structure before we can reject it.
-  let dec = try: decodeUrl(raw, decodePlus = false)
-            except CatchableError: return (false, "")
-  if '\0' in dec: return (false, "")
+  ## Decode the wildcard tail, which the router captures raw, into a relative path.
+  ## Returns (false, "") for a segment that is `.` or `..`, or has a `/` or NUL in it,
+  ## however they are written. Clients resolve dot segments themselves (RFC 3986
+  ## 5.2.4). Followed here, `x/../private/f` and `private%2Ff` would get a file past a
+  ## middleware that guards `private/`: see `routePath`.
   var parts: seq[string]
-  for seg in dec.split('/'):
-    if seg.len == 0 or seg == ".": continue
-    if seg == "..":
-      if parts.len == 0: return (false, "")   # would escape above the root
-      parts.setLen(parts.len - 1)
-    else:
-      parts.add seg
+  for seg in raw.split('/'):
+    if seg.len == 0: continue
+    let name = try: decodeUrl(seg, decodePlus = false)
+               except CatchableError: return (false, "")
+    if name in [".", ".."] or '/' in name or '\0' in name: return (false, "")
+    parts.add name
   (true, parts.join("/"))
 
 proc within(real, root: string): bool =

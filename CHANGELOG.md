@@ -394,6 +394,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- `staticHandler` answers 404 to a path with a `.` or `..` segment, also `%2e%2e`, or
+  with an escaped `/`. It resolved them within its directory, so that
+  `/assets/x/../private/f` or `/assets/private%2Ff` got a file past a middleware that
+  guards `/assets/private/`. (#550)
 - `req.url.path` is the path that was sent, always. Of `//admin/x` it was `/x`, with
   `admin` as the host name, while the router went to `/admin/x`: a middleware that
   checks `req.url.path` was got around. A `#`, which no request target may have, no

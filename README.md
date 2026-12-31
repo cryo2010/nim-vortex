@@ -1283,9 +1283,9 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
   (single range; `If-Range` honored), `416` when unsatisfiable, and
   `Accept-Ranges: bytes` is advertised, except on a [compressed](#compression) copy. (Multiple ranges on a streamed
   file serve the full `200`; `req.serveContent` emits `multipart/byteranges`.)
-- **Traversal safety**: the request path is percent-decoded and normalized, any
-  `..` escape or NUL is refused, and the resolved path (symlinks included) must
-  stay within `rootDir`.
+- **Traversal safety**: each segment of the request path is percent-decoded, one that
+  then is `.` or `..`, or has a `/` or NUL in it, is a 404, and the resolved path
+  (symlinks included) must stay within `rootDir`.
 
 Tune it with `staticOptions` (index file, `Cache-Control`, ETag/Last-Modified
 toggles, a fixed `contentType`):
