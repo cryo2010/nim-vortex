@@ -2,6 +2,7 @@
 ## speaks all three): the content type of small and streamed files (#428), one
 ## descriptor per response, closed however it ends, and one consistent file when
 ## it is replaced mid-download (#429), and calls from off the loop thread (#424).
+## From the call on the response is the file's: later calls on it do nothing.
 
 import std/[unittest, sugar, os, osproc, net, httpcore, strutils, sequtils, monotimes,
             times, atomics]
@@ -403,6 +404,101 @@ suite "sendFile off the loop thread (#424)":
             check p.waitForExit() == 0
             p.close()
             check readFile(bf) == (if f == "big": big else: small)
+
+type Later = proc (req: Request, res: Response) {.nimcall, gcsafe.}
+var endings: Atomic[int]           ## onDrain callbacks that saw the response ended
+var strays: Atomic[int]            ## calls that said they had an effect
+
+let laters: seq[(string, Later)] = @[
+  ("write", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    if res.write("STRAY"): strays.atomicInc),
+  ("finish", proc (req: Request, res: Response) {.nimcall, gcsafe.} = res.finish()),
+  ("stream", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    res.stream(Http201, "text/plain"): res.write("STRAY")),
+  ("sse", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    let s = res.sse()
+    if s.send("STRAY"): strays.atomicInc
+    s.close()),
+  ("drain", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    res.onDrain(proc (res: Response) {.gcsafe.} =
+      strays.atomicInc
+      res.write("STRAY"))),
+  ("send", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    res.send(Http201, "STRAY")),
+  ("empty", proc (req: Request, res: Response) {.nimcall, gcsafe.} = res.send(Http204)),
+  ("other", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    {.cast(gcsafe).}: res.sendFile(dir / "small.ts")),
+  ("worker", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    req.blocking: res.send(Http201, "STRAY")),
+  ("workerfile", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    var path = ""
+    {.cast(gcsafe).}: path = dir / "small.ts"
+    req.blocking(path): res.sendFile(path)),
+  ("workerfails", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    req.blocking: raise newException(ValueError, "as a test")),
+  ("raise", proc (req: Request, res: Response) {.nimcall, gcsafe.} =
+    raise newException(ValueError, "as a test"))]
+
+proc whenOut(res: Response, which: int) {.gcsafe.} =
+  ## Make call `which` once the file's head is out.
+  res.loop.post((res, which), proc (at: (Response, int)) {.nimcall, gcsafe.} =
+    if not at[0].responded: whenOut(at[0], at[1])
+    else:
+      {.cast(gcsafe).}: laters[at[1]][1](Request(), at[0]))
+
+let closed = newRouter()
+for i, (name, call) in laters:
+  capture i, call:
+    closed.get("/now/" & name & "/:f", proc (req: Request, res: Response) {.gcsafe.} =
+      res.headers["X-Mine"] = "kept"
+      res.sendFile(fileFor(req))
+      if not res.ended: strays.atomicInc
+      call(req, res))
+    if not name.startsWith("worker") and name != "raise":
+      closed.get("/late/" & name & "/:f", proc (req: Request, res: Response) {.gcsafe.} =
+        res.sendFile(fileFor(req))
+        whenOut(res, i))
+closed.get("/before/:f", proc (req: Request, res: Response) {.gcsafe.} =
+  res.onDrain(proc (res: Response) {.gcsafe.} =
+    if res.ended and not res.write("STRAY"): endings.atomicInc)
+  res.sendFile(fileFor(req)))
+
+suite "calls after sendFile do nothing (#578)":
+  withServer(closed.toHandler, cfg, srv):
+    for proto in protos:
+      setup: strays.store(0)
+      template checkFile(path: string) =
+        for f in ["small", "big"]:
+          checkpoint path & f
+          let g = fetch(srv.port, proto, path & f)
+          check g.status == 200
+          let whole = g.body == (if f == "big": big else: small)
+          check whole                      # without 3 MB of it in the log
+          if path.startsWith("/now"): check g.header("x-mine") == "kept"
+      test "made at once " & proto:
+        for (name, _) in laters: checkFile("/now/" & name & "/")
+        check fetch(srv.port, proto, "/now/send/none").status == 404
+        check strays.load == 0
+      test "made with the file on its way " & proto:
+        for (name, _) in laters:
+          if not name.startsWith("worker") and name != "raise":
+            checkFile("/late/" & name & "/")
+        check strays.load == 0
+      test "an onDrain from before is told of the end " & proto:
+        endings.store(0)
+        checkFile("/before/")
+        check endings.load == 2
+      test "the connection goes on after it " & proto:
+        let url = "https://localhost:" & $srv.port
+        for name in ["write", "send", "worker", "workerfile", "finish"]:
+          checkpoint name
+          let (outp, rc) = execCmdEx(curlBin & " -sk -m 20 " & proto &
+            " -w '%{num_connects},' -o " & (dir / "one") & " " & url & "/now/" & name &
+            "/big -o " & (dir / "two") & " " & url & "/now/" & name & "/small")
+          check rc == 0
+          check outp.strip == "1,0,"
+          let whole = readFile(dir / "one") == big and readFile(dir / "two") == small
+          check whole
 
 removeDir(dir)
 removeDir(certs.cert.parentDir)

@@ -891,7 +891,7 @@ through a dead connection is a safe no-op.
 | `res.setPriority(urgency, incremental = false)` | `void` | RFC 9218 scheduling override for this response over HTTP/2: lower `urgency` (0..7, default 3) is served first; `incremental = true` interleaves with same-urgency streams, `false` delivers it sequentially. Beats the client's `Priority` header / `PRIORITY_UPDATE`. No-op over h1 and h3; loop-thread only |
 | `res.sse(headers = [], retry = 0)` | `SseStream` | begin a Server-Sent Events stream (see [SSE](#server-sent-events)) |
 | `res.withSse(s, headers = [], retry = 0): body` | `macro` | block form of an SSE stream; `headers`/`retry` forward to `res.sse` (pass them by name) |
-| `res.sendFile(path, opts = staticOptions())` | `void` | send one file (see [Static files](#static-files)) |
+| `res.sendFile(path, opts = staticOptions())` | `void` | send one file (see [Static files](#static-files)). It has the response from the call on: later calls on `res` do nothing, but for `res.abort()` |
 
 Two helpers build header pairs to pass in `res.send`'s `headers`:
 `securityHeaders(...)` (OWASP baseline, see [Security](#security)) and

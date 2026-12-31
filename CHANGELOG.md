@@ -398,6 +398,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
   none for the life of the connection. (#561)
+- After `res.sendFile` the response belongs to the file, as documented. A later
+  `res.write`, `res.sse` or `res.stream`, or an `onDrain` callback, put its bytes inside
+  the file, and `res.finish`, a second `sendFile`, an exception or a `res.send` from
+  another thread cut it. Now all of them do nothing, on every protocol, and `res.ended`
+  is true at once; only `res.abort()` still ends it. (#578)
 - Over HTTP/1.1 with an async adapter, a response that something else still writes is no
   longer cut when the handler returns after an `await`: a detached task, an `onDrain`
   callback, an `SseStream` kept for later, or an ordinary async handler behind an async
@@ -3015,6 +3020,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the limit (`ulimit -n`) or lower `numThreads`. (#547)
   - Over HTTP/1.1 too, an async handler that returns without `res.finish` leaves its
     streamed response open; before, that cut it. (#581)
+  - `res.send`, `res.sendHead` or an exception right after `res.sendFile` no longer
+    replaces the file, and `res.ended` is true from that call on. To answer something
+    else, decide before it. (#578)
   - `res.write` returns false also to give other connections a turn, and `onDrain`
     follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
     (#502, #505)

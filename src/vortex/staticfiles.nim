@@ -352,6 +352,9 @@ proc sendFile*(res: Response, path: string, opts = staticOptions()) =
   ## (router-free): `res.sendFile("public/index.html")`. Request and Response
   ## are the same handle; the worker rebuilds both from it.
   ##
+  ## From the call on the response is the file's: later calls on it do nothing, but
+  ## for `res.abort()`, `res.ended` is true, and an exception leaves it as it is.
+  ##
   ## In a `blocking:` body (or on any other thread) it may be called too: the
   ## body's own request is answered by its worker, once, like a `send` there.
   ##

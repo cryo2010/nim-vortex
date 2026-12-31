@@ -59,7 +59,7 @@ with a space, a colon or a control character) or belongs to the server:
 | `res.send(code, body: T, headers = [])` | `void` | send any `%`-able value as JSON (object, `ref object`, string-keyed `Table`, `seq`, `enum`, `Option`, or a named tuple): `res.send(Http200, user)`, `res.send(Http200, (ok: true, n: 3))`. `Content-Type` defaults to `application/json` |
 | `res.redirect(location, permanent = false, preserveMethod = false, extraHeaders = [])` | `void` | 302 (default) / 301 (`permanent`), or 307 / 308 (`preserveMethod`, keeping the method + body; use for a redirected POST/PUT/PATCH) |
 | `req.serveContent(res, body, contentType = "application/octet-stream", etag = "", lastModified = none(Time), cacheControl = "")` | `void` | serve an in-memory body with conditional requests (If-Match / If-Unmodified-Since → 412, If-None-Match / If-Modified-Since → 304, If-Range) and byte ranges (206, `multipart/byteranges`, 416); the `http.ServeContent` analog |
-| `res.sendFile(path, opts = staticOptions())` | `void` | send one file (see [Static files](/guide/static-files)) |
+| `res.sendFile(path, opts = staticOptions())` | `void` | send one file (see [Static files](/guide/static-files)). It has the response from the call on: later calls on `res` do nothing, but for `res.abort()` |
 
 ### Headers and interim responses
 

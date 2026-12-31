@@ -502,6 +502,7 @@ proc answerOver(h3c: H3Conn, usid: uint64, code: HttpCode) =
   # Its handler, if it runs, did not end the request itself (#431, #433).
   noteIfClientLeft(h3c, usid, st)
   fireGone(h3c.core, st.rs)
+  st.rs.fileAnswer = false                   # one that is still due comes too late
   h3Respond(h3c.core, h3c, usid, int(code), "text/plain", [], $code,
             h3c.core.secHeaders)
   if usid in h3c.streams: releaseSink(h3c, usid)
@@ -1520,7 +1521,8 @@ proc h3Respond*(core: ptr LoopCore, conn: H3Conn, sid: uint64, code: int,
                 contentType: string, extraHeaders: openArray[(string, string)],
                 body: openArray[char],
                 secHeaders: openArray[(string, string)] = []) =
-  if not conn.live(sid) or conn.streams[sid].rs.responded: return
+  if not conn.live(sid) or conn.streams[sid].rs.responded or
+      conn.streams[sid].rs.fileAnswer: return
   template st: H3Stream = conn.streams[sid]
   st.rs.responded = true
   let bodiless = bodilessStatus(code)

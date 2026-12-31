@@ -128,6 +128,8 @@ type
     buf*: pointer             ## omFileChunk: the pooled read buffer (code = bytes read)
     n64*: int64               ## total Content-Length (omFileStart)
     answer*: AnswerKind       ## omHttp
+    forFile*: bool            ## omHttp, omFileStart: from the task that fileAnswer
+                              ## waits for
     release*: PinRelease      ## the pin this message releases when applied
                               ## (prNone = none). Exactly one message per pin
                               ## acquisition carries a non-prNone release: a
@@ -270,9 +272,10 @@ type
     ## (h1 sent100/respFraming, h2/h3 isHead/trailers/...) stays on the carrier.
     responded*: bool          ## current request has been answered
     fileAnswer*: bool         ## a worker is answering with a file (sendFile): the
-                              ## request is over for an awaited `req.blocking`,
-                              ## and stays answered if the client leaves before
-                              ## the file is out (#433)
+                              ## response is over for the application, whose later
+                              ## calls on it do nothing, but for `abort`, and stays
+                              ## answered if the client leaves before the file is
+                              ## out (#433)
     urlCached*: bool          ## lazy per-request caches (see request.url)
     queryCached*: bool
     jsonCached*: bool

@@ -1814,7 +1814,7 @@ proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
   let h2 = h2Conn(c)
   if h2 == nil: return
   let st = h2.findStream(sid)
-  if st == nil or st.rs.responded: return
+  if st == nil or st.rs.responded or st.rs.fileAnswer: return
   result = true
   st.rs.responded = true
   st.rs.noteStatus(code)
@@ -2027,6 +2027,7 @@ proc answerOver(h2: H2Conn, c: ptr Connection, sid: uint32, code: HttpCode) =
   # Its handler, if it runs, did not end the request itself (#431, #433).
   noteIfClientLeft(h2, c, sid, st)
   fireGone(h2.core, st.rs)
+  st.rs.fileAnswer = false                   # one that is still due comes too late
   h2Respond(c, int(code), sid, h2.core.dateStr, h2.core.serverHeader, "text/plain",
             [], $code, h2.core.altSvc, h2.core.secHeaders)
   # Usually the response is out and the stream with it, sink included. Not if

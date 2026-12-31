@@ -2883,6 +2883,14 @@ proc applyFileMessage(loop: Loop, m: OutMsg) =
   else:
     applyFileChunk(res, m.buf, int(m.code), m.file)
 
+proc overtaken(loop: Loop, m: OutMsg): bool =
+  ## Is this an answer to a request that `sendFile` has, from someone else? If it is
+  ## the file's own (a small one, a 404), the request takes it now.
+  let rs = reqStateOf(addr loop.core, m.fd, m.gen, m.stream, m.serial)
+  if rs == nil or not rs.fileAnswer: return false
+  if m.forFile: rs.fileAnswer = false
+  not m.forFile
+
 proc answersOpen(loop: Loop, m: OutMsg): bool =
   ## A worker's whole response for a request whose streamed one is open: that is cut
   ## instead (#498).
@@ -3007,6 +3015,7 @@ when not defined(plainHttp):
       doAssert (if m.kind == omFileStart: m.release != prFileChunk
                 else: m.release in {prFileChunk, prNone})
       if loop.unpinH3ThenSkip(slot, idx, m.release, m.stream): return
+      if m.kind == omFileStart and loop.overtaken(m): return
       loop.applyFileMessage(m)
       h3Touched = true
       return
@@ -3016,7 +3025,7 @@ when not defined(plainHttp):
     doAssert m.release notin {prAwait, prWsBlocking}
     if loop.unpinH3ThenSkip(slot, idx, m.release, m.stream): return
     h3Touched = true
-    if loop.answersOpen(m): return
+    if loop.overtaken(m) or loop.answersOpen(m): return
     if m.answer == akCompressed:
       loop.core.addr.dropRanges(reqKey(m.fd, m.gen, m.stream, m.serial))
     let bodyStart = unpackResponseInto(m.data, loop.unpackCt, loop.unpackHeaders)
@@ -3101,6 +3110,7 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
       loop.closeConn(c)          # re-defers while other pins remain
       return
     if staleReq or c.state != csActive: return
+    if m.kind == omFileStart and loop.overtaken(m): return
     # Several chunks of the same download can land in one outbox batch (the
     # read-ahead keeps one read in flight per stream, and a batch can carry the
     # replies of several streams on this connection). Hold the flush so they cost
@@ -3132,7 +3142,7 @@ proc applyOutboxConn(loop: Loop, m: OutMsg) =
   elif c.closeRequested:
     loop.closeConn(c)          # connection died while the task ran
     return
-  if staleReq: return
+  if staleReq or loop.overtaken(m): return
   if not loop.answersOpen(m):
     if m.answer == akCompressed:
       loop.core.addr.dropRanges(reqKey(m.fd, m.gen, m.stream, m.serial))
