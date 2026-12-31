@@ -203,7 +203,7 @@ template checkAnswers(readSome: untyped) =
 suite "a response that is cut leaves the ones before it whole (#544)":
   # They wait in the server: the client's window and the kernel's buffer are small.
   # The last request is never read by the server, which must not make its close a reset.
-  for tls in [false, true]:
+  for tls in (when defined(plainHttp): @[false] else: @[false, true]):
     for size in [6_000, 30_000, 60_000]:
       test $size & " bytes before it" & (if tls: ", over TLS" else: ""):
         var srv = serve(tls)
@@ -265,18 +265,19 @@ suite "a client that pipelines and does not read costs one response (#453)":
       s.close()
       srv.close()
 
-    test path & " over TLS":
-      var srv = serve(tls = true)
-      let c = connectTls(srv.port)
-      c.send(get(path).repeat(depth))
-      let h = settled(srv.port, tls = true)
-      checkpoint($h & ", requests taken: " & $calls.load)
-      check h.output < 3 * bigLen
-      check calls.load < depth div 4
-      checkAnswers(c.recvSome())
-      check calls.load == depth
-      c.close()
-      srv.close()
+    when not defined(plainHttp):
+      test path & " over TLS":
+        var srv = serve(tls = true)
+        let c = connectTls(srv.port)
+        c.send(get(path).repeat(depth))
+        let h = settled(srv.port, tls = true)
+        checkpoint($h & ", requests taken: " & $calls.load)
+        check h.output < 3 * bigLen
+        check calls.load < depth div 4
+        checkAnswers(c.recvSome())
+        check calls.load == depth
+        c.close()
+        srv.close()
 
   test "short responses, requests without end, a report due for each":
     var srv = serve(hook = true)

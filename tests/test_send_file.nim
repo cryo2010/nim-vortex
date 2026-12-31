@@ -13,6 +13,8 @@ import ./drainhelper
 
 let curlBin = requireH3Curl()
 let certs = makeCertPair("vortex_send_file_cert_")
+let (certFile, keyFile) = when defined(plainHttp): ("", "")
+                          else: (certs.cert, certs.key)
 let dir = getTempDir() / "vortex_send_file_" & $getCurrentProcessId()
 removeDir(dir)
 createDir(dir)
@@ -39,7 +41,12 @@ rt.get("/typed/dir/*", staticHandler(dir, manifest))
 
 type Got = tuple[status: int, headers: seq[(string, string)], body: string]
 
-const protos = ["--http1.1", "--http2", "--http3-only"]
+when defined(plainHttp):
+  const protos = ["--http1.1", "--http2-prior-knowledge"]
+  const scheme = "http"
+else:
+  const protos = ["--http1.1", "--http2", "--http3-only"]
+  const scheme = "https"
 
 proc fetch(port: Port, proto, path: string, args = ""): Got =
   ## One request; `status` 0 when curl failed. The final response's headers.
@@ -47,7 +54,7 @@ proc fetch(port: Port, proto, path: string, args = ""): Got =
   let bf = dir / ".." / "vortex_sf_b_" & $getCurrentProcessId()
   removeFile(bf)
   let (outp, rc) = execCmdEx(curlBin & " -sk -m 20 " & proto & " -D " & hf &
-    " -o " & bf & " -w '%{http_code}' " & args & " https://localhost:" &
+    " -o " & bf & " -w '%{http_code}' " & args & " " & scheme & "://localhost:" &
     $port & path)
   if rc != 0: return
   result.status = parseInt(outp.strip)
@@ -62,7 +69,7 @@ proc header(g: Got, name: string): string =
   if hits.len == 1: hits[0][1] else: "<" & $hits.len & " values>"
 
 let cfg = initVortexConfig(numThreads = 1, workerThreads = 2,
-                           certFile = certs.cert, keyFile = certs.key)
+                           certFile = certFile, keyFile = keyFile)
 
 var outcomes: array[RequestOutcome, Atomic[int]]
 let aborting = newRouter()
@@ -101,7 +108,7 @@ suite "abort of a sendFile (#431)":
       for path in ["/now/blob", "/now/bigblob", "/posted/blob", "/posted/bigblob"]:
         checkpoint path
         let t0 = getMonoTime()
-        let u = " https://localhost:" & $srv.port
+        let u = " " & scheme & "://localhost:" & $srv.port
         # The second request shares the connection where the protocol lets it.
         let (outp, _) = execCmdEx(curlBin & " -sk -m 20 " & proto &
           " -w '%{http_code}/%{exitcode};'" & " -o /dev/null" & u & path &
@@ -183,13 +190,13 @@ proc waitOpen(want: int, seconds = 8): bool =
 proc download(port: Port, proto, rate: string, outFile: string): Process =
   ## A client that takes the file at `rate` bytes per second.
   startProcess(curlBin, args = ["-sk", "-m", "60", proto, "--limit-rate", rate,
-    "-o", outFile, "https://localhost:" & $port & "/huge/file"])
+    "-o", outFile, scheme & "://localhost:" & $port & "/huge/file"])
 
 suite "sendFile holds one descriptor (#429)":
   let outFile = dir / "download"
   # Writing over a stalled socket must not end the download first.
   let slowCfg = initVortexConfig(numThreads = 1, workerThreads = 2,
-                                 certFile = certs.cert, keyFile = certs.key,
+                                 certFile = certFile, keyFile = keyFile,
                                  shutdownGrace = 1, keepAliveTimeout = 4)
   withServer(rt.toHandler, slowCfg, srv):
     for proto in protos:
@@ -233,9 +240,9 @@ suite "sendFile holds one descriptor (#429)":
         writeHuge(huge, 'a')
 
       test "a file replaced mid-download arrives as it was " & proto:
+        writeHuge(huge & ".new", 'b')          # first: the download takes 2 s
         let p = download(srv.port, proto, "12M", outFile)
         check waitOpen(1)
-        writeHuge(huge & ".new", 'b')
         moveFile(huge & ".new", huge)
         check p.peekExitCode() == -1           # replaced under the transfer
         check p.waitForExit() == 0
@@ -378,7 +385,7 @@ suite "sendFile off the loop thread (#424)":
           check ask("/off/late/" & f).body == "first"
         # The task's pin was released exactly once: the same connection goes on.
         let bf = dir / "both"
-        let url = "https://localhost:" & $srv.port & "/off/twice/"
+        let url = scheme & "://localhost:" & $srv.port & "/off/twice/"
         let (outp, rc) = execCmdEx(curlBin & " -sk -m 20 " & proto &
           " -w '%{num_connects},' -o " & bf & " " & url & "big -o " & bf & " " &
           url & "small -o " & bf & " " & url & "small")
@@ -391,7 +398,7 @@ suite "sendFile off the loop thread (#424)":
             kept.store(false)
             let bf = dir / "kept"
             let p = startProcess(curlBin, args = ["-sk", "-m", "20", proto, "-o",
-              bf, "https://localhost:" & $srv.port & "/off/keep"])
+              bf, scheme & "://localhost:" & $srv.port & "/off/keep"])
             for _ in 0 ..< 500:
               if kept.load: break
               sleep 10
@@ -489,7 +496,7 @@ suite "calls after sendFile do nothing (#578)":
         checkFile("/before/")
         check endings.load == 2
       test "the connection goes on after it " & proto:
-        let url = "https://localhost:" & $srv.port
+        let url = scheme & "://localhost:" & $srv.port
         for name in ["write", "send", "worker", "workerfile", "finish"]:
           checkpoint name
           let (outp, rc) = execCmdEx(curlBin & " -sk -m 20 " & proto &
