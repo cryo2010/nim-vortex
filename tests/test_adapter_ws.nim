@@ -50,6 +50,20 @@ proc handler(req: Request, res: Response) {.async.} =
     while ws.isAlive: await nap(20)
   discard ended.fetchAdd(1)
 
+proc unnamed(req: Request, res: Response) {.async.} =
+  let ws = req.acceptWebSocket()
+  var n = 0
+  ws.messages(_):
+    inc n
+    if n == 1: break
+  ws.messages(_, _):
+    inc n
+    if n == 2: break
+  ws.messages(_, kind):
+    ws.send($kind)
+    if n == 2: break
+  ws.messages(text, _): ws.send(text)
+
 proc named(req: Request, res: Response) {.async.} =
   let ws = req.acceptWebSocket()
   ws.messages(text, how):                   # any names will do (#587)
@@ -123,6 +137,7 @@ app.ws("/refused", refused)
 app.ws("/tardy", tardy)
 app.ws("/late", late)
 app.ws("/named", named)
+app.ws("/unnamed", unnamed)
 app.ws("/gap", gap)
 app.ws("/early", gap)
 app.ws("/tally", tally)
@@ -290,6 +305,20 @@ suite backend & ": the ws.messages queue (#431)":
     s.sendBin("b")
     check s.recvFrame() == (true, false, 0x1, "Text a")
     check s.recvFrame() == (true, false, 0x2, "Binary b")
+    s.close()
+    srv.close()
+
+  test "or by none":
+    let srv = start()
+    let s = openWs(srv.port, "/unnamed", timeoutMs = 5000).sock
+    s.sendText("a")
+    sleep 50
+    s.sendText("b")
+    sleep 50
+    s.sendBin("c")
+    check s.recvFrame() == (true, false, 0x1, "Binary")
+    s.sendText("d")
+    check s.recvFrame() == (true, false, 0x1, "d")
     s.close()
     srv.close()
 
