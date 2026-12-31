@@ -15,6 +15,7 @@ from std/times import inMilliseconds
 from vortex/connection import Outbox, OutMsg, newOutbox, push, drain,
   closeOutbox, closeOutboxFds
 import vortex/[settings, request, server]
+import vortex/serverstate
 import vortex/http2/frames
 import ./helper
 import ./h2client
@@ -281,6 +282,65 @@ when not defined(plainHttp):
         check reloaded.load == n
         check not srv.reloadTls()
         check srv.lastTlsReloadError == "the server is closed"
+      removeDir(certFile.parentDir)
+
+    test "a signal handler closes the server at any step of a reload":
+      # Neither may wait for the reload, which goes on only when the handler is done.
+      var closing {.global.}: pointer
+      var step {.global.}, at {.global.}: Atomic[int]
+      proc onSignal(sig: cint) {.noconv.} =
+        {.gcsafe.}: cast[Vortex](closing).close()
+      proc interrupted(p: pointer) {.thread.} =
+        {.gcsafe.}:
+          discard cast[Vortex](p).reloadTls()
+          doAssert not holdsTls()
+        discard finished.fetchAdd(1)
+      let before = signal(SIGUSR1, onSignal)
+      let (certFile, keyFile) = makeCertPair("vortex_shutdown_tls_")
+      serverstate.tlsStep = proc () {.nimcall, gcsafe.} =
+        if step.fetchAdd(1) == at.load: discard posix.`raise`(SIGUSR1)
+      for closed in [false, true]:               # it enters, or finds it closed
+        for n in 0 .. 1:
+          checkpoint "closed: " & $closed & ", step " & $n
+          finished.store(0)
+          at.store(high(int))
+          let srv = newVortex(makeHandler("tls"), initVortexConfig(numThreads = 1,
+            shutdownGrace = 1, certFile = certFile, keyFile = keyFile)).start(0)
+          closing = cast[pointer](srv)
+          if closed: srv.close()
+          step.store(0)
+          at.store(n)
+          var t: Thread[pointer]
+          createThread(t, interrupted, closing)
+          let ended = until(proc(): bool = finished.load == 1, ms = 5000)
+          check ended
+          if not ended: quit("a close() in a signal handler waits for ever", 1)
+          joinThread t
+          check step.load == 2
+          check srv.isDraining
+          srv.close()
+          check srv.lastTlsReloadError == "the server is closed"
+      at.store(high(int))
+      signal(SIGUSR1, before)
+      removeDir(certFile.parentDir)
+
+    test "a server that gave up on a worker takes no reload either":
+      let (certFile, keyFile) = makeCertPair("vortex_shutdown_tls_")
+      gate.store(false)
+      finished.store(0)
+      let srv = newVortex(makeHandler("tls"), initVortexConfig(numThreads = 1,
+        workerThreads = 1, shutdownGrace = 1, shutdownHardTimeout = 1,
+        certFile = certFile, keyFile = keyFile,
+        onWorkerStop = proc (worker: int) {.nimcall, gcsafe.} =
+          while not gate.load: sleep(2)
+          discard finished.fetchAdd(1))).start(0)
+      check srv.reloadTls()
+      srv.close()
+      check finished.load == 0
+      check not srv.reloadTls()
+      check srv.lastTlsReloadError == "the server is closed"
+      gate.store(true)
+      check until(proc(): bool = finished.load == 1)
       removeDir(certFile.parentDir)
 
 suite "a loop or worker that outlives close()":

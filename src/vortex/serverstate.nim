@@ -46,17 +46,28 @@ var tlsHeld {.threadvar.}: int
 proc holdsTls*(): bool = tlsHeld > 0
   ## Is this thread between `useTls` and `doneWithTls`? In a signal handler, then.
 
+when defined(vortexTestTlsStep):
+  var tlsStep*: proc () {.nimcall, gcsafe.} = proc () {.nimcall, gcsafe.} = discard
+    ## Set by test_shutdown_threads.nim, for a signal at the worst moment.
+else:
+  template tlsStep() = discard
+
+proc doneWithTls*(shared: ptr ServerShared) =
+  discard shared.state.tlsUsers.fetchSub(1)
+  tlsStep()
+  dec tlsHeld
+
 proc useTls*(shared: ptr ServerShared): bool =
   ## Enter code that uses the server's TLS config. False once that is, or is about
   ## to be, freed. Never waits. Pair a true one with `doneWithTls`.
+  ##
+  ## `tlsHeld` goes up first and down last: a signal handler that closes the server can
+  ## come between any two steps, and would wait for ever for a user below itself.
+  inc tlsHeld
   discard shared.state.tlsUsers.fetchAdd(1)
+  tlsStep()
   result = not shared.state.tlsGone.load
-  if result: inc tlsHeld
-  else: discard shared.state.tlsUsers.fetchSub(1)
-
-proc doneWithTls*(shared: ptr ServerShared) =
-  dec tlsHeld
-  discard shared.state.tlsUsers.fetchSub(1)
+  if not result: shared.doneWithTls()
 
 proc endTls*(shared: ptr ServerShared, wait: bool) =
   ## Let nobody in any more, and with `wait` see the last one out: a reload that is
