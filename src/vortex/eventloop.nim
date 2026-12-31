@@ -1217,6 +1217,17 @@ proc flushOut(loop: Loop, c: ptr Connection) =
     holdFlush(c)
     h2codec.h2DrainResume(c, addr loop.core)
     discard releaseFlushHold(c)
+  template resumeStalled() =
+    ## The same once the socket takes no more, and that is seen to. A write past the
+    ## mark ignores the hold: a flush in here may find that the client has read on,
+    ## send all there is and stop watching the socket. What the producer adds after
+    ## that nobody would send, so it gets a flush of its own (#556).
+    if c.h2 != nil and c.pendingOut < respHighWater:
+      let taken = c.stall.taken
+      drainResume()
+      if c.stall.taken != taken and c.pendingOut > 0 and
+          c.state notin {csFree, csDraining} and not c.closeRequested:
+        loop.armWrite(c)
   var refills = 0
   var progress = false           # the socket took bytes: see armWriteDeadline
   while true:
@@ -1235,8 +1246,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             if c.cutShort and loop.cutOutput(c): return
             if c.ws != nil: wsBackpressure(addr loop.core, c)
             loop.armWrite(c, progress)
-            if c.h2 != nil and c.pendingOut < respHighWater:
-              drainResume()
+            resumeStalled()
             return
           of tlsWantRead:
             # SSL_write has TLS input it must consume before it can emit more
@@ -1252,8 +1262,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
             if c.ws != nil: wsBackpressure(addr loop.core, c)
             loop.dropWriteInterest(c)
             loop.armWriteDeadline(c, progress)
-            if c.h2 != nil and c.pendingOut < respHighWater:
-              drainResume()
+            resumeStalled()
             return
           of tlsClosed, tlsError:
             loop.closeConn(c)
@@ -1271,8 +1280,7 @@ proc flushOut(loop: Loop, c: ptr Connection) =
           if c.cutShort and loop.cutOutput(c): return
           if c.ws != nil: wsBackpressure(addr loop.core, c)
           loop.armWrite(c, progress)
-          if c.h2 != nil and c.pendingOut < respHighWater:
-            drainResume()
+          resumeStalled()
           return
         loop.closeConn(c)
         return

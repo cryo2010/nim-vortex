@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/2 response written from `res.onDrain` could stop short of its end until the
+  client sent something, if the client read on while the callback ran. What the callback
+  leaves in the buffer now always gets a flush of its own (#556).
 - Server-sent events (`res.sse`, or any `text/event-stream` response) take turns with the
   other responses of their connection, over HTTP/2 and HTTP/3, as WebSockets do. Beside a
   download of the same urgency none arrived until that was over, over HTTP/3 not even the
