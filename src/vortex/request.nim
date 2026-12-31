@@ -3175,7 +3175,27 @@ proc armDrain(res: Response, rs: ptr RequestState) =
       # else runDrainKicks marks it, so that sendHead does not call it.
   queueDrainKick(res.core, rs, reqKey(res.fd, res.gen, res.stream, res.serial))
 
-proc setDrain(res: Response, cb: proc(res: Response) {.gcsafe.}) {.gcsafe.}
+proc setDrain(res: Response, cb: proc(res: Response) {.gcsafe.}) =
+  let captured = cb
+  # The h3 reflush path cannot pass the handle words, so the callback closes
+  # over the Response itself; the h1/h2 invocations pass words equal to
+  # `held`'s, so one closure shape serves all three carriers.
+  let held = res
+  let rs = reqState(res)
+  if rs == nil: return
+  if rs.onRespDrain == nil: rs.onRespDrain = RespDrain()
+  let replaced = move rs.onRespDrain.app     # freed last (as in dropGone)
+  rs.onRespDrain.app = proc(core: ptr LoopCore, fd: int32, gen: uint32,
+                            stream: uint32) {.gcsafe.} =
+    forgetReported()
+    try: captured(held)
+    except Exception as e:
+      let req = Request(core: held.core, fd: held.fd, gen: held.gen,
+                        stream: held.stream, serial: held.serial)
+      req.reportError(e)
+      if not held.responded: req.failRequest()   # there is nothing to cut
+      raise
+  armDrain(res, rs)
 
 proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   ## Register a one-shot callback fired (loop thread) once the streaming
@@ -3224,28 +3244,6 @@ proc onDrain*(res: Response, cb: proc(res: Response) {.gcsafe.}) =
   # An ended response has no drain left to report, and its state may already
   # be the next request's (h1 keep-alive): never store a callback on it (#408).
   if not ended(res): setDrain(res, cb)
-
-proc setDrain(res: Response, cb: proc(res: Response) {.gcsafe.}) =
-  let captured = cb
-  # The h3 reflush path cannot pass the handle words, so the callback closes
-  # over the Response itself; the h1/h2 invocations pass words equal to
-  # `held`'s, so one closure shape serves all three carriers.
-  let held = res
-  let rs = reqState(res)
-  if rs == nil: return
-  if rs.onRespDrain == nil: rs.onRespDrain = RespDrain()
-  let replaced = move rs.onRespDrain.app     # freed last (as in dropGone)
-  rs.onRespDrain.app = proc(core: ptr LoopCore, fd: int32, gen: uint32,
-                            stream: uint32) {.gcsafe.} =
-    forgetReported()
-    try: captured(held)
-    except Exception as e:
-      let req = Request(core: held.core, fd: held.fd, gen: held.gen,
-                        stream: held.stream, serial: held.serial)
-      req.reportError(e)
-      if not held.responded: req.failRequest()   # there is nothing to cut
-      raise
-  armDrain(res, rs)
 
 proc addDrainWaiter*(res: Response, waiter: DrainWaiter) =
   ## Internal, for the adapters: resume `waiter` when an onDrain registered now would
