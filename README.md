@@ -845,7 +845,7 @@ through a dead connection is a safe no-op.
 | `res.send(code, body = "", headers = [])` | `void` | queue a buffered response (compressed when eligible). While a streamed response is open (`sendHead` without `finish`) that one is cut instead, and `onError` told. `Content-Type` defaults to `text/plain` unless present in `headers` (which wins). `headers` may be a JSON object (`%*{...}`); also `res.send(code)` and `int`-code overloads |
 | `res.send(code, json: JsonNode, headers = [])` | `void` | send `json` stringified; `Content-Type` defaults to `application/json` |
 | `res.send(code, body: T, headers = [])` | `void` | send any `%`-able value as JSON (object, `ref object`, string-keyed `Table`, `seq`, `enum`, `Option`, or a named tuple): `res.send(Http200, user)`, `res.send(Http200, (ok: true, n: 3))`. `Content-Type` defaults to `application/json` |
-| `res.headers` | `var ResponseHeaders` | response headers to send with the eventual `send`: `res.headers["X-Request-Id"] = id`, `res.headers.add("Set-Cookie", c)`. `[]=` overwrites by name, `add` keeps duplicates. The `send` call's own `headers` win per name. Set it from middleware or a handler; loop-thread only (see below) |
+| `res.headers` | `var ResponseHeaders` | response headers to send with the eventual `send`: `res.headers["X-Request-Id"] = id`, `res.headers.add("Set-Cookie", c)`. `[]=` overwrites by name, `add` keeps duplicates. The `send` call's own `headers` win per name, only `Vary` is added to. Set it from middleware or a handler; loop-thread only (see below) |
 | `res.redirect(location, permanent = false, preserveMethod = false, extraHeaders = [])` | `void` | 302 (default) / 301 (`permanent`), or 307 / 308 (`preserveMethod`, keeping the method + body — use for a redirected POST/PUT/PATCH) |
 | `res.informational(code, headers = [])` | `void` | send a 1xx response ahead of the final one (repeatable; loop-thread only). HTTP/1.1 + h2; a no-op over h3 and for an HTTP/1.0 client |
 | `res.earlyHints(links, headers = [])` | `void` | 103 Early Hints with `Link` headers (RFC 8297) so the client can preload/preconnect while the handler works |
@@ -1096,7 +1096,8 @@ proc requestId(next: RequestHandler): RequestHandler =
 ```
 
 `res.headers["Name"] = v` overwrites by name; `res.headers.add("Set-Cookie", c)`
-keeps duplicates. The `send` call's own `headers` still win per name. `res.headers`
+keeps duplicates. The `send` call's own `headers` still win per name. `Vary` is added
+to instead, by both, so that what a middleware put there stays. `res.headers`
 applies to buffered `send` and to streamed responses (`sendHead`, `res.stream`,
 SSE) alike, and is loop-thread only: set it before a
 `req.blocking:` section, or pass headers to `send` from inside the worker. From
@@ -1134,9 +1135,10 @@ app.use(cors(initCorsOptions(
 ```
 
 A request from a disallowed origin is served normally but without CORS headers
-(its preflight gets 403). Requests with no `Origin` pass through
-untouched, except an `OPTIONS` carrying `Access-Control-Request-Method`, which
-gets the 403.
+(its preflight gets 403), and so is a request with no `Origin`. As a cache may keep
+such a response and give it to an allowed origin, every one has `Vary: Origin`. With
+a plain `*` there is nothing to vary by: every response gets the same headers, with an
+`Origin` in the request or not.
 
 ### Routing
 

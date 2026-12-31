@@ -63,7 +63,8 @@ proc requestId(next: RequestHandler): RequestHandler =
 ```
 
 `res.headers["Name"] = v` overwrites by name; `res.headers.add("Set-Cookie", c)`
-keeps duplicates. The `send` call's own `headers` still win per name. `res.headers`
+keeps duplicates. The `send` call's own `headers` still win per name. `Vary` is added
+to instead, by both, so that what a middleware put there stays. `res.headers`
 applies to buffered `send` and to streamed responses (`sendHead`, `res.stream`,
 SSE) alike, and is loop-thread only: set it before a
 `req.blocking:` section, or pass headers to `send` from inside the worker. From
@@ -92,6 +93,7 @@ app.use(cors(initCorsOptions(
 ```
 
 A request from a disallowed origin is served normally but without CORS headers
-(its preflight gets 403). Requests with no `Origin` pass through
-untouched, except an `OPTIONS` carrying `Access-Control-Request-Method`, which
-gets the 403.
+(its preflight gets 403), and so is a request with no `Origin`. As a cache may keep
+such a response and give it to an allowed origin, every one has `Vary: Origin`. With
+a plain `*` there is nothing to vary by: every response gets the same headers, with an
+`Origin` in the request or not.

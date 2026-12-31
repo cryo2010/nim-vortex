@@ -390,6 +390,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- `cors()` sends `Vary: Origin` with every response that would have other headers for
+  another `Origin`, preflights included. It did so only for an allowed origin, so a cache
+  could keep the copy of another client, which has no CORS headers, and give it to that
+  origin. With a plain `*` every response now has `Access-Control-Allow-Origin: *`, also
+  if the request has no `Origin`, for the same reason. A `Vary` that the handler sets, in
+  `res.headers` or with `res.send`, is added to that of a middleware and no longer
+  replaces it. (#583)
 - `If-Modified-Since`, `If-Unmodified-Since` and `If-Range` take a date in the obsolete
   RFC 850 and asctime forms too, as RFC 9110 requires. A condition with one was ignored,
   so that an `If-Unmodified-Since` that had failed let the request through.

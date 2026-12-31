@@ -1330,8 +1330,26 @@ proc withSecHeaders*(core: ptr LoopCore,
         break
     if not present: result.add (bn, bv)
 
+proc varyBeyond(have, more: string): string =
+  ## The names in the `Vary` value `more` that `have` does not list.
+  for part in more.split(','):
+    let name = part.strip
+    var listed = name.len == 0
+    for known in have.split(','):
+      if cmpIgnoreCase(known.strip, name) == 0: listed = true
+    if not listed: result.add (if result.len > 0: ", " else: "") & name
+
 proc `[]=`*(h: var ResponseHeaders, name, value: string) =
-  ## Set `name` to `value`, replacing any existing value(s) for that name.
+  ## Set `name` to `value`, replacing any existing value(s) for that name. `Vary` is
+  ## added to: each layer knows only what its own part of the response depends on, and
+  ## with one of them missing a cache answers wrongly. `del` it to start anew.
+  var value = value
+  if cmpIgnoreCase(name, "vary") == 0:
+    var all = ""
+    for (n, v) in h.s:
+      if cmpIgnoreCase(n, name) == 0: all.add (if all.len > 0: ", " else: "") & v
+    let new = varyBeyond(all, value)
+    if all.len > 0: value = all & (if new.len > 0: ", " else: "") & new
   for i in 0 ..< h.s.len:
     if cmpIgnoreCase(h.s[i][0], name) == 0:
       h.s[i] = (name, value)
@@ -1373,12 +1391,18 @@ proc mergedWith*(h: ResponseHeaders,
                  sendArg: openArray[(string, string)]): seq[(string, string)] =
   ## Combine pending `res.headers` with a `send` call's `headers`: the send
   ## argument wins per name (its own duplicates preserved), while pending
-  ## headers whose name the send argument does not set are kept.
+  ## headers whose name the send argument does not set are kept, and so is what a
+  ## pending `Vary` lists beyond the argument's (see `[]=`).
   for (pn, pv) in h.s:
     var overridden = false
-    for (sn, _) in sendArg:
-      if cmpIgnoreCase(pn, sn) == 0: overridden = true; break
+    var rest = ""
+    for (sn, sv) in sendArg:
+      if cmpIgnoreCase(pn, sn) == 0:
+        if cmpIgnoreCase(pn, "vary") != 0: (overridden = true; break)
+        rest = varyBeyond(sv, if overridden: rest else: pv)
+        overridden = true
     if not overridden: result.add (pn, pv)
+    elif rest.len > 0: result.add (pn, rest)
   for pair in sendArg: result.add pair
 
 proc dropRanges*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
