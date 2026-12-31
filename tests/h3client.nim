@@ -20,6 +20,7 @@ type
     reset*: int64                ## the code of a RESET_STREAM, -1 without one
 
 proc cConnect(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
+proc cBegin(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_begin", cdecl.}
 proc cHandshaked(p: pointer): cint {.importc: "h3c_handshaked", cdecl.}
 proc cMove(p: pointer, newCid: cint): cint {.importc: "h3c_move", cdecl.}
 proc cDeaf(p: pointer, on: cint) {.importc: "h3c_deaf", cdecl.}
@@ -124,6 +125,15 @@ proc leave*(c: H3Raw) = cLeave(c.p, 0x100)
 proc abandon*(c: H3Raw, id: int64, code = 0x10c) =
   ## Give up on the stream, in both directions.
   cAbandon(c.p, id, culonglong(code))
+
+proc h3Knock*(port: int): H3Raw =
+  ## A client that sends its first packet. It goes on with the handshake if it is
+  ## driven.
+  result = H3Raw(p: cBegin(cint(port), 0, 1 shl 20, 1))
+  doAssert result.p != nil
+  discard cPoll(result.p, 0)
+
+proc handshaked*(c: H3Raw): bool = cHandshaked(c.p) != 0
 
 proc resetOurs*(c: H3Raw, id: int64, code = 0x10c) =
   ## Give up sending on the stream, and go on reading it.

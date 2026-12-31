@@ -600,6 +600,7 @@ proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
                  # not reap a blameless peer the other would have kept -- and so
                  # it stays wider than the h3 drain grace.
                  maxIdleTimeout = settings.keepAliveTimeout,
+                 handshakeTimeout = settings.headerTimeout,
                  handover = cast[ptr Handover](handover)):
         result.udpFd = int(udpFd)
         result.selector.registerHandle(int(udpFd), {Event.Read}, fkQuic)

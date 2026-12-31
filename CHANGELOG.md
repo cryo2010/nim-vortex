@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: a client has `headerTimeout` to complete the handshake. One that did not was
+  kept for `keepAliveTimeout`, 60 seconds, so few packets, whose sender address may be
+  made up, could keep `maxConnections` full. (#560)
 - HTTP/3: a client that resets its side of a stream in the middle of a request, without
   STOP_SENDING, ends the request, as over HTTP/2: `onDisconnect` runs, `req.read` and
   `onBody` get the end, and the server's side is reset too (`H3_REQUEST_INCOMPLETE`).

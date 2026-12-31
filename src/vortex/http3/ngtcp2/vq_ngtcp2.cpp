@@ -1422,6 +1422,11 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   ngtcp2_settings settings;
   ngtcp2_settings_default(&settings);
   settings.initial_ts = now_ns;
+  // Without this the idle timeout alone would end a handshake that the client, who
+  // may not even be at the address it wrote, does not go on with, and its place
+  // under max_connections would be taken that long.
+  if (e->cfg.handshake_timeout_sec)
+    settings.handshake_timeout = e->cfg.handshake_timeout_sec * NGTCP2_SECONDS;
 #ifdef VQ_FRAME_LOG
   // Test-only observation of the frames we transmit (see frameLogPrintf). Path
   // MTU discovery goes with it: ngtcp2 probes the path by sending a PING padded

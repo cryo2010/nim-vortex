@@ -184,6 +184,9 @@ typedef struct {
    * reaped where h1/h2 ones survive. The shim arms ngtcp2's keep-alive at a
    * third of it so a live-but-quiet connection keeps both timers fed. */
   uint64_t max_idle_timeout_sec;
+  /* How long a client has to complete the handshake, in seconds (0 = until the
+   * idle timeout). */
+  uint64_t handshake_timeout_sec;
 
   /* With several loops, one engine each on a socket of its own: this one's number,
    * how many there are, and 16 random bytes that all have in common, from which

@@ -308,12 +308,22 @@ void h3c_deaf(void *p, int on) { static_cast<Client *>(p)->deaf = on != 0; }
 long long h3c_dropped(void *p) { return static_cast<Client *>(p)->dropped; }
 int h3c_handshaked(void *p) { return static_cast<Client *>(p)->handshaked; }
 
+void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn);
+
 // Connect to 127.0.0.1:port and complete the handshake, or have it refused
 // (h3c_handshaked); null if there is not even a socket. `window`: all that the server
 // may send on a request stream, 0 for no such end. Without `alpn` the ClientHello has
 // no such extension. `uniWindow` is what the server may send on each of its
 // unidirectional streams.
 void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
+  void *p = h3c_begin(port, window, uniWindow, alpn);
+  auto *c = static_cast<Client *>(p);
+  for (int i = 0; c && i < 1000 && !c->handshaked && !c->closed; i++) h3c_poll(p, 10);
+  return p;
+}
+
+// The same with nothing sent yet: h3c_poll does the handshake.
+void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   using namespace h3client;
   static std::once_flag once;
   std::call_once(once, [] { ngtcp2_crypto_ossl_init(); });
@@ -381,7 +391,6 @@ void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
     return nullptr;
   }
   ngtcp2_conn_set_tls_native_handle(c->conn, c->ossl);
-  for (int i = 0; i < 1000 && !c->handshaked && !c->closed; i++) h3c_poll(c, 10);
   return c;
 }
 
