@@ -44,6 +44,7 @@ type
   OnMalformed = proc(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.}
   OnBody = proc(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.cdecl.}
   OnStream = proc(user, connUd: pointer, sid: int64) {.cdecl.}
+  OnStreamReset = proc(user, connUd: pointer, sid: int64): cint {.cdecl.}
   OnStreamClose = proc(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.}
   OnConnClose = proc(user, connUd: pointer) {.cdecl.}
   OnSend = proc(user: pointer, conn: ptr VqConn, data: ptr uint8, len: csize_t,
@@ -57,6 +58,7 @@ type
     on_malformed: OnMalformed
     on_body: OnBody
     on_stream_end: OnStream
+    on_stream_reset: OnStreamReset
     on_stream_close: OnStreamClose
     on_stream_writable: OnStream
     on_stream_sent: OnStream
@@ -193,6 +195,8 @@ type
                              ## credit: it must never be dispatched (#237)
     refused: bool            ## answered 413: the rest of the body is dropped and
                              ## the handler, if not started, never is
+    bodyCut: bool            ## the client reset its side before the end of the
+                             ## body, but the response goes on (cbStreamReset)
     contentLength: int64     ## declared content-length (-1 = absent). The shim
                              ## holds the body to it, see cbMalformed
     bodyReceived: int64      ## cumulative DATA payload bytes received
@@ -856,6 +860,23 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
     h3c.core.endDrain(drainCb, h3SlotFd(h3c.slot),
                       h3c.core.h3slots[h3c.slot].gen, uint32(usid))
 
+proc cbStreamReset(user, connUd: pointer, sid: int64): cint {.cdecl.} =
+  ## The client gave up its request before the end of it. As over HTTP/2 that ends the
+  ## request, but for one that is being answered already: this side of the stream is
+  ## still open, and a client may want an answer that came early (RFC 9114 4.1). It
+  ## resets that with STOP_SENDING if not, which is what cbStreamClose sees.
+  let h3c = cast[H3Conn](connUd)
+  let usid = uint64(sid)
+  let st = h3StreamPtr(h3c, usid)
+  if st == nil: return 1                 # no complete head yet, or over already
+  if st.rejected or st.wsFinished: return 0
+  if st.ws == nil and (st.rs.responded or st.rs.fileAnswer):
+    st.bodyCut = true
+    releaseSink(h3c, usid)
+    return 0
+  dropStream(h3c, usid, RequestOutcome.ClientGone)
+  1
+
 proc cbStreamClose(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
   dropStream(cast[H3Conn](connUd), uint64(sid), RequestOutcome.ClientGone)
 
@@ -942,8 +963,8 @@ proc h3SweepUploads*(conn: H3Conn, now, limit: int64, holding: bool): bool =
   let connSpent = conn.creditSpent(holding)
   var late: seq[uint64]
   for sid, st in conn.streams.mpairs:
-    if not st.headersDone or st.finSeen or st.ws != nil or st.wsFinished or
-        st.rejected or st.refused: continue
+    if not st.headersDone or st.finSeen or st.bodyCut or st.ws != nil or
+        st.wsFinished or st.rejected or st.refused: continue
     let acked = st.respBodyWritten - int64(vqStreamUnacked(conn.vq, int64(sid)))
     # A CONNECT has no time for being out of credit: its handler reads nothing
     # before it accepts, and that it does not is what ends it here. Once called:
@@ -1183,7 +1204,8 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   cfg.user = core
   cfg.cb = VqCallbacks(on_accept: cbAccept, on_headers: cbHeaders,
     on_malformed: cbMalformed, on_body: cbBody,
-    on_stream_end: cbStreamEnd, on_stream_close: cbStreamClose,
+    on_stream_end: cbStreamEnd, on_stream_reset: cbStreamReset,
+    on_stream_close: cbStreamClose,
     on_stream_writable: cbStreamWritable, on_stream_sent: cbStreamSent,
     on_conn_close: cbConnClose, on_send: cbSend, on_foreign: cbForeign)
   # The shim reads these only during vqEngineNew below (synchronous), so the
@@ -1585,7 +1607,8 @@ proc h3SetOnBody*(conn: H3Conn, sid: uint64, cb: BodyCb, manualAck = false) =
     conn.streams[sid].rs.bodyTaken = true
     cb(toOpenArray("", 0, -1), true)
     return
-  deliverBody(conn, sid, conn.streams[sid].finSeen or conn.streams[sid].refused)
+  deliverBody(conn, sid, conn.streams[sid].finSeen or conn.streams[sid].bodyCut or
+                         conn.streams[sid].refused)
 
 proc h3AckBody*(conn: H3Conn, sid: uint64, n: int) {.gcsafe.} =
   ## Replenish `n` consumed request-body bytes of a streaming h3 stream by

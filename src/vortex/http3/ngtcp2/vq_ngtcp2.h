@@ -76,6 +76,11 @@ typedef struct {
   /* The request stream is fully received (peer FIN after headers/body). */
   void (*on_stream_end)(void *user, void *conn_ud, int64_t stream_id);
 
+  /* The client sent RESET_STREAM before the end of its request (at most once a
+   * stream). Return nonzero to give up the response as well: the stream is then
+   * reset. on_stream_close follows once both sides are over. */
+  int (*on_stream_reset)(void *user, void *conn_ud, int64_t stream_id);
+
   /* The stream was closed/reset by the peer or transport (app_error is the
    * HTTP/3/QUIC application error code, 0 if none). Fires at most once/stream. */
   void (*on_stream_close)(void *user, void *conn_ud, int64_t stream_id,

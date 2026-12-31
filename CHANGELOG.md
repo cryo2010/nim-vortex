@@ -362,6 +362,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: a client that resets its side of a stream in the middle of a request, without
+  STOP_SENDING, ends the request, as over HTTP/2: `onDisconnect` runs, `req.read` and
+  `onBody` get the end, and the server's side is reset too (`H3_REQUEST_INCOMPLETE`).
+  Handlers heard nothing, and the stream kept its place until `bodyTimeout`: after
+  `maxConcurrentStreams` of them the connection took no more requests. An answer that has
+  begun goes on. (#563)
 - HTTP/3: a client that resets a request before the end of it, or whose request the server
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
@@ -2924,6 +2930,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - What may need a look when upgrading, each described under Fixed:
+  - Over HTTP/3, a client's reset of its side of a stream ends a request that is not being
+    answered yet, for `onDisconnect` and `maxResetStreams` too. (#563)
   - A negative value is refused at start for every numeric setting, a negative
     `writeTimeout` or `wsPingInterval` included: 0 turns those off. (#553)
   - `Forwarded` from a trusted proxy is ignored unless `forwardedHeaders` is set to it, and

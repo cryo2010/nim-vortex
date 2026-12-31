@@ -1152,7 +1152,16 @@ int cbStreamReset(ngtcp2_conn *, int64_t stream_id, uint64_t, uint64_t,
   if (!s->stopSent) s->peerReset = true;
   if (s->ended || !c->h3) return 0;
   // Its field sections are not read any more, or never were (RFC 9204 2.2.2.2).
-  return dropRequest(c, s) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+  if (dropRequest(c, s) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  // The request will never be whole (RFC 9114 4.1). Unless it is being answered
+  // already, end it here: the client need not send STOP_SENDING, and until our side
+  // is over the stream keeps its place under maxConcurrentStreams.
+  auto &cb = c->engine->cfg.cb;
+  if (!cb.on_stream_reset ||
+      cb.on_stream_reset(c->engine->cfg.user, c->conn_ud, stream_id))
+    vq_stream_reset(reinterpret_cast<VqConn *>(c), stream_id,
+                    NGHTTP3_H3_REQUEST_INCOMPLETE);
+  return 0;
 }
 
 // The peer reads no more of this stream. ngtcp2 has reset our side, so what is
