@@ -67,6 +67,8 @@ type
     dropped*: bool            ## onGone is only to be freed (dropGone)
     endPos*: int64            ## HTTP/1 and HTTP/2, once the response is complete:
                               ## where it ends in the bytes given to the socket
+    headHeld*: int            ## HTTP/2: its part of Connection.headBytes, once the
+                              ## stream is gone
     queued: seq[(int64, int32)]
                               ## HTTP/2: the DATA the write buffer may still have,
                               ## as where each frame ends in those bytes and its
@@ -90,7 +92,6 @@ proc setTarget*(info: var RequestInfo, target: string) =
 
 proc setHead*(life: RequestLife, headers: openArray[(string, string)]) =
   ## Take over an HTTP/2 or HTTP/3 request head, valid or not.
-  if life == nil: return
   life.info.headers = @headers
   for (name, val) in headers:
     if name == ":method": life.info.httpMethod = val

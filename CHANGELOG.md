@@ -455,6 +455,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loop raised and the one that had published was closed with 1011; if it took a lock that
   the broadcast held, the event loop hung. `ws.close` could do the same. The request can
   still be read in it. (#588)
+- An HTTP/2 or HTTP/3 client could make the server hold 8.7 MB of header fields for 10 KB
+  sent, by naming a large one of its HPACK or QPACK table in 250 requests at once. The
+  open requests of a connection may now hold 12 KiB for each stream it may have, 3 MiB
+  by default. One past that is refused as not processed, and can be sent again.
+  With `onComplete` or `onError` set, an open request no longer holds its header fields
+  twice. (#569)
 - An HTTP/2 connection that opened no new request was ended with `ENHANCE_YOUR_CALM` at its
   1000th PING, however slowly they came and though WebSocket messages or events went to
   and fro. A tenth of `maxControlFrames` now comes back each second, and a PING for each
@@ -3038,6 +3044,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `ws.onClose` runs after the `ws.send` or `ws.close` that ended the WebSocket has
     returned, not inside it, and `ws.isAlive` is false from the moment that
     a WebSocket is closing, not only once it is gone. (#588)
+  - An HTTP/2 or HTTP/3 request is refused, to be sent again, if the header fields of all
+    open requests of its connection take over 12 KiB for each of `maxConcurrentStreams`.
+    (#569)
   - An unknown method is answered 501 over HTTP/2 and HTTP/3 too, no longer with a reset.
     (#572)
   - A negative value is refused at start for every numeric setting, a negative

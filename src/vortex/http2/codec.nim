@@ -28,6 +28,7 @@ type
   H2Stream* = object
     headers*: seq[(string, string)]  ## request fields incl. pseudo-headers
     trailers*: seq[(string, string)] ## request trailer fields (after the body)
+    headHeld*: int                   ## their part of Connection.headBytes
     respTrailers*: seq[(string, string)] ## response trailers to emit at END_STREAM
     body*: string
     sendWindow*: int32
@@ -630,7 +631,9 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
     noteIfClientLeft(h2, c, sid, st[])
     let w = detachWs(h2, st[])
     if w != nil: wsStreamClosed(h2.core, c, w)    # ahead of `keep`, for its onClose
+    fillHead(h2.core, st.rs, st.headers)
     h2.core.keep reqKey(c.fd, c.gen, sid, 0)      # knows by that what to keep
+    c.headBytes -= st.headHeld
     endLife(h2.core, st.rs, outcome)
     bodyCb = st.rs.onBodyCb
     st.rs.onBodyCb = nil
@@ -707,7 +710,8 @@ proc completeStream(h2: H2Conn, c: ptr Connection, sid: uint32) {.gcsafe, raises
   h2.streams.withValue(sid, st):
     rst = not st.endStreamSeen and st.ws == nil
     window = st.recvRemaining
-    endLifeAt(h2.core, c, st.rs)
+    fillHead(h2.core, st.rs, st.headers)
+    endLifeAt(h2.core, c, st.rs, st.headHeld)
   if rst:
     c.wbuf.addRstStream(sid, errNoError)
     h2.recordServerReset(sid, window)
@@ -1649,6 +1653,7 @@ proc h2EndAll*(c: ptr Connection, outcome: RequestOutcome) =
   let h2 = H2Conn(c.h2)
   for st in h2.streams.mvalues:
     if st.rs.life != nil: st.rs.life.dropUnsent(c.stall.taken)
+    fillHead(h2.core, st.rs, st.headers)
     endLife(h2.core, st.rs, how)
 
 proc h2NotifyClosed*(c: ptr Connection) =
@@ -1813,7 +1818,8 @@ proc h2WsAccept*(c: ptr Connection, sid: uint32, maxMessage: int,
   if ext.len > 0: encodeHeader(hb, "sec-websocket-extensions", ext)
   emitHeaderBlock(h2, c, sid, hb)                        # never END_STREAM
   st.rs.noteStatus(200)
-  endLifeAt(h2.core, c, st.rs)
+  fillHead(h2.core, st.rs, st.headers)
+  endLifeAt(h2.core, c, st.rs, st.headHeld)
   true
 
 proc h2Respond*(c: ptr Connection, code: int, sid: uint32,
@@ -2129,6 +2135,17 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
   if not fits:                       # larger than maxHeaderList (#466)
     h2.streamError(c, sid, errEnhanceYourCalm)
     return
+  let cost = headCost(fields)
+  if c.headBytes > headsMax(h2.maxHeaderList, h2.maxConcurrentStreams) - cost:
+    # Not processed, so the client may send it again (RFC 9113 8.7). Charged as any
+    # other stream that is refused.
+    h2.noteControlFrame(c)
+    if not c.closing:
+      if endStream: h2.noteEndStream(st[])
+      h2.streamError(c, sid, if st.started: errEnhanceYourCalm else: errRefusedStream)
+    return
+  st.headHeld += cost
+  c.headBytes += cost
   if st.headersDone:
     # Trailers: allowed only with END_STREAM. Capture the fields for
     # req.trailers; a pseudo-header in the trailer section is malformed
@@ -2173,9 +2190,9 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
     # byte validation (RFC 9113 8.2.1), the authority-or-Host rule
     # (RFC 9113 8.3.1), and RFC 8441 Extended CONNECT classification (the
     # stream stays open for WebSocket framing after dispatch).
-    st.rs.life.setHead(fields)
+    st.headers = move(fields)
     var meth, path, scheme, authority, protocol: string
-    let klass = classifyRequestHead(fields, meth, path, scheme, authority,
+    let klass = classifyRequestHead(st.headers, meth, path, scheme, authority,
                                     protocol)
     if klass == rhInvalid:
       h2.streamError(c, sid, errProtocol)
@@ -2188,7 +2205,7 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
       return
     st.isWsConnect = klass == rhWebSocket
     # h2-local concerns: the priority and content-length capture.
-    for (name, val) in fields:
+    for (name, val) in st.headers:
       if name[0] == ':': continue        # pseudo-headers validated above
       case name
       of "priority":
@@ -2205,7 +2222,6 @@ proc finishHeaders(h2: H2Conn, c: ptr Connection, sid: uint32,
           h2.streamError(c, sid, errProtocol)
           return
       else: discard
-    st.headers = move(fields)
     st.headersDone = true
     st.isHead = meth == "HEAD"
     if endStream:
@@ -3087,7 +3103,7 @@ proc h2CheckCounters*(c: ptr Connection) =
     if c.h2 == nil: return
     let h2 = h2Conn(c)
     var awaiting, backlogged, blocked, websockets = 0
-    var buffered = 0
+    var buffered, heads = 0
     var orphaned, unoffered = -1
     for sid, st in h2.streams.mpairs:   # mpairs: no per-stream value copy
       if not st.endStreamSeen and st.ws == nil: inc awaiting
@@ -3116,6 +3132,10 @@ proc h2CheckCounters*(c: ptr Connection) =
           st.ws == nil and st.respPhase in {rpNone, rpStreaming}:
         unoffered = int(sid)
       buffered += st.bufferedCounted
+      heads += st.headHeld
+    for life in c.ending: heads += life.headHeld
+    assert heads == c.headBytes,
+      "h2 headBytes drift: " & $c.headBytes & " vs " & $heads
     assert awaiting == h2.awaitingClientStreams,
       "h2 awaitingClientStreams drift: " & $h2.awaitingClientStreams & " vs " & $awaiting
     assert websockets == h2.wsStreams,

@@ -181,6 +181,7 @@ type
     id*: uint64
     headers*: seq[(string, string)]
     trailers*: seq[(string, string)]  ## request trailer fields (after the body)
+    headHeld*: int           ## their part of H3Conn.headBytes
     body*: string
     headersDone*: bool
     isHead*: bool
@@ -250,6 +251,8 @@ type
                             ## -body bytes across streams; the QUIC window credits
                             ## buffered bodies eagerly, so this independent
                             ## aggregate is what caps per-connection memory (#254)
+    headBytes: int          ## what the header fields and trailers of the streams in
+                            ## the table take, see headsMax
     lastStreamId: uint64
     goneAway: bool          ## initial GOAWAY notice sent
     stall*: StallClock      ## output the client does not take, see h3SweepStall
@@ -266,6 +269,7 @@ var
   gHandover {.threadvar.}: ptr Handover      # nil when the server has one loop
   gMaxBody {.threadvar.}: int                # the server's maxBodySize
   gMaxStreams {.threadvar.}: int             # maxConcurrentStreams
+  gHeadsMax {.threadvar.}: int               # headsMax
   gStreamWindow {.threadvar.}: int           # h3 stream recv window
   gConnWindow {.threadvar.}: uint64          # h3 connection recv window (#254 cap)
   gLocalSa {.threadvar.}: array[128, byte]   # bound local sockaddr (for the QUIC path)
@@ -454,6 +458,7 @@ proc endCut(h3c: H3Conn, sid: uint64, st: var H3Stream,
   ## packet yet were not sent (#430).
   if st.rs.life == nil: return
   if h3c.vq != nil: st.rs.noteSent(-int(vqStreamBacklog(h3c.vq, int64(sid))))
+  fillHead(h3c.core, st.rs, st.headers)
   endLife(h3c.core, st.rs, outcome)
 
 proc fireEndedDrain(conn: H3Conn, sid: uint64, cb: var RespDrain) =
@@ -555,11 +560,27 @@ proc noteReady(h3c: H3Conn, usid: uint64) =
   h3c.ready.addLast usid
   h3c.queueReady()
 
+proc forget(h3c: H3Conn, usid: uint64) =
+  ## A request whose handler was never due is over.
+  template st: H3Stream = h3c.streams[usid]
+  fillHead(h3c.core, st.rs, st.headers)
+  endLife(h3c.core, st.rs, RequestOutcome.Aborted)
+  h3c.headBytes -= st.headHeld
+  h3c.streams.del(usid)
+
 proc rejectHead(h3c: H3Conn, usid: uint64) =
   ## A malformed request head: an error of its stream (RFC 9114 4.1.2).
-  endLife(h3c.core, h3c.streams[usid].rs, RequestOutcome.Aborted)
+  h3c.forget(usid)
   vqStreamReset(h3c.vq, int64(usid), 0x010e)     # H3_MESSAGE_ERROR
-  h3c.streams.del(usid)
+
+proc holdHead(h3c: H3Conn, usid: uint64, fields: openArray[(string, string)]): bool =
+  ## Count the fields of a request towards headsMax. Past that it is refused.
+  template st: H3Stream = h3c.streams[usid]
+  let cost = headCost(fields)
+  result = h3c.headBytes <= gHeadsMax - cost
+  if result:
+    st.headHeld += cost
+    h3c.headBytes += cost
 
 proc cbMalformed(user, connUd: pointer, sid: int64, appErr: uint64) {.cdecl.} =
   ## The shim found what cbHeaders cannot see: a body that does not match its
@@ -603,12 +624,17 @@ proc cbHeaders(user, connUd: pointer, sid: int64, hdrs: ptr VqHeader, n: csize_t
         dropStream(h3c, usid, RequestOutcome.Aborted)   # may be a WebSocket
         return
       st.trailers.add (name, val)
+    if not h3c.holdHead(usid, st.trailers):
+      rejectStream(h3c, usid, if st.started: 0x010c else: 0x010b, counts = st.started)
     return
   let arr = cast[ptr UncheckedArray[VqHeader]](hdrs)
   for i in 0 ..< int(n):
     st.headers.add (toStr(arr[i].name, arr[i].name_len),
                     toStr(arr[i].value, arr[i].value_len))
-  st.rs.life.setHead(st.headers)
+  if not h3c.holdHead(usid, st.headers):
+    h3c.forget(usid)                       # it was not processed: may be sent again
+    vqStreamCut(h3c.vq, sid, 0x010b)       # H3_REQUEST_REJECTED
+    return
   case classifyH3Headers(st.headers)
   of rhInvalid:
     rejectHead(h3c, usid)
@@ -780,9 +806,8 @@ proc cbBody(user, connUd: pointer, sid: int64, data: ptr uint8, len: csize_t) {.
     h3c.bufferedBytes += int(len)
     if h3c.bufferedBytes > max(int(gConnWindow), max(gMaxBody, h3c.routeCap)):
       h3c.bufferedBytes -= st.bufferedCounted
-      endLife(h3c.core, st.rs, RequestOutcome.Aborted)
+      h3c.forget(usid)
       vqStreamCut(h3c.vq, sid, 0x010b)     # H3_REQUEST_REJECTED
-      h3c.streams.del(usid)
 
 proc cbStreamEnd(user, connUd: pointer, sid: int64) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
@@ -835,7 +860,9 @@ proc cbStreamSent(user, connUd: pointer, sid: int64) {.cdecl.} =
   let h3c = cast[H3Conn](connUd)
   if h3c == nil: return
   let st = h3StreamPtr(h3c, uint64(sid))
-  if st != nil: endLife(h3c.core, st.rs, RequestOutcome.Completed)
+  if st == nil: return
+  fillHead(h3c.core, st.rs, st.headers)
+  endLife(h3c.core, st.rs, RequestOutcome.Completed)
 
 proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
   ## A stream is over: take it out of the table and tell whoever waits on it.
@@ -856,6 +883,8 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
     let w = WsConn(st.ws)
     st.ws = nil
     wsStreamClosed(h3c.core, nil, w)
+  fillHead(h3c.core, st.rs, st.headers)
+  h3c.headBytes -= st.headHeld
   h3c.core.keep reqKey(h3SlotFd(h3c.slot), h3c.core.h3slots[h3c.slot].gen,
                        uint32(usid), 0)
   endCut(h3c, usid, st, outcome)
@@ -1225,6 +1254,7 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
   # 0 = the shim's default, see tp.initial_max_stream_data_bidi_remote there.
   gStreamWindow = if streamRecvWindow > 0: streamRecvWindow else: 1024 * 1024
   gMaxStreams = maxStreams
+  gHeadsMax = headsMax(maxFieldSection, maxStreams)
   var cfg: VqConfig
   cfg.user = core
   cfg.cb = VqCallbacks(on_accept: cbAccept, on_headers: cbHeaders,
@@ -1818,6 +1848,7 @@ proc h3WsAccept*(core: ptr LoopCore, conn: H3Conn, sid: uint64, fd: int32,
   var nv = toVq(hdrs)
   vqSubmitHead(conn.vq, int64(sid), cint(200), addr nv[0], csize_t(nv.len))
   st.rs.noteStatus(200)
+  fillHead(core, st.rs, st.headers)
   endLife(core, st.rs, RequestOutcome.Completed)
   true
 

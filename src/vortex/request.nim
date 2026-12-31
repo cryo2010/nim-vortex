@@ -4109,7 +4109,7 @@ proc acquireDispatchPin(req: Request, kind: PinKind): bool =
       if kind != pkFileChunk:
         let h3c = h3ConnOf(req.core, req.fd, req.gen)
         let st = if h3c != nil: h3StreamPtr(h3c, uint64(req.stream)) else: nil
-        if st != nil: req.core.h3slots[idx].held.hold(req.stream, st.body.len)
+        if st != nil: req.core.h3slots[idx].held.hold(req.stream, st.body.len + st.headHeld)
         h3SyncHold(req.core, idx)
   else:
     let c = liveConn(req)
@@ -4124,7 +4124,7 @@ proc acquireDispatchPin(req: Request, kind: PinKind): bool =
     acquirePin(req.core, c, kind)
     if req.stream != 0 and kind != pkFileChunk:
       let st = h2Stream(c, req.stream)
-      if st != nil: c.h2Held.hold(req.stream, st.body.len)
+      if st != nil: c.h2Held.hold(req.stream, st.body.len + st.headHeld)
   true
 
 proc dispatchBlocking*(req: Request, fn: BlockingProc) {.raises: [].} =

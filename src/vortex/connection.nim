@@ -408,6 +408,8 @@ type
                               ## while it is mid-stream, instead of starving
                               ## them until the read unpins. Loop-thread only.
     h2Held*: HeldWork         ## what the workers of an HTTP/2 connection hold
+    headBytes*: int           ## what the request header fields and trailers it holds
+                              ## take, HTTP/2 only: see headsMax
     asyncRunning*: int32      ## its requests whose async handler was called and has
                               ## not ended, whatever became of them: a client gets
                               ## the place of a stream back with the end of its
@@ -1492,6 +1494,27 @@ proc drop*(h: var HeldWork, stream: uint32) =
       h.bodies.del i
       return
 
+# --- header fields held for a multiplexed connection -------------------------
+#
+# maxHeaderSize bounds one request. A client that has a large field in the HPACK or
+# QPACK table names it with a byte or two, so 256 open streams of maxHeaderSize each
+# took it 10 KB to send. What one connection has decoded and not let go of is
+# therefore bounded as well (#569).
+
+func headsMax*(maxHeaderSize, maxStreams: int): int =
+  ## Room for 12 KiB on each stream a client may have open, so a browser or a proxy
+  ## with 8 KB of cookies in every request does not come near. 0 streams, which is no
+  ## limit, count as the default. A few requests of maxHeaderSize always fit.
+  ## Either setting may be high(int).
+  let streams = if maxStreams > 0: maxStreams else: 256
+  max(12 * 1024 * min(streams, high(int) div (12 * 1024)),
+      8 * min(maxHeaderSize, high(int) div 8))
+
+func headCost*(fields: openArray[(string, string)]): int =
+  ## What the fields take in memory, roughly. Not RFC 9113 6.5.2, which counts 32
+  ## bytes for a field beside its text: two strings take more.
+  for (n, v) in fields: result += n.len + v.len + 96
+
 func pinKindOf*(r: PinRelease): PinKind =
   ## The pin kind a non-prNone release names. Callers gate on prNone first.
   case r
@@ -2000,6 +2023,13 @@ proc dropGone*(core: ptr LoopCore, rs: var RequestState) {.inline.} =
   if rs.life != nil and rs.life.onGone.len > 0:
     core.events.add RequestLife(onGone: move rs.life.onGone, dropped: true)
 
+proc fillHead*(core: ptr LoopCore, rs: var RequestState,
+               headers: seq[(string, string)]) =
+  ## An HTTP/2 or HTTP/3 request is about to end: its life gets a copy of the head,
+  ## for onComplete. Not before, or each open request would hold two.
+  if rs.life != nil and core.config.onComplete.prc != nil and
+      rs.life.info.headers.len == 0: rs.life.setHead(headers)
+
 proc endLife*(core: ptr LoopCore, rs: var RequestState,
               outcome: RequestOutcome) {.raises: [].} =
   ## The request is over, now. (HTTP/1 goes through endH1.)
@@ -2011,8 +2041,9 @@ proc endLife*(core: ptr LoopCore, rs: var RequestState,
   if life.over or life.onGone.len > 0: core.events.add life
 
 proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
-                rs: var RequestState) {.raises: [].} =
-  ## The whole response is in c.wbuf: over once the last of it has left.
+                rs: var RequestState, headHeld = 0) {.raises: [].} =
+  ## The whole response is in c.wbuf: over once the last of it has left. Until then
+  ## the connection holds the head, which counts as `headHeld` towards headsMax.
   if rs.life == nil: return
   if c.pendingOut == 0 or core.config.onComplete.prc == nil:
     endLife(core, rs, RequestOutcome.Completed)
@@ -2020,6 +2051,8 @@ proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
     dropGone(core, rs)
     rs.life.info.route = rs.route
     rs.life.endPos = c.stall.taken + c.pendingOut
+    rs.life.headHeld = headHeld
+    c.headBytes += headHeld
     c.ending.add move rs.life
 
 proc afterPass*(core: ptr LoopCore, call: proc () {.gcsafe.}) {.raises: [].} =
@@ -2031,6 +2064,7 @@ proc releaseEnding*(core: ptr LoopCore, c: ptr Connection) =
   ## The socket took bytes: report the responses it now has whole.
   var n = 0
   while n < c.ending.len and c.ending[n].endPos <= c.stall.taken:
+    c.headBytes -= c.ending[n].headHeld
     c.ending[n].conclude(RequestOutcome.Completed)
     core.events.add c.ending[n]
     inc n
@@ -2249,6 +2283,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
   c.alpn = ""
   c.h2 = nil
   c.h2Held = default(HeldWork)
+  c.headBytes = 0
   c.asyncRunning = 0
   c.ws = nil
   c.upgraded = nil
