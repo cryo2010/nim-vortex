@@ -2557,6 +2557,42 @@ proc hDetachedDefect(req: Request, res: Response) {.async.} =
   await sleepMs(20)
   res.send(Http200, "detached " & $task.finished)
 
+when defined(vortexChronos):
+  type NoAnswer = object of CatchableError
+
+  proc strictDefect(): Future[int] {.async: (raises: [NoAnswer, CancelledError]).} =
+    await sleepMs(1)
+    raise newException(IndexDefect, "strict defect")
+
+  proc strict(): Future[string] {.async: (raises: [NoAnswer, CancelledError]).} =
+    ## Lets the error of what it awaits pass, as it is none of its own.
+    result = "half a result"
+    discard await strictDefect()
+
+  proc hStrictDefect(req: Request, res: Response) {.async.} =
+    res.send(Http200, await strict())
+
+  var lost {.threadvar.}: Future[int]
+  proc hLoseDefect(req: Request, res: Response) {.async.} =
+    lost = defective()                 # nobody awaits it when it raises
+    await sleepMs(20)
+    res.send(Http200, "lost")
+
+  proc hAwaitLost(req: Request, res: Response) {.async.} =
+    discard await lost
+
+  proc hAwaitEachOther(req: Request, res: Response) {.async.} =
+    var second: Future[void]
+    let begun = newFuture[void]("begun")
+    proc first() {.async.} =
+      await begun
+      await second
+    let one = first()
+    proc other() {.async.} = await one
+    second = other()
+    begun.complete()
+    await second
+
 proc hDoAsyncDefect(req: Request, res: Response) {.gcsafe.} =
   req.doAsync:
     await sleepMs(1)
@@ -2586,6 +2622,11 @@ block:
   defRouter.get("/nested", hNestedDefect)
   defRouter.get("/detached", hDetachedDefect)
   defRouter.ws("/ws", hDefectWs)
+  when defined(vortexChronos):
+    defRouter.get("/strict", hStrictDefect)
+    defRouter.get("/lose", hLoseDefect)
+    defRouter.get("/await-lost", hAwaitLost)
+    defRouter.get("/each-other", hAwaitEachOther)
   defRouter.get("/alive", hAlive)
   var defSrv = newVortex(defRouter.toHandler,
                          initVortexConfig(numThreads = 1)).start(0)
@@ -2624,6 +2665,37 @@ block:
       let f = s.recvFrame()
       check f.op == 0x8 and f.payload.startsWith("\x03\xf3")    # 1011
       s.close()
+
+    when defined(vortexChronos):
+      test "a Defect behind a body that raises only what it lists is no result":
+        let r = defGet("/strict")
+        check r.head.startsWith("HTTP/1.1 500")
+        check "half a result" notin r.body
+
+      test "a Defect ends its own handler beside others that raised unseen":
+        for _ in 1 .. 8:               # whichever the adapter comes to first
+          check defGet("/lose").body == "lost"
+          let waits = connectTimeout(defSrv.port, 1000)
+          waits.send("GET /await-lost HTTP/1.1\r\nHost: x\r\n\r\n")
+          sleep(20)
+          check defGet("/defect").head.startsWith("HTTP/1.1 500")
+          check waits.readHttpResponse(2000).head.startsWith("HTTP/1.1 500")
+          waits.close()
+
+      test "a Defect while two bodies await each other leaves the loop running":
+        var other = newVortex(defRouter.toHandler, initVortexConfig(numThreads = 1,
+          shutdownGrace = 1)).start(0)
+        var stuck: seq[Socket]
+        for _ in 1 .. 8:               # whichever the adapter comes to first
+          stuck.add connectTimeout(other.port, 1000)
+          stuck[^1].send("GET /each-other HTTP/1.1\r\nHost: x\r\n\r\n")
+        sleep(50)
+        let s = connectTimeout(other.port, 1000)
+        s.send("GET /defect HTTP/1.1\r\nHost: x\r\n\r\n")
+        check s.readHttpResponse(2000).head.startsWith("HTTP/1.1 500")
+        s.close()
+        for s in stuck: s.close()
+        other.close()
 
     test "a Defect that nobody awaits is reported":
       var r: HttpResp

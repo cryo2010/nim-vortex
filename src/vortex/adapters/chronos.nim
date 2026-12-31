@@ -170,27 +170,51 @@ proc asyncBodyDefect(e: ref Exception): ref AsyncBodyDefect =
   (ref AsyncBodyDefect)(msg: $e.name & ": " & e.msg, parent: e)
 
 proc failRaised(e: ref Exception): bool =
-  ## A body raised the Defect `e` after an await, and its future is left pending:
-  ## fail that, so that the handler ends. It would hold its place in AsyncHandlers
-  ## for as long as its connection lives. False if no watched future waits for it.
+  ## A body raised `e` after an await, a Defect, and its future is left pending:
+  ## fail that, so that the handler ends. It would hold its place among those running
+  ## (asyncRunning) for as long as its connection lives. False if no watched future
+  ## waits for it.
   ##
   ## The body is the one at the end of a chain of awaits that waits for nothing any
-  ## more, with no continuation queued either.
-  var queued: HashSet[pointer]
+  ## more, with no continuation queued either. There can be more: one that raised
+  ## where no handler was seen to wait for it, and that one awaits since. Which of
+  ## them raised `e` does not show, and none ends by itself, so all are failed.
+  ##
+  ## The error of a failed body can come back here as `e`: one with a list of what it
+  ## raises (`{.async: (raises: [...]).}`) lets any other pass, and chronos completes
+  ## its future as if it had returned. That one is made to fail as well, before what
+  ## awaits it, which is still queued, takes the result for one.
+  let escaped = e of AsyncBodyDefect
+  let error = if escaped: (ref AsyncBodyDefect)(e) else: asyncBodyDefect(e)
+  var queued, seen: HashSet[pointer]
   for callback in getThreadDispatcher().callbacks: queued.incl callback.udata
+  var raised: seq[FutureBase]
   for handler in watched.values:
     var fut = handler
-    while fut.internalChild != nil and not fut.internalChild.finished:
+    # Two that await each other have no end.
+    while not seen.containsOrIncl(cast[pointer](fut)):
+      # chronos drops the closure of a body that has ended, unless it raised.
+      if fut.finished or fut.internalChild == nil or
+          fut.internalChild.finished and
+          not (escaped and fut.internalChild.internalClosure != nil):
+        if fut.internalClosure != nil and
+            (if fut.finished: escaped and fut.completed
+             else: cast[pointer](fut) notin queued):
+          raised.add fut
+        break
       fut = fut.internalChild
-    if fut.finished or fut.internalClosure == nil or cast[pointer](fut) in queued:
-      continue
-    # `fail` is for a Future[T] only, and touches nothing of the T.
-    cast[Future[void]](fut).fail(asyncBodyDefect(e))
+  for fut in raised:
+    if fut.finished:
+      fut.internalError = error
+      fut.internalState = FutureState.Failed
+    else:
+      # `fail` is for a Future[T] only, and touches nothing of the T.
+      cast[Future[void]](fut).fail(error)
     try:
       fut.internalClosure = nil        # as chronos does with one that has ended
       fut.internalChild = nil
     except Exception: discard          # from the destructor of what it captured
-    return true
+  raised.len > 0
 
 proc pollOnce() =
   ## One non-blocking chronos pass. chronos derives its backend-poll timeout
