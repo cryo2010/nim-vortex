@@ -390,6 +390,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- `If-Modified-Since`, `If-Unmodified-Since` and `If-Range` take a date in the obsolete
+  RFC 850 and asctime forms too, as RFC 9110 requires. A condition with one was ignored,
+  so that an `If-Unmodified-Since` that had failed let the request through.
+  (#549)
 - `req.json` and `parseClientJson` accept JSON as RFC 8259 has it and nothing else.
   They took over from `parseJson` that anything may follow a NUL character, and that
   `-`, `.`, `01`, `[1,2,]`, comments, control characters and unknown escapes in strings
