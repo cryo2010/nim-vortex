@@ -5,7 +5,7 @@
 ## client had sent when it closed is answered, ahead of the close frame
 ## (#585). Built for asyncdispatch, and with -d:vortexChronos for chronos.
 
-import std/[unittest, net, os, atomics, posix, strutils]
+import std/[unittest, net, os, atomics, posix, strutils, monotimes, times]
 when defined(vortexChronos):
   import vortex/chronos
   proc nap(ms: int): Future[void] {.used.} = sleepAsync(chronos.milliseconds(ms))
@@ -78,6 +78,13 @@ proc early(req: Request, res: Response) {.async.} =
       ws.send(data)
   closes.atomicInc
 
+proc runOn(ws: WebSocket) {.nimcall, gcsafe.} =
+  ws.doAsync: await waitGo()
+
+proc runLater(ws: WebSocket) {.raises: [].} =
+  try: ws.loop.post(ws, runOn)
+  except Exception: discard
+
 proc noteClose(ws: WebSocket) =
   ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
     code.store(int(c))
@@ -86,7 +93,7 @@ proc noteClose(ws: WebSocket) =
 proc answers(req: Request, res: Response) {.async.} =
   ## Takes `ms` for each message, in one of the ways there are.
   let parts = req.path.split('/')
-  let how = parts[2]
+  let how = parts[2].replace("+", " ")
   let ms = parseInt(parts[3])
   let ws = req.acceptWebSocket()
   if how in ["tasks", "callback"]: ws.noteClose()
@@ -120,6 +127,29 @@ proc answers(req: Request, res: Response) {.async.} =
         ws.send(msg)
         await nap(ms)
       unread.atomicInc
+  of "once":                                    # one message, and it is done
+    ws.installWsReader()
+    let m = await ws.receive()
+    ws.send(m.data)
+  of "once, sends":                             # one message, then only sends
+    ws.installWsReader()
+    let m = await ws.receive()
+    while ws.isAlive:
+      ws.send(m.data)
+      await nap(ms)
+  of "once, tasks":                             # what it starts later is no answer
+    ws.installWsReader()
+    let m = await ws.receive()
+    ws.runLater()
+    ws.send(m.data)
+  of "waits":
+    let closed = newFuture[void]("closed")
+    ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
+      closed.complete()
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.doAsync:                               # a subscription that onClose ends
+        ws.send(data)
+        await closed
   of "feed":
     ws.noteClose()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
@@ -141,7 +171,8 @@ proc answers(req: Request, res: Response) {.async.} =
     ws.clearWsReader()
 
 var app = newRouter()
-for how in ["messages", "tasks", "callback", "worker", "stuck", "feed", "loop"]:
+for how in ["messages", "tasks", "callback", "worker", "stuck", "feed", "loop",
+            "once", "once,+sends", "once,+tasks", "waits"]:
   app.ws("/answers/" & how & "/:ms", answers)
 for how in ["messages", "callback", "blocking", "sends"]: app.ws("/early/" & how, early)
 app.get("/list", RequestHandler(listed))
@@ -324,6 +355,22 @@ for kind in kinds:
       go.store(true)                             # its sends go nowhere
       p.close()
       srv.close()
+
+    for how in ["once", "once, sends", "once, tasks", "waits"]:
+      test "a close long after the last answer is answered at once: " & how:
+        let srv = start(kind)                    # wsPongTimeout is 10 s
+        var p = open(kind, srv, "/answers/" & how.replace(" ", "+") & "/20")
+        p.send text("one")
+        check p.sees("one" in p.texts)
+        p.take(100)
+        if how != "waits": p.send text("nobody reads this")
+        p.send bye
+        let began = getMonoTime()
+        check p.sees(p.closeCode == 4001)
+        check (getMonoTime() - began).inMilliseconds < 3000
+        go.store(true)
+        p.close()
+        srv.close()
 
     test "what a message has started ends with the client":
       for how in ["feed", "loop"]:

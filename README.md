@@ -1896,7 +1896,8 @@ after the last message. `ws.isAlive` is false as soon as the client has closed, 
 not ask it before you answer; it is for a body that goes on for as long as the client
 is there. An async handler that gets no further for `wsPongTimeout` seconds (at least
 1) is not waited for, and nor is a task you start in another way, as with `asyncCheck`:
-what they send later is dropped. A close without a
+what they send later is dropped. A handler that calls `ws.receive` itself is done with a
+message once it asks for the next one, or returns. A close without a
 code is reported as 1005, and `ws.close(1005)` sends one. Building
 with `-d:wsDeflate` (links zlib) adds permessage-deflate (RFC 7692) message
 compression, negotiated automatically.

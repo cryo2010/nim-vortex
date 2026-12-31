@@ -33,7 +33,7 @@ export lifecycle except RequestLife, newRequestLife, setTarget, setHead,
                         conclude    # internal
 export settings
 export request except closeDue, isAttached, WsReading, beginReading, noteReading,
-                      beginAnswer, endAnswer,
+                      beginAnswer, endAnswer, handlersEnded,
                       dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
                       clientLeftMsg, answeredMsg, cutOffMsg, cutOff,  # internal

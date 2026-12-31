@@ -69,6 +69,8 @@ proc ensurePump*(core: ptr LoopCore) {.inline.} =
 installAsync = proc (core: ptr LoopCore) {.nimcall, gcsafe.} = ensurePump(core)
 dispatcherDescriptors = descriptorsTaken
 
+proc handlerLeft(ws: WebSocket) {.gcsafe, raises: [].}
+
 proc complete(req: Request, failed: bool) {.gcsafe.} =
   ## 500 on failure, or the end of a response left open by it, which nobody else
   ## would finish (#456); then flush/resume the connection.
@@ -135,6 +137,8 @@ proc watch(req: Request, fut: Future[void]) =
       forgetReported()
       target.reportFailure(watched)
     target.core.handlerDone key
+    handlerLeft WebSocket(core: target.core, fd: target.fd, gen: target.gen,
+                          stream: target.stream)
     complete(target, failed)
 
 template doAsync*(req: Request, body: untyped) =
@@ -167,6 +171,7 @@ proc watchWs(ws: WebSocket, fut: Future[void], accepts = Request()) =
   onCompleted(watched):
     target.core.handlerDone key
     if answers: target.endAnswer
+    handlerLeft target
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)
@@ -772,7 +777,8 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
         ws.resumeReading()               # does nothing unless it is paused
     ws.onMessage = proc(s: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       let m = WsMessage(data: data, kind: kind)
-      r.noteBusy(s, true)                # before the feed, which may go on in the loop
+      if r.reading == nil or not r.reading.left:
+        r.noteBusy(s, true)              # before the feed, which may go on in the loop
       queued[] += m.queueCost
       r.feed(m)
       if limit > 0 and queued[] >= limit: s.pauseReading()
@@ -809,6 +815,20 @@ proc clearWsReader*(ws: WebSocket) {.raises: [].} =
   except Exception:
     discard
 
+proc handlerLeft(ws: WebSocket) =
+  ## An async handler has ended. If it was the last one of a WebSocket, and nobody
+  ## waits in `receive`, the message taken last is dealt with, and those to come are
+  ## nobody's: a close of the client's does not wait for them. Costs nothing to those
+  ## that serve no WebSocket.
+  if wsReaders.len == 0 and ws.core.wsWaits.len == 0: return
+  if not ws.handlersEnded: return
+  let r = wsReaders.getOrDefault((ws.fd, ws.gen, ws.stream))
+  if r != nil and r.reading != nil:
+    if r.waiter != nil and not r.waiter.finished: return    # in a task of its own
+    r.reading.left = true
+    r.reading.busy = false
+  ws.noteReading()
+
 proc receive*(ws: WebSocket): Future[WsMessage] =
   ## Await the next WebSocket message; the result's `closed` is true (carrying
   ## the peer's `code`/`reason`) once the socket closes. The reader must be
@@ -824,6 +844,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] =
     # merely dequeues the last data message must NOT delete yet: the next receive
     # still owes the closed message (with code/reason).
     let handingOutEof = r.drained
+    if r.reading != nil: r.reading.left = false
     r.noteBusy(ws, r.queue.len > 0)      # it is done with the one before
     result = r.take()
     if handingOutEof: wsReaders.del(key)
