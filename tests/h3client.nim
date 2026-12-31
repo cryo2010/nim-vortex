@@ -21,6 +21,7 @@ type
 
 proc cConnect(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
 proc cBegin(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_begin", cdecl.}
+proc cCopies(p: pointer, n: cint) {.importc: "h3c_copies", cdecl.}
 proc cHandshaked(p: pointer): cint {.importc: "h3c_handshaked", cdecl.}
 proc cMove(p: pointer, newCid: cint): cint {.importc: "h3c_move", cdecl.}
 proc cDeaf(p: pointer, on: cint) {.importc: "h3c_deaf", cdecl.}
@@ -126,12 +127,14 @@ proc abandon*(c: H3Raw, id: int64, code = 0x10c) =
   ## Give up on the stream, in both directions.
   cAbandon(c.p, id, culonglong(code))
 
-proc h3Knock*(port: int): H3Raw =
-  ## A client that sends its first packet. It goes on with the handshake if it is
-  ## driven.
+proc h3Knock*(port: int, copies = 1): H3Raw =
+  ## A client that sends its first packet, `copies` of it. It goes on with the
+  ## handshake if it is driven.
   result = H3Raw(p: cBegin(cint(port), 0, 1 shl 20, 1))
   doAssert result.p != nil
+  cCopies(result.p, cint(copies))
   discard cPoll(result.p, 0)
+  cCopies(result.p, 1)
 
 proc handshaked*(c: H3Raw): bool = cHandshaked(c.p) != 0
 

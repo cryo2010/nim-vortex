@@ -109,6 +109,10 @@ typedef struct {
    * call. Only with a cid_key. */
   void (*on_foreign)(void *user, int loop, uint8_t *data, size_t len,
                      void *peer, size_t peer_len);
+
+  /* A new connection was refused because there are max_connections (once a
+   * connection, but for one that goes on trying for more than 3 seconds). */
+  void (*on_refused)(void *user);
 } VqCallbacks;
 
 /* ---- engine config -------------------------------------------------------- */

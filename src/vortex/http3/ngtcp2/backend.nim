@@ -49,6 +49,7 @@ type
   OnConnClose = proc(user, connUd: pointer) {.cdecl.}
   OnSend = proc(user: pointer, conn: ptr VqConn, data: ptr uint8, len: csize_t,
                 peer: pointer, peerLen: csize_t): cint {.cdecl.}
+  OnRefused = proc(user: pointer) {.cdecl.}
   OnForeign = proc(user: pointer, loop: cint, data: ptr uint8, len: csize_t,
                    peer: pointer, peerLen: csize_t) {.cdecl.}
 
@@ -65,6 +66,7 @@ type
     on_conn_close: OnConnClose
     on_send: OnSend
     on_foreign: OnForeign
+    on_refused: OnRefused
 
   VqSniCert {.importc, header: "vq_ngtcp2.h", bycopy.} = object
     host: cstring
@@ -1151,6 +1153,15 @@ proc cbSend(user: pointer, conn: ptr VqConn, data: ptr uint8, len: csize_t,
   if sendtoUdp(gUdpFd, data, len, cint(0), peer, cuint(peerLen)) < 0: cint(-1)
   else: cint(0)
 
+var gRefused {.threadvar.}: int   ## since ngTakeRefused
+
+proc cbRefused(user: pointer) {.cdecl.} = inc gRefused
+
+proc ngTakeRefused*(): int =
+  ## How many connections were refused since the last call, for want of room under
+  ## maxConnections.
+  swap(result, gRefused)
+
 proc cbForeign(user: pointer, loop: cint, data: ptr uint8, len: csize_t,
                peer: pointer, peerLen: csize_t) {.cdecl.} =
   gHandover.push(int(loop), data, int(len), peer, int(peerLen))
@@ -1210,7 +1221,8 @@ proc ngSetup*(core: ptr LoopCore, udpFd: cint, certFile, keyFile: string,
     on_stream_end: cbStreamEnd, on_stream_reset: cbStreamReset,
     on_stream_close: cbStreamClose,
     on_stream_writable: cbStreamWritable, on_stream_sent: cbStreamSent,
-    on_conn_close: cbConnClose, on_send: cbSend, on_foreign: cbForeign)
+    on_conn_close: cbConnClose, on_send: cbSend, on_foreign: cbForeign,
+    on_refused: cbRefused)
   # The shim reads these only during vqEngineNew below (synchronous), so the
   # views into these parameters stay valid for the call. A PKCS#12 bundle takes
   # precedence, then in-memory PEM, then the file paths; key_password decrypts an

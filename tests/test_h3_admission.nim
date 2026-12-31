@@ -31,6 +31,7 @@ when not defined(plainHttp):
       while true:                 # well before keepAliveTimeout, not before headerTimeout
         let c = h3Knock(port)
         let ok = c.served
+        if ok: c.leave()
         c.close()
         if ok: break
         if getMonoTime() - began > initDuration(seconds = 15): break
@@ -40,6 +41,31 @@ when not defined(plainHttp):
       check took >= headerTimeout * 1000 - 100
       check took < 10_000
       for c in stuck: c.close()
+      sleep 300                  # until the last of them is gone
+
+    test "one more is told so, and counted once":
+      const refusedCode = 2                     # CONNECTION_REFUSED, RFC 9000 20.1
+      var held: seq[H3Raw]
+      for _ in 1 .. cap: held.add h3Connect(port)
+      let before = srv.acceptDrops()
+      for i in 1 .. 3:
+        let c = h3Knock(port)
+        check c.waitFor(1, c.closed == refusedCode)   # at once, not after a timeout
+        check not c.handshaked
+        c.close()
+        check held[0].waitFor(2, srv.acceptDrops().cap >= before.cap + i)
+        check srv.acceptDrops().cap == before.cap + i
+        check srv.acceptDrops().total == before.total + i
+      # A client of more than one packet, here one that sends the first again.
+      let c = h3Knock(port, copies = 3)
+      check c.waitFor(1, c.closed == refusedCode)
+      c.close()
+      held[0].settle 100
+      check srv.acceptDrops().cap == before.cap + 4
+      for c in held:
+        check c.get("/").body == "ok"
+        c.leave()
+        c.close()
 
     test "a connection that completed it stays":
       let c = h3Connect(port)

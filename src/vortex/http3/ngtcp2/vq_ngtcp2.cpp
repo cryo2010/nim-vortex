@@ -1354,6 +1354,34 @@ void frameLogPrintf(void *, const char *fmt, ...) {
 
 // --- connection creation ----------------------------------------------------
 
+void remember(Engine *e, std::shared_ptr<Closed> k) {
+  for (const std::string &key : k->cids) e->closedByCid[key] = k;
+  e->closed.push_back(std::move(k));
+}
+
+// Say that there is no room, so that the client does not go on trying: one small
+// packet for its big one. What else it has sent already gets the same answer
+// (answerClosed), and is not another connection refused.
+void refuseConn(Engine *e, const ngtcp2_pkt_hd &hd, uint64_t now_ns) {
+  if (e->cfg.cb.on_refused) e->cfg.cb.on_refused(e->cfg.user);
+  uint8_t buf[256];
+  const ngtcp2_ssize nw = ngtcp2_crypto_write_connection_close(
+      buf, sizeof buf, hd.version, &hd.scid, &hd.dcid, NGTCP2_CONNECTION_REFUSED,
+      nullptr, 0);
+  if (nw <= 0 || !e->cfg.cb.on_send) return;
+  e->cfg.cb.on_send(e->cfg.user, nullptr, buf, static_cast<size_t>(nw),
+                    const_cast<void *>(e->cur_peer), e->cur_peer_len);
+  // Never in place of a connection that was closed: their packets are owed more.
+  if (e->closed.size() >= kMaxClosed) return;
+  auto k = std::make_shared<Closed>();
+  k->pkt.assign(reinterpret_cast<const char *>(buf), static_cast<size_t>(nw));
+  const auto *addr = static_cast<const uint8_t *>(e->cur_peer);
+  k->peer.assign(addr, addr + e->cur_peer_len);
+  k->cids.push_back(cidKey(hd.dcid.data, hd.dcid.datalen));
+  k->until = now_ns + kClosedFor;
+  remember(e, std::move(k));
+}
+
 Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
                  const ngtcp2_version_cid *vc, uint64_t now_ns) {
   ngtcp2_pkt_hd hd;
@@ -1368,8 +1396,10 @@ Conn *acceptConn(Engine *e, const uint8_t *pkt, size_t pktlen,
   // datagram budget on the Nim side (ngRecvBudget, #381), which keeps the flood
   // from monopolising the loop thread; a Retry token would stop the state being
   // committed at all and is the real fix, still outstanding.
-  if (e->cfg.max_connections != 0 && e->conns.size() >= e->cfg.max_connections)
+  if (e->cfg.max_connections != 0 && e->conns.size() >= e->cfg.max_connections) {
+    refuseConn(e, hd, now_ns);
     return nullptr;
+  }
 
   auto owned = std::make_unique<Conn>();
   Conn *c = owned.get();
@@ -1577,8 +1607,7 @@ void rememberClosed(Conn *c, const uint8_t *pkt, size_t n, const ngtcp2_addr &to
   const uint64_t closing = 3 * ngtcp2_conn_get_pto(c->conn);
   k->until = now_ns + std::max(closing, kClosedFor);
   e->closingUntil = std::max(e->closingUntil, now_ns + closing);
-  for (const std::string &key : k->cids) e->closedByCid[key] = k;
-  e->closed.push_back(std::move(k));
+  remember(e, std::move(k));
 }
 
 bool sameAddr(const void *a, const void *b) {

@@ -52,6 +52,7 @@ struct Client {
   long long dropped = 0;     // datagrams lost that way
   uint64_t closeCode = 0;
   bool hold = false;         // keep what is to go out in `held`
+  int copies = 1;
   std::vector<std::string> held;
   int64_t holeId = -1;       // the packets with byte `holeAt` of this stream are
   uint64_t holeAt = 0;       // never taken, nor acknowledged
@@ -212,7 +213,7 @@ void flush(Client *c) {
     if (n < 0) { c->closed = true; return; }
     if (n == 0) return;
     if (c->hold) c->held.emplace_back(reinterpret_cast<char *>(buf), n);
-    else send(c->fd, buf, static_cast<size_t>(n), 0);
+    else for (int i = 0; i < c->copies; i++) send(c->fd, buf, static_cast<size_t>(n), 0);
   }
 }
 
@@ -418,6 +419,9 @@ void h3c_abandon(void *p, long long id, unsigned long long code) {
   c->streams[id].stopped = true;
   ngtcp2_conn_shutdown_stream(c->conn, 0, id, code);
 }
+
+// Send every datagram this many times.
+void h3c_copies(void *p, int n) { static_cast<Client *>(p)->copies = n; }
 
 // RESET_STREAM alone: the server's side stays open.
 void h3c_reset_ours(void *p, long long id, unsigned long long code) {

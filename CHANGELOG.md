@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: connections refused at `maxConnections` are counted in `acceptDrops().cap` and
+  logged, as the documentation says, and the client gets `CONNECTION_REFUSED` instead of
+  silence. (#559)
 - HTTP/3: a client has `headerTimeout` to complete the handshake. One that did not was
   kept for `keepAliveTimeout`, 60 seconds, so few packets, whose sender address may be
   made up, could keep `maxConnections` full. (#560)

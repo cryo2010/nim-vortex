@@ -2789,6 +2789,11 @@ when not defined(plainHttp):
     let moreHanded = ngReceiveHanded()
     loop.beginTurn()
     loop.quicMorePending = ngReceive() or moreHanded
+    for _ in 1 .. ngTakeRefused():
+      loop.noteAcceptDrop(adCap, "connection cap " &
+        $loop.settings.maxConnections & " reached for HTTP/3 on this loop thread; " &
+        "refusing a new QUIC connection (raise maxConnections, or add loop " &
+        "threads: the cap is per thread)")
     loop.beginTurn()
     var next: tuple[slot: int, gen: uint32, sid: uint64]
     var some = false

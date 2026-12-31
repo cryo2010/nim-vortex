@@ -75,7 +75,7 @@ one keeps a counter plus one rate-limited `vortex:` line on stderr saying why:
 
 | `acceptDrops()` field | Cause |
 |-----------------------|-------|
-| `cap` | `maxConnections` reached on that loop thread |
+| `cap` | `maxConnections` reached on that loop thread, by TCP connections or, counted apart from them, by HTTP/3 ones. An HTTP/3 client is told so (`CONNECTION_REFUSED`) |
 | `tls` | the TLS session could not be created (the line carries the OpenSSL reason) |
 | `register` | the selector refused the accepted fd |
 | `total` | `cap + tls + register`, i.e. every connection accepted and then dropped |
