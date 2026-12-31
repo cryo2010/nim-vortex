@@ -1433,8 +1433,8 @@ req.stream(chunk, last):        # sync: `last` marks the final chunk
 ```
 
 With an async adapter the pull-loop form drops `last` and **auto-acks with an
-empty `200`** on a clean exit, unless the handler responded from inside the
-block (a `res.send(Http201, id)`/4xx *inside* wins), or the block raises (then
+empty `200`** on a clean exit, by `break` or `return` too, unless the handler
+responded from inside the block (a `res.send(Http201, id)`/4xx *inside* wins), or the block raises (then
 `500`, never `200`). A truncated body ends the loop without the `200` and without
 raising, since a client going away is not a server fault:
 
@@ -1486,7 +1486,8 @@ directly.
 #### Download
 
 The recommended way to stream a response is the `res.stream` template: it opens
-the body with `sendHead` on entry and ends it with `finish` on a clean exit (or
+the body with `sendHead` on entry and ends it with `finish` on a clean exit, by
+`return` too (or
 `abort`, a visible truncation, if the block raises). With an async adapter,
 `await res.write` writes each chunk and awaits the drain, so backpressure is
 handled for you:
@@ -1666,8 +1667,8 @@ format requires: a client reads U+FFFD in place of each invalid byte. An `id` le
 default `id = ""` already means "no `id` field", an explicit reset is not
 expressible through this API.
 
-`res.withSse(s): body` is a block form that closes (or aborts on exception) for
-you:
+`res.withSse(s): body` is a block form that closes, after a `return` too (or aborts on
+exception), for you:
 
 ```nim
 res.withSse(s):

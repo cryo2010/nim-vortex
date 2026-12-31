@@ -89,8 +89,8 @@ expressible through this API.
 
 ## Block form
 
-`res.withSse(s): body` is a block form that closes (or aborts on exception) for
-you:
+`res.withSse(s): body` is a block form that closes, after a `return` too (or aborts on
+exception), for you:
 
 ```nim
 res.withSse(s):

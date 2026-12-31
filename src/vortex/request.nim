@@ -3430,11 +3430,52 @@ proc abort*(res: Response) {.raises: [].} =
   except Exception:
     discard
 
+macro notesHandled*(handled, body: untyped): untyped =
+  ## Internal, for `runBlock`: `body`, with the exception being handled put into
+  ## `handled` before a `return`, `break` or `continue` leaves it from an `except`. One
+  ## that is hidden in a template counts as a raise.
+  let note = newAssignment(handled, newCall(bindSym"getCurrentException"))
+  proc walk(n: NimNode, inExcept, inLoop: bool, labels: seq[string]): NimNode =
+    case n.kind
+    of RoutineNodes: return n          # what returns there is another proc
+    of nnkReturnStmt, nnkBreakStmt, nnkContinueStmt:
+      let stays = n.kind != nnkReturnStmt and
+        (if n[0].kind == nnkEmpty: inLoop else: $n[0] in labels)
+      if not inExcept or stays: return n
+      return newStmtList(copyNimTree(note), n)
+    else: discard
+    result = n
+    var labels = labels
+    if n.kind == nnkBlockStmt and n[0].kind != nnkEmpty: labels.add $n[0]
+    for i in 0 ..< n.len:
+      result[i] = walk(n[i], inExcept or n.kind == nnkExceptBranch,
+                       inLoop or n.kind in {nnkForStmt, nnkWhileStmt}, labels)
+  walk(body, false, false, @[])
+
+template runBlock*(body, finished, raised: untyped) =
+  ## Internal: `body`, then `finished`, also if it is left by a `return`, `break` or
+  ## `continue`, or `raised` if an exception leaves it. Not an `except`, whose raise
+  ## would tell the compiler that any exception can come out of the caller, which
+  ## chronos refuses. Which it was, `finally` can tell only by the current exception,
+  ## and that is also one that code around the block, or in it, is handling.
+  let outer = getCurrentException()
+  var handled = outer
+  var atEnd = false
+  # `atEnd = true` is unreachable when `body` ends in a `return`: silence that.
+  {.push warning[UnreachableCode]: off.}
+  try:
+    notesHandled(handled, body)
+    atEnd = true
+  finally:
+    if atEnd or getCurrentException() in [nil, outer, handled]: finished
+    else: raised
+  {.pop.}
+
 template stream*(res: Response, code: HttpCode, contentType: string,
                  headers: openArray[(string, string)], body: untyped) =
   ## Block form of a streamed response: send the head, run `body`, then
-  ## `finish()` on clean exit -- or `abort()` if `body` raises, so the client
-  ## sees an incomplete transfer rather than a well-formed truncation (the
+  ## `finish()` on clean exit, a `return` too -- or `abort()` if `body` raises, so
+  ## the client sees an incomplete transfer rather than a well-formed truncation (the
   ## exception propagates). The body emits chunks with `res.write(chunk)`
   ## (sync, returns false under backpressure) or, in an `{.async.}` handler with
   ## an async adapter, `await res.write(chunk)` (write + await the drain):
@@ -3447,17 +3488,7 @@ template stream*(res: Response, code: HttpCode, contentType: string,
   ## application/octet-stream -- pass a text/* content-type to enable
   ## compression).
   sendHead(res, code, contentType, headers)
-  var streamCompleted = false
-  # `streamCompleted = true` is unreachable when the caller's `body` ends in a
-  # `return` (a legitimate way to end a stream), so silence that here.
-  {.push warning[UnreachableCode]: off.}
-  try:
-    body
-    streamCompleted = true
-  finally:
-    if streamCompleted: finish(res)
-    else: abort(res)
-  {.pop.}
+  runBlock(body, finish(res), abort(res))
 
 template stream*(res: Response, code: HttpCode, contentType: string,
                  body: untyped) =
@@ -3773,17 +3804,12 @@ template withSseScope(res: Response, s, sseHeaders, sseRetry, body: untyped) =
   ## definition scope, instead of wherever the block is written.
   block:
     var s = res.sse(sseHeaders, sseRetry)
-    var sseCompleted = false
-    try:
-      body
-      sseCompleted = true
-    finally:
-      if sseCompleted: s.close()
-      else: s.abort()
+    runBlock(body, s.close(), s.abort())
 
 macro withSse*(res: Response, args: varargs[untyped]): untyped =
   ## Block form for a finite stream: opens an SSE stream bound to `s`, runs
-  ## `body`, then closes it (aborting on exception, like `res.stream`). Named
+  ## `body`, then closes it, after a `return` too (aborting on exception, like
+  ## `res.stream`). Named
   ## `withSse` (not `sse`) to avoid clashing with the `res.sse(...)` handle
   ## constructor, following the `withLock`/`withFile` scoped-resource idiom.
   ##

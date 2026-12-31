@@ -398,6 +398,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
   none for the life of the connection. (#561)
+- A `return` in a `res.stream` or `res.withSse` block cut the response, and one in an
+  async `req.stream` block, whose `break` was fine, left the request unanswered, with
+  nothing in the log. Leaving a block by `return`, `break` or `continue` now ends it as
+  running to its end does; only an exception that leaves it cuts the response
+  (#577).
 - A `req.onBody` sink registered inside the empty last call of another was never called,
   so a request that it was to answer stayed open. It gets its own empty last call once
   the other has returned (#580).
@@ -3039,6 +3044,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     nothing queued the callback runs on the next pass of the loop, as over HTTP/2 and
     HTTP/3. A producer that sends the head later has to register again, or after it.
     (#574)
+  - `return` in a `res.stream`, `res.withSse` or async `req.stream` block ends the
+    response in full. To cut it, raise or call `res.abort()`. (#577)
   - `res.write` returns false also to give other connections a turn, and `onDrain`
     follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
     (#502, #505)

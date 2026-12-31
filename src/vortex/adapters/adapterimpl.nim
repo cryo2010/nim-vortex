@@ -657,8 +657,8 @@ proc options*(r: Router, path: string, h: AsyncRequestHandler, streaming = false
 
 template stream*(req: Request, chunk, body: untyped) =
   ## Consume a streaming request body with a pull loop: `body` runs once with
-  ## `chunk: string` rebound each iteration, until end of body. On a clean exit
-  ## it auto-acks with an empty `200` **unless the handler already responded
+  ## `chunk: string` rebound each iteration, until end of body. On a clean exit,
+  ## a `break` or `return` too, it auto-acks with an empty `200` **unless the handler already responded
   ## from inside the block** (so a `res.send(Http201, id)` / 4xx *inside* the
   ## loop wins). A response *after* the block is too late -- the 200 already
   ## went out on block exit -- so to reply once you've consumed the whole body,
@@ -677,26 +677,23 @@ template stream*(req: Request, chunk, body: untyped) =
   ##     if not req.bodyComplete: await discardPartial()
   block:
     let capturedReq = req
-    var streamOk = false
     var truncated = false            # a `break` in body is the app's choice,
-    try:                             # only an end of input can be a cut (#434)
+    runBlock do:                     # only an end of input can be a cut (#434)
       while true:
         let chunk = await read(capturedReq)
         if chunk.len == 0:
           truncated = not capturedReq.bodyComplete
           break
         body
-      streamOk = true
-    finally:
+    do:
       let res = response(capturedReq)
-      if streamOk:
-        if not res.responded:
-          # Truncated and still answerable is rare (a dead stream reads as
-          # responded): a route that is not streaming-registered, say.
-          if truncated: res.send(Http400, "incomplete request body")
-          else: res.send(Http200)
-      else:
-        res.abort()
+      if not res.responded:
+        # Truncated and still answerable is rare (a dead stream reads as
+        # responded): a route that is not streaming-registered, say.
+        if truncated: res.send(Http400, "incomplete request body")
+        else: res.send(Http200)
+    do:
+      response(capturedReq).abort()
 
 proc drained*(s: SseStream): Future[void] = s.response.drained()
   ## Await until the SSE stream's write backlog empties, so a producer can

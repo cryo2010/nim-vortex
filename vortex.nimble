@@ -80,8 +80,8 @@ task testchronos, "Test the chronos async adapter (needs chronos)":
   # -d:chronosStrictReentrancy (implied by -d:chronosPreviewV5); TESTING.md has
   # the command for that variant of this suite.
   for t in ["test_adapter", "test_adapter_closures", "test_adapter_loops",
-            "test_adapter_ws", "test_adapter_streams", "test_request_after_send",
-            "test_handler_cap"]:
+            "test_adapter_ws", "test_adapter_streams", "test_stream_block_exits",
+            "test_request_after_send", "test_handler_cap"]:
     exec "nim c -r --mm:orc --threads:on -d:ssl -d:vortexChronos -p:src " &
          "-o:tests/" & t & "_chronos tests/" & t & ".nim"
 
