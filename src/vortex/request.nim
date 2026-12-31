@@ -12,7 +12,7 @@
 import std/[httpcore, strutils, sequtils, uri, tables, json, options, typetraits, macros, times,
             sets]
 import ./connection
-from ./fieldrules import wireValue
+from ./fieldrules import wireValue, splitFromEnd, splitOutsideQuotes, unquoted
 import ./lifecycle
 import ./proxyprotocol   # isTrustedProxy for forwarded-header resolution
 from ./oplog import opLog
@@ -832,14 +832,13 @@ type ForwardedElem = tuple[forr, proto, host: string]
 proc parseForwarded(hdr: string): seq[ForwardedElem] =
   ## RFC 7239 Forwarded -> its elements (client-most first), each with the for /
   ## proto / host params (surrounding quotes stripped, keys lowercased).
-  for elem in hdr.split(','):
+  for elem in splitFromEnd(hdr, ','):
     var e: ForwardedElem
-    for param in elem.split(';'):
+    for param in splitOutsideQuotes(elem, ';'):
       let eq = param.find('=')
       if eq < 0: continue
       let k = param[0 ..< eq].strip.toLowerAscii
-      var v = param[eq+1 .. ^1].strip
-      if v.len >= 2 and v[0] == '"' and v[^1] == '"': v = v[1 ..< v.len-1]
+      let v = param[eq+1 .. ^1].strip.unquoted
       case k
       of "for": e.forr = v
       of "proto": e.proto = v
@@ -1119,7 +1118,7 @@ proc files*(req: Request): UploadedFiles =
 proc parseAcceptHeader(h: string): seq[tuple[tok: string, q: float]] =
   ## Split an Accept-style header into (token, q) pairs, lowercased. A missing
   ## q defaults to 1.0; an unparseable q means 0.0 (the entry is not acceptable).
-  for part in h.split(','):
+  for part in splitOutsideQuotes(h, ','):
     let s = part.strip
     if s.len == 0: continue
     var tok = s
@@ -1127,7 +1126,7 @@ proc parseAcceptHeader(h: string): seq[tuple[tok: string, q: float]] =
     let semi = s.find(';')
     if semi >= 0:
       tok = s[0 ..< semi].strip
-      for p in s[semi + 1 .. ^1].split(';'):     # parameters after the token
+      for p in splitOutsideQuotes(s[semi + 1 .. ^1], ';'):     # parameters after the token
         let eq = p.find('=')
         if eq > 0 and p[0 ..< eq].strip.toLowerAscii == "q":
           try: q = parseFloat(p[eq + 1 .. ^1].strip)

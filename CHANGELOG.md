@@ -390,6 +390,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- A `;` or `,` in a quoted string no longer ends the value. In a multipart body,
+  `filename="cat.png; filename=shell.php; x"` was a file named `shell.php`, and
+  `name="note; name=role; x"` a field named `role`. Escaped quotes and backslashes, as
+  curl sends them, are decoded, and the backslashes of a Windows path stay. The first of
+  two `name` or `filename` parameters counts, and a part that has only a `filename*` is
+  a file. The same goes for the boundary, `Forwarded` (a client could forge its address
+  with a `Host` that a proxy passed on in quotes), `Accept` and the extensions of a
+  WebSocket handshake. (#573)
+- The head of a multipart part ends at its first empty line. A part with bare LF line
+  ends was dropped, and one with no head took it from its content. (#573)
 - `req.form` and `req.query` no longer make an empty field of nothing between two `&`,
   as in `a=1&&b=2&`, and `req.form` bounds the memory that many tiny fields take. A
   body of 8 MB of `&` took 850 MB, and one of `a&` 680 MB. An urlencoded body with over

@@ -23,6 +23,53 @@ suite "multipart parser (pure)":
     check multipartBoundary("multipart/form-data; boundary=\"a b\"") == "a b"
     check multipartBoundary("application/json") == ""
 
+    check multipartBoundary("multipart/form-data; x=\"; boundary=no\"; boundary=yes") == "yes"
+    check multipartBoundary("multipart/form-data; Boundary = \"a;b\"; boundary=c") == "a;b"
+
+  proc disposition(params: string): MultipartForm =
+    parseMultipart("--b\r\nContent-Disposition: form-data; " & params &
+                   "\r\n\r\nv\r\n--b--", "b")
+
+  test "quoted strings in the name and filename (#573)":
+    for (params, name, filename) in [
+        ("name=\"up\"; filename=\"report;v2.pdf\"", "up", "report;v2.pdf"),
+        ("name=\"up\"; filename=\"cat.png; filename=shell.php; x\"", "up",
+         "cat.png; filename=shell.php; x"),
+        ("filename=\"a; name=role\"; name=\"up\"", "up", "a; name=role"),
+        ("name=up; filename=a.txt", "up", "a.txt"),                      # no quotes
+        ("NAME = \"up\" ; FileName = \"a\"", "up", "a"),
+        # curl escapes a quote and a backslash, or like browsers sends %22
+        ("name=\"up\"; filename=\"a\\\"b\\\\c; d.txt\"", "up", "a\"b\\c; d.txt"),
+        ("name=\"up\"; filename=\"a%22b.txt\"", "up", "a%22b.txt"),
+        # and browsers do not escape a backslash
+        ("name=\"up\"; filename=\"C:\\dir\\a.txt\"", "up", "C:\\dir\\a.txt"),
+        ("name=\"up\"; filename=\"C:\\dir\\\"", "up", "C:\\dir\\"),
+        ("name=\"up\"; filename=\"open; x=1", "up", "\"open"),           # never closed
+        ("name=\"up\"; filename=it's \"it\"; x=1", "up", "it's \"it\""),
+        ("name=\"up\"; filename=\"\"", "up", ""),
+        # the first of two counts
+        ("name=\"up\"; name=\"role\"; filename=\"a\"; filename=\"b\"", "up", "a"),
+        # `filename*` only where there is nothing else
+        ("name=\"up\"; filename*=UTF-8''na%C3%AFve+1.txt", "up", "na\xc3\xafve+1.txt"),
+        ("name=\"up\"; filename*=utf-8''b.php; filename=\"a.png\"", "up", "a.png"),
+        ("name=\"up\"; filename*=latin9''a%A4", "up", "latin9''a%A4")]:
+      checkpoint params
+      let m = disposition(params)
+      check m.fields.len == 0
+      check m.files.len == 1
+      if m.files.len == 1:
+        check m.files[0].name == name
+        check m.files[0].filename == filename
+        check m.files[0].content == "v"
+    check disposition("name=\"note; name=role; x\"").fields == @[("note; name=role; x", "v")]
+
+  test "the head of a part ends at its first empty line":
+    # after LF alone too, and one without a head does not take it from the content
+    check parseMultipart("--b\nContent-Disposition: form-data; name=\"n\"\n\nv\r\n\r\nw\r\n--b--",
+                         "b").fields == @[("n", "v\r\n\r\nw")]
+    check parseMultipart("--b\r\n\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n--b--",
+                         "b").fields.len == 0
+
   test "fields and files are separated with the right metadata":
     let m = parseMultipart(body, bnd)
     check m.fields == @[("title", "Hello World")]

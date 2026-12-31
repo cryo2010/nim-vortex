@@ -86,6 +86,12 @@ suite "content negotiation (Accept)":
   test "type/* wildcard matches an offered subtype":
     check getWith("/accept", "Accept", "text/*") == "text/html"
 
+  test "a quoted parameter may hold a comma or a semicolon (#573)":
+    check getWith("/accept", "Accept",
+                  "text/html;x=\"a, application/json;q=1\";q=0.5") == "text/html"
+    check getWith("/accept", "Accept",
+                  "text/html;x=\"a;q=0\", application/json;q=0.5") == "text/html"
+
   test "*/* falls to server preference (first offered)":
     check getWith("/accept", "Accept", "*/*") == "application/json"
 

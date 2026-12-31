@@ -18,6 +18,7 @@ else:
   import ../hwcrypto
 when defined(wsDeflate):
   import ./deflate
+  from ../fieldrules import splitOutsideQuotes
 
 type
   WsKind* {.pure.} = enum
@@ -220,7 +221,7 @@ when defined(wsDeflate):
     ## most. It held every one of thousands, each compared with all before it (#521).
     result.serverWindow = 15
     var offers = 0
-    for ext in offer.split(','):
+    for ext in splitOutsideQuotes(offer, ','):
       inc offers
       if offers > pmdOffers: return
       var srvNoCtx, cliNoCtx = false
@@ -228,7 +229,7 @@ when defined(wsDeflate):
       var ok = true
       var named = false                  # the extension's name comes first
       var seen: seq[string]
-      for part in ext.split(';'):
+      for part in splitOutsideQuotes(ext, ';'):
         if not ok: break
         let p = part.strip
         if not named:

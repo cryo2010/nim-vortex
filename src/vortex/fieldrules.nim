@@ -4,7 +4,7 @@
 ## machine instead of drifting mirrors (a divergence here is a smuggling
 ## vector: bytes one protocol accepts that another would reject).
 
-from std/strutils import strip
+from std/strutils import strip, find, toLowerAscii
 
 const tokenDelims* = {'"', '(', ')', ',', '/', ':', ';', '<', '=', '>',
                       '?', '@', '[', '\\', ']', '{', '}'}
@@ -286,3 +286,81 @@ proc classifyRequestHead*(headers: openArray[(string, string)];
   # :authority or a Host field.
   if not seenAuthority and not hasHost: return rhInvalid
   rhRequest
+
+# --- values with quoted strings (RFC 9110 5.6.4) -----------------------------
+
+func closingQuote(s: string, open: int): int =
+  ## Where the quoted string that opens at `open` ends, or -1. A backslash takes the
+  ## character behind it along.
+  result = open + 1
+  while result < s.len:
+    case s[result]
+    of '"': return result
+    of '\\': result += 2
+    else: inc result
+  result = -1
+
+iterator splitOutsideQuotes*(s: string, sep: char): string =
+  ## Like `split`, but a `sep` in a quoted string is part of it. A quote that opens
+  ## behind something else than `=`, or that is never closed, is an ordinary character.
+  var first = 0
+  var i = 0
+  var closed = true               # once one is not, no later one is: look only once
+  var before = '\0'               # the last character that is not a space
+  while i < s.len:
+    let c = s[i]
+    if c == '"' and before == '=' and closed:
+      let e = closingQuote(s, i)
+      if e >= 0: i = e
+      else: closed = false
+    elif c == sep:
+      yield s[first ..< i]
+      first = i + 1
+    if c notin {' ', '\t'}: before = c
+    inc i
+  yield s[first ..< s.len]
+
+func splitFromEnd*(s: string, sep: char): seq[string] =
+  ## `splitOutsideQuotes`, in the same order, but the quotes are paired from the end.
+  ## For a list that each proxy adds to: with a quote that it leaves open, a client can
+  ## then spoil only what it sent itself, not what the proxies put behind it.
+  var last = s.high
+  var i = s.high
+  var opened = true
+  while i >= 0:
+    if s[i] == '"' and opened:
+      var o = i - 1
+      while o >= 0:
+        if s[o] == '"':
+          var slash = o - 1
+          while slash >= 0 and s[slash] == '\\': dec slash
+          if (o - slash) mod 2 == 1: break       # not escaped
+          o = slash
+        else: dec o
+      if o >= 0: i = o
+      else: opened = false
+    elif s[i] == sep:
+      result.add s[i + 1 .. last]
+      last = i - 1
+    dec i
+  result.add s[0 .. last]
+  for k in 0 ..< result.len div 2: swap result[k], result[^(k + 1)]
+
+func unquoted*(v: string): string =
+  ## A parameter's value without the quotes around it. Of the backslashes in them only
+  ## those in front of a quote or a backslash are escapes: clients send
+  ## `filename="C:\dir\a.txt"` too.
+  if v.len < 2 or v[0] != '"' or v[^1] != '"': return v
+  if v.find('\\') < 0: return v[1 ..< v.high]
+  var i = 1
+  while i < v.high:
+    if v[i] == '\\' and i + 1 < v.high and v[i + 1] in {'"', '\\'}: inc i
+    result.add v[i]
+    inc i
+
+iterator fieldParams*(hv: string): (string, string) =
+  ## The parameters of `form-data; name="a"; filename="b;c"`, names in lower case and
+  ## values unquoted.
+  for part in splitOutsideQuotes(hv, ';'):
+    let eq = part.find('=')
+    if eq > 0: yield (part[0 ..< eq].strip.toLowerAscii, part[eq + 1 .. ^1].strip.unquoted)

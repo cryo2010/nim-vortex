@@ -56,6 +56,22 @@ suite "forwarded headers from a trusted proxy":
     let b = raw(trustSrv.port, "Forwarded: for=\"203.0.113.5:4711\"\r\n").body
     check b.split("|")[2] == "203.0.113.5"
 
+  test "Forwarded: a quoted string is one value, whatever is in it (#573)":
+    # A client picks its Host, which a proxy passes on in quotes.
+    check raw(trustSrv.port,
+      "Forwarded: for=203.0.113.5;host=\"a,for=6.6.6.6;b\";proto=https\r\n").body ==
+      "https|a,for=6.6.6.6;b|203.0.113.5|true"
+    check raw(trustSrv.port,
+      "Forwarded: for=203.0.113.5;host=\"a;for=6.6.6.6\"\r\n").body.split("|")[2] ==
+      "203.0.113.5"
+
+  test "Forwarded: a quote that the client left open hides no proxy's part":
+    for forged in ["for=\"", "for=6.6.6.6;host=\"", "for=\"6.6.6.6\\", "for=6.6.6.6, for=\"x\\\""]:
+      for (added, ip) in [("for=203.0.113.5", "203.0.113.5"),
+                          ("for=\"[2001:db8::1]:4711\";host=\"h\"", "2001:db8::1")]:
+        let b = raw(trustSrv.port, "Forwarded: " & forged & ", " & added & "\r\n").body
+        check b.split("|")[2] == ip
+
 suite "forwarded headers without a trusted-proxy policy (ignored)":
   test "a direct client cannot forge scheme/host/for":
     let b = raw(openSrv.port,
