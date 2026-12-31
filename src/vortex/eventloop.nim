@@ -737,16 +737,14 @@ proc queueTurn(loop: Loop, c: ptr Connection) =
 proc noteSslPending(loop: Loop, c: ptr Connection) =
   ## Settle what OpenSSL still holds after the recv loop stopped early. Drivable
   ## now: queue it. Still read-paused or held by a worker (the two conditions the
-  ## recv loop breaks on): remember it on the connection and let the resume paths
-  ## queue it once the block clears, so the loop never spins on a connection it
-  ## is not allowed to read yet.
+  ## recv loop breaks on): let the resume paths queue it once the block clears, so
+  ## the loop never spins on a connection it is not allowed to read yet. Either way
+  ## it stays noted on the connection until the next read, as the turn may go to a
+  ## pipelined request (takeTurn).
   when not defined(plainHttp):
     if c.ssl == nil or c.state != csActive: return
-    if not tlsPending(c.ssl):
-      c.sslPending = false
-      return
-    c.sslPending = loop.recvHeld(c)
-    if not c.sslPending: loop.queueTurn(c)
+    c.sslPending = tlsPending(c.ssl)
+    if c.sslPending and not loop.recvHeld(c): loop.queueTurn(c)
 
 proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   ## Re-check the debt from a resume path (a body ack, a worker unpin, a deferred
@@ -759,9 +757,7 @@ proc sslResumeCheck(loop: Loop, c: ptr Connection) =
   if loop.recvHeld(c): return
   loop.unparkReads(c)
   when not defined(plainHttp):
-    if c.sslPending and c.state == csActive:
-      c.sslPending = false       # the debt is now the queue's, not the flag's
-      loop.queueTurn(c)
+    if c.sslPending and c.state == csActive: loop.queueTurn(c)
 
 template leftOpen(c: ptr Connection): bool =
   ## An HTTP/1 request is with its handler, which has not completed the response.

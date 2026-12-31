@@ -476,7 +476,8 @@ type
                               ## drained, so a level-triggered fd never reports
                               ## readable for those bytes again: the loop owes
                               ## this connection another read once the block
-                              ## clears (see eventloop Loop.turns, #366).
+                              ## clears (see eventloop Loop.turns, #366), and it
+                              ## is noted here until that read.
     bodyReadPaused*: bool     ## reads paused: bodyUnacked hit the high-water, so
                               ## the socket recv loop stops pulling (kernel holds
                               ## the rest as TCP backpressure) until ackBody drains

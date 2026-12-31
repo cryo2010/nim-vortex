@@ -708,6 +708,27 @@ suite "running handlers, HTTP/1.1 (" & backend & ")":
     joinThread(closing)
     s.close()
 
+  when not defined(plainHttp):
+    test "what OpenSSL holds of the pipelined requests is read":
+      begin()
+      var cfg = config(true)
+      cfg.maxConcurrentStreams = 1
+      var srv = app.start(0, config = cfg)
+      var s = connectTimeout(srv.port)
+      newContext(verifyMode = CVerifyNone).wrapConnectedSocket(s, handshakeAsClient)
+      s.send("GET /streamed HTTP/1.1\r\nHost: x\r\n\r\n")
+      check waitUntil(started.load == 1)
+      # One record that is more than the receive buffer takes meanwhile. Its first
+      # request reads its body, which has the connection read on, and holds the next.
+      const more = 300
+      s.send("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n" &
+             "x".repeat(1000) & "GET /now HTTP/1.1\r\nHost: x\r\n\r\n".repeat(more))
+      sleep(200)
+      open[0].store(true)
+      check waitUntil(quick.load == more, 5000)
+      s.close()
+      srv.close()
+
 suite "running handlers, limits (" & backend & ")":
   test "none with maxConcurrentStreams = 0":
     withPeer(false, config(false, streams = 0)):
