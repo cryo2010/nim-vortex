@@ -340,11 +340,19 @@ proc bodyComplete*(req: Request): bool {.raises: [].} =
   except Exception:
     false
 
-proc endSink(req: Request, cb: BodyCb) =
+proc ended*(res: Response): bool {.gcsafe, raises: [].}
+
+proc endSink(req: Request, cb: BodyCb, made = 0) {.gcsafe.} =
   ## End a sink that can no longer get the body (it was delivered to another one,
   ## or the request is gone): one empty `last` call, in which `req.bodyComplete`
   ## is false. Never nested for one request: one registered in that call gets its
   ## own when that has returned.
+  ##
+  ## A sink that registers another in every such call would keep the thread for
+  ## ever. So after `maxCallDepth` of them the next has to wait for the next pass of
+  ## the loop, which makes one, and the one after it for the pass after that. Of
+  ## several only the last is kept, or they could multiply, and none once the
+  ## request is over or its client has left, or it would go on for nobody.
   let key = reqKey(req.fd, req.gen, req.stream, req.serial)
   if endingSink and endingSinkKey == key:
     sinksToEnd.add cb
@@ -355,9 +363,24 @@ proc endSink(req: Request, cb: BodyCb) =
   endingSinkKey = key
   try:
     var next = cb
+    var made = made
     while true:
       next(toOpenArray("", 0, -1), true)
       if sinksToEnd.len == 0: break
+      inc made
+      if made >= maxCallDepth:
+        # Over HTTP/1.1 a client that has gone may show only by its FIN.
+        let c = if req.fd >= 0 and req.stream == 0: liveConn(req) else: nil
+        if (c == nil or not c.peerHalfClosed) and
+            not Response(core: req.core, fd: req.fd, gen: req.gen, stream: req.stream,
+                         serial: req.serial).ended:
+          let last = sinksToEnd[^1]
+          req.core.nextPass.add LaterCall(call: proc () {.gcsafe, raises: [].} =
+            req.core.nested:
+              noteDrainFire(req.core)
+              try: req.endSink(last, maxCallDepth - 1)
+              except Exception: discard)      # attachSink's do not raise
+        break
       next = sinksToEnd[0]
       sinksToEnd.delete 0
   finally:
@@ -2460,7 +2483,9 @@ proc onBody*(req: Request, cb: proc(chunk: openArray[char], last: bool)
   ## the first sink was given any of it, no sink sees all of it and
   ## `req.bodyComplete` is false. One made after the body was delivered, or after
   ## the request is gone, gets a single empty `last` call with
-  ## `req.bodyComplete` false (one made in such a call, once that has returned).
+  ## `req.bodyComplete` false (one made in such a call, once that has returned, or
+  ## on a later pass of the loop if there is no end to them, and then not at all once
+  ## the request is over or the client has left).
   ## What a replaced `manualAck` sink had not
   ## acknowledged is credited to the peer then; its later acks count for nothing
   ## over HTTP/2 and HTTP/3.

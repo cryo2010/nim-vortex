@@ -207,6 +207,16 @@ proc failSoon[T](fut: Future[T], err: ref CatchableError) =
   except CatchableError, Defect:
     if not turn.finished: turn.complete()   # no dispatcher (fd exhaustion)
 
+proc completeSoon[T](fut: Future[T], val: T) =
+  ## The same for an answer that is always there, such as the end of a body that is
+  ## read again: a loop that never looks for it must not freeze the thread.
+  let turn = newFuture[void]("vortex.again")
+  onCompleted(turn):
+    if not fut.finished: fut.complete(val)
+  try: completeSoon(turn)
+  except CatchableError, Defect:
+    if not turn.finished: turn.complete()
+
 proc cutOffError(): ref RequestGoneError =
   (ref RequestGoneError)(msg: cutOffMsg)
 
@@ -324,6 +334,7 @@ type
     queue: Deque[T]
     closed: bool
     eofVal: T                      ## value handed out on/after end of stream
+    eofTaken: bool                 ## take() has done so
     waiter: Future[T]              ## a take() suspended on an empty queue
     parked: bool                   ## `waiter` is counted in the backend's
                                    ## parked-op tally (see park / unpark)
@@ -378,6 +389,7 @@ proc markEof[T](r: AwaitableReader[T], eofVal: T) =
   if r.waiter != nil and not r.waiter.finished:
     let w = r.waiter
     r.unpark()
+    r.eofTaken = true
     w.complete(eofVal)
 
 proc drained[T](r: AwaitableReader[T]): bool {.inline.} =
@@ -393,8 +405,10 @@ proc take[T](r: AwaitableReader[T]): Future[T] =
   r.touched = true
   if r.queue.len > 0:
     result.complete(r.dequeue())
-  elif r.closed:
+  elif r.closed and not r.eofTaken:
+    r.eofTaken = true
     result.complete(r.eofVal)
+  elif r.closed: completeSoon(result, r.eofVal)
   elif r.waiter != nil and not r.waiter.finished:
     result.fail(newException(ValueError, "concurrent read on one reader is unsupported"))
   else:
@@ -475,7 +489,7 @@ proc read*(req: Request): Future[string] =
         "req.read() has no body stream to read: the route is not streaming " &
         "(register it with streaming = true, pass newVortex a streamRoute, or " &
         "use req.body)"))
-    else: result.complete("")
+    else: completeSoon(result, "")
   else:
     result = r.take()
     if not result.finished:                    # it has to come from the client
@@ -803,7 +817,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] =
   let r = wsReaders.getOrDefault(key)
   if r == nil:
     result = newFuture[WsMessage]("ws.receive")
-    result.complete(WsMessage(closed: true))
+    completeSoon(result, WsMessage(closed: true))
   else:
     # Reap the entry once the terminal (closed) message is the thing being handed
     # out -- i.e. the queue was already drained and the reader closed. A pull that

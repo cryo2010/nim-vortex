@@ -4134,6 +4134,7 @@ proc drainComplete(loop: Loop): bool =
   ## workers as well, under the same hard timeout.
   loop.drainOnWorkers = false
   if loop.core.events.len > 0: return false       # onComplete is still owed
+  if loop.core.nextPass.len > 0: return false
   if not loop.drainDone() or not loop.asyncDrained(): return false
   loop.drainOnWorkers = loop.workerTasks() > 0
   not loop.drainOnWorkers
@@ -4333,6 +4334,7 @@ proc run*(loop: Loop) =
     if loop.core.wsDue.len > 0: timeoutMs = 0     # see driveWsDue
     if loop.core.resumes.len > 0: timeoutMs = 0
     if loop.core.unheld.len > 0: timeoutMs = 0
+    if loop.core.nextPass.len > 0: timeoutMs = 0
     if loop.pumpOwed:
       # The last pump's held flushes ran after it computed pumpCap, and one of
       # them may have completed a Future (a WebSocket onDrain turned into one, an
@@ -4453,6 +4455,7 @@ proc run*(loop: Loop) =
     # the pump, so a res.drained() it completes resumes its handler this pass.
     loop.driveResumes()
     let resumed = runDrainKicks(addr loop.core)
+    runNextPass(addr loop.core)
     when not defined(plainHttp):
       # Drive QUIC on datagrams, timer expiry, and every wakeup: the stack owns
       # its own retransmission/idle timers.

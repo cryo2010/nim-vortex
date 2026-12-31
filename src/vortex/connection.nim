@@ -710,10 +710,10 @@ type
     slStopNow                 ## the same without drainDelay: a start() that
                               ## failed is taken back
 
-  LaterCall = object
+  LaterCall* = object
     ## One that waits its turn (`later`). An object, as generics instantiated
     ## for a bare closure type do not tell its `raises` from another's.
-    call: proc () {.gcsafe, raises: [].}
+    call*: proc () {.gcsafe, raises: [].}
 
   LoopCore* = object
     ## The part of an event loop's state that `Request` handles must reach:
@@ -809,6 +809,9 @@ type
       ## delivery) count too, for the tail h3Drive. Loop-thread only.
     callDepth*: int           ## of `nested`
     laters*: seq[LaterCall]
+    nextPass*: seq[LaterCall]
+      ## Calls into the application left for the next pass of the loop, which does
+      ## not wait (`runNextPass`): callbacks that would otherwise go on for ever.
     inLaters*: bool
     clientLefts*: HashSet[ReqKey]
       ## Requests whose client went away before the response was complete, the
@@ -1952,6 +1955,19 @@ proc runLaters*(core: ptr LoopCore) {.raises: [].} =
       except Exception as e: core.reportError(RequestInfo(), e)
   core.inLaters = false
   core.callDepth = depth
+
+proc runNextPass*(core: ptr LoopCore) {.raises: [].} =
+  ## Make the calls of `nextPass`, each a turn; what they add waits for the pass
+  ## after, and those the phase has no time for keep their place.
+  if core.nextPass.len == 0: return
+  let due = move core.nextPass
+  core.beginPhase()
+  for i in 0 ..< due.len:
+    if i > 0 and core.phaseOver:
+      core.nextPass = due[i .. ^1] & core.nextPass
+      break
+    core.beginTurn()
+    due[i].call()
 
 template nested*(core: ptr LoopCore, call: untyped) =
   ## Make `call`, one of those callbacks, a level deeper.

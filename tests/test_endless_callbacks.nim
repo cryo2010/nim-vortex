@@ -1,0 +1,152 @@
+## Handlers that never end by mistake: a body sink that registers itself again in each
+## empty last call, an onDrain that does so before there is a head, a loop that reads
+## the end of the body again and again. They cost their own request, and not the other
+## connections of the event loop, nor its shutdown. Built for asyncdispatch, and with
+## -d:vortexChronos for chronos.
+
+import std/[unittest, net, os, osproc, strutils, httpcore, atomics, monotimes, times]
+import vortex/[settings, server, routing]
+when defined(vortexChronos):
+  import vortex/chronos
+else:
+  import vortex/asyncdispatch
+import ./helper
+import ./wsclient
+
+var calls, answered: Atomic[int]
+
+proc again(req: Request, sinks: int) {.gcsafe.} =
+  for _ in 1 .. sinks:
+    req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      calls.atomicInc
+      if last: req.again(sinks)
+
+proc hSink(req: Request, res: Response) {.gcsafe.} = req.again(1)
+proc hSinks(req: Request, res: Response) {.gcsafe.} = req.again(2)
+
+proc hAnswered(req: Request, res: Response) {.gcsafe.} =
+  ## Its own request is over, which ends it.
+  res.send(Http200, "answered")
+  req.again(1)
+
+proc hDrain(req: Request, res: Response) {.gcsafe.} =
+  proc drained(res: Response) {.gcsafe.} =
+    calls.atomicInc
+    res.onDrain(drained)
+  res.onDrain(drained)
+
+proc hRead(req: Request, res: Response) {.async.} =
+  while true:
+    discard await req.read()
+    calls.atomicInc
+
+proc hReceive(req: Request, res: Response) {.async.} =
+  let ws = req.acceptWebSocket()
+  ws.installWsReader()
+  while true:
+    discard await ws.receive()
+    calls.atomicInc
+
+proc hMem(req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, $getOccupiedMem())
+
+proc hCount(req: Request, res: Response) {.gcsafe.} =
+  ## A chain that ends gets every call, however long it is.
+  var left = 50
+  proc next() {.gcsafe.} =
+    req.onBody proc(chunk: openArray[char], last: bool) {.gcsafe.} =
+      doAssert last and (left == 50 or not req.bodyComplete)
+      dec left
+      if left > 0: next()
+      else: res.send(Http200, "all")
+  next()
+
+var rt = newRouter()
+rt.post("/sink", hSink)
+rt.post("/sinks", hSinks)
+rt.post("/answered", hAnswered)
+rt.post("/drain", hDrain)
+rt.post("/read", hRead, streaming = true)
+rt.post("/count", hCount)
+rt.get("/mem", hMem)
+rt.ws("/receive", hReceive)
+
+# The hard limit is far from the time that an orderly end takes: at most 6 s, for a
+# coroutine that never ends (asyncDrained).
+var cfg = initVortexConfig(numThreads = 1, shutdownGrace = 1, shutdownHardTimeout = 20)
+var protocols = @[("HTTP/1.1", requireCurl() & " --http1.1", "http"),
+                  ("HTTP/2", requireCurl() & " --http2-prior-knowledge", "http")]
+when not defined(plainHttp):
+  let (cert, key) = makeCertPair("vortex_endless_")
+  let h3 = findH3Curl()
+  if h3.len > 0: protocols.add ("HTTP/3", h3 & " --http3-only", "https")
+
+for (name, curl, scheme) in protocols:
+  when not defined(plainHttp):
+    cfg.certFile = if scheme == "https": cert else: ""
+    cfg.keyFile = if scheme == "https": key else: ""
+  suite "a callback that goes on for ever, " & name & " (#580)":
+    setup:
+      let srv = newVortex(rt.toHandler, cfg, rt.streamPredicate).start(0)
+      proc command(path, args: string): string =
+        curl & " -sk " & args & " " & scheme & "://127.0.0.1:" & $srv.port & path
+      proc other(path: string, args = ""): string =
+        ## On a connection of its own.
+        execCmdEx(command(path, "-m 5 " & args)).output.strip
+      proc moving(): bool =
+        let before = calls.load
+        waitUntil(calls.load > before + 200, 5000)
+    teardown:
+      srv.close()
+
+    for path in ["/sink", "/sinks", "/read"]:
+      test path & ": others are answered, and no memory is lost":
+        let client = startProcess("/bin/sh", args = ["-c", "exec " &
+          command(path, "-m 3 -d hello")], options = {})
+        defer: client.close()
+        check moving()
+        let before = other("/mem").parseInt
+        sleep 800
+        check moving()
+        let after = other("/mem").parseInt
+        checkpoint $before & " bytes, then " & $after
+        check after < before + 200_000
+        check client.waitForExit(10_000) == 28        # curl had no answer
+        if path != "/read":                           # nobody can end that loop
+          check waitUntil((let n = calls.load; sleep 100; calls.load == n), 5000)
+        check other("/count", "-d hello") == "all"
+
+      test path & ": the server shuts down":
+        let client = startProcess("/bin/sh", args = ["-c", "exec " &
+          command(path, "-m 30 -d hello")], options = {})
+        defer: client.close()
+        check moving()
+        let t0 = getMonoTime()
+        srv.close()
+        check (getMonoTime() - t0).inSeconds < 10
+        check client.waitForExit(10_000) != 0
+
+    test "it ends with its request":
+      check other("/answered", "-d hello") == "answered"
+      check waitUntil((let n = calls.load; sleep 100; calls.load == n), 5000)
+      check other("/count", "-d hello") == "all"
+
+suite "a loop that receives from a closed WebSocket (#580)":
+  test "others are answered, and the server shuts down":
+    cfg.certFile = ""
+    cfg.keyFile = ""
+    let srv = newVortex(rt.toHandler, cfg).start(0)
+    let ws = openWs(srv.port, "/receive").sock
+    ws.sendFrame(0x8, "\x03\xe8")
+    let before = calls.load
+    check waitUntil(calls.load > before + 200, 5000)
+    ws.close()
+    let (body, _) = execCmdEx(requireCurl() & " -s -m 5 http://127.0.0.1:" &
+                              $srv.port & "/mem")
+    check body.len > 0
+    let t0 = getMonoTime()
+    srv.close()
+    check (getMonoTime() - t0).inSeconds < 10
+
+when not defined(plainHttp): removeDir(cert.parentDir)
+echo "endless callbacks ok"

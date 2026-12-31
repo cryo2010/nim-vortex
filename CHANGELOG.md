@@ -414,6 +414,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `req.onBody` sink registered inside the empty last call of another was never called,
   so a request that it was to answer stayed open. It gets its own empty last call once
   the other has returned (#580).
+- A sink that registers itself again in each empty last call, and a loop that goes on
+  reading the end of a body (`await req.read()`) or of a WebSocket (`await
+  ws.receive()`), held the event loop's thread, and with it every other connection and
+  the shutdown. After 16 calls in a row a sink gets one on each pass of the loop, only
+  the newest if it registers several, and none once the request is over or its client
+  has left. A read after the one that told the end completes on the next turn
+  (#580).
 - Over HTTP/1.1 a `res.onDrain` callback that was registered while nothing was queued,
   before `sendHead`, was never called, so a response that the callback begins never
   came. It is called on the next pass of the loop, as over HTTP/2 and HTTP/3, or once
