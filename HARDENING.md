@@ -338,7 +338,9 @@ was given, contradictory OCSP arguments, an unreadable explicit `ocspFile`, and 
 per-host certificate that fails to build (which names the host). Reading the
 reason is cheap and takes no lock a reload holds for any length of time, so a
 health endpoint or a request handler on a loop thread can report it without
-stalling its loop behind a rotation in progress.
+stalling its loop behind a rotation in progress. A reload may meet the server's
+shutdown on another thread: `close` lets one that has begun finish, and later ones
+return false.
 
 Per-host (SNI) certificates rotate on the same call: each per-host context is
 rebuilt from the material it was configured with, so per-host certificate

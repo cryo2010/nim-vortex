@@ -406,6 +406,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   204 by the router; it was a 404, or went to a route like `/*`. (#555)
 - `Transfer-Encoding: chunked` with a parameter, as in `chunked;a=b`, is answered 400.
   (#555)
+- `reloadTls` or `lastTlsReloadError` on one thread while another closed the server read the
+  TLS configuration that `close()` had freed, which could crash the process. A reload that
+  has begun now completes first; once the server is closed `reloadTls` returns false and
+  `lastTlsReloadError` says why. `close()`, or `close()` beside `waitFor`, on several threads
+  at once crashed or hung too: one thread now takes the server down and the others return
+  when that is done. In a handler, a `blocking:` body or a hook `close()` held up the very
+  shutdown it had asked for, until `shutdownHardTimeout`, and then leaked the server: there
+  it now asks for the shutdown and returns, and `close` or `waitFor` on another thread
+  frees the server. (#576)
 - Behind a trusted proxy, a client could forge `req.clientIp`, `req.host` and `req.scheme`.
   Only the first line of `X-Forwarded-For` or `Forwarded` was read, which is the client's
   where the proxy adds a line of its own, as HAProxy does; and a `Forwarded` from the

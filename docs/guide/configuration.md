@@ -32,6 +32,11 @@ closes servers over and over, build it with `-d:useMalloc`: Nim's default
 allocator does not return the heap of a thread that has ended, which is some MB
 for each start and close.
 
+Any thread may call `close()`, several at once too, or while another is in `serve`:
+each returns once the server is down. A handler, a `blocking:` body or a hook runs on
+one of the threads that have to end first, so there `close()` only asks the server to
+stop and returns at once.
+
 How a stop request drains the server, and how to give a load balancer notice of
 it, is in [Server lifecycle](/guide/lifecycle).
 

@@ -13,6 +13,7 @@ when defined(nimdoc):
 else:
   import std/[posix, nativesockets, net]
 import ./settings, ./lifecycle, ./oplog, ./request, ./eventloop, ./connection, ./workerpool, ./startgate, ./sharedrefs, ./serverstate
+from ./loops import loopOfThread
 when not defined(plainHttp):
   import ./transport/tls
   import ./http3/handover
@@ -174,7 +175,6 @@ type
     pool: ptr WorkerPool
     shared: ptr ServerShared    ## this server's own stop signal; never freed, and
                                 ## kept here after teardown for isDraining
-    stopped: bool               ## torn down, or detached: nothing left to wait for
     drainDelay: int             ## settings.drainDelay, on top of hardShutdownSec
     shutdown: ptr ShutdownRecord  ## the flag plus each loop's wake fd (#418);
                                   ## read atomically by the overflow path
@@ -366,6 +366,7 @@ proc teardownResources(server: var Server) =
     else: freeOutbox ob
   server.outboxes.setLen(0)
   when not defined(plainHttp):
+    server.shared.endTls(wait = true)    # reloadTls on another thread, say
     if server.tls != nil:
       freeTlsConfig(cast[ptr TlsConfig](server.tls))
       server.tls = nil
@@ -376,7 +377,6 @@ proc teardownResources(server: var Server) =
     if server.handover != nil:
       free(cast[ptr Handover](server.handover))
       server.handover = nil
-  server.stopped = true
 
 proc startServer(handler: RequestHandler, settings: VortexConfig,
                  streamRoute: StreamRouteCb,
@@ -537,8 +537,40 @@ proc abandon(server: var Server) =
   pin.onComplete = cast[ptr CompleteHook](addr server.onComplete)[]
   pin.onError = cast[ptr ErrorHook](addr server.onError)[]
 
+proc wouldWaitForItself(server: Server): bool =
+  ## Is this one of the server's loops or workers? Or a signal handler that
+  ## interrupted a reloadTls, which teardown sees to its end?
+  (loopOfThread != nil and loopOfThread.shared == server.shared) or
+    workerOf == server.shared or holdsTls()
+
+proc takeDown(server: var Server)
+
 proc waitFor*(server: var Server) =
-  ## Block until the loops and workers exit, then tear down. Bounded: Nim cannot
+  ## Block until this server is asked to stop and its loops and workers have
+  ## exited, then tear down. How long that may take at most, see
+  ## `shutdownHardTimeout`.
+  ##
+  ## Several threads may do this, or `close`, at once: one takes the server down, and
+  ## the others return when it is down. On one of the server's own threads (in a
+  ## handler, a `blocking:` body or a hook) it returns at once, as those have to end
+  ## first.
+  # waitFor doubles as the blocking body of serve(): until a signal /
+  # requestShutdown asks it to stop, the loops keep serving, so we must NOT touch
+  # the pool yet -- signalStop here would set pool.stopping and make every
+  # subsequent `blocking:` dispatch shed a 503. The same holds while the loops
+  # drain (see takeDown, #435).
+  # Poll the stop flag (10ms granularity), never timing out: a healthy server may
+  # serve for days before its first stop request.
+  if server.shared == nil or server.wouldWaitForItself: return
+  while not server.shared.isDraining:
+    sleep(10)
+  if server.shared.claimTeardown:
+    try: server.takeDown()
+    finally: server.shared.teardownOver()
+  else: server.shared.awaitTeardown()
+
+proc takeDown(server: var Server) =
+  ## Wait for the threads of a server asked to stop, and free it. Bounded: Nim cannot
   ## cancel a running thread, so a `blocking:` handler that never returns would
   ## otherwise hang joinThread forever. After `hardShutdownSec` we stop waiting,
   ## DETACH the stuck loop/worker threads, and intentionally leak the resources
@@ -546,16 +578,6 @@ proc waitFor*(server: var Server) =
   ## mirrors Go's `Server.Shutdown(ctx)` returning on the ctx deadline and tokio's
   ## `Runtime::shutdown_timeout` abandoning blocking threads: the leaked threads
   ## keep running against still-valid shared state until the process exits.
-  # Block until this server is actually asked to stop. waitFor doubles as the
-  # blocking body of serve(): until a signal / requestShutdown asks it to, the
-  # loops keep serving, so we must NOT touch the pool yet -- signalStop here would
-  # set pool.stopping and make every subsequent `blocking:` dispatch shed a 503.
-  # The same holds while the loops drain (below, #435).
-  # Poll the stop flag (10ms granularity), never timing out: a healthy server may
-  # serve for days before its first stop request.
-  if server.shared == nil or server.stopped: return   # never started, or done
-  while not server.shared.isDraining:
-    sleep(10)
   # One deadline for both phases. First the loops: a request in flight may still
   # dispatch blocking work (the second req.blocking of a handler, the next chunk
   # of a sendFile), so the pool keeps taking it until every loop has exited.
@@ -584,8 +606,8 @@ proc waitFor*(server: var Server) =
   if liveLoops() > 0 or liveWorkers() > 0:
     # Stuck thread(s) inside a never-returning body: detach and leak. Do NOT join
     # (it would hang) and do NOT free anything they still reference (pool,
-    # outboxes, tls, quicReload, handover, loopsAlive, gate). Drop our handles so a
-    # second close/waitFor is a no-op.
+    # outboxes, tls, quicReload, handover, loopsAlive, gate). Drop our handles, but
+    # for the last two of TLS: a stuck worker may be in reloadTls, reading them.
     #
     # Past the deadline the idle workers were only just told to stop, so count
     # the busy ones rather than every worker still alive.
@@ -611,12 +633,10 @@ proc waitFor*(server: var Server) =
     server.abandon()
     server.outboxes.setLen(0)
     server.pool = nil
-    server.stopped = true
     server.loopsAlive = nil
     server.gate = nil
-    server.tls = nil
-    server.quicReload = nil
     server.handover = nil
+    server.shared.endTls(wait = false)
     return
   # Clean path: every thread exited, so the joins below return immediately.
   for t in server.threads.mitems:
@@ -625,18 +645,41 @@ proc waitFor*(server: var Server) =
 
 proc close*(server: var Server) =
   ## Stop and tear down. Stops only this server, not others in the process.
+  ##
+  ## Any thread may call it, also while another is in `close`, `waitFor` or `serve`: it
+  ## returns once the server is down, whoever got it there. On one of the server's own
+  ## threads (in a handler, a `blocking:` body or a hook) it is `requestShutdown`: it
+  ## returns at once, since that thread has to end first, and `close` or `waitFor` on
+  ## another thread then frees what the server used.
   server.requestShutdown()
   server.waitFor()
 
-const noTlsReason = "TLS is not enabled on this server"
-  ## The one reload rejection that has no TlsConfig to record itself on, so both
-  ## reloadTls and lastTlsReloadError name it from here.
+const
+  noTlsReason = "TLS is not enabled on this server"
+  closedReason = "the server is closed"
+  ## The reload rejections that have no TlsConfig to record themselves on, so both
+  ## reloadTls and lastTlsReloadError name them from here.
 
-proc logNoTls() =
+proc logNoTls(reason: string) =
   ## The logged half of a rejection reloadTlsConfig never sees, in the same
   ## shape it writes for the ones it does (#378), through the loop's one
   ## operator-log sink (#388).
-  opLog("TLS reload failed: " & noTlsReason)
+  opLog("TLS reload failed: " & reason)
+
+when not defined(plainHttp):
+  template withTls(server: Server, without, body: untyped) =
+    ## `body` with the server's TlsConfig as `tls`, which cannot be freed meanwhile;
+    ## `without`, with the `reason`, if there is none.
+    if server.shared != nil and server.shared.useTls:
+      defer: server.shared.doneWithTls()
+      let tls {.inject.} = cast[ptr TlsConfig](server.tls)
+      if tls == nil:
+        let reason {.inject.} = noTlsReason
+        without
+      else: body
+    else:
+      let reason {.inject.} = if server.shared == nil: noTlsReason else: closedReason
+      without
 
 proc reloadTls*(server: var Server, certFile = "", keyFile = "",
                 ocspFile = "", ocspResponse = "", clearOcsp = false,
@@ -685,36 +728,37 @@ proc reloadTls*(server: var Server, certFile = "", keyFile = "",
   ##
   ## Call from an ordinary thread (e.g. your own SIGHUP handling loop), not from
   ## inside a raw signal handler. Two threads may call it at once (a SIGHUP
-  ## loop plus an admin endpoint, say): the reloads serialise internally.
+  ## loop plus an admin endpoint, say): the reloads serialise internally. Nor does
+  ## it matter if another thread closes the server: a reload that has begun is
+  ## completed first, and once the server is closed this returns false.
   ## Covers HTTP/1.1, HTTP/2, and (when enabled)
   ## HTTP/3: each h3 loop builds a replacement QUIC ctx on its next tick and
   ## swaps it in only once the material has loaded and the key matches, so new
   ## h3 handshakes use the new certificate while in-flight ones keep theirs.
   when defined(plainHttp):
-    logNoTls()
+    logNoTls(noTlsReason)
     false
   else:
-    if server.tls == nil:
-      logNoTls()
+    server.withTls:
+      logNoTls(reason)
       return false
-    # Reuse eventloop's single SniCertEntry -> SniCert mapping rather than
-    # repeating the field list here; the other VortexConfig fields are unused by
-    # it. An empty `sni` stays empty, which reloadTlsConfig reads as "keep the
-    # configured per-host material and re-read its files".
-    let ok = reloadTlsConfig(cast[ptr TlsConfig](server.tls), certFile, keyFile,
-                             ocspFile, ocspResponse, clearOcsp,
-                             toSniCerts(VortexConfig(sni: @sni)),
-                             clientCaFile, clientCaPem)
-    # Only signal the h3 loops when the TCP reload succeeded, so TCP and h3
-    # never end up on different certificates and the returned bool applies to
-    # both. A per-loop h3 apply failure (e.g. a transient bad read) is logged by
-    # the loop; re-issue reloadTls to retry it.
-    if ok and server.quicReload != nil:
-      # The per-host set and the client CA travel with the paths, so h3 ends up
-      # on the same material as the TCP listener (#356, #432).
-      requestCertReload(cast[ptr CertReload](server.quicReload),
-                        cast[ptr TlsConfig](server.tls))
-    ok
+    do:
+      # Reuse eventloop's single SniCertEntry -> SniCert mapping rather than
+      # repeating the field list here; the other VortexConfig fields are unused by
+      # it. An empty `sni` stays empty, which reloadTlsConfig reads as "keep the
+      # configured per-host material and re-read its files".
+      result = reloadTlsConfig(tls, certFile, keyFile,
+                               ocspFile, ocspResponse, clearOcsp,
+                               toSniCerts(VortexConfig(sni: @sni)),
+                               clientCaFile, clientCaPem)
+      # Only signal the h3 loops when the TCP reload succeeded, so TCP and h3
+      # never end up on different certificates and the returned bool applies to
+      # both. A per-loop h3 apply failure (e.g. a transient bad read) is logged by
+      # the loop; re-issue reloadTls to retry it.
+      if result and server.quicReload != nil:
+        # The per-host set and the client CA travel with the paths, so h3 ends up
+        # on the same material as the TCP listener (#356, #432).
+        requestCertReload(cast[ptr CertReload](server.quicReload), tls)
 
 proc lastTlsReloadError*(server: Server): string =
   ## Why the most recent `reloadTls` returned false; "" when the last one
@@ -723,12 +767,12 @@ proc lastTlsReloadError*(server: Server): string =
   ## file or a rejected cipher string (#378). The same reason also goes to stderr
   ## as one `vortex: TLS reload failed: <reason>` line, so a hook that ignores
   ## the bool still leaves a trace. Under `-d:plainHttp`, where `reloadTls`
-  ## never succeeds, it always names that.
+  ## never succeeds, it always names that. After the server has closed it says so.
   when defined(plainHttp):
     noTlsReason
   else:
-    if server.tls == nil: return noTlsReason
-    lastTlsReloadError(cast[ptr TlsConfig](server.tls))
+    server.withTls: result = reason
+    do: result = lastTlsReloadError(tls)
 
 # --- the Vortex object API --------------------------------------------------
 
@@ -838,11 +882,15 @@ proc acceptDrops*(v: Vortex): AcceptDrops =
   v.server.acceptDrops()
 
 proc waitFor*(v: Vortex) =
-  ## Block until the loops exit (after `requestShutdown` or a signal).
+  ## Block until the server is down (after `requestShutdown` or a signal). Several
+  ## threads may; see the `Server` overload.
   v.server.waitFor()
 
 proc close*(v: Vortex) =
-  ## Stop and tear down this server (only this one, not others in the process).
+  ## Stop and tear down this server (only this one, not others in the process). Any
+  ## thread may, several at once too: each returns once the server is down. In a
+  ## handler, a `blocking:` body or a hook it only asks the server to stop (see the
+  ## `Server` overload).
   v.server.close()
 
 proc stop*(v: Vortex) =

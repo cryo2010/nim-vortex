@@ -184,4 +184,6 @@ A `reloadTls` that returns false records why: read it back with
 `srv.lastTlsReloadError`, and the same reason is written to stderr as one
 `vortex: TLS reload failed: <reason>` line so a deploy hook that ignores the
 bool still leaves a trace. A successful reload clears it. Reading it is cheap
-and safe from a request handler: it never waits for a reload in progress.
+and safe from a request handler: it never waits for a reload in progress. Both may be
+called while another thread closes the server; once it is closed, `reloadTls` returns
+false and the reason is that.

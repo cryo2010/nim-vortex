@@ -1,11 +1,16 @@
 ## What there is once per server start beyond `ServerShared`, in the same memory
 ## and, like that, never freed: every handle finds it, on any thread, at any time.
 
+import std/[atomics, os]
 import ./connection, ./settings
 
 type ServerState = object
   shared: ServerShared            ## first: a ptr to this is a ptr to the whole
   forwardedHeaders: ForwardedHeaders
+  closer: Atomic[int]             ## the thread that takes it down, see claimTeardown
+  over: Atomic[bool]              ## it is done
+  tlsUsers: Atomic[int]           ## see useTls
+  tlsGone: Atomic[bool]
 
 static: doAssert offsetOf(ServerState, shared) == 0
 
@@ -20,3 +25,42 @@ proc state(shared: ptr ServerShared): ptr ServerState =
 
 proc forwardedHeaders*(shared: ptr ServerShared): ForwardedHeaders =
   shared.state.forwardedHeaders
+
+proc claimTeardown*(shared: ptr ServerShared): bool =
+  ## True for the one thread that is to take the server down. For any other,
+  ## `awaitTeardown` returns when that is done.
+  var none = 0
+  shared.state.closer.compareExchange(none, getThreadId())
+
+proc teardownOver*(shared: ptr ServerShared) =
+  shared.state.over.store(true, moRelease)
+
+proc awaitTeardown*(shared: ptr ServerShared) =
+  ## Not on the thread that is at it, which a signal handler (`setControlCHook`)
+  ## may have interrupted.
+  while not shared.state.over.load(moAcquire) and
+      shared.state.closer.load != getThreadId(): sleep(1)
+
+var tlsHeld {.threadvar.}: int
+
+proc holdsTls*(): bool = tlsHeld > 0
+  ## Is this thread between `useTls` and `doneWithTls`? In a signal handler, then.
+
+proc useTls*(shared: ptr ServerShared): bool =
+  ## Enter code that uses the server's TLS config. False once that is, or is about
+  ## to be, freed. Never waits. Pair a true one with `doneWithTls`.
+  discard shared.state.tlsUsers.fetchAdd(1)
+  result = not shared.state.tlsGone.load
+  if result: inc tlsHeld
+  else: discard shared.state.tlsUsers.fetchSub(1)
+
+proc doneWithTls*(shared: ptr ServerShared) =
+  dec tlsHeld
+  discard shared.state.tlsUsers.fetchSub(1)
+
+proc endTls*(shared: ptr ServerShared, wait: bool) =
+  ## Let nobody in any more, and with `wait` see the last one out: a reload that is
+  ## under way completes first. Whoever that is waits for none of the server's
+  ## threads, so this ends.
+  shared.state.tlsGone.store(true)
+  while wait and shared.state.tlsUsers.load != 0: sleep(1)

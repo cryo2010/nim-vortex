@@ -255,6 +255,11 @@ closes servers over and over, build it with `-d:useMalloc`: Nim's default
 allocator does not return the heap of a thread that has ended, which is some MB
 for each start and close.
 
+Any thread may call `close()`, several at once too, or while another is in `serve`:
+each returns once the server is down. A handler, a `blocking:` body or a hook runs on
+one of the threads that have to end first, so there `close()` only asks the server to
+stop and returns at once.
+
 ## Usage
 
 ### Config
@@ -527,7 +532,9 @@ A `reloadTls` that returns false records why: read it back with
 `srv.lastTlsReloadError`, and the same reason is written to stderr as one
 `vortex: TLS reload failed: <reason>` line so a deploy hook that ignores the
 bool still leaves a trace. A successful reload clears it. Reading it is cheap
-and safe from a request handler: it never waits for a reload in progress.
+and safe from a request handler: it never waits for a reload in progress. Both may be
+called while another thread closes the server; once it is closed, `reloadTls` returns
+false and the reason is that.
 
 #### Request size limits
 

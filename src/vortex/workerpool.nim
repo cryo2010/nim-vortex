@@ -85,6 +85,8 @@ var workerSnapshot* {.threadvar.}: ptr ReqSnapshot
   ## The current task's snapshot on a worker thread (see ReqSnapshot).
 var workerFile* {.threadvar.}: ptr FileSource
   ## The current task's file, likewise.
+var workerOf* {.threadvar.}: ptr ServerShared
+  ## On a worker thread, the server whose worker it is.
 
 proc serveTasks(pool: ptr WorkerPool) =
   var slot = -1                  # this worker's entry in pool.running
@@ -124,6 +126,7 @@ proc serveTasks(pool: ptr WorkerPool) =
 
 proc workerThread(arg: WorkerArg) {.thread.} =
   let pool = arg.pool
+  workerOf = pool.shared
   guardThread()
   var err = ""
   if pool.onStart != nil:

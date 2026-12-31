@@ -144,6 +144,145 @@ suite "close() on a thread of its own":
     closeElsewhere(busy)
     GC_fullCollect()
 
+suite "several threads, or the server's own, end one server":
+  # Each took the server down, all of it: the threads were joined twice and what
+  # one had freed was used by the other.
+  proc closeWhen(p: pointer) {.thread.} =
+    while not gate.load: discard
+    {.gcsafe.}: cast[Vortex](p).close()
+    discard finished.fetchAdd(1)
+
+  proc serveIt(p: pointer) {.thread.} =
+    {.gcsafe.}: cast[Vortex](p).waitFor()
+    discard finished.fetchAdd(1)
+
+  test "close() on four threads at once, with one in waitFor":
+    for i in 0 ..< 25:
+      let srv = server("many")
+      let port = srv.port
+      let s = get(port, "/")
+      check s.readHttpResponse(20_000).body == "many"
+      var ts: array[4, Thread[pointer]]
+      var owner: Thread[pointer]
+      createThread(owner, serveIt, cast[pointer](srv))
+      for t in ts.mitems: createThread(t, closeWhen, cast[pointer](srv))
+      gate.store(true)
+      srv.close()
+      # Down for whoever returns: a new server gets the port.
+      expect OSError: connectTimeout(port, 1000).close()
+      joinThreads ts
+      joinThread owner
+      check finished.load == 5
+      s.close()
+      srv.close()                              # and once more is nothing
+
+  test "the second waits for the first, stuck worker or not":
+    let srv = server("slow", grace = 1, hard = 2)
+    let held = get(srv.port, "/gated")
+    check until(proc(): bool = entered.load == 1)
+    var t: Thread[pointer]
+    createThread(t, serveIt, cast[pointer](srv))
+    let t0 = getMonoTime()
+    srv.close()
+    check (getMonoTime() - t0).inMilliseconds in 1000 .. 15_000
+    joinThread t
+    gate.store(true)                           # the detached worker ends
+    check until(proc(): bool = finished.load == 2)
+    held.close()
+
+  test "close() in a handler, a blocking: body and a hook does not wait":
+    var hooked {.global.}: Atomic[int]
+    var closing {.global.}: pointer
+    proc onStop(worker: int) {.nimcall, gcsafe.} =
+      {.gcsafe.}: cast[Vortex](closing).close()
+      discard hooked.fetchAdd(1)
+    proc onLoopEnd(loop: LoopHandle) {.nimcall, gcsafe.} =
+      {.gcsafe.}: cast[Vortex](closing).waitFor()
+      discard hooked.fetchAdd(1)
+    proc h(req: Request, res: Response) {.gcsafe.} =
+      if req.path == "/worker":
+        req.blocking:
+          {.gcsafe.}: cast[Vortex](closing).close()
+          res.send(Http200, "closing")
+      else:
+        {.gcsafe.}: cast[Vortex](closing).close()
+        res.send(Http200, "closing")
+    for path in ["/loop", "/worker"]:
+      hooked.store(0)
+      let srv = newVortex(h, initVortexConfig(numThreads = 1, workerThreads = 2,
+        shutdownGrace = 10, onWorkerStop = onStop, onLoopStop = onLoopEnd)).start(0)
+      closing = cast[pointer](srv)
+      let t0 = getMonoTime()
+      let s = get(srv.port, path)
+      check s.readHttpResponse(20_000).body == "closing"
+      check s.recvUntilClose(20_000) == ""
+      s.close()
+      srv.waitFor()
+      check (getMonoTime() - t0).inMilliseconds < 9000   # not shutdownHardTimeout
+      check hooked.load == 3
+
+  test "a signal handler closes what the thread below it is closing":
+    var closing {.global.}: pointer
+    var signals {.global.}: Atomic[int]
+    proc onSignal(sig: cint) {.noconv.} =
+      {.gcsafe.}: cast[Vortex](closing).close()
+      discard signals.fetchAdd(1)
+    let before = signal(SIGUSR1, onSignal)
+    var below {.global.}: Pthread
+    proc interrupt(n: int) {.thread.} =
+      for i in 0 ..< n:
+        sleep(300)
+        discard pthread_kill(below, SIGUSR1)
+    let srv = server("signal", grace = 2, hard = 2)
+    closing = cast[pointer](srv)
+    let held = get(srv.port, "/gated")         # so that closing takes a while
+    check until(proc(): bool = entered.load == 1)
+    below = pthread_self()
+    var t: Thread[int]
+    createThread(t, interrupt, 3)
+    srv.close()
+    joinThread t
+    check until(proc(): bool = signals.load == 3)
+    gate.store(true)
+    check until(proc(): bool = finished.load == 1)
+    held.close()
+    signal(SIGUSR1, before)
+
+when not defined(plainHttp):
+  suite "TLS reloads while the server closes":
+    var reloaded, rejected, reasons: Atomic[int]
+    proc reload(p: pointer) {.thread.} =
+      {.gcsafe.}:
+        while not stopApp.load:
+          if cast[Vortex](p).reloadTls(): discard reloaded.fetchAdd(1)
+          else: discard rejected.fetchAdd(1)
+    proc readReason(p: pointer) {.thread.} =
+      {.gcsafe.}:
+        while not stopApp.load:
+          if cast[Vortex](p).lastTlsReloadError.len > 0:
+            discard reasons.fetchAdd(1)
+
+    test "neither uses what close() has freed":
+      let (certFile, keyFile) = makeCertPair("vortex_shutdown_tls_")
+      for i in 0 ..< 25:
+        stopApp.store(false)
+        for n in [addr reloaded, addr rejected, addr reasons]: n[].store(0)
+        let srv = newVortex(makeHandler("tls"), initVortexConfig(numThreads = 1,
+          shutdownGrace = 1, certFile = certFile, keyFile = keyFile)).start(0)
+        var ts: array[3, Thread[pointer]]
+        for t in 0 .. 1: createThread(ts[t], reload, cast[pointer](srv))
+        createThread(ts[2], readReason, cast[pointer](srv))
+        check until(proc(): bool = reloaded.load > 0)
+        srv.close()
+        let n = reloaded.load
+        check until(proc(): bool = rejected.load > 10 and reasons.load > 10)
+        stopApp.store(true)
+        joinThreads ts
+        check reloaded.load == n
+        check not srv.reloadTls()
+        check srv.lastTlsReloadError == "the server is closed"
+      removeDir(certFile.parentDir)
+
 suite "a loop or worker that outlives close()":
   test "a detached loop goes on serving what it holds":
     var srv = server("detached", grace = 60, hard = 1)
