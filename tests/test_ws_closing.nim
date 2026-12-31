@@ -1,7 +1,8 @@
 ## What an application may rely on as a WebSocket ends, the same over HTTP/1.1, HTTP/2
 ## and HTTP/3: `onClose` is called by the event loop and never inside a call of the
-## application's (#588). Built for asyncdispatch, and with -d:vortexChronos
-## for chronos.
+## application's (#588). And as it begins: what the client sends before an
+## async handler has got to its messages is not lost (#586). Built for
+## asyncdispatch, and with -d:vortexChronos for chronos.
 
 import std/[unittest, net, os, atomics, posix, strutils]
 when defined(vortexChronos):
@@ -51,7 +52,33 @@ proc listed(req: Request, res: Response) {.gcsafe.} =
     ws.send("done")
   opens.atomicInc
 
+proc waitGo() {.async.} =
+  while not go.load: await nap(5)
+
+proc early(req: Request, res: Response) {.async.} =
+  ## Awaits something between the accept and its messages, as for a token.
+  let how = req.path[7 .. ^1]
+  let ws = req.acceptWebSocket()
+  opens.atomicInc
+  if how == "sends":                       # and never asks for any
+    await waitGo()
+    ws.send("sent")
+    return
+  await waitGo()
+  if how == "messages":
+    ws.messages(msg): ws.send(msg)
+  elif how == "blocking":
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.blocking(data):
+        sleep 20
+        ws.send(msg)
+  else:
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.send(data)
+  closes.atomicInc
+
 var app = newRouter()
+for how in ["messages", "callback", "blocking", "sends"]: app.ws("/early/" & how, early)
 app.get("/list", RequestHandler(listed))
 app.addRoute(HttpConnect, "/list", RequestHandler(listed))
 
@@ -126,3 +153,50 @@ for kind in kinds:
       check unread.load == 0
       a.close()
       b.close()
+
+  suite backend & ": messages before the handler asks, " & $kind & " (#586)":
+    for how in ["messages", "callback", "blocking"]:
+      test how:
+        let srv = start(kind)
+        var p = open(kind, srv, "/early/" & how)
+        p.send text("one") & text("two")
+        p.send text("three") & buildFrame(opPing, "p")
+        check p.sees(p.frames.len == 1)          # a ping is answered meanwhile
+        check p.frames[0].op == opPong
+        go.store(true)
+        check p.sees(p.texts.len == 3)
+        p.send text("four")
+        check p.sees(p.texts.len == 4)
+        check p.texts == ["one", "two", "three", "four"]
+        p.close()
+        srv.close()
+
+      test how & ", more than maxWsReceiveQueue of them":
+        const each = 1000
+        const n = 400
+        let srv = start(kind, initVortexConfig(maxWsReceiveQueue = 32 * 1024,
+                                               maxWsMessageSize = 8192))
+        var p = open(kind, srv, "/early/" & how)
+        for i in 0 ..< n: p.send text(align($i, each))
+        p.take(200)
+        check p.frames.len == 0
+        go.store(true)
+        check p.sees(p.texts.len == n, 30)
+        for i, t in p.texts: check t.strip == $i
+        p.close()
+        srv.close()
+
+    test "a handler that never asks: they are dropped once it is done":
+      let srv = start(kind, initVortexConfig(maxWsReceiveQueue = 32 * 1024,
+                                             maxWsMessageSize = 8192))
+      var p = open(kind, srv, "/early/sends")
+      for i in 0 ..< 100: p.send text(repeat('x', 1000))
+      p.send buildFrame(opPing, "p")
+      p.take(300)
+      check p.frames.len == 0                    # held up
+      go.store(true)
+      check p.sees(p.frames.len == 2)
+      check p.texts == ["sent"]
+      check p.frames[1].op == opPong
+      p.close()
+      srv.close()

@@ -749,6 +749,8 @@ type
     pass*: uint32             ## counts the passes of the event loop
     wsDue*: seq[RootRef]      ## WebSockets the loop has to look at once no user
                               ## code is on the stack: see wsQueueDue
+    wsWaits*: seq[RootRef]    ## WebSockets of any protocol that keep something for a
+                              ## while only, checked once a second (wsWaitOver)
     wsIdle*: seq[RootRef]     ## h2/h3 WebSocket streams tracked for idle keepalive
                               ## (WsConn upcast; h1 uses the connection deadline wheel)
     pool*: pointer            ## ptr WorkerPool (untyped to avoid a cycle)

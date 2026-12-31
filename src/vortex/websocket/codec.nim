@@ -102,6 +102,14 @@ type
     flushDue*: bool          ## the loop writes the handshake out
     failDue*: bool           ## onDrain raised: the loop closes it (wsFail)
     peerFin: bool            ## the peer ended its side while frames were held
+    # Messages that came before an async handler, which awaits something else first,
+    # had set onMessage or begun its `ws.messages` (#586):
+    early: Deque[(string, WsKind)]
+    earlySize: int           ## what they count for against maxWsReceiveQueue
+    earlyAt: int64           ## nowSec when the first came
+    earlyPaused: bool        ## `readPaused` is for them, not the application's
+    heard: bool              ## no more are kept: onMessage was set, or it is too late
+    waits: bool              ## in LoopCore.wsWaits
     uncredited*: int         ## h2/h3: bytes received while frames were held or
                              ## the application was behind, not yet returned to
                              ## the stream's window (wsTakeCredit)
@@ -659,6 +667,72 @@ proc validCloseCode(code: uint16): bool =
   code in {1000'u16, 1001, 1002, 1003, 1007 .. 1014} or
   (code >= 3000 and code <= 4999)
 
+const earlyHoldSec = 30
+  ## How long messages are kept for a handler that has not asked for any. One that only
+  ## sends never does, and must not hold up a client that talks to it all the same.
+
+proc wsWaitLater(core: ptr LoopCore, w: WsConn) =
+  if w.waits: return
+  w.waits = true
+  core.wsWaits.add w
+
+proc handlerRuns(core: ptr LoopCore, w: WsConn): bool =
+  ## Is an async handler, or a `doAsync` body, of this WebSocket's still running?
+  core.futuresOf(reqKey(w.fd, w.gen, w.stream, w.serial)) > 0 or
+    (w.serial != 0 and core.futuresOf(reqKey(w.fd, w.gen, w.stream, 0)) > 0)
+
+proc holdEarly(core: ptr LoopCore, w: WsConn, payload: string, kind: WsKind) =
+  ## Nobody has asked for messages yet. Keep this one if somebody still may: within
+  ## the bound of `ws.messages`, past which the client is held up in the same way.
+  ## Pings and a close are seen meanwhile.
+  if w.heard or not handlerRuns(core, w): return
+  if w.earlyAt == 0:
+    w.earlyAt = core.nowSec
+    wsWaitLater(core, w)
+  w.early.addLast (payload, kind)
+  w.earlySize += payload.len + sizeof((string, WsKind))      # an empty one, too
+  let limit = core.config.maxWsReceiveQueue
+  if limit > 0 and w.earlySize >= limit and not w.readPaused:
+    w.readPaused = true
+    w.earlyPaused = true
+
+proc endEarly(core: ptr LoopCore, w: WsConn, keep: bool) =
+  ## From here messages go to onMessage, or are dropped without one. With `keep` the
+  ## loop hands on those that came before.
+  w.heard = true
+  if not keep and w.early.len > 0:
+    w.early = default(Deque[(string, WsKind)])
+    w.earlySize = 0
+  if w.earlyPaused:
+    w.earlyPaused = false
+    w.readPaused = false
+    wsQueuePump(core, w)
+  elif w.early.len > 0: wsQueuePump(core, w)
+
+proc wsWaitOver*(core: ptr LoopCore, w: WsConn): bool =
+  ## Asked once a second: is there nothing left to wait for?
+  result = w.ended or w.heard
+  if not result and
+      (core.nowSec - w.earlyAt > earlyHoldSec or not handlerRuns(core, w)):
+    endEarly(core, w, keep = false)
+    result = true
+  if result: w.waits = false
+
+proc handOver(core: ptr LoopCore, c: ptr Connection, w: WsConn,
+              payload: string, kind: WsKind): bool =
+  ## Call onMessage. Returns false if it raised, and the WebSocket is closing.
+  var cb = w.onMessage            # as in tellClose
+  defer: core.letGo cb
+  forgetReported()
+  try:
+    cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
+       payload, kind)
+  except Exception as e:
+    reportWsError(core, w.fd, w.stream, e)
+    wsFail(core, c, w)
+    return false
+  true
+
 proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
                     op: WsOpcode, payload: string): bool =
   ## Validate and hand one complete, already-decompressed message to onMessage.
@@ -666,18 +740,9 @@ proc deliverMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   if op == opText and not validUtf8(payload):
     failClose(core, c, w, 1007)          # not valid UTF-8
     return false
-  if w.onMessage != nil:
-    let kind = if op == opBinary: WsKind.Binary else: WsKind.Text
-    var cb = w.onMessage          # as in tellClose
-    defer: core.letGo cb
-    forgetReported()
-    try:
-      cb(WebSocket(core: core, fd: w.fd, gen: w.gen, stream: w.stream),
-         payload, kind)
-    except Exception as e:
-      reportWsError(core, w.fd, w.stream, e)
-      wsFail(core, c, w)
-      return false
+  let kind = if op == opBinary: WsKind.Binary else: WsKind.Text
+  if w.onMessage != nil: return handOver(core, c, w, payload, kind)
+  holdEarly(core, w, payload, kind)
   true
 
 proc dispatchMessage(core: ptr LoopCore, c: ptr Connection, w: WsConn,
@@ -819,6 +884,32 @@ proc wsReleasePumpBuffer*() =
   ## block (valgrind memcheck reports it definitely lost in the ws scenario).
   reset(pumpFrame)
 
+proc pinned(c: ptr Connection, w: WsConn): bool {.inline.} =
+  ## Does a ws.blocking body run for it? Then messages wait, so that they are handled
+  ## one at a time, in order. An upgraded HTTP/1 connection holds a pkWsBlocking
+  ## connection pin -- the only pin kind that can be live on an upgraded conn, since no
+  ## HTTP request can dispatch after the 101 (so this deliberately narrows the former
+  ## totalPins gate to the ws kind). h2 and h3 use the per-stream pinnedByWorker
+  ## instead, so one pinned stream never stalls its siblings' frames; on an h2 conn
+  ## pins[pkWsBlocking] is always 0, and `c != nil` is only deref-safety for h3 (which
+  ## has no Connection -- note QUIC stream ids start at 0, so w.stream alone cannot
+  ## discriminate h1 from h3 here).
+  (c != nil and c.pins[pkWsBlocking] > 0) or w.pinnedByWorker
+
+proc pumpEarly(core: ptr LoopCore, c: ptr Connection, w: WsConn): bool =
+  ## Hand on the messages that came before onMessage was set. False: not all of them,
+  ## and what came later has to wait.
+  while w.early.len > 0:
+    if w.isOver or w.readPaused or pinned(c, w) or w.onMessage == nil: return false
+    let (payload, kind) = w.early.popFirst()
+    w.earlySize -= payload.len + sizeof((string, WsKind))
+    if not handOver(core, c, w, payload, kind): return false
+    if core.turnOver and w.early.len > 0:
+      w.cut = true
+      return false
+  # The last one may have gone to a worker.
+  not pinned(c, w)
+
 proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
             buf: string, avail: int, start = 0): int =
   ## Parse and dispatch complete frames from buf[start ..< avail]; return the
@@ -827,7 +918,7 @@ proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
   ## `w.cut`: it stopped as the turn was over, and has to be called again.
   w.cut = false
   var pos = start
-  var open = true
+  var open = not w.heard or w.early.len == 0 or pumpEarly(core, c, w)
   var peak = 0
   while open:
     # Once onClose has been delivered (peer close, error, or teardown) the ws is
@@ -845,19 +936,7 @@ proc wsPump(core: ptr LoopCore, c: ptr Connection, w: WsConn,
     of wpFrame:
       if pumpFrame.payload.len > peak: peak = pumpFrame.payload.len
       open = handleFrame(core, c, w, pumpFrame)
-      # A ws.blocking dispatch paused this WebSocket: stop and leave the rest
-      # buffered so messages run one at a time, in order. An upgraded HTTP/1
-      # connection holds a pkWsBlocking connection pin -- the only pin kind
-      # that can be live on an upgraded conn, since no HTTP request can
-      # dispatch after the 101 (so this deliberately narrows the former
-      # totalPins gate to the ws kind). h2 and h3 use the per-stream
-      # pinnedByWorker instead, so one pinned stream never stalls its
-      # siblings' frames; on an h2 conn pins[pkWsBlocking] is always 0, and
-      # `c != nil` is only deref-safety for h3 (which has no Connection --
-      # note QUIC stream ids start at 0, so w.stream alone cannot
-      # discriminate h1 from h3 here).
-      if (c != nil and c.pins[pkWsBlocking] > 0) or w.pinnedByWorker:
-        break
+      if pinned(c, w): break           # it went to a worker: the rest waits
       if pos < avail and core.turnOver:
         w.cut = true
         break
@@ -989,6 +1068,7 @@ proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection,
   if w.ended: return
   w.ended = true
   dropOutput(w)
+  w.early = default(Deque[(string, WsKind)])
   wsNoteBacklog(core, c, w)
   notifyClose(core, w, 1006, w.abortReason)
   if w.onMessage != nil or w.onClose != nil or w.onDrain != nil:
@@ -1349,8 +1429,14 @@ proc `onMessage=`*(ws: WebSocket, cb: WsMessageCb) =
   ## resolving and mutating the WsConn ref from a worker would race the loop's
   ## non-atomic ORC refcount. Cross-thread output uses send/close, which route
   ## through the outbox.
+  ##
+  ## An async handler may await something between `acceptWebSocket` and this: messages
+  ## that arrive meanwhile are kept, up to `maxWsReceiveQueue` bytes and for 30
+  ## seconds, and delivered soon after, never inside this call. Without such a handler
+  ## running, set it before returning to the event loop.
   withWsConn(ws, _, w):
     w.onMessage = cb
+    endEarly(ws.core, w, keep = cb != nil)
 
 proc `onClose=`*(ws: WebSocket, cb: WsCloseCb) =
   ## Loop-thread only (see onMessage=).
@@ -1415,6 +1501,7 @@ proc pauseReading*(ws: WebSocket) {.raises: [].} =
   ## Loop-thread only (see onMessage=); elsewhere, `ws.loop.post` a task.
   withWsConn(ws, _, w):
     w.readPaused = true
+    w.earlyPaused = false
 
 proc resumeReading*(ws: WebSocket) {.raises: [].} =
   ## Undo `pauseReading`. The messages held back are delivered soon after, never
@@ -1423,6 +1510,10 @@ proc resumeReading*(ws: WebSocket) {.raises: [].} =
     if w.readPaused:
       w.readPaused = false
       wsQueuePump(ws.core, w)
+
+proc wsMoreEarly*(c: ptr Connection): bool {.inline.} =
+  ## Has `c`, an HTTP/1.1 WebSocket, messages to go on with that are not in rbuf?
+  c.ws != nil and WsConn(c.ws).early.len > 0
 
 proc wsReadHeld*(c: ptr Connection): bool {.inline.} =
   ## Is `c` an HTTP/1.1 WebSocket whose reading is paused, or that is over?

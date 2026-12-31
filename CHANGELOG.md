@@ -433,6 +433,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   callback, an `SseStream` kept for later, or an ordinary async handler behind an async
   middleware. It goes on until `finish` or `abort`, as over HTTP/2 and HTTP/3 and as
   without the `await`. (#581)
+- WebSocket messages that arrive before an async handler has asked for any are kept for
+  it. One that awaited something between `acceptWebSocket` and `ws.messages`, or before
+  it set `ws.onMessage`, never got them, and was not told. They count towards
+  `maxWsReceiveQueue`, past which the client is held up, and are dropped after 30 seconds
+  or once the handler has ended. (#586)
 - HTTP/1.1: a WebSocket client that does not answer a ping within `wsPongTimeout` gets a
   close frame with 1011 before the connection is closed, as over HTTP/2 and HTTP/3 and as
   documented. It got a bare end of the connection. `ws.onClose` reports 1011, where it
@@ -3003,6 +3008,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - What may need a look when upgrading, each described under Fixed:
   - Over HTTP/3, a client's reset of its side of a stream ends a request that is not being
     answered yet, for `onDisconnect` and `maxResetStreams` too. (#563)
+  - An async handler gets the WebSocket messages that arrived before it began its
+    `ws.messages` or set `ws.onMessage`, which were dropped. (#586)
   - `ws.onClose` reports 1011, not 1006, for an HTTP/1.1 client that did not answer the
     keepalive ping, as it did over HTTP/2 and HTTP/3. (#589)
   - `ws.onClose` runs after the `ws.send` or `ws.close` that ended the WebSocket has

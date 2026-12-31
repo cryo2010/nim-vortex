@@ -96,6 +96,15 @@ proc chat(req: Request, res: Response) {.async.} =
 router.ws("/chat", chat)
 ```
 
+An async handler may await something between `acceptWebSocket` and its first
+`ws.messages`, `ws.receive` or `ws.onMessage = ...`, say to look up a token. Messages
+that arrive meanwhile are kept for it, up to `maxWsReceiveQueue` bytes, past which the
+client is held up, and for 30 seconds. After that, or once the handler has returned
+without asking for any, they are dropped, so a handler that only sends needs to do
+nothing about them. They are dropped as well while no async handler of the WebSocket
+runs, so a sync handler sets `onMessage` before it returns; and behind a `ws.messages`
+loop that was left with `break`.
+
 ## Routing the handshake
 
 `router.ws` registers both spellings of the handshake for the path: the HTTP/1.1

@@ -2050,7 +2050,7 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
     loop.sslResumeCheck(c)         # the peer's close frame is still to be read
     return true
   if c.inputPausePins == 0 and
-      (c.rlen > 0 or (c.h2 != nil and h2Conn(c).ready.len > 0)):
+      (c.rlen > 0 or (c.h2 != nil and h2Conn(c).ready.len > 0) or c.wsMoreEarly):
     loop.processInput(c)
     if c.state == csClosing and c.closeAfterFlush and c.pendingOut == 0:
       loop.flushOut(c)           # ended with nothing left to write: no message
@@ -3785,6 +3785,13 @@ proc sweepWsIdle(loop: Loop) =
     if h3Touched and loop.udpFd >= 0:
       loop.h3Drive()
 
+proc sweepWsWaits(loop: Loop) =
+  ## Once a second: give up what a WebSocket has kept for too long.
+  if loop.core.wsWaits.len == 0: return
+  let waiting = move loop.core.wsWaits
+  for r in waiting:
+    if not wsWaitOver(addr loop.core, WsConn(r)): loop.core.wsWaits.add r
+
 proc applyQuicReload(loop: Loop) =
   ## Loop thread: apply a pending QUIC certificate reload to this loop's shim
   ## engine. The shim builds a replacement context and swaps it in, so new h3
@@ -3835,6 +3842,7 @@ proc tick(loop: Loop) =
     loop.sweepTimeouts()
     when not defined(plainHttp): loop.sweepH3Stalls()
     loop.sweepWsIdle()
+    loop.sweepWsWaits()
     loop.applyQuicReload()
     if loop.acceptSuspendedUntil != 0 and now >= loop.acceptSuspendedUntil and
         loop.listenFd >= 0 and not loop.draining:
