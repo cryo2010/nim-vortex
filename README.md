@@ -1669,8 +1669,10 @@ browser ends the connection with 1007 on text that is not, and gets the same mes
 again if it reconnects and resumes. JSON does not help, as `std/json` passes invalid
 bytes on. Check data from elsewhere where it comes in, or send it as `WsKind.Binary`.
 
-Read JSON that a client sent with `parseClientJson(msg)`. It is `parseJson`, but refuses an
-object whose keys were picked to collide in a hash table, which take seconds to read.
+Read JSON that a client sent with `parseClientJson(msg)`. Unlike `parseJson`,
+it refuses all that is not JSON as RFC 8259 has it (comments, `01`, a comma behind the
+last element, text that is not UTF-8), and an object whose keys were picked to collide
+in a hash table, which take seconds to read.
 
 For blocking work in response to a message (a sync DB query, file IO), use
 `ws.blocking:` to run it on the same worker pool that backs the HTTP `blocking:`.

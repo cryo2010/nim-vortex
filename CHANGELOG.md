@@ -390,6 +390,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- `req.json` and `parseClientJson` accept JSON as RFC 8259 has it and nothing else.
+  They took over from `parseJson` that anything may follow a NUL character, and that
+  `-`, `.`, `01`, `[1,2,]`, comments, control characters and unknown escapes in strings
+  are fine; text that is not UTF-8 is refused too. Half a surrogate pair, such as
+  `"\ud800"`, is read as U+FFFD. Reading is faster than before. (#571)
 - A `;` or `,` in a quoted string no longer ends the value. In a multipart body,
   `filename="cat.png; filename=shell.php; x"` was a file named `shell.php`, and
   `name="note; name=role; x"` a field named `role`. Escaped quotes and backslashes, as
