@@ -18,8 +18,10 @@ import ./helper
 import ./drainhelper
 import ./wsclient
 import ./wspeer
+from ./h2client import sendRaw
+from vortex/http2/frames import addRstStream, addWindowUpdate
 when not defined(plainHttp):
-  import ./tlsclient
+  from ./h3client import leave, abandon, poll, close
 
 var
   opens, closes, inside, unread, code: Atomic[int]
@@ -92,6 +94,25 @@ proc noteClose(ws: WebSocket) =
 
 const paced = 40                    ## messages of "drain", 100 KB each
 
+proc sendPaced(ws: WebSocket, n: int) {.async.} =
+  ## Waits for onDrain whenever there is a backlog.
+  for i in 1 .. n:
+    ws.send(align($i, 100_000))
+    if ws.bufferedAmount > 0:
+      let drained = newFuture[void]("drained")
+      ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
+        ws.onDrain = nil
+        drained.complete()
+      busy.store(true)
+      await drained
+
+proc readAll(ws: WebSocket) {.async.} =
+  try:
+    ws.messages(msg):
+      await nap(50)
+      ws.send(msg)
+  except CatchableError: discard
+
 proc answers(req: Request, res: Response) {.async.} =
   ## Takes `ms` for each message, in one of the ways there are.
   let parts = req.path.split('/')
@@ -156,14 +177,21 @@ proc answers(req: Request, res: Response) {.async.} =
     ws.noteClose()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       ws.doAsync:
-        for i in 1 .. paced:
-          ws.send(align($i, 100_000))
-          if ws.bufferedAmount > 0:
-            let drained = newFuture[void]("drained")
-            ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
-              ws.onDrain = nil
-              drained.complete()
-            await drained
+        await ws.sendPaced(paced)
+  of "parks":                                   # its client does not read all of that
+    ws.noteClose()
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.doAsync:
+        await ws.sendPaced(400)
+        unread.atomicInc
+  of "parks, messages":
+    ws.messages(msg):
+      await ws.sendPaced(400)
+      unread.atomicInc
+  of "detached":                                # a task of its own reads
+    let reads = ws.readAll()
+    await nap(1)
+    discard reads
   of "feed":
     ws.noteClose()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
@@ -184,10 +212,25 @@ proc answers(req: Request, res: Response) {.async.} =
       ws.send(m.data)
     ws.clearWsReader()
 
+proc callbacks(req: Request, res: Response) {.gcsafe.} =
+  ## An application without async: nothing of it waits.
+  let ws = req.acceptWebSocket()
+  ws.noteClose()
+  ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
+    if not ws.isAlive: inside.atomicInc
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    for i in 1 .. 200: ws.send(align($i, 100_000))
+    busy.store(true)
+  opens.atomicInc
+
 var app = newRouter()
 for how in ["messages", "tasks", "callback", "worker", "stuck", "feed", "loop",
-            "once", "once,+sends", "once,+tasks", "waits", "drain"]:
+            "once", "once,+sends", "once,+tasks", "waits", "drain", "parks",
+            "parks,+messages", "detached"]:
   app.ws("/answers/" & how & "/:ms", answers)
+for m in [HttpGet, HttpConnect]:          # by hand, not with app.ws
+  app.addRoute(m, "/callbacks", RequestHandler(callbacks))
+  app.addRoute(m, "/request/once/:ms", toHandler(answers))
 for how in ["messages", "callback", "blocking", "sends"]: app.ws("/early/" & how, early)
 app.get("/list", RequestHandler(listed))
 app.addRoute(HttpConnect, "/list", RequestHandler(listed))
@@ -204,9 +247,9 @@ proc start(kind: Kind, config = initVortexConfig()): Vortex =
   if kind == h3: (config.certFile, config.keyFile) = (certs.cert, certs.key)
   newVortex(app.toHandler, config).start(0)
 
-proc open(kind: Kind, srv: Vortex, path: string): Peer =
+proc open(kind: Kind, srv: Vortex, path: string, window = 0): Peer =
   let before = opens.load
-  result = dial(kind, srv.port, path)
+  result = dial(kind, srv.port, path, window)
   let p = addr result
   check p[].sees(opens.load > before)
 
@@ -386,6 +429,78 @@ for kind in kinds:
         p.close()
         srv.close()
 
+    test "and so without app.ws":
+      let srv = start(kind)
+      var p = open(kind, srv, "/request/once/0")
+      p.send text("one")
+      check p.sees("one" in p.texts)
+      p.take(100)
+      p.send bye
+      check p.sees(p.closeCode == 4001, 3)
+      p.close()
+      srv.close()
+
+    test "a loop in a task of its own, whose handler has ended, answers too":
+      let srv = start(kind)
+      var p = open(kind, srv, "/answers/detached/0")
+      p.take(100)
+      p.send three & bye
+      check p.sees(p.closeCode == 4001)
+      check p.texts == ["one", "two", "three"]
+      p.close()
+      srv.close()
+
+    for how in ["parks", "parks, messages"]:
+      for gone in ["the client vanishes", "a reset", "the client stays", "a shutdown"]:
+        if gone == "a reset" and kind == h1: continue
+        test "what waits for onDrain ends with the WebSocket: " & how & ", " & gone:
+          let srv = start(kind, initVortexConfig(wsPongTimeout = 1, writeTimeout = 2,
+                                                 shutdownGrace = 1))
+          var p = open(kind, srv, "/answers/" & how.replace(" ", "+") & "/0", 200_000)
+          p.send text("go") & (if gone == "the client vanishes" and how != "parks": ""
+                               else: bye)
+          check until(proc (): bool = busy.load)
+          if how == "parks": check until(proc (): bool = closes.load == 1)
+          sleep 200                              # until it is stuck
+          check unread.load == 0
+          case gone
+          of "the client vanishes":
+            when not defined(plainHttp):
+              if kind == h3:
+                p.q.leave()
+                p.q.close()
+            if kind != h3: p.vanish()
+          of "a reset":
+            if kind == h2:
+              var f = ""
+              f.addRstStream(1, 8)
+              p.c.sendRaw(f)
+            else:
+              when not defined(plainHttp):
+                p.q.abandon(p.id)
+                p.q.poll()
+          of "a shutdown": srv.close()
+          else: discard
+          check until(proc (): bool = unread.load == 1)
+          if gone in ["a reset", "the client stays"]: p.close()
+          srv.close()
+          check unread.load == 1
+
+    test "without an async body onDrain is not called once it is gone":
+      let srv = start(kind)
+      var p = open(kind, srv, "/callbacks", 200_000)
+      p.send text("go")
+      check until(proc (): bool = busy.load)
+      sleep 200
+      if kind != h3: p.vanish()
+      else:
+        when not defined(plainHttp):
+          p.q.leave()
+          p.q.close()
+      check until(proc (): bool = closes.load == 1)
+      srv.close()
+      check inside.load == 0
+
     test "an answer that waits for onDrain is sent to its end":
       let srv = start(kind)
       var p = open(kind, srv, "/answers/drain/0")
@@ -398,6 +513,25 @@ for kind in kinds:
       check closes.load == 1
       p.close()
       srv.close()
+
+    if kind == h2:                    # where the test says how fast the client reads
+      test "a slow reader has wsPongTimeout for each onDrain, not for all":
+        let srv = start(kind, initVortexConfig(wsPongTimeout = 1))
+        var p = open(kind, srv, "/answers/drain/0")
+        p.send text("go") & bye
+        let began = getMonoTime()
+        while p.closeCode == 0 and p.reset < 0 and not p.ended and
+            (getMonoTime() - began).inSeconds < 30:
+          p.take(5)
+          var more = ""                          # some 800 KB a second, no more
+          for id in [0'u32, 1]: more.addWindowUpdate(id, 125_000)
+          p.c.sendRaw(more)
+          sleep 150
+        check (getMonoTime() - began).inMilliseconds > 3000
+        check p.texts.len == paced
+        check p.closeCode == 4001
+        p.close()
+        srv.close()
 
     test "what a message has started ends with the client":
       for how in ["feed", "loop"]:

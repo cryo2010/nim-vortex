@@ -1136,6 +1136,8 @@ proc wsDropBacklog*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   w.h2Pending = 0
   wsNoteBacklog(core, c, w)
 
+proc callWsDrain(core: ptr LoopCore, w: WsConn) {.gcsafe, raises: [].}
+
 proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection,
                      w: WsConn) {.raises: [].} =
   ## Tear down one WebSocket's WsConn: an abnormal onClose (1006) is due if
@@ -1154,6 +1156,9 @@ proc wsStreamClosed*(core: ptr LoopCore, c: ptr Connection,
   notifyClose(core, w, 1006, w.abortReason)
   if w.onMessage != nil or w.onClose != nil or w.onDrain != nil:
     core.afterPass proc () {.gcsafe.} =
+      # A body parked on onDrain would never go on, and keep its place among the
+      # running handlers: like those of a response that ended, it is woken.
+      if handlerRuns(core, w): callWsDrain(core, w)
       core.letGo w.onMessage
       core.letGo w.onClose
       core.letGo w.onDrain
@@ -1270,8 +1275,7 @@ proc wsMarkAborted*(w: WsConn) =
 
 proc callWsDrain(core: ptr LoopCore, w: WsConn) {.raises: [].} =
   ## One that raises has its WebSocket closed, by the loop (wsFail).
-  ## After onClose only for the answers that still go out (wsSettle).
-  if w.onDrain == nil or w.isMute or (w.closeNotified and w.answering == 0): return
+  if w.onDrain == nil: return
   if w.isHeld: w.settleAt = core.nowSec      # an answer paced by it gets on
   noteDrainFire(core)             # #421
   forgetReported()
@@ -1305,7 +1309,7 @@ proc wsNextTurn*(core: ptr LoopCore, c: ptr Connection, w: WsConn) =
   w.late = 0
   if w.told and wsOwnBacklog(c, w) == 0:
     w.told = false
-    callWsDrain(core, w)
+    if not w.isMute: callWsDrain(core, w)
 
 proc wsDrained*(core: ptr LoopCore, c: ptr Connection) =
   ## The write buffer just emptied. Loop thread only; called from the event loop's
@@ -1550,8 +1554,10 @@ proc `onDrain=`*(ws: WebSocket, cb: WsDrainCb) =
   ## back to zero after a slow peer throttled send(), or after `bufferedAmount`
   ## reported one. Pair it with that to stop sending while the backlog is high and
   ## resume from here. It is called after `onClose` too, while a `ws.doAsync` body
-  ## begun for a message still sends its answer to a client that has closed. No-op if
-  ## the connection is gone. Loop-thread only (see onMessage=).
+  ## begun for a message still sends its answer to a client that has closed. And once
+  ## more when the WebSocket is gone, if an async handler or `ws.doAsync` body of it
+  ## still runs, which may wait for it: `bufferedAmount` is 0 then, and what is sent is
+  ## dropped. No-op if the connection is gone. Loop-thread only (see onMessage=).
   withWsConn(ws, _, w):
     w.onDrain = cb
 

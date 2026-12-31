@@ -362,6 +362,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An async handler or `ws.doAsync` body that waits for `ws.onDrain` ends when its client
+  goes or never reads. Nobody called it then, so the body stayed for good and kept its
+  place among the running handlers: a few of them on one HTTP/2 connection could use up
+  `maxConcurrentStreams`, and its next requests got no answer. (#585)
 - After `res.sendFile`, changes to `res.headers` and `res.trailers` and a call of
   `res.informational` or `res.earlyHints` still took effect, or not, depending on how
   fast the file was read. They do nothing, like the other calls (#578).
@@ -3074,6 +3078,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - What may need a look when upgrading, each described under Fixed:
+  - `ws.onDrain` is called once more when a WebSocket is gone, after `onClose`, if an async
+    handler or `ws.doAsync` body of it still runs. `ws.isAlive` is false and
+    `ws.bufferedAmount` 0 then. (#585)
   - Over HTTP/3, a client's reset of its side of a stream ends a request that is not being
     answered yet, for `onDisconnect` and `maxResetStreams` too. (#563)
   - A client's close frame is answered once the messages before it are handled, which may

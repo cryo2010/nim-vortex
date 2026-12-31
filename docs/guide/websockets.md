@@ -222,7 +222,9 @@ WebSocket, or ends its side, what it sent before is handled first and answered, 
 close frame goes out behind the answers: those of a `ws.messages` loop, of a
 `ws.blocking:` body, and of a `ws.doAsync:` body begun for a message. `onClose` comes
 after the last message, but does not wait for such `ws.doAsync:` bodies: they go on
-sending after it, and `ws.onDrain` goes on being called for them.
+sending after it, and `ws.onDrain` goes on being called for them. It is called once
+more when the WebSocket is gone and an async body of it still runs, so that none waits
+for it for ever.
 `ws.isAlive` is false as soon as the client has closed, so do
 not ask it before you answer; it is for a body that goes on for as long as the client
 is there. An async handler that gets no further for `wsPongTimeout` seconds (at least
