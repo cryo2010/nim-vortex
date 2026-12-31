@@ -57,7 +57,7 @@ type
   PinRelease* = enum
     ## Which pin (if any) applying an outbox message releases. The message IS
     ## the release token: the trampoline that owns a worker task decides the
-    ## kind once (Response.relKind), the emit path stamps it into exactly one
+    ## kind once (beginWorkerTask), the emit path stamps it into exactly one
     ## message, and processOutbox releases exactly that -- no ambient
     ## thread-local state, no per-message-kind release rules to keep in sync.
     prNone,       ## releases nothing (ws frames, an awaitable body's own
