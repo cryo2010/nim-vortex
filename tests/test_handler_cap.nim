@@ -140,6 +140,7 @@ proc config(tls: bool, streams = cap, responseTimeout = 0, bodyTimeout = 30,
                             maxResetStreams = 1000, bodyTimeout = bodyTimeout,
                             responseTimeout = responseTimeout,
                             keepAliveTimeout = keepAliveTimeout,
+                            wsPongTimeout = 1,       # a busy handler is waited for
                             onError = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
     if "as a test" notin e.msg:
       echo "    reported: ", e.name, ": ", e.msg
@@ -284,6 +285,7 @@ type End = enum
 
 proc fillWs(p: Peer, way = CloseFrame) =
   ## The same with WebSockets that the client ends.
+  var ids: seq[int64]
   for n in 1 .. cap:
     let ws = p.connect("/busy")
     doAssert p.gets(p.answer(ws).status == 200), "not accepted"
@@ -293,7 +295,8 @@ proc fillWs(p: Peer, way = CloseFrame) =
                of CloseFrame: buildFrame(8, "\x03\xe8")
                of StreamEnd: ""
                of BadFrame: "\xff\x00"), fin = true)
-    doAssert p.gets(p.answer(ws).ended), "still open"
+    ids.add ws
+  for ws in ids: doAssert p.gets(p.answer(ws).ended), "still open"
 
 var closing: Thread[ptr Vortex]
 

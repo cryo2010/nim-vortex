@@ -222,7 +222,9 @@ type
                               ## like bodyTimeout; 0 disables.
     securityHeaders*: bool    ## auto-add the OWASP baseline headers to responses
     wsPingInterval*: int      ## WebSocket idle before a keepalive ping (0 disables)
-    wsPongTimeout*: int       ## close a WebSocket if no frame arrives this long after a ping
+    wsPongTimeout*: int       ## close a WebSocket if no frame arrives this long after a ping,
+                              ## or if its client has closed and an async handler gets no
+                              ## further for this long with what it sent before
     shutdownGrace*: int       ## drain window on graceful shutdown
     drainDelay*: int          ## seconds to go on serving after a stop request,
                               ## with `isDraining` already true, before the

@@ -188,8 +188,7 @@ answer, to the latest of them.
 `ws.close` waits for the client to read what is queued, however slowly it does. To end
 a WebSocket without waiting, call `ws.abort()`, on its own or some time after
 `ws.close`: the rest is dropped, and `onClose` gets code 1006. Any thread may. If the
-client's close frame came first, `onClose` has run with the client's code and does
-not run again.
+client's close frame came first, `onClose` gets the client's code instead.
 
 In the other direction, `ws.messages` and `ws.receive` hold at most
 `maxWsReceiveQueue` bytes of messages (1 MiB, 0 for no limit) for a handler that is
@@ -218,9 +217,15 @@ timeout applies to an accepted WebSocket, on any protocol. A graceful
 shutdown closes every WebSocket with 1001 (going away), after a running
 `ws.blocking:` body has replied (messages buffered behind it are not started);
 like any close the server starts, it does not
-wait for the peer's close frame, so `onClose` reports 1006. When a client ends its
-side, what it sent before is handled first, behind a running `ws.blocking:` body
-too, and answered. A close without a
+wait for the peer's close frame, so `onClose` reports 1006. When a client closes a
+WebSocket, or ends its side, what it sent before is handled first and answered, and our
+close frame goes out behind the answers: those of a `ws.messages` loop, of a
+`ws.blocking:` body, and of a `ws.doAsync:` body begun for a message. `onClose` comes
+after the last message. `ws.isAlive` is false as soon as the client has closed, so do
+not ask it before you answer; it is for a body that goes on for as long as the client
+is there. An async handler that gets no further for `wsPongTimeout` seconds (at least
+1) is not waited for, and nor is a task you start in another way, as with `asyncCheck`:
+what they send later is dropped. A close without a
 code is reported as 1005, and `ws.close(1005)` sends one. Building
 with `-d:wsDeflate` (links zlib) adds permessage-deflate (RFC 7692) message
 compression, negotiated automatically.

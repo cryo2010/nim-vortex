@@ -75,7 +75,10 @@ proc take*(p: var Peer, ms: int, grant = false) =
         elif f.typ == uint8(ftSettings) and (f.flags and 1) == 0:
           for i in countup(0, f.payload.len - 6, 6):
             if f.payload[i + 1] == '\4': p.room += int(get32(f.payload, i + 2)) - 65535
-        elif f.typ == uint8(ftGoaway): p.reset = 1000 + int(get32(f.payload, 4))
+        elif f.typ == uint8(ftGoaway):
+          # Without an error it is about new streams: this one goes on.
+          let code = int(get32(f.payload, 4))
+          if code != 0: p.reset = 1000 + code
         elif f.streamId == 1:
           if f.typ == uint8(ftRstStream): p.reset = int(get32(f.payload, 0))
           elif f.typ == uint8(ftData):

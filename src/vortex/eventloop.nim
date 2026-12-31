@@ -2040,7 +2040,8 @@ proc releasePin(loop: Loop, c: ptr Connection, k: PinKind,
   if c.closeRequested:
     loop.closeConn(c)              # re-defers if other pins remain
     return false
-  if loop.draining and c.ws != nil and c.inputPausePins == 0:
+  if loop.draining and c.ws != nil and c.inputPausePins == 0 and
+      not WsConn(c.ws).isHeld:
     # The ws.blocking body that held this WebSocket is done, and a shutdown
     # starts none of the messages buffered behind it. Close now rather than from
     # drainSweep: the frames of a busy peer would be dispatched first, each
@@ -2943,7 +2944,7 @@ proc resumeWsStream(loop: Loop, c: ptr Connection, w: WsConn) =
   ## A `ws.blocking:` worker is done with an h2/h3 WebSocket stream (`c` is nil
   ## for h3). During a graceful shutdown the messages buffered behind it are not
   ## started: it is closed at once, as over HTTP/1.1 (see releasePin, #437).
-  if loop.draining:
+  if loop.draining and not w.isHeld:
     wsReleaseStreamPin(addr loop.core, w)
     loop.goingAway(c, WebSocket(core: addr loop.core, fd: w.fd, gen: w.gen,
                                 stream: w.stream))
@@ -3291,6 +3292,11 @@ proc driveWsDue(loop: Loop) =
           if c.peerHalfClosed and c.state == csActive:
             loop.endHalfClosed(c, wrote = true)
           if c.state == csActive: loop.sslResumeCheck(c)
+      if wsSettles(w) and not gone:          # the answers to a client that closed
+        wsSettle(addr loop.core, c, w)
+        w.flush(addr loop.core, c, w)
+        if c != nil: loop.flushOut(c)
+        else: loop.h3FlushPending = true
     except Exception as e:       # a callback raised: as in run()
       reportWsError(addr loop.core, w.fd, w.stream, e)
       if c != nil and c.state != csFree:
@@ -3536,6 +3542,7 @@ proc creditStall(loop: Loop, gap: int64) =
       if slot.totalPins == 0: h3CreditStall(H3Conn(slot.conn), gap)
   for r in loop.core.wsIdle:
     wsCreditStall(WsConn(r), gap)   # h2/h3 ws keepalive stamps (h1 rides above)
+  for r in loop.core.wsWaits: wsCreditWait(WsConn(r), gap)
   # ngtcp2's idle and loss timers are absolute stamps of the same kind, but they
   # live inside the QUIC stack and are deliberately *not* credited: the only
   # handle on them is the clock the shim hands ngtcp2, ngtcp2 aborts the process
@@ -3881,9 +3888,10 @@ proc closeDrainingWs(loop: Loop, force = false) =
   ##
   ## One held by a running `ws.blocking:` body waits for it, so the reply the
   ## body is computing still goes out ahead of the close (resumeWsStream closes
-  ## it then). `force` (the grace period is over) stops waiting. A `blocking:`
-  ## request on the same connection holds nothing back: its worker reads a
-  ## snapshot, never the connection's state.
+  ## it then). So does one whose client has closed and is owed answers. `force` (the
+  ## grace period is over) stops waiting. A `blocking:` request on the same
+  ## connection holds nothing back: its worker reads a snapshot, never the
+  ## connection's state.
   ##
   ## The handles are collected first: a close can end the stream of one, or find the
   ## connection of all gone. close() resolves its handle again, so one that went away
@@ -3891,7 +3899,7 @@ proc closeDrainingWs(loop: Loop, force = false) =
   var open: seq[WebSocket]
   for r in loop.core.wsIdle:
     let w = WsConn(r)
-    if not w.isClosing and (force or not w.pinnedByWorker):
+    if not w.isClosing and (force or not (w.pinnedByWorker or w.isHeld)):
       open.add WebSocket(core: addr loop.core, fd: w.fd, gen: w.gen,
                          stream: w.stream)
   if open.len == 0: return
@@ -3931,7 +3939,9 @@ proc markDrain(loop: Loop, c: ptr Connection) =
       c.closeAfterFlush = true
     loop.flushOut(c)
   elif c.ws != nil:
-    # HTTP/1 WebSocket: server-initiated 1001 (going away) close handshake.
+    # HTTP/1 WebSocket: server-initiated 1001 (going away) close handshake. Not if
+    # the client has closed it: that ends by itself once it has its answers.
+    if WsConn(c.ws).isHeld: return
     loop.goingAway(c, WebSocket(core: addr loop.core, fd: c.fd, gen: c.gen))
   elif c.h1InFlight:
     # Finish the request, then close: keepAlive = false makes the response's own

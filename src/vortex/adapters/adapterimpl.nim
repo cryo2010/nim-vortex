@@ -163,8 +163,10 @@ proc watchWs(ws: WebSocket, fut: Future[void], accepts = Request()) =
                                            accepts.stream, accepts.serial)
             else: reqKey(ws.fd, ws.gen, ws.stream, 0)
   ws.core.handlerWaits key
+  let answers = accepts.core == nil and ws.beginAnswer
   onCompleted(watched):
     target.core.handlerDone key
+    if answers: target.endAnswer
     if watched.failed:
       forgetReported()
       target.reportFailure(watched)
@@ -329,6 +331,7 @@ type
     whole: bool                    ## body reader: the body ended for real, not
                                    ## at a teardown (req.bodyComplete, #434)
     touched: bool                  ## take() was called
+    reading: WsReading             ## of a WebSocket's
 
 proc park[T](r: AwaitableReader[T], fut: Future[T]) =
   ## Suspend a take() on this reader. Only a core callback running on the loop
@@ -723,6 +726,13 @@ var unclaimed {.threadvar.}: Deque[(int32, uint32, uint32)]
   ## Readers whose close nobody was waiting for, oldest first.
 const maxUnclaimed = 1024
 
+proc noteBusy(r: AwaitableReader[WsMessage], ws: WebSocket, busy: bool) =
+  ## `busy`: the loop has something to handle. Else it asks for more and there is
+  ## none, or it has ended.
+  if r.reading == nil: return
+  r.reading.busy = busy
+  if r.reading.held: ws.noteReading()
+
 proc installWsReader*(ws: WebSocket) {.raises: [].} =
   ## Install ws.onMessage/onClose feeding a per-handle reader, so `receive` can
   ## pull messages. Called by `messages`; call it yourself before a manual
@@ -734,7 +744,8 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
     # accepted or since. Nothing would ever feed a reader then, and the handler
     # waited in `receive` for good (#520). `receive` without a reader is `closed`.
     if not ws.closeDue: return
-    let r = AwaitableReader[WsMessage](queue: initDeque[WsMessage]())
+    let r = AwaitableReader[WsMessage](queue: initDeque[WsMessage](),
+                                       reading: ws.beginReading)
     wsReaders[key] = r
     # Reading pauses while the queue is over the limit. That cannot lock up: only
     # taking a message lifts the pause, a handler that takes none has no use for
@@ -747,6 +758,7 @@ proc installWsReader*(ws: WebSocket) {.raises: [].} =
         ws.resumeReading()               # does nothing unless it is paused
     ws.onMessage = proc(s: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       let m = WsMessage(data: data, kind: kind)
+      r.noteBusy(s, true)                # before the feed, which may go on in the loop
       queued[] += m.queueCost
       r.feed(m)
       if limit > 0 and queued[] >= limit: s.pauseReading()
@@ -773,7 +785,9 @@ proc clearWsReader*(ws: WebSocket) {.raises: [].} =
   try:
     let key = (ws.fd, ws.gen, ws.stream)
     let r = wsReaders.getOrDefault(key)
-    if r != nil: r.unpark()     # never leave a dropped reader in the parked tally
+    if r != nil:
+      r.unpark()                # never leave a dropped reader in the parked tally
+      r.noteBusy(ws, false)
     wsReaders.del(key)
     ws.onMessage = nil
     ws.onClose = nil
@@ -796,6 +810,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] =
     # merely dequeues the last data message must NOT delete yet: the next receive
     # still owes the closed message (with code/reason).
     let handingOutEof = r.drained
+    r.noteBusy(ws, r.queue.len > 0)      # it is done with the one before
     result = r.take()
     if handingOutEof: wsReaders.del(key)
 

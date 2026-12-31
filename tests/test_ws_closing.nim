@@ -1,8 +1,9 @@
 ## What an application may rely on as a WebSocket ends, the same over HTTP/1.1, HTTP/2
 ## and HTTP/3: `onClose` is called by the event loop and never inside a call of the
 ## application's (#588). And as it begins: what the client sends before an
-## async handler has got to its messages is not lost (#586). Built for
-## asyncdispatch, and with -d:vortexChronos for chronos.
+## async handler has got to its messages is not lost (#586). And what the
+## client had sent when it closed is answered, ahead of the close frame
+## (#585). Built for asyncdispatch, and with -d:vortexChronos for chronos.
 
 import std/[unittest, net, os, atomics, posix, strutils]
 when defined(vortexChronos):
@@ -77,7 +78,71 @@ proc early(req: Request, res: Response) {.async.} =
       ws.send(data)
   closes.atomicInc
 
+proc noteClose(ws: WebSocket) =
+  ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
+    code.store(int(c))
+    closes.atomicInc
+
+proc answers(req: Request, res: Response) {.async.} =
+  ## Takes `ms` for each message, in one of the ways there are.
+  let parts = req.path.split('/')
+  let how = parts[2]
+  let ms = parseInt(parts[3])
+  let ws = req.acceptWebSocket()
+  if how in ["tasks", "callback"]: ws.noteClose()
+  opens.atomicInc
+  case how
+  of "tasks":
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.doAsync:
+        await nap(ms)
+        ws.send(data)
+  of "callback":
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.blocking(data):
+        sleep 20
+        ws.send(msg)
+  of "worker":
+    ws.messages(msg):
+      let text = msg
+      let answer = req.blocking(text, ms):
+        sleep ms
+        text
+      ws.send(answer)
+  of "stuck":
+    ws.messages(msg):
+      busy.store(true)
+      await waitGo()
+      ws.send(msg)
+  of "loop":
+    ws.messages(msg):                           # as "feed", in the handler itself
+      while ws.isAlive:
+        ws.send(msg)
+        await nap(ms)
+      unread.atomicInc
+  of "feed":
+    ws.noteClose()
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      ws.doAsync:
+        while ws.isAlive:                       # a subscription: it ends with the client
+          ws.send(data)
+          await nap(ms)
+        unread.atomicInc
+  else:
+    ws.installWsReader()
+    while true:
+      let m = await ws.receive()
+      if m.closed:
+        code.store(int(m.code))
+        closes.atomicInc
+        break
+      await nap(ms)
+      ws.send(m.data)
+    ws.clearWsReader()
+
 var app = newRouter()
+for how in ["messages", "tasks", "callback", "worker", "stuck", "feed", "loop"]:
+  app.ws("/answers/" & how & "/:ms", answers)
 for how in ["messages", "callback", "blocking", "sends"]: app.ws("/early/" & how, early)
 app.get("/list", RequestHandler(listed))
 app.addRoute(HttpConnect, "/list", RequestHandler(listed))
@@ -200,3 +265,99 @@ for kind in kinds:
       check p.frames[1].op == opPong
       p.close()
       srv.close()
+
+  suite backend & ": the answers to a client that closes, " & $kind & " (#585)":
+    let three = text("one") & text("two") & text("three")
+    let bye = buildFrame(opClose, "\x0f\xa1bye")
+
+    for how in ["messages", "tasks", "callback", "worker"]:
+      test how:
+        let srv = start(kind)
+        for ms in [0, 20]:
+          for fin in [false, true]:
+            checkpoint $ms & " ms each, " & (if fin: "end of its side" else: "close frame")
+            for a in [addr closes, addr code]: a[].store(0)
+            var p = open(kind, srv, "/answers/" & how & "/" & $ms)
+            if fin: p.send(three, fin = true) else: p.send three & bye
+            check p.sees(p.closeCode != 0)
+            check p.texts == ["one", "two", "three"]
+            check p.closeCode == (if fin: 1000 else: 4001)
+            if how != "worker":
+              check until(proc (): bool = closes.load == 1)
+              check code.load == (if fin: 1006 else: 4001)
+            p.close()
+            if how != "worker":
+              sleep 50
+              check closes.load == 1
+        srv.close()
+
+    test "messages sent before the handler asked for any, and a close":
+      let srv = start(kind)
+      var p = open(kind, srv, "/early/messages")
+      p.send three & bye
+      p.take(200)
+      check p.frames.len == 0
+      go.store(true)
+      check p.sees(p.closeCode == 4001)
+      check p.texts == ["one", "two", "three"]
+      p.close()
+      srv.close()
+
+    test "a slow handler has wsPongTimeout for each message, not for all":
+      let srv = start(kind, initVortexConfig(wsPongTimeout = 1))
+      var p = open(kind, srv, "/answers/messages/700")
+      p.send three & text("four") & bye
+      check p.sees(p.closeCode == 4001)
+      check p.texts == ["one", "two", "three", "four"]
+      p.close()
+      srv.close()
+
+    test "a stuck one does not hold the WebSocket, nor does it die of the close":
+      let srv = start(kind, initVortexConfig(wsPongTimeout = 1))
+      var p = open(kind, srv, "/answers/stuck/0")
+      p.send three & bye
+      p.take(700)
+      check busy.load
+      check p.frames.len == 0
+      check p.sees(p.closeCode == 4001, 5)
+      check p.frames.len == 1
+      go.store(true)                             # its sends go nowhere
+      p.close()
+      srv.close()
+
+    test "what a message has started ends with the client":
+      for how in ["feed", "loop"]:
+        checkpoint how
+        let srv = start(kind)                    # wsPongTimeout is 10 s
+        var p = open(kind, srv, "/answers/" & how & "/20")
+        p.send text("tick")
+        check p.sees(p.texts.len >= 2)
+        p.send bye
+        check p.sees(p.closeCode == 4001, 3)
+        check until(proc (): bool = unread.load == 1)
+        p.close()
+        srv.close()
+
+    test "a shutdown lets the answers out":
+      let srv = start(kind)
+      var p = open(kind, srv, "/answers/messages/200")
+      p.send three & bye
+      p.take(100)
+      srv.requestShutdown()
+      check p.sees(p.closeCode != 0)
+      check p.texts == ["one", "two", "three"]
+      check p.closeCode == 4001
+      p.close()
+      srv.close()
+
+    test "a client that is gone altogether":
+      let srv = start(kind)
+      var p = open(kind, srv, "/answers/messages/100")
+      p.send three & bye
+      p.take(50)
+      if kind == h3: p.close()
+      else: p.vanish()
+      check until(proc (): bool = closes.load == 1)
+      check code.load == 4001                    # it had closed
+      srv.close()
+      check closes.load == 1

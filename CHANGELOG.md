@@ -433,6 +433,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   callback, an `SseStream` kept for later, or an ordinary async handler behind an async
   middleware. It goes on until `finish` or `abort`, as over HTTP/2 and HTTP/3 and as
   without the `await`. (#581)
+- A client that sends messages and then at once a close frame, or ends its side, gets the
+  answers of a `ws.messages` loop, of `ws.doAsync` and of an awaited `req.blocking` in
+  them, as it got those of `onMessage` and `ws.blocking`. The close frame went out ahead
+  of them, and they were dropped. It now waits for them, up to `wsPongTimeout` seconds
+  without progress, so that a stuck handler does not hold the WebSocket. Messages that
+  came before the handler asked for any are not lost to the close either.
+  (#585)
 - WebSocket messages that arrive before an async handler has asked for any are kept for
   it. One that awaited something between `acceptWebSocket` and `ws.messages`, or before
   it set `ws.onMessage`, never got them, and was not told. They count towards
@@ -3008,6 +3015,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - What may need a look when upgrading, each described under Fixed:
   - Over HTTP/3, a client's reset of its side of a stream ends a request that is not being
     answered yet, for `onDisconnect` and `maxResetStreams` too. (#563)
+  - A client's close frame is answered once the messages before it are handled, which may
+    be later than before, up to `wsPongTimeout` seconds after the last progress. A body
+    that sends for as long as the client is there should ask `ws.isAlive`, which is false
+    meanwhile. If you call `ws.close` or `ws.abort` then, `onClose` still gets the
+    client's code. (#585)
   - An async handler gets the WebSocket messages that arrived before it began its
     `ws.messages` or set `ws.onMessage`, which were dropped. (#586)
   - `ws.onClose` reports 1011, not 1006, for an HTTP/1.1 client that did not answer the
