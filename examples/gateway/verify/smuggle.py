@@ -110,7 +110,6 @@ H1_REFUSED = {
     "an unknown method": "PURGE /reflect HTTP/1.1\r\nHost: a.test\r\nX-Id: M\r\n\r\n",
     "TRACE": "TRACE /reflect HTTP/1.1\r\nHost: a.test\r\nX-Id: M\r\n\r\n",
     "CONNECT": "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nX-Id: M\r\n\r\n",
-    "a target of another server": "GET http://b.test/reflect HTTP/1.1\r\nHost: a.test\r\nX-Id: M\r\n\r\n",
 }
 # Unusual but legal. The origin must see one plain request.
 H1_ACCEPTED = {
@@ -134,6 +133,10 @@ def run_h1():
         got = h1(raw.replace("X-Id: M", "X-Id: ok").encode("latin1"))
         if not got.startswith(b"HTTP/1.1 200") or got.count(b"x-forwarded-for") != 1:
             failures.append("h1: %s was not passed on: %r" % (name, got[:200]))
+    # RFC 9112 3.2.2: the host of a whole URL counts, and Host does not.
+    got = h1(b"GET http://b.test/reflect HTTP/1.1\r\nHost: a.test\r\nX-Id: ok\r\nConnection: close\r\n\r\n")
+    if not got.startswith(b"HTTP/1.1 200") or b"b.test" not in got or b"a.test" in got:
+        failures.append("h1: a whole URL did not go to its host: %r" % got[:600])
 
 
 # --- HTTP/2 and HTTP/3 ------------------------------------------------------------
