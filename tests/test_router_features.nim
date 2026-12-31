@@ -102,6 +102,15 @@ suite "router: targets that are not a plain path":
     check r.count("HTTP/1.1 200") == 3
     check "|https|true|" in r
     for path in ["/", "/where/loop", "/"]: check seen.recv[0] == path
+    # With the PROXY protocol the address of the connection is the client's.
+    cfg.proxyProtocol = ProxyProtocol.Require
+    var announced = newVortex(r5.toHandler, cfg).start(0)
+    defer: announced.close()
+    let q = rawExchange(announced.port, "PROXY TCP4 203.0.113.9 127.0.0.1 4000 80\r\n" &
+      "GET https://a.test/where/loop HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
+    checkpoint q
+    check "HTTP/1.1 200" in q
+    check seen.recv[0] == "/where/loop"
 
   test "an https :scheme over plaintext HTTP/2 is served, and told to nobody (#570)":
     # Every HTTP/2 request has a scheme, and a gateway that ends TLS passes on the

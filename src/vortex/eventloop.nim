@@ -1734,8 +1734,8 @@ proc processInput(loop: Loop, c: ptr Connection) =
     # the connection (#430). Parsing its head has just set keepAlive.
     if loop.draining: c.parser.keepAlive = false
     if c.parser.httpsTarget and c.ssl == nil and c.parser.headDone and
-        (loop.settings.trustedProxies.len == 0 or
-         not isTrustedProxy(c.remoteAddr, loop.settings.trustedProxies)):
+        not c.proxied and (loop.settings.trustedProxies.len == 0 or
+          not isTrustedProxy(c.remoteAddr, loop.settings.trustedProxies)):
       # An https resource is served over TLS only (RFC 9110 7.4): the client, or
       # what stands between, has mixed up its connections.
       loop.respondError(c, Http421)
@@ -2777,6 +2777,7 @@ proc handleProxyHeader(loop: Loop, c: ptr Connection) =
       c.proxySkip = int32(res.consumed)
       if res.kind == ppProxy:
         c.remoteAddr = res.src         # the real client IP for req.remoteAddress
+        c.proxied = loop.settings.trustedProxies.len > 0
     if c.proxySeen != 0: setSockOptInt(SocketHandle(c.fd), SOL_SOCKET, SO_RCVLOWAT, 1)
   # Take exactly the header off the socket, as it comes: it can be longer than what
   # the socket buffers (#499).

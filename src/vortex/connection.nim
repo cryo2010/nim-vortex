@@ -365,6 +365,8 @@ type
                               ## handles, which outlive one request).
     state*: ConnState
     remoteAddr*: string       ## peer IP captured at accept (TCP; "" for HTTP/3)
+    proxied*: bool            ## the peer is one of `trustedProxies`, and `remoteAddr`
+                              ## the client that its PROXY header names
     rbuf*: string             ## receive buffer (grows, reused)
     rlen*: int                ## valid bytes in rbuf
     wbuf*: string             ## pending output
@@ -2378,6 +2380,7 @@ proc clear*(c: var Connection, initialBufSize: int) =
     c.wbuf = ""
   c.wbuf.setLen(0)
   c.remoteAddr = ""
+  c.proxied = false
   c.rlen = 0
   c.wpos = 0
   c.respStart = 0

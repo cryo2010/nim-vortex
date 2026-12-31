@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A trusted proxy that uses the PROXY protocol got 421 for an `https://` target over
+  plaintext HTTP/1.1: it was the client's address that was looked up in `trustedProxies`
+  (#570).
 - Over HTTP/1.1 a streamed response that an async handler left without `finish` kept its
   connection for good after the client had closed. It ends once nothing has been written
   for `writeTimeout` (#582).
