@@ -1,7 +1,7 @@
 ## Judges a running HLS origin from outside. One command per check, see `usage`; each
 ## exits 0 or prints what is wrong and exits 1. run.sh strings them together.
 
-import std/[net, osproc, sequtils, sets, strtabs, tables]
+import std/[net, osproc, sequtils, sets, strtabs, tables, uri]
 import ./client
 
 const protos = ["h1", "h2", "h3"]
@@ -254,6 +254,39 @@ proc gate() {.async.} =
   await sleepAsync(1000)
   must await(metric("hls_waiters")) == 0 and
     await(metric("hls_waiters_left_total")) == left + 1, "a viewer that left is still parked"
+
+  # So does its connection. These end theirs properly, with a close_notify, which over
+  # HTTP/1.1 is also what a client does that still wants its answer.
+  const leavers = 20
+  let ctx = newContext(verifyMode = CVerifyPeer, caFile = getEnv("CA", "/certs/ca.pem"))
+  let url = parseUri(edge)
+  let playlist = "/play/" & token & "/" & target & "/v0/index.m3u8"
+  let before = await metric("process_open_fds")
+  var viewers: seq[Socket]
+  for _ in 0 ..< leavers:
+    let s = newSocket()
+    s.connect(url.hostname, Port(parseInt(url.port)))
+    ctx.wrapConnectedSocket(s, handshakeAsClient, url.hostname)
+    # An answer first: a socket closed with something unread, the server's TLS session
+    # tickets, resets the connection, and that is no goodbye.
+    s.send("HEAD " & playlist & " HTTP/1.1\r\nHost: hls\r\n\r\n")
+    var line = ""
+    while line != "\r\n":
+      line = s.recvLine(timeout = 5000)
+      must line.len > 0, "closed without an answer"
+    viewers.add s
+  for s in viewers: s.send("GET " & playlist & "?_HLS_msn=1 HTTP/1.1\r\nHost: hls\r\n\r\n")
+  let parking = getMonoTime()
+  while await(metric("hls_waiters")) < leavers:
+    must parking.seconds < 5, "not all parked"
+    await sleepAsync(50)
+  for s in viewers: s.close()
+  let closing = getMonoTime()
+  while await(metric("process_open_fds")) > before + leavers div 4:
+    must closing.seconds < 5, $leavers & " viewers left, but their connections did not: " &
+      $await(metric("process_open_fds")) & " descriptors, " & $before & " before"
+    await sleepAsync(100)
+  echo "  ", leavers, " viewers left while they waited, and so did their connections"
   await api.close()
 
 # --- retention: what a stream may keep, and for how long --------------------------

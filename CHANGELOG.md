@@ -472,6 +472,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that. It takes one to four a loop, also in a program that imports an adapter and
   never uses it.
   (#547)
+- `examples/hls`: a viewer that leaves over HTTP/1.1 while it waits for a playlist no
+  longer keeps its connection until the server stops. Nobody answered its request, and
+  as it no longer counted as waiting, `HLS_MAX_WAITERS` did not bound such connections.
+  Nor can viewers of different streams that arrive together exceed that limit any more.
+  (#567)
 - An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
   request that was answered from its `req.onBody` callback, or refused in the middle of
   its body, was stopped while ngtcp2 delivered parts of it that had arrived out of

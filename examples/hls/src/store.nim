@@ -105,19 +105,20 @@ proc playlist*(s: ptr Stream, variant: string, dvr: bool, msn: int,
       return Lookup(status: Ready, body: v.body[dvr], tag: v.tag[dvr])
     if msn > v.nextMsn + 1: return Lookup(status: TooFarAhead)
     # `closing` is read under the lock: closeStore takes it after setting the flag.
-    if closing.load or waitersNow.get >= conf.maxWaiters:
+    if closing.load or not waitersNow.take(conf.maxWaiters):
       return Lookup(status: NoRoom)
     result = Lookup(status: Parked, waiter: waiterIds.fetchAdd(1))
-    waitersNow.add
     s.waiters[result.waiter] = Waiter(res: res, variant: variant, msn: msn,
       dvr: dvr, deadline: getMonoTime() +
         initDuration(seconds = 3 * max(1, v.targetDuration)))
 
-proc leave*(s: ptr Stream, waiter: int) =
-  ## The client of a parked request went away.
+proc leave*(s: ptr Stream, waiter: int): bool =
+  ## The client of a parked request went away. True if the caller has to answer it,
+  ## false if another thread does.
   locked(s):
     var w: Waiter
-    if s.waiters.pop(waiter, w):
+    result = s.waiters.pop(waiter, w)
+    if result:
       waitersNow.add -1
       waitersLeft.add
 

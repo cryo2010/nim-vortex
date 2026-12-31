@@ -24,6 +24,11 @@ var values: array[Metric, Atomic[int]]
 
 proc add*(m: Metric, n = 1) = discard values[m].fetchAdd(n)
 proc get*(m: Metric): int = values[m].load
+proc take*(m: Metric, limit: int): bool =
+  ## Add one unless there are `limit`. Checked and counted in one step, for threads
+  ## that hold no common lock.
+  result = values[m].fetchAdd(1) < limit
+  if not result: m.add -1
 
 proc openFds(): int =
   ## Linux only; 0 elsewhere.
