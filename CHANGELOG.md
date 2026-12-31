@@ -398,6 +398,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets, is told that its field sections are not read any more (RFC 9204 2.2.2.2). It
   could not drop the QPACK table entries they refer to, and with enough of them could add
   none for the life of the connection. (#561)
+- An HTTP/1.1 request for an `https://` target that comes over plaintext is answered 421,
+  as RFC 9110 requires, and does not reach the handler. One from a peer in
+  `trustedProxies` is served (#570).
 - `onComplete` and `onError` get the host of an HTTP/1.0 request in absolute form without
   a `Host` among the headers, as `req.headers` has it (#555).
 - With `securityHeaders = true` the HTTP/1.1 answers that no handler makes (`400`, `413`,
@@ -482,8 +485,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   everyone. (#584)
 - HTTP/1.1 takes a request target in absolute form, `GET http://host/path`, as RFC 9112
   requires; it was a 404. `req.path` and `req.url` have it from the path on, and its
-  host replaces that of `Host`, in `req.host` and `req.headers`. The scheme in it is
-  ignored: `req.scheme` and `req.isSecure` go by the connection. An HTTP/1.0 request
+  host replaces that of `Host`, in `req.host` and `req.headers`. `req.scheme` and
+  `req.isSecure` go by the connection, whatever scheme it has. An HTTP/1.0 request
   without a `Host` gets that of its target. (#555)
 - An HTTP/1.1 `Host` that is not a host and port, such as `u@h`, `a/b` or `a:b`, is
   answered 400. HTTP/2 and HTTP/3 have the same rule for theirs, and now refuse a port
@@ -3051,6 +3054,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (#574)
   - `return` in a `res.stream`, `res.withSse` or async `req.stream` block ends the
     response in full. To cut it, raise or call `res.abort()`. (#577)
+  - `GET https://host/path` over plaintext HTTP/1.1 is answered 421, unless the peer is in
+    `trustedProxies`. (#570)
   - `res.write` returns false also to give other connections a turn, and `onDrain`
     follows at once; `ws.bufferedAmount` may be above 0 for a client that keeps up.
     (#502, #505)

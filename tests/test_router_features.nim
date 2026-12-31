@@ -5,6 +5,7 @@ import std/[unittest, net, httpcore, strutils, tables, uri, os, osproc]
 import std/httpclient except Response
 import vortex/[settings, request, server, routing, cors, lifecycle]
 import ./helper, ./h2client
+when not defined(plainHttp): import ./tlsclient
 
 proc hRoot(req: Request, res: Response) {.gcsafe.} = res.send(Http200, "root")
 proc hCreate(req: Request, res: Response) {.gcsafe.} = res.send(Http201, "made")
@@ -69,16 +70,38 @@ suite "router: targets that are not a plain path":
       rawExchange(s5.port, head & "\r\nHost: b.test\r\nConnection: close\r\n\r\n")
   teardown: s5.close()
 
-  test "absolute-form reaches the route, with the host of the target and no word of its scheme":
+  test "absolute-form reaches the route, with the host of the target":
     for how in ["loop", "worker"]:
-      for scheme in ["http", "https"]:
-        let r = ask("GET " & scheme & "://a.test:81/where/" & how & "?q=1 HTTP/1.1")
-        checkpoint r
-        check " 200 " in r.splitLines[0]
-        let path = "/where/" & how & "?q=1"
-        check r.endsWith([path, path, "a.test:81", "http", "false", "a.test:81",
-                          "a.test:81", "1", " a.test:81"].join("|"))
-        check seen.recv == ("/where/" & how, "q=1", "a.test:81")
+      let r = ask("GET http://a.test:81/where/" & how & "?q=1 HTTP/1.1")
+      checkpoint r
+      check " 200 " in r.splitLines[0]
+      let path = "/where/" & how & "?q=1"
+      check r.endsWith([path, path, "a.test:81", "http", "false", "a.test:81",
+                        "a.test:81", "1", " a.test:81"].join("|"))
+      check seen.recv == ("/where/" & how, "q=1", "a.test:81")
+
+  test "an https target needs TLS, or a trusted proxy that had it (#570)":
+    proc answers(port: Port, body: string): string =
+      ## With a pipelined request behind it, which is lost.
+      rawExchange(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\n" &
+        "GET HTTPS://a.test/where/loop HTTP/1.1\r\nHost: a.test\r\n" & body &
+        "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    for body in ["\r\n", "Content-Length: 5\r\n\r\nhello", "Content-Length: 500\r\n\r\n"]:
+      let r = s5.port.answers(body)
+      checkpoint r
+      check r.count("HTTP/1.1 ") == 2
+      check "HTTP/1.1 200" in r
+      check "HTTP/1.1 421 Misdirected Request" in r
+      check seen.recv[0] == "/"
+      check seen.recv[0] == "/where/loop"
+    cfg.trustedProxies = @["127.0.0.1"]
+    var proxied = newVortex(r5.toHandler, cfg).start(0)
+    defer: proxied.close()
+    let r = proxied.port.answers("X-Forwarded-Proto: https\r\n\r\n")
+    checkpoint r
+    check r.count("HTTP/1.1 200") == 3
+    check "|https|true|" in r
+    for path in ["/", "/where/loop", "/"]: check seen.recv[0] == path
 
   test "absolute-form over HTTP/1.0 gives a request the Host that it lacks":
     for how in ["loop", "worker"]:
@@ -92,6 +115,24 @@ suite "router: targets that are not a plain path":
       checkpoint r
       check r.endsWith("||http|false||||")          # none, and none left over
       check seen.recv == ("/where/" & how, "", "")
+
+  when not defined(plainHttp):
+    test "an https target over TLS (#570)":
+      let (cert, key) = makeCertPair("vortex_target_")
+      cfg.certFile = cert
+      cfg.keyFile = key
+      var secure = newVortex(r5.toHandler, cfg).start(0)
+      defer: secure.close()
+      let c = connectTls(secure.port)
+      defer: c.close()
+      c.send("GET https://a.test/where/loop HTTP/1.1\r\nHost: a.test\r\n" &
+             "Connection: close\r\n\r\n")
+      let r = c.recvUntilClose()
+      checkpoint r
+      check "HTTP/1.1 200" in r
+      check "|https|true|" in r
+      check seen.recv[0] == "/where/loop"
+      removeDir(cert.parentDir)
 
   test "absolute-form without a path is /":
     check ask("GET http://a.test HTTP/1.1").endsWith("\r\n\r\n/")

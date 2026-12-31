@@ -1721,6 +1721,14 @@ proc processInput(loop: Loop, c: ptr Connection) =
     # One that was still arriving when the drain began is answered, and closes
     # the connection (#430). Parsing its head has just set keepAlive.
     if loop.draining: c.parser.keepAlive = false
+    if c.parser.httpsTarget and c.ssl == nil and c.parser.headDone and
+        (loop.settings.trustedProxies.len == 0 or
+         not isTrustedProxy(c.remoteAddr, loop.settings.trustedProxies)):
+      # An https resource is served over TLS only (RFC 9110 7.4): the client, or
+      # what stands between, has mixed up its connections.
+      loop.respondError(c, Http421)
+      discard loop.finishEarly(c)
+      return
     case res
     of prHead:
       # The route is known now, so its own limit applies before any body byte,

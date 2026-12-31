@@ -58,6 +58,7 @@ type
                               ## the target from its path on. It starts with `?`
                               ## for an absolute-form one with a query and no path
     authStart, authLen: int32 ## the authority of an absolute-form target
+    httpsTarget*: bool        ## and its scheme is https
     minor*: int8              ## HTTP/1.<minor>
     headers*: seq[HeaderSlice]
     trailers*: seq[HeaderSlice] ## chunked trailer fields (req.trailers)
@@ -143,6 +144,7 @@ proc reset*(p: var RequestParser, reqStart: int) =
   p.pathStart = 0
   p.pathLen = 0
   p.authLen = 0
+  p.httpsTarget = false
   p.minor = 1
   p.headers.setLen(0)
   p.trailers.setLen(0)
@@ -204,8 +206,8 @@ proc parseOtherTarget(p: var RequestParser, buf: openArray[char],
   template slice(first, stop: int): untyped = buf.toOpenArray(first, stop - 1)
   if p.httpMethod == HttpConnect: return validAuthority(slice(start, last))
   if p.httpMethod == HttpOptions and eqLit(buf, start, last - start, "*"): return true
-  # Absolute-form (3.2.2). Its scheme is what the client says, so it goes no further:
-  # req.scheme and req.isSecure tell of the connection.
+  # Absolute-form (3.2.2). Its scheme is what the client says, so the application is
+  # not told: req.scheme and req.isSecure tell of the connection.
   let auth = if ieqLit(buf, start, min(last - start, 7), "http://"): start + 7
              elif ieqLit(buf, start, min(last - start, 8), "https://"): start + 8
              else: return false
@@ -222,6 +224,7 @@ proc parseOtherTarget(p: var RequestParser, buf: openArray[char],
     p.pathLen = int32(last - stop)
   p.authStart = int32(auth)
   p.authLen = int32(stop - auth)
+  p.httpsTarget = auth - start == 8
   true
 
 proc parseReqLine(p: var RequestParser, buf: openArray[char],
