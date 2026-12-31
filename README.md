@@ -1291,7 +1291,11 @@ HTTP/1.1, /2 and /3, plaintext or TLS. Each response includes:
   file serve the full `200`; `req.serveContent` emits `multipart/byteranges`.)
 - **Traversal safety**: each segment of the request path is percent-decoded, one that
   then is `.` or `..`, or has a `/` or NUL in it, is a 404, and the resolved path
-  (symlinks included) must stay within `rootDir`.
+  (symlinks included) must stay within `rootDir`. On macOS each name must also be written
+  as it is on the disk, in upper and lower case and in its Unicode form, although the
+  file system does not mind: `/assets/PRIVATE/f` would get a file past a
+  [middleware](#middleware) that guards `/assets/private/`. On Linux vortex cannot tell this for a
+  directory that ignores case (vfat, SMB, `casefold`): serve no guarded files from one.
 
 Tune it with `staticOptions` (index file, `Cache-Control`, ETag/Last-Modified
 toggles, a fixed `contentType`):

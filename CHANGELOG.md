@@ -401,7 +401,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `staticHandler` answers 404 to a path with a `.` or `..` segment, also `%2e%2e`, or
   with an escaped `/`. It resolved them within its directory, so that
   `/assets/x/../private/f` or `/assets/private%2Ff` got a file past a middleware that
-  guards `/assets/private/`. (#550)
+  guards `/assets/private/`. On macOS, whose file systems find `private` as `PRIVATE`
+  too, a name must now be written as it is on the disk. (#550)
 - `req.url.path` is the path that was sent, always. Of `//admin/x` it was `/x`, with
   `admin` as the host name, while the router went to `/admin/x`: a middleware that
   checks `req.url.path` was got around. A `#`, which no request target may have, no

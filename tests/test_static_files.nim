@@ -123,6 +123,25 @@ suite "static file serving":
       checkpoint path
       check "404" in raw(path).status
 
+  test "a name in another case or Unicode form is another name":
+    # A case-insensitive volume (macOS) finds the file, past a guard that compares names.
+    createDir(dir / "private")
+    writeFile(dir / "private" / "caf\u00e9.txt", "composed")
+    writeFile(dir / "private" / "e\u0301.txt", "decomposed")
+    createSymlink("private", dir / "inside")
+    for (path, body) in {"/assets/private/caf%C3%A9.txt": "composed",
+                         "/assets/private/e%CC%81.txt": "decomposed",
+                         "/assets/inside/caf%C3%A9.txt": "composed",
+                         "/assets//inside//e%CC%81.txt": "decomposed"}:
+      checkpoint path
+      check raw(path).bodyOf == body
+    for path in ["/assets/PRIVATE/caf%C3%A9.txt", "/assets/private/Caf%C3%A9.txt",
+                 "/assets/private/cafe%CC%81.txt", "/assets/private/%C3%A9.txt",
+                 "/assets/Inside/caf%C3%A9.txt", "/assets/inside/CAF%C3%A9.txt",
+                 "/assets/SUB/", "/assets/SUB"]:
+      checkpoint path
+      check "404" in raw(path).status
+
   test "a directory index that is a symlink out of the root is refused (R8)":
     # Requesting the directory appends the index (index.html), which is a symlink
     # to a secret outside the root. Containment must be re-checked after the
