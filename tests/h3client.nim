@@ -94,6 +94,7 @@ proc h3Connect*(port: int, window = 0, uniWindow = 1 shl 20): H3Raw =
   result.send(result.control, "\0" & frame(4, ""))
 
 proc openUni*(c: H3Raw): int64 = cOpen(c.p, 1)
+
 proc closed*(c: H3Raw): int64 = cClosed(c.p)
   ## The code the server closed the connection with, -1 while it is open.
 
@@ -112,7 +113,6 @@ proc start*(c: H3Raw, bytes: string, fin = true): int64 =
   ## A new request stream with these bytes on it.
   result = c.open()
   c.send(result, bytes, fin)
-
 
 proc close*(c: H3Raw) = cFree(c.p)
   ## Without a word to the server.
