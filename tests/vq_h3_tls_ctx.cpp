@@ -138,6 +138,16 @@ void vq_test_engine_host_subject(VqEngine *eng, char *buf, size_t len) {
 // `h1` comes from files, `h2` from in-memory PEM, so both material sources in a
 // replacement set are driven. An empty host skips that entry; no entries at all
 // means "keep the configured material". Returns the real ABI's return code.
+// A reload from PEM files; none at all means "keep the configured material".
+int vq_test_reload(VqEngine *eng, const char *cert_file, const char *key_file,
+                   const VqSniCert *sni, size_t sni_len, const char *client_ca) {
+  VqSniCert def{};
+  def.cert_file = cert_file;
+  def.key_file = key_file;
+  return vq_engine_reload_cert(eng, cert_file[0] || key_file[0] ? &def : nullptr,
+                               sni, sni_len, client_ca);
+}
+
 int vq_test_reload_with_sni(VqEngine *eng, const char *cert_file,
                             const char *key_file, const char *h1,
                             const char *c1, const char *k1, const char *h2,
@@ -156,8 +166,7 @@ int vq_test_reload_with_sni(VqEngine *eng, const char *cert_file,
     sc[n].key_pem = pk2;
     ++n;
   }
-  return vq_engine_reload_cert(eng, cert_file, key_file, n ? sc : nullptr, n,
-                               nullptr);
+  return vq_test_reload(eng, cert_file, key_file, n ? sc : nullptr, n, nullptr);
 }
 
 // How many per-host contexts the engine holds.

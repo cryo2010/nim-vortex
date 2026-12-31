@@ -208,36 +208,23 @@ void vq_socket_no_fragments(int fd);
 VqEngine *vq_engine_new(const VqConfig *cfg);
 void      vq_engine_free(VqEngine *e);
 
-/* Hot-reload the TLS certificate/key from PEM file paths. 0 on success, -1 on
- * failure. A fresh SSL_CTX is built from the new material plus the engine's
- * retained TLS policy (passphrase, verify mode, cipher suites, version pinning,
- * client CA) and installed only once the certificate and key both loaded and
- * match, so a refused reload leaves the engine serving exactly what it was
- * serving before. Any per-host (SNI) contexts are rebuilt in the same
- * transaction, from `sni` when one is given and otherwise from the material
- * they were configured with, so a rotation of on-disk per-host certificates is
- * picked up with the default one and a failure anywhere leaves every context as
- * it was.
+/* Hot-reload the TLS certificate/key. 0 on success, -1 on failure. A fresh SSL_CTX
+ * is built from the new material plus the engine's retained TLS policy (verify mode,
+ * cipher suites, version pinning, client CA) and installed only once the certificate
+ * and key both loaded and match, so a refused reload leaves the engine serving
+ * exactly what it was serving before. The per-host (SNI) contexts are rebuilt in the
+ * same transaction, and a failure anywhere leaves every context as it was.
  *
- * NULL/empty paths mean "rebuild from the material this engine was configured
- * with, re-reading any files": the bare-reloadTls() form. Material configured
- * as in-memory PEM or PKCS#12 *bytes* has nothing to re-read, so that is a
- * no-op for the default certificate (a configured pkcs12_file is re-read) and
- * still refreshes the per-host files. Explicit paths replace whatever the
- * material was sourced from, with the TCP path's rules: a certificate path
- * clears the in-memory PEM and the bundle, and a one-sided reload against a
- * PKCS#12-sourced certificate (cert without key, or key without cert) is
- * refused, since the bundle carries both halves. What loads successfully
- * becomes the material the next bare reload re-reads.
+ * `def` is the material of the default certificate, both halves of it (its `host` is
+ * not used); NULL rebuilds from what the engine has, reading files again. reloadTls()
+ * always gives it, as the bytes that the TCP listener took (requestCertReload): read
+ * here, a loop and a tick later, the files could have changed again.
  *
- * `sni`/`sni_len`, when non-empty, REPLACE the per-host set wholesale, host
- * names included: the reloadTls(sni = ...) override, which reached the TCP
- * listener alone before this (a host added through it was served the DEFAULT
- * certificate over h3, and a host removed from it kept being served over h3 for
- * the life of the process). The entries are borrowed for the call; the shim
- * copies what it keeps, and keeps nothing unless the whole reload succeeded. An
- * empty set rebuilds the configured per-host material instead; there is no
- * spelling for "drop every host", matching the TCP path.
+ * `sni`/`sni_len`, when non-empty, REPLACE the per-host set wholesale, host names
+ * included. An empty set rebuilds the configured per-host material instead; there is
+ * no spelling for "drop every host", matching the TCP path. All entries are borrowed
+ * for the call; the shim copies what it keeps, and keeps nothing unless the whole
+ * reload succeeded.
  *
  * `client_ca_pem`, when non-empty, replaces the client CA bundle of the default
  * and every per-host context (#432); NULL/empty rebuilds from the configured one,
@@ -250,8 +237,7 @@ void      vq_engine_free(VqEngine *e);
  * and the old context lives as long as the sessions created on it. The same
  * holds for a per-host context a connection already switched to, which
  * SSL_set_SSL_CTX up-ref'd for it. */
-int vq_engine_reload_cert(VqEngine *e, const char *cert_file,
-                          const char *key_file, const VqSniCert *sni,
+int vq_engine_reload_cert(VqEngine *e, const VqSniCert *def, const VqSniCert *sni,
                           size_t sni_len, const char *client_ca_pem);
 
 /* Why the last vq_engine_reload_cert on `e` failed (empty if it succeeded), or,

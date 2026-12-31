@@ -51,7 +51,7 @@ let keyA = dir / "akey.pem"
 genCert(certA, keyA, "alpha.vortex")
 
 suite "QUIC cert reload signaling":
-  test "request/pending carries paths and advances the generation":
+  test "request/pending carries the material and advances the generation":
     let r = createShared(CertReload)
     initCertReload(r)
     defer:
@@ -60,16 +60,16 @@ suite "QUIC cert reload signaling":
     var seen = 0
     var req: CertReloadRequest
     check pendingCertReload(r, seen, req) == 0           # nothing pending yet
-    requestCertReload(r, CertReloadRequest(certFile: "/x/cert.pem",
-                                           keyFile: "/x/key.pem",
-                                           clientCa: "CA-BYTES"))
+    let first = CertReloadRequest(material: TlsMaterial(
+      certPem: "CERT-BYTES", keyPem: "KEY-BYTES", keyPassword: "pw"),
+      clientCa: "CA-BYTES")
+    requestCertReload(r, first)
     let g1 = pendingCertReload(r, seen, req)
     check g1 == 1
-    check req.certFile == "/x/cert.pem" and req.keyFile == "/x/key.pem"
-    check req.clientCa == "CA-BYTES"
+    check req == first
     seen = g1                                            # caller advances on act
     check pendingCertReload(r, seen, req) == seen        # consumed, no change
-    requestCertReload(r, CertReloadRequest())            # empty => configured
+    requestCertReload(r, CertReloadRequest())
     check pendingCertReload(r, seen, req) == 2
     check req == CertReloadRequest()
 
@@ -87,7 +87,7 @@ suite "QUIC cert reload signaling":
     var req: CertReloadRequest
     requestCertReload(r, CertReloadRequest(sni: @[
       SniCert(host: "a.example.com", material: TlsMaterial(
-        certFile: "/x/a.pem", keyFile: "/x/a.key")),
+        pkcs12: "P12\0BYTES")),
       SniCert(host: "b.example.com", material: TlsMaterial(
         certPem: "PEM-BYTES", keyPem: "KEY-BYTES", keyPassword: "pw"))]))
     let g1 = pendingCertReload(r, seen, req)
@@ -95,19 +95,53 @@ suite "QUIC cert reload signaling":
     check g1 == 1
     check sni.len == 2
     check sni[0].host == "a.example.com"
-    check sni[0].material.certFile == "/x/a.pem"
-    check sni[0].material.keyFile == "/x/a.key"
+    check sni[0].material.pkcs12 == "P12\0BYTES"
     check sni[1].host == "b.example.com"
     check sni[1].material.certPem == "PEM-BYTES"
     check sni[1].material.keyPem == "KEY-BYTES"
     check sni[1].material.keyPassword == "pw"
     seen = g1
-    # The next request replaces it, and an empty set decodes to @[], which every
-    # consumer reads as "keep the configured per-host material".
-    requestCertReload(r, CertReloadRequest(certFile: "/x/c.pem",
-                                           keyFile: "/x/c.key"))
+    # The next request replaces it, and an empty set decodes to @[].
+    requestCertReload(r, CertReloadRequest(material: TlsMaterial(
+      certPem: "OTHER-CERT", keyPem: "OTHER-KEY")))
     check pendingCertReload(r, seen, req) == 2
-    check req.certFile == "/x/c.pem" and req.sni.len == 0
+    check req.material.certPem == "OTHER-CERT" and req.sni.len == 0
+
+  test "a reload publishes the bytes it was built from, not the paths":
+    let (cert, key) = (dir / "read-once.pem", dir / "read-once.key")
+    let (hostCert, hostKey) = (dir / "read-once-h.pem", dir / "read-once-h.key")
+    genCert(cert, key, "first.vortex")
+    genCert(hostCert, hostKey, "first-host.vortex")
+    let r = createShared(CertReload)
+    initCertReload(r)
+    defer:
+      deinitCertReload(r)
+      deallocShared(r)
+    let cfg = newTlsConfig(cert, key,
+      sni = [SniCert(host: "h.vortex", material: TlsMaterial(
+        certFile: hostCert, keyFile: hostKey))])
+    defer: freeTlsConfig(cfg)
+    genCert(cert, key, "second.vortex")
+    genCert(hostCert, hostKey, "second-host.vortex")
+    let served = (readFile(cert), readFile(key), readFile(hostCert), readFile(hostKey))
+    check reloadTlsConfig(cfg, quic = r)
+    # What the loops take a tick later must not depend on what the files are then.
+    for f in [cert, key, hostCert, hostKey]: writeFile(f, "half of a renew")
+    var req: CertReloadRequest
+    check pendingCertReload(r, 0, req) == 1
+    check req.sni.len == 1 and req.sni[0].host == "h.vortex"
+    check (req.material.certPem, req.material.keyPem, req.sni[0].material.certPem,
+           req.sni[0].material.keyPem) == served
+    # A refused reload publishes nothing.
+    check not reloadTlsConfig(cfg, quic = r)
+    check pendingCertReload(r, 1, req) == 1
+    # And the paths are still known to the next one.
+    genCert(cert, key, "third.vortex")
+    genCert(hostCert, hostKey, "third-host.vortex")
+    check reloadTlsConfig(cfg, quic = r)
+    check pendingCertReload(r, 1, req) == 2
+    check req.material.certPem == readFile(cert)
+    check req.sni[0].material.keyPem == readFile(hostKey)
 
 suite "http3 server survives a certificate reload":
   test "TCP cert swaps and the server keeps serving with h3 enabled":
@@ -163,6 +197,14 @@ suite "a bare reloadTls() rotates the h3 certificate too (#353)":
     check "renew-after.vortex" in tcpSubject()
     if h3curlBin.len > 0:
       check "renew-after.vortex" in h3Subject(srv.port)
+    # Files that are replaced again right behind the reload are not for HTTP/3 alone.
+    genCert(certR, keyR, "reloaded.vortex")
+    check srv.reloadTls()
+    genCert(certR, keyR, "too-late.vortex")
+    sleep(1500)
+    check "reloaded.vortex" in tcpSubject()
+    if h3curlBin.len > 0:
+      check "reloaded.vortex" in h3Subject(srv.port)
 
   test "a server configured from certPem keeps serving across a bare reload":
     # No files to re-read, so the rebuild is a no-op for the material. It must

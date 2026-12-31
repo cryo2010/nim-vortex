@@ -35,11 +35,11 @@ when not defined(plainHttp):
     {.importc: "vq_test_engine_subject", cdecl.}
   proc vqTestEngineHostSubject(e: pointer, buf: cstring, len: csize_t)
     {.importc: "vq_test_engine_host_subject", cdecl.}
-  # The real reload ABI, driven directly.
-  proc vqEngineReloadCert(e: pointer, certFile, keyFile: cstring,
+  # The real reload ABI, given PEM files.
+  proc vqTestReload(e: pointer, certFile, keyFile: cstring,
                           sni: pointer, sniLen: csize_t,
                           clientCaPem: cstring): cint
-    {.importc: "vq_engine_reload_cert", cdecl.}
+    {.importc: "vq_test_reload", cdecl.}
   proc vqEngineLastError(e: pointer): cstring
     {.importc: "vq_engine_last_error", cdecl.}
   proc vqEngineFree(e: pointer) {.importc: "vq_engine_free", cdecl.}
@@ -170,7 +170,7 @@ when not defined(plainHttp):
     $cast[cstring](addr buf[0])
 
   proc reload(e: pointer, cert = "", key = "", clientCa = ""): bool =
-    vqEngineReloadCert(e, cert.cstring, key.cstring, nil, 0,
+    vqTestReload(e, cert.cstring, key.cstring, nil, 0,
                        clientCa.cstring) == 0
 
   proc sniSubject(e: pointer, name: string): string =
@@ -337,30 +337,6 @@ when not defined(plainHttp):
       defer: vqEngineFree(e)
       check "localhost" in subject(e)
       check reload(e)
-      check "localhost" in subject(e)
-
-    test "a certificate-only reload against a PKCS#12 bundle is refused":
-      # The mirror image of the key-only case below. Clearing the bundle leaves
-      # the key half with nothing to load, so this used to come back as a bare
-      # "certificate/key mismatch" instead of naming the one thing the operator
-      # has to change.
-      let e = engineFromP12(dir / "bundle.p12")
-      check e != nil
-      defer: vqEngineFree(e)
-      check not reload(e, betaCert, "")
-      check "certificate-only reload cannot replace a PKCS#12 bundle" in
-        $vqEngineLastError(e)
-      check "localhost" in subject(e)
-      check vqTestEngineUsable(e) == 1
-
-    test "a key-only reload against a PKCS#12 certificate is refused":
-      # Mirrors reloadTlsConfig: the bundle carries both halves and takes
-      # precedence, so a lone key would never be opened.
-      let e = engineFromP12(dir / "bundle.p12")
-      check e != nil
-      defer: vqEngineFree(e)
-      check not reload(e, "", betaKey)
-      check "PKCS#12" in $vqEngineLastError(e)
       check "localhost" in subject(e)
 
     test "explicit paths replace a PKCS#12 bundle":

@@ -323,7 +323,6 @@ struct Engine {
   VqConfig cfg{};
   SslCtxPtr ssl_ctx;                   // RAII: freed when the Engine is deleted
   std::string last_error;  // why the last certificate reload was refused (#352)
-  std::string key_pw;   // owns the passphrase (cfg.key_password char* may dangle)
   std::string cipher_suites;  // ditto for the TLS 1.3 suite list (#359)
   std::string client_ca_file, client_ca_pem;   // ... and the mTLS CA (#351)
   // Per-host certificates (SNI, #374): the material and the contexts built from
@@ -1959,7 +1958,7 @@ static bool loadCertChain(SSL_CTX *ctx, const char *pem) {
   // into it, so there is never a second slot to leave behind.
   (void)SSL_CTX_clear_chain_certs(ctx);
   ERR_clear_error();   // so the peek below sees only our own errors
-  X509Ptr leaf(PEM_read_bio_X509(b.get(), nullptr, nullptr, nullptr));
+  X509Ptr leaf(PEM_read_bio_X509_AUX(b.get(), nullptr, nullptr, nullptr));
   bool ok = leaf && SSL_CTX_use_certificate(ctx, leaf.get()) == 1;
   while (ok) {
     X509Ptr x(PEM_read_bio_X509(b.get(), nullptr, nullptr, nullptr));
@@ -2669,7 +2668,6 @@ VqEngine *vq_engine_new(const VqConfig *cfg) {
   }
   auto e = std::make_unique<Engine>();
   e->cfg = *cfg;
-  e->key_pw = cfg->key_password ? cfg->key_password : "";
   // Don't retain the caller's (possibly transient) TLS-material pointers.
   e->cfg.cert_pem = e->cfg.key_pem = e->cfg.key_password = nullptr;
   e->cfg.cert_file = e->cfg.key_file = nullptr;
@@ -2722,9 +2720,9 @@ const char *vq_engine_last_error(VqEngine *eng) {
   return reinterpret_cast<Engine *>(eng)->last_error.c_str();
 }
 
-int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
-                          const char *key_file, const VqSniCert *sni,
-                          size_t sni_len, const char *client_ca_pem) {
+int vq_engine_reload_cert(VqEngine *eng, const VqSniCert *def,
+                          const VqSniCert *sni, size_t sni_len,
+                          const char *client_ca_pem) {
   auto *e = reinterpret_cast<Engine *>(eng);
   e->last_error.clear();
   // Build a complete replacement context and publish it only once every piece
@@ -2737,59 +2735,9 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
   // private key. Every later h3 handshake on that loop then failed, for good,
   // while the caller was told the old certificate was still serving (#352).
   //
-  // Empty paths mean "rebuild from the configured material, re-reading any
-  // files", which is what a bare reloadTls() asks for and what the TCP path has
-  // always done. Before this the loop resolved nothing: applyQuicReload did
-  // readFile("") and the reload failed, so the certbot pattern the project
-  // documents (renew in place, then srv.reloadTls()) rotated HTTP/1.1 and
-  // HTTP/2 and left HTTP/3 on the certificate loaded at startup until it
-  // expired, at which point h3 broke on its own while the other protocols
-  // stayed healthy (#353). For material configured as PEM bytes or PKCS#12
-  // *bytes* there is nothing to re-read, so the rebuild is a no-op for the
-  // default certificate (a configured pkcs12_file IS re-read) and still picks
-  // up per-host files replaced on disk.
-  const bool haveCert = cert_file && cert_file[0];
-  const bool haveKey = key_file && key_file[0];
-  Material m = e->def_material;
-  // Explicit paths replace whatever the material was sourced from, with the
-  // same rules as the TCP path's reloadTlsConfig: a certificate path clears the
-  // in-memory PEM and the bundle, and a key-only rotation against a
-  // PKCS#12-sourced certificate is refused rather than silently rebuilding the
-  // old pair (the bundle carries both halves and takes precedence, so the new
-  // key would never be opened).
-  const bool p12Sourced = !m.pkcs12.empty() || !m.pkcs12_file.empty();
-  if (haveCert && !haveKey && p12Sourced) {
-    // The mirror image of the key-only rejection below, and refused for the
-    // same reason: clearing the bundle leaves the key half with nothing to
-    // load, so makeCtx would report a bare "certificate/key mismatch" (or, on
-    // an engine with no key file at all, a certificate with no private key)
-    // instead of naming the one thing the operator has to change. Same wording
-    // as the TCP path's reloadTlsConfig.
-    e->last_error =
-        "a certificate-only reload cannot replace a PKCS#12 bundle; rotate "
-        "certFile and keyFile together";
-    return -1;
-  }
-  if (haveCert) {
-    m.cert_file = cert_file;
-    m.cert_pem.clear();
-    m.pkcs12.clear();
-    m.pkcs12_file.clear();
-  }
-  if (haveKey) {
-    if (!haveCert && p12Sourced) {
-      e->last_error = "a key-only reload cannot replace a PKCS#12 certificate";
-      return -1;
-    }
-    m.key_file = key_file;
-    m.key_pem.clear();
-    m.pkcs12.clear();
-    m.pkcs12_file.clear();
-  }
-  // A hot cert/key swap keeps the passphrase the engine was built with, and
   // ctxConfig carries over the verify policy, cipher suites, version pinning
   // and client CA, so the replacement is the same context with new material.
-  m.key_password = e->key_pw;
+  const Material m = def ? materialOf(def) : e->def_material;
   const std::string caPem =
       client_ca_pem && client_ca_pem[0] ? client_ca_pem : e->client_ca_pem;
   VqConfig c = ctxConfig(e, m, caPem);
@@ -2835,9 +2783,8 @@ int vq_engine_reload_cert(VqEngine *eng, const char *cert_file,
     e->sni_ctx = std::move(freshSni);
   }
   e->ssl_ctx = std::move(fresh);
-  // Remember what was actually loaded, so the NEXT bare reload re-reads these
-  // paths rather than the ones configured at startup. Nothing is persisted on a
-  // rejection, matching reloadTlsConfig.
+  // Remember what was actually loaded, for a reload without material of its own.
+  // Nothing is persisted on a rejection, matching reloadTlsConfig.
   e->def_material = m;
   e->client_ca_pem = caPem;
   return 0;

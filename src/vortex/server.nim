@@ -830,8 +830,7 @@ proc reloadTls*(server: var Server, certFile = "", keyFile = "",
   ## a configured `ocspFile` is re-read best-effort (so a bare `reloadTls()`
   ## after certbot picks up a refreshed staple without failing on a stale one).
   ## Staple rotation covers the default cert only: SNI ctxs and HTTP/3 do not
-  ## staple, so the h3 reload signal below carries the cert/key paths and the
-  ## per-host set, never a staple.
+  ## staple.
   ##
   ## The client CA (`verifyClient`) rotates on the same call, for every protocol
   ## and every SNI host: `clientCaPem` supplies a PEM bundle, `clientCaFile` a
@@ -866,15 +865,8 @@ proc reloadTls*(server: var Server, certFile = "", keyFile = "",
       result = reloadTlsConfig(tls, certFile, keyFile,
                                ocspFile, ocspResponse, clearOcsp,
                                toSniCerts(VortexConfig(sni: @sni)),
-                               clientCaFile, clientCaPem)
-      # Only signal the h3 loops when the TCP reload succeeded, so TCP and h3
-      # never end up on different certificates and the returned bool applies to
-      # both. A per-loop h3 apply failure (e.g. a transient bad read) is logged by
-      # the loop; re-issue reloadTls to retry it.
-      if result and server.quicReload != nil:
-        # The per-host set and the client CA travel with the paths, so h3 ends up
-        # on the same material as the TCP listener (#356, #432).
-        requestCertReload(cast[ptr CertReload](server.quicReload), tls)
+                               clientCaFile, clientCaPem,
+                               quic = cast[ptr CertReload](server.quicReload))
 
 proc lastTlsReloadError*(server: Server): string =
   ## Why the most recent `reloadTls` returned false; "" when the last one

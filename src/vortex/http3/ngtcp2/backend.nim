@@ -125,8 +125,8 @@ type
 proc vqEngineNew(cfg: ptr VqConfig): ptr VqEngine {.importc: "vq_engine_new".}
 proc vqSocketNoFragments(fd: cint) {.importc: "vq_socket_no_fragments".}
 proc vqEngineFree(e: ptr VqEngine) {.importc: "vq_engine_free".}
-proc vqEngineReloadCert(e: ptr VqEngine, certFile, keyFile: cstring,
-  sni: ptr VqSniCert, sniLen: csize_t, clientCaPem: cstring): cint {.importc: "vq_engine_reload_cert".}
+proc vqEngineReloadCert(e: ptr VqEngine, def, sni: ptr VqSniCert,
+  sniLen: csize_t, clientCaPem: cstring): cint {.importc: "vq_engine_reload_cert".}
 proc vqEngineLastError(e: ptr VqEngine): cstring {.importc: "vq_engine_last_error".}
 proc vqEngineRecv(e: ptr VqEngine, pkt: ptr uint8, len: csize_t, peer: pointer,
   peerLen: csize_t, local: pointer, localLen: csize_t, nowNs: uint64) {.importc: "vq_engine_recv".}
@@ -1406,19 +1406,19 @@ proc ngTimeoutMs*(): int =
   if e == high(uint64): -1
   elif e <= now: 0
   else: int((e - now) div 1_000_000) + 1
-proc ngReloadCert*(certFile, keyFile: string,
-                   sni: openArray[H3SniCert] = [], clientCaPem = ""): bool =
-  ## Rotate this loop's QUIC certificate from PEM file paths. Empty paths mean
-  ## "rebuild from the configured material, re-reading any files" -- the bare
-  ## reloadTls() form (#353). A non-empty `sni` replaces the per-host set
+proc ngReloadCert*(default: H3SniCert, sni: openArray[H3SniCert],
+                   clientCaPem: string): bool =
+  ## Rotate this loop's QUIC certificate. `default` is the material of the default
+  ## certificate, whatever its host. A non-empty `sni` replaces the per-host set
   ## wholesale, host names included, which is the reloadTls(sni = ...) override
   ## (#356); empty means "rebuild the configured per-host material". A non-empty
   ## `clientCaPem` replaces the client CA in every context (#432). The shim
   ## builds the replacement contexts and installs them only if everything
   ## loaded, so false means nothing changed; ngLastError says why.
   if gEngine == nil: return false
+  var defC = toVqSni([default])
   var sniC = toVqSni(sni)
-  vqEngineReloadCert(gEngine, certFile.cstring, keyFile.cstring,
+  vqEngineReloadCert(gEngine, addr defC[0],
                      (if sniC.len > 0: addr sniC[0] else: nil),
                      csize_t(sniC.len), clientCaPem.cstring) == 0
 proc ngLastError*(): string =

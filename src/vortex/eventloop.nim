@@ -78,15 +78,10 @@ when not defined(plainHttp):
         pkcs12File: e.pkcs12File, pkcs12: e.pkcs12,
         keyPassword: e.keyPassword)
 
-  proc toH3SniCerts*(s: openArray[SniCert]): seq[H3SniCert] =
-    ## The same, for the replacement per-host set a reload carries over to the
-    ## loop threads: CertReload decodes its blob into TLS-layer SniCerts, and
-    ## applyQuicReload hands them on to the shim (#356).
-    for e in s:
-      result.add H3SniCert(host: e.host, certFile: e.material.certFile,
-        keyFile: e.material.keyFile, certPem: e.material.certPem,
-        keyPem: e.material.keyPem, pkcs12File: e.material.pkcs12File,
-        pkcs12: e.material.pkcs12, keyPassword: e.material.keyPassword)
+  proc toH3SniCert(e: SniCert): H3SniCert =
+    ## The same, for the material a reload carries over to the loop threads (#356).
+    H3SniCert(host: e.host, certPem: e.material.certPem, keyPem: e.material.keyPem,
+              pkcs12: e.material.pkcs12, keyPassword: e.material.keyPassword)
 
   proc tlsMaxVer*(v: TlsVersion): clong =
     ## Map the max-version enum to an OpenSSL version number (0 = no cap).
@@ -3741,9 +3736,7 @@ proc sweepWsIdle(loop: Loop) =
 proc applyQuicReload(loop: Loop) =
   ## Loop thread: apply a pending QUIC certificate reload to this loop's shim
   ## engine. The shim builds a replacement context and swaps it in, so new h3
-  ## handshakes present the new cert and in-flight ones keep theirs. Empty paths
-  ## mean "re-read the configured material", as on the TCP side, and an empty
-  ## per-host set means "rebuild the configured per-host material". A failed
+  ## handshakes present the new cert and in-flight ones keep theirs. A failed
   ## reload keeps the running cert and is logged with its reason (not silently
   ## dropped); the generation is consumed either way, so a permanently-bad cert
   ## does not spin -- the operator fixes the files and re-issues the reload.
@@ -3753,22 +3746,15 @@ proc applyQuicReload(loop: Loop) =
     let gen = pendingCertReload(cast[ptr CertReload](loop.quicReload),
                                 loop.quicReloadSeen, req)
     if gen != loop.quicReloadSeen:
-      # The paths go to the shim as paths: it owns the engine's configured
-      # material and re-reads the files itself, so empty paths (a bare
-      # reloadTls()) mean "rebuild from what was configured" exactly as they do
-      # on the TCP side. This used to readFile(cf) with cf == "", which raised
-      # and failed the reload, so the certbot pattern never rotated the h3
-      # certificate (#353).
-      #
-      # A reloadTls(sni = ...) override arrives with them and replaces the
-      # engine's per-host set, hosts included. Before that the signal was
-      # cert/key-only: a host added through the override was served the default
-      # certificate over h3 and every client that followed Alt-Svc failed on a
-      # name mismatch, and a removed one kept being served over h3 (#356).
+      # All of what the TCP listener serves, as the bytes it was made of (see
+      # requestCertReload): no file is read again here (#353), and a reloadTls(sni =
+      # ...) override replaces the engine's per-host set, hosts included (#356).
       var ok = false
       var why = ""
       try:
-        ok = ngReloadCert(req.certFile, req.keyFile, toH3SniCerts(req.sni),
+        var hosts: seq[H3SniCert]
+        for e in req.sni: hosts.add toH3SniCert(e)
+        ok = ngReloadCert(toH3SniCert(SniCert(material: req.material)), hosts,
                           req.clientCa)
         if not ok: why = ngLastError()
       except CatchableError as err:
