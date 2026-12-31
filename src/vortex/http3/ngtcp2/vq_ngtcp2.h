@@ -267,8 +267,9 @@ void vq_engine_pump(VqEngine *e, uint64_t now_ns);
  * UINT64_MAX if none pending (fold into the selector timeout). */
 uint64_t vq_engine_next_expiry_ns(VqEngine *e, uint64_t now_ns);
 
-/* Fire expired ngtcp2 timers (loss detection, idle, etc.). */
-void vq_engine_handle_expiry(VqEngine *e, uint64_t now_ns);
+/* Fire expired ngtcp2 timers (loss detection, idle, etc.). `read_ns` is when the
+ * socket was last read until it was empty, on the same clock. */
+void vq_engine_handle_expiry(VqEngine *e, uint64_t now_ns, uint64_t read_ns);
 
 /* Nonzero while a client may still have to be told again that we closed its
  * connection: for 3 PTO after the close (RFC 9000 10.2). */

@@ -138,7 +138,7 @@ proc vqEnginePump(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_pump".}
 proc vqEngineClosing(e: ptr VqEngine, nowNs: uint64): cint {.importc: "vq_engine_closing".}
 proc vqEngineDrain(e: ptr VqEngine) {.importc: "vq_engine_drain".}
 proc vqEngineNextExpiry(e: ptr VqEngine, nowNs: uint64): uint64 {.importc: "vq_engine_next_expiry_ns".}
-proc vqEngineHandleExpiry(e: ptr VqEngine, nowNs: uint64) {.importc: "vq_engine_handle_expiry".}
+proc vqEngineHandleExpiry(e: ptr VqEngine, nowNs, readNs: uint64) {.importc: "vq_engine_handle_expiry".}
 proc vqSubmitResponse(conn: ptr VqConn, sid: int64, status: cint, hdrs: ptr VqHeader,
   n: csize_t, body: ptr uint8, bodyLen: csize_t, fin: cint) {.importc: "vq_submit_response".}
 proc vqSubmitHead(conn: ptr VqConn, sid: int64, status: cint, hdrs: ptr VqHeader, n: csize_t) {.importc: "vq_submit_head".}
@@ -282,6 +282,7 @@ var
   gConnWindow {.threadvar.}: uint64          # h3 connection recv window (#254 cap)
   gLocalSa {.threadvar.}: array[128, byte]   # bound local sockaddr (for the QUIC path)
   gLocalLen {.threadvar.}: cuint
+  gReadNs {.threadvar.}: uint64              # when the socket was last found empty
   gReady {.threadvar.}: Deque[tuple[slot: int, gen: uint32]]
   gRecvBuf {.threadvar.}: seq[uint8]         # ngReceive's datagram buffer, sized
                                              # from the max_udp_payload_size the
@@ -1494,7 +1495,9 @@ proc ngReceive*(): bool =
     var plen = cuint(sizeof(peer))
     let n = recvfromUdp(gUdpFd, addr gRecvBuf[0], csize_t(gRecvBuf.len),
                         recvFlags, addr peer[0], addr plen)
-    if n <= 0: return false            # socket drained: nothing left to come back for
+    if n <= 0:                         # socket drained: nothing left to come back for
+      gReadNs = ngNowNs()
+      return false
     dec budget
     if n > gRecvBuf.len:
       # MSG_TRUNC: recvfrom reported a datagram larger than it copied. Feeding
@@ -1508,7 +1511,7 @@ proc ngReceive*(): bool =
   true                                 # budget spent; the socket may hold more
 
 proc ngPump*() = vqEnginePump(gEngine, ngNowNs())
-proc ngHandleExpiry*() = vqEngineHandleExpiry(gEngine, ngNowNs())
+proc ngHandleExpiry*() = vqEngineHandleExpiry(gEngine, ngNowNs(), gReadNs)
 proc ngClosing*(): bool = vqEngineClosing(gEngine, ngNowNs()) != 0
   ## A client may have missed that we closed its connection (vq_engine_closing).
 proc ngDrain*() = vqEngineDrain(gEngine)

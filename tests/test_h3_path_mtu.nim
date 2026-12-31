@@ -1,7 +1,7 @@
 ## Paths that take smaller packets than HTTP/3 connections send. The client is
 ## tests/h3client.nim, which can lose the big ones.
 
-import std/[unittest, httpcore, strutils, monotimes, times, posix, nativesockets]
+import std/[unittest, httpcore, strutils, monotimes, times, posix, nativesockets, os]
 import vortex
 from vortex/eventloop import boundPort
 import ./helper
@@ -16,6 +16,9 @@ when not defined(plainHttp):
     res.send(Http200, "ok"))
   app.get("/big", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, repeat('x', size)))
+  app.get("/busy", proc (req: Request, res: Response) {.gcsafe.} =
+    sleep 2500                                    # holds up the loop
+    res.send(Http200, "ok"))
   var srv = app.start(0, config = initVortexConfig(numThreads = 1,
     certFile = certs.cert, keyFile = certs.key))
   let port = int(srv.port)
@@ -68,17 +71,33 @@ when not defined(plainHttp):
       check c.waitFor(10, c.get("/big").body.len == size and c.pathLimit() > 1250)
       c.close()
 
-    test "a client that is silent for a while loses nothing":
+    proc bigAfter(pause: proc (c: H3Raw)): bool =
+      ## Whether big packets are sent after `pause` in the middle of a download.
       let c = h3Connect(port)
       let id = c.start(headers(request("GET", "/big")))
-      check c.waitFor(10, c.received(id).len > size div 4)
-      c.deaf = true
-      c.settle 2500
-      c.deaf = false
+      check c.waitFor(10, c.received(id).len > size div 8)
+      c.pause()
       let got = c.finish(id, 20)
       check got.body.len == size and got.ended
-      check c.get("/").body == "ok"
+      c.pathLimit()
+      check c.get("/big").body.len == size
+      result = c.pathLimit() > 1250
       c.close()
+
+    template mostly(pause: proc (c: H3Raw)): bool =
+      # One that ends just when small packets are tried looks like such a path.
+      bigAfter(pause) or bigAfter(pause) or bigAfter(pause)
+
+    test "a pause of the client is no such path":
+      check mostly(proc (c: H3Raw) = sleep 3000)
+      check mostly(proc (c: H3Raw) =
+        c.deaf = true
+        c.settle 3000
+        c.deaf = false)
+
+    test "nor is one of the server":
+      for _ in 1 .. 4:
+        check bigAfter(proc (c: H3Raw) = check c.get("/busy").body == "ok")
 
     test "its packets are never fragmented by IP":
       let both = quicSocket(srv.port)              # for IPv6, and IPv4 clients
