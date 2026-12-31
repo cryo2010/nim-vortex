@@ -15,7 +15,7 @@ var concurrent: Atomic[int]
 var maxConcurrent: Atomic[int]
 var holding: Atomic[int]                  # requests in `held`
 var closes: Atomic[int]                   # onClose deliveries on /answers and /late
-var drains: Atomic[int]                   # onDrain calls on /drains responses
+var drains: Atomic[int]                   # /drains responses that found the client gone
 var held {.threadvar.}: seq[Response]     # /hold requests, on the loop thread
 var late {.threadvar.}: seq[Request]      # /late requests, not yet accepted
 
@@ -31,17 +31,15 @@ proc handler(req: Request, res: Response) {.gcsafe.} =
         discard closes.fetchAdd(1)
     elif req.path == "/accepts":
       ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
-        if late.len > 0:
-          late.pop.acceptWebSocket().onClose =
-            proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
-              discard closes.fetchAdd(1)
+        if late.len > 0 and not late.pop.acceptWebSocket().isAlive:
+          discard closes.fetchAdd(1)
     elif req.path == "/drains":
       ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
         if held.len > 0:
           let r = held.pop
           r.sendHead(Http200, "text/plain")
-          discard r.write("peer left")
-          r.onDrain proc(r: Response) {.gcsafe.} = discard drains.fetchAdd(1)
+          r.onDrain proc(r: Response) {.gcsafe.} = discard drains.fetchAdd(100)
+          if not r.write("peer left"): discard drains.fetchAdd(1)
     ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       if data == "big":
         ws.onDrain = proc(ws: WebSocket) {.gcsafe.} = ws.send("drained")
@@ -390,7 +388,7 @@ withServer(RequestHandler(handler),
       check closes.reaches 4
       check stillServes()
 
-    test "a WebSocket accepted by an onClose as the connection dies is closed too":
+    test "an onClose finds the other streams gone with the connection, to accept one":
       dropWith("/accepts", "/late")
       check closes.reaches 4
       check stillServes()
@@ -400,7 +398,7 @@ withServer(RequestHandler(handler),
       check closes.reaches 4
       check stillServes()
 
-    test "an onDrain registered by an onClose as the connection dies is called":
+    test "or to stream to one":
       dropWith("/drains", "/hold")
       check drains.reaches 4
       check stillServes()

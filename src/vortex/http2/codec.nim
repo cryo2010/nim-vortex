@@ -595,7 +595,7 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
   ##   * return the stream's un-credited connection-window bytes (connDeferred)
   ##     so an abnormal end cannot drain connRecvRemaining and deadlock later
   ##     uploads on the connection;
-  ##   * deliver onClose (1006) to a live WebSocket;
+  ##   * end a live WebSocket, whose onClose (1006) is then due;
   ##   * deliver onBodyCb(last=true) to a streaming request sink, so a handler
   ##     suspended in await req.read() resumes at EOF and its reader-table entry
   ##     is released instead of leaking;
@@ -612,7 +612,6 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
   # strict-effect async build even behind the membership guard.
   if h2.gone(c): return                   # its close ends them all
   let (fd, gen) = (c.fd, c.gen)           # the callbacks may free the slot
-  var w: WsConn = nil
   var bodyCb: BodyCb = nil
   var drainCb: RespDrain = nil
   h2.streams.withValue(sid, st):
@@ -627,9 +626,10 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
       h2.bufferedBytes -= st.bufferedCounted
       st.bufferedCounted = 0
     noteIfClientLeft(h2, c, sid, st[])
+    let w = detachWs(h2, st[])
+    if w != nil: wsStreamClosed(h2.core, c, w)    # ahead of `keep`, for its onClose
     h2.core.keep reqKey(c.fd, c.gen, sid, 0)      # knows by that what to keep
     endLife(h2.core, st.rs, outcome)
-    w = detachWs(h2, st[])
     bodyCb = st.rs.onBodyCb
     st.rs.onBodyCb = nil
     drainCb = st.rs.onRespDrain
@@ -640,7 +640,6 @@ proc teardownStream(h2: H2Conn, c: ptr Connection, sid: uint32,
     return                                # not present (already gone)
   h2.streams.del(sid)
   dec h2.activeStreams
-  if w != nil: wsStreamClosed(h2.core, c, w)
   h2.core.endSink(bodyCb)
   h2.core.endDrain(drainCb, fd, gen, sid)
 
@@ -1613,16 +1612,12 @@ proc installWsHooks*(core: ptr LoopCore) =
   core.hooks.wsStreamLookup = h2WsLookup
 
 proc wsTeardownAll(h2: H2Conn, c: ptr Connection) =
-  ## Deliver onClose (1006) for every WebSocket stream when the connection
-  ## dies. Loop thread; called from h2NotifyClosed.
-  while h2.wsStreams > 0:            # again: an onClose may accept another one
-    # Detach them all first: an onClose may answer another stream, which takes
-    # that one out of the table.
-    var closed: seq[WsConn]
-    for st in h2.streams.mvalues:
-      let w = detachWs(h2, st)
-      if w != nil: closed.add w
-    for w in closed: wsStreamClosed(h2.core, c, w)
+  ## End every WebSocket stream as the connection dies, which makes its onClose
+  ## (1006) due. Loop thread; called from h2NotifyClosed.
+  if h2.wsStreams == 0: return
+  for st in h2.streams.mvalues:
+    let w = detachWs(h2, st)
+    if w != nil: wsStreamClosed(h2.core, c, w)
 
 proc h2WsNoteBacklogs*(c: ptr Connection) =
   ## The connection is going away once a worker lets go of it: publish that nothing
@@ -1661,15 +1656,16 @@ proc h2NotifyClosed*(c: ptr Connection) =
     if st.rs.onRespDrain != nil and not st.drainTold:
       drainCbs.add (sid, move st.rs.onRespDrain)
       st.drainTold = true
+  for sid, st in h2.streams.mpairs: noteIfClientLeft(h2, c, sid, st)
+  h2.wsTeardownAll(c)                    # ahead of `keep`, for their onClose
   for sid, st in h2.streams.mpairs:
-    noteIfClientLeft(h2, c, sid, st)
     h2.core.keep reqKey(c.fd, c.gen, sid, 0)
     if st.rs.onBodyCb != nil:
       bodyCbs.add move st.rs.onBodyCb
     takeDrain(sid, st)
   for cb in bodyCbs.mitems: h2.core.endSink(cb)
   while true:
-    h2.wsTeardownAll(c)
+    h2.wsTeardownAll(c)                  # again: a callback may have accepted one
     # Also what the callbacks registered: nothing else will ever fire it.
     for sid, st in h2.streams.mpairs: takeDrain(sid, st)
     if drainCbs.len == 0: break

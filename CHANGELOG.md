@@ -433,6 +433,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   callback, an `SseStream` kept for later, or an ordinary async handler behind an async
   middleware. It goes on until `finish` or `abort`, as over HTTP/2 and HTTP/3 and as
   without the `await`. (#581)
+- `ws.onClose` is called by the event loop, and never inside a call of the application's.
+  A `ws.send` that found the client gone called it at once. If it took the client off the
+  list that the application was broadcasting to, other clients got no message, or the
+  loop raised and the one that had published was closed with 1011; if it took a lock that
+  the broadcast held, the event loop hung. `ws.close` could do the same. The request can
+  still be read in it. (#588)
 - `maxResetStreams` also counts the requests that a client makes the server end early.
   A stream error over HTTP/2 (#535), or an upload over its route's limit over HTTP/2 and
   HTTP/3 (#536), freed the request's place on the connection while its handler could
@@ -2993,6 +2999,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - What may need a look when upgrading, each described under Fixed:
   - Over HTTP/3, a client's reset of its side of a stream ends a request that is not being
     answered yet, for `onDisconnect` and `maxResetStreams` too. (#563)
+  - `ws.onClose` runs after the `ws.send` or `ws.close` that ended the WebSocket has
+    returned, not inside it, and `ws.isAlive` is false from the moment that
+    a WebSocket is closing, not only once it is gone. (#588)
   - A negative value is refused at start for every numeric setting, a negative
     `writeTimeout` or `wsPingInterval` included: 0 turns those off. (#553)
   - `Forwarded` from a trusted proxy is ignored unless `forwardedHeaders` is set to it, and

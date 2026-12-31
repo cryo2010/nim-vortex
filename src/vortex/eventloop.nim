@@ -774,8 +774,8 @@ proc later(loop: Loop, c: ptr Connection,
     except Exception as e: loop.reportCaught(nil, e))
 
 proc endWs(loop: Loop, c: ptr Connection) =
-  ## The HTTP/1.1 WebSocket on `c` is over: deliver onClose (1006 if the peer sent no
-  ## close frame) and free what it held.
+  ## The HTTP/1.1 WebSocket on `c` is over: its onClose is due (1006 if the peer sent
+  ## no close frame), and what it held is freed.
   if not WsConn(c.ws).appClosed:
     # Gone before the application was done with it (h2 notes it per stream) (#433).
     noteClientLeft(addr loop.core, reqKey(c.fd, c.gen, 0, c.reqSerial))
@@ -3867,9 +3867,9 @@ proc closeDrainingWs(loop: Loop, force = false) =
   ## request on the same connection holds nothing back: its worker reads a
   ## snapshot, never the connection's state.
   ##
-  ## The handles are collected first: a close can deliver onClose, whose code may
-  ## send on, close or accept other WebSockets, or drop the connection. close()
-  ## resolves its handle again, so one that went away meanwhile is a no-op.
+  ## The handles are collected first: a close can end the stream of one, or find the
+  ## connection of all gone. close() resolves its handle again, so one that went away
+  ## meanwhile is a no-op.
   var open: seq[WebSocket]
   for r in loop.core.wsIdle:
     let w = WsConn(r)

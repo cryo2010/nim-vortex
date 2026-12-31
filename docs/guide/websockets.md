@@ -26,6 +26,11 @@ app.get("/", handler)
 app.serve(8080)
 ```
 
+The event loop calls `onClose`, once, and never inside a `ws.send`, a `ws.close` or
+another call of yours. So a loop over your clients may send to each, though `onClose`
+takes the client that has gone off that list, or takes a lock that you hold meanwhile.
+`ws.isAlive` is false as soon as the WebSocket is closing or gone, by either side.
+
 ## Subprotocols
 
 To negotiate a subprotocol, pass your supported list (preference order) to

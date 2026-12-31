@@ -1554,8 +1554,8 @@ An `onDrain` callback that raises, `s.onDrain` of an SSE stream too, cuts its
 response as `res.abort()` does (`500` if it had no head yet), and [`onError`](#exceptions-onerror) hears of the
 exception. Other requests of an HTTP/2 or HTTP/3 connection go on.
 
-An `onBody`, `onDrain` or WebSocket `onClose` callback may end or write to another
-request, whose callback then runs inside it. Past a fixed depth that one runs after it
+An `onBody` or `onDrain` callback, or an `onClose` of a WebSocket, may end or write to
+another request, whose `onBody` or `onDrain` then runs inside it. Past a fixed depth that one runs after it
 instead, so do not poll the async dispatcher (`waitFor`) in a callback until another
 was made.
 
@@ -1710,6 +1710,11 @@ var app = newVortex()
 app.get("/", handler)
 app.serve(8080)
 ```
+
+The event loop calls `onClose`, once, and never inside a `ws.send`, a `ws.close` or
+another call of yours. So a loop over your clients may send to each, though `onClose`
+takes the client that has gone off that list, or takes a lock that you hold meanwhile.
+`ws.isAlive` is false as soon as the WebSocket is closing or gone, by either side.
 
 To negotiate a subprotocol, pass your supported list (preference order) to
 `req.acceptWebSocket(["chat", "json"])`; the first the client also offered is

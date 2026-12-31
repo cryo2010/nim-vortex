@@ -818,10 +818,11 @@ type
     keptAnswered*, keptLeft*: int
       ## Bytes of `kept` that count towards keptAnsweredMax and keptLeftMax.
     events*: seq[RequestLife]
-      ## Requests that are over (or whose client is, for `onDisconnect`), for the
-      ## loop to report at the end of its pass
-      ## (eventloop.runEvents): a hook is never called from inside the code that
-      ## ended the request, which may itself be a handler's `res.send` (#430).
+      ## Requests that are over (or whose client is, for `onDisconnect`), and the
+      ## onClose of WebSockets that are (`afterPass`), for the loop to report at the
+      ## end of its pass (eventloop.runEvents): a hook is never called from inside
+      ## the code that ended the request, which may itself be a handler's `res.send`
+      ## (#430).
       ## While non-empty the selector does not wait.
     # Async-adapter integration (see adapters/). All loop-thread only.
     loopPtr*: pointer         ## the owning Loop, for kick
@@ -1732,6 +1733,10 @@ proc keepIfHandled*(core: ptr LoopCore, key: ReqKey) {.raises: [].} =
   if core.awaited.len > 0 and key in core.awaited:
     {.cast(gcsafe).}: keepRequest(core, key)
 
+proc keepAs*(core: ptr LoopCore, key: ReqKey, entry: KeptEntry) =
+  ## `keep`, for a request that somebody has set aside already.
+  if key in core.awaited and key notin core.kept: core.putKept(key, entry)
+
 template keep*(core: ptr LoopCore, key: ReqKey) =
   ## The request `key` is about to go. Make this call while it can still be read.
   if core.handlersRun: core.keepIfHandled(key)
@@ -2014,6 +2019,11 @@ proc endLifeAt*(core: ptr LoopCore, c: ptr Connection,
     rs.life.info.route = rs.route
     rs.life.endPos = c.stall.taken + c.pendingOut
     c.ending.add move rs.life
+
+proc afterPass*(core: ptr LoopCore, call: proc () {.gcsafe.}) {.raises: [].} =
+  ## Have the loop make `call` at the end of its pass, among the events, so with no
+  ## code of the application's on the stack.
+  core.events.add RequestLife(onGone: @[call])
 
 proc releaseEnding*(core: ptr LoopCore, c: ptr Connection) =
   ## The socket took bytes: report the responses it now has whole.

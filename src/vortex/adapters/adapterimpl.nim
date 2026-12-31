@@ -104,7 +104,7 @@ proc brokeOff(req: Request, fut: Future[void], counted: int): bool =
     if fut.cancelled:
       let key = reqKey(req.fd, req.gen, req.stream, req.serial)
       if req.ownsConnection and WebSocket(core: req.core, fd: req.fd, gen: req.gen,
-                                          stream: req.stream).isAlive: return false
+                                          stream: req.stream).isAttached: return false
       return req.core.futuresOf(key) == counted and not response(req).answerDue
   fut.failed
 

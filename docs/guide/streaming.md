@@ -207,8 +207,8 @@ An `onDrain` callback that raises, `s.onDrain` of an SSE stream too, cuts its
 response as `res.abort()` does (`500` if it had no head yet), and [`onError`](/guide/observability#exceptions-onerror) hears of the
 exception. Other requests of an HTTP/2 or HTTP/3 connection go on.
 
-An `onBody`, `onDrain` or WebSocket `onClose` callback may end or write to another
-request, whose callback then runs inside it. Past a fixed depth that one runs after it
+An `onBody` or `onDrain` callback, or an `onClose` of a WebSocket, may end or write to
+another request, whose `onBody` or `onDrain` then runs inside it. Past a fixed depth that one runs after it
 instead, so do not poll the async dispatcher (`waitFor`) in a callback until another
 was made.
 

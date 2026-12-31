@@ -1,0 +1,128 @@
+## What an application may rely on as a WebSocket ends, the same over HTTP/1.1, HTTP/2
+## and HTTP/3: `onClose` is called by the event loop and never inside a call of the
+## application's (#588). Built for asyncdispatch, and with -d:vortexChronos
+## for chronos.
+
+import std/[unittest, net, os, atomics, posix, strutils]
+when defined(vortexChronos):
+  import vortex/chronos
+  proc nap(ms: int): Future[void] {.used.} = sleepAsync(chronos.milliseconds(ms))
+  const backend = "chronos"
+else:
+  import vortex/asyncdispatch
+  proc nap(ms: int): Future[void] {.used.} = sleepAsync(ms)
+  const backend = "asyncdispatch"
+import ./helper
+import ./drainhelper
+import ./wsclient
+import ./wspeer
+when not defined(plainHttp):
+  import ./tlsclient
+
+var
+  opens, closes, inside, unread, code: Atomic[int]
+  busy, go: Atomic[bool]
+  clients {.threadvar.}: seq[WebSocket]
+  calling {.threadvar.}: bool
+
+proc listed(req: Request, res: Response) {.gcsafe.} =
+  ## A broadcaster as one writes it: a list, and an onClose that removes from it.
+  let ws = req.acceptWebSocket()
+  clients.add ws
+  ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
+    if calling: inside.atomicInc
+    if req.path != "/list" or req.header("sec-websocket-version") != "13":
+      unread.atomicInc
+    clients.delete clients.find(ws)
+    code.store(int(c))
+    closes.atomicInc
+  ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    busy.store(true)
+    while not go.load: sleep 1
+    calling = true
+    defer: calling = false
+    for other in clients:            # an onClose in here fails the iteration
+      if data != "send" and other == ws: continue
+      case data
+      of "close": other.close(4000)
+      of "abort": other.abort()
+      else: other.send("news")
+      if data in ["close", "abort"] and other.isAlive: inside.atomicInc
+    ws.send("done")
+  opens.atomicInc
+
+var app = newRouter()
+app.get("/list", RequestHandler(listed))
+app.addRoute(HttpConnect, "/list", RequestHandler(listed))
+
+let certs = when defined(plainHttp): (cert: "", key: "")
+            else: makeCertPair("vortex_ws_closing_")
+
+proc start(kind: Kind, config = initVortexConfig()): Vortex =
+  for a in [addr opens, addr closes, addr inside, addr unread, addr code]: a[].store(0)
+  busy.store(false)
+  go.store(false)
+  var config = config
+  config.numThreads = 1
+  if kind == h3: (config.certFile, config.keyFile) = (certs.cert, certs.key)
+  newVortex(app.toHandler, config).start(0)
+
+proc open(kind: Kind, srv: Vortex, path: string): Peer =
+  let before = opens.load
+  result = dial(kind, srv.port, path)
+  let p = addr result
+  check p[].sees(opens.load > before)
+
+proc vanish(p: var Peer) =
+  ## Leave without a word, so that the server's next write fails.
+  let fd = if p.kind == h1: p.s.getFd else: p.c.sock.getFd
+  var now = TLinger(l_onoff: 1, l_linger: 0)
+  check setsockopt(fd, SOL_SOCKET, SO_LINGER, addr now, SockLen(sizeof now)) == 0
+  p.close()
+
+for kind in kinds:
+  suite backend & ": onClose is called by the loop, " & $kind & " (#588)":
+    for what in ["send", "close", "abort"]:
+      test "a " & what & " to each of a list that onClose removes from":
+        let srv = start(kind)
+        var peers: seq[Peer]
+        for _ in 0 ..< 6: peers.add open(kind, srv, "/list")
+        peers[0].send text(what)
+        check until(proc (): bool = busy.load)
+        # Over HTTP/3 a send does not find out that the client has gone.
+        let gone = if what == "send" and kind != h3: @[2, 4] else: @[]
+        for i in gone: peers[i].vanish()
+        sleep 50
+        go.store(true)
+        check peers[0].sees("done" in peers[0].texts)
+        for i in 1 .. 5:
+          if i in gone: continue
+          if what == "send": check peers[i].sees("news" in peers[i].texts)
+          elif what == "close": check peers[i].sees(peers[i].closeCode == 4000)
+          else: check peers[i].sees(peers[i].reset >= 0) or peers[i].ended
+        let over = if what == "send": gone.len else: 5
+        check until(proc (): bool = closes.load == over)
+        sleep 50
+        check closes.load == over
+        check inside.load == 0
+        check unread.load == 0                 # the request can still be read
+        check peers[0].closeCode == 0
+        for i in 0 .. 5:
+          if i notin gone: peers[i].close()
+        check until(proc (): bool = closes.load == 6)
+        srv.close()
+        check closes.load == 6
+
+    test "once for a client that closes, and once for each at a shutdown":
+      let srv = start(kind)
+      var a = open(kind, srv, "/list")
+      var b = open(kind, srv, "/list")
+      a.send buildFrame(opClose, "\x0f\xa1bye")
+      check a.sees(a.closeCode == 4001)
+      check until(proc (): bool = closes.load == 1)
+      check code.load == 4001
+      srv.close()
+      check closes.load == 2
+      check unread.load == 0
+      a.close()
+      b.close()

@@ -32,7 +32,7 @@ export json                 ## so req.json / res.send(json) are usable without a
 export lifecycle except RequestLife, newRequestLife, setTarget, setHead,
                         conclude    # internal
 export settings
-export request except closeDue, dispatchBlockingData, dispatchBlockingResult,
+export request except closeDue, isAttached, dispatchBlockingData, dispatchBlockingResult,
                       BlockingResultBase, BlockingResultBox,
                       clientLeftMsg, answeredMsg, cutOffMsg, cutOff,  # internal
                       isStreamed, bodyUnclaimed, noteBodyDropped,  # internal

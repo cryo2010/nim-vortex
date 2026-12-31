@@ -852,17 +852,18 @@ proc dropStream(h3c: H3Conn, usid: uint64, outcome: RequestOutcome) =
   # just CatchableError) so an unannotated user callback cannot unwind across the
   # C++ boundary.
   noteIfClientLeft(h3c, usid, st)
+  if st.ws != nil:                             # ahead of `keep`, for its onClose
+    let w = WsConn(st.ws)
+    st.ws = nil
+    wsStreamClosed(h3c.core, nil, w)
   h3c.core.keep reqKey(h3SlotFd(h3c.slot), h3c.core.h3slots[h3c.slot].gen,
                        uint32(usid), 0)
   endCut(h3c, usid, st, outcome)
-  let w = if st.ws != nil: WsConn(st.ws) else: nil
-  st.ws = nil
   var bodyCb = move st.rs.onBodyCb
   var drainCb = move st.rs.onRespDrain
   h3c.bufferedBytes -= st.bufferedCounted      # release any buffered reservation (#254)
   creditRemainder(h3c, h3c.streams[usid])
   h3c.streams.del(usid)
-  if w != nil: wsStreamClosed(h3c.core, nil, w)
   h3c.core.endSink(bodyCb)
   if drainCb != nil:
     h3c.core.endDrain(drainCb, h3SlotFd(h3c.slot),
@@ -1683,27 +1684,27 @@ proc h3GracefulClose*(conn: H3Conn, code = h3NoError) =
   vqConnCloseGraceful(conn.vq, code)
 
 proc h3Free*(conn: H3Conn) =
-  # Snapshot ws + parked callbacks and detach them BEFORE firing any, so a
+  # Snapshot the parked callbacks and detach them BEFORE firing any, so a
   # callback that responds cannot invalidate the mpairs iterator; then clear the
   # table and fire. Deliver onBodyCb(last=true) AND onRespDrain for every open
   # stream so a suspended req.read()/res.drained() resumes instead of stranding a
   # zombie coroutine when the whole connection dies (#250; matches h2NotifyClosed).
-  var wss: seq[WsConn]
   var bodyCbs: seq[BodyCb]
   var drainCbs: seq[(uint32, RespDrain)]
   h3EndAll(conn, RequestOutcome.Aborted)      # the client's close ended them already
   for sid, st in conn.streams.mpairs:
     noteIfClientLeft(conn, sid, st)
+    if st.ws != nil:                           # ahead of `keep`, for its onClose
+      let w = WsConn(st.ws)
+      st.ws = nil
+      wsStreamClosed(conn.core, nil, w)
     conn.core.keep reqKey(h3SlotFd(conn.slot),
                           conn.core.h3slots[conn.slot].gen, uint32(sid), 0)
-    if st.ws != nil:
-      wss.add WsConn(st.ws); st.ws = nil
     if st.rs.onBodyCb != nil:
       bodyCbs.add st.rs.onBodyCb; st.rs.onBodyCb = nil
     if st.rs.onRespDrain != nil:
       drainCbs.add (uint32(sid), st.rs.onRespDrain); st.rs.onRespDrain = nil
   conn.streams.clear()
-  for w in wss: wsStreamClosed(conn.core, nil, w)
   for cb in bodyCbs.mitems: conn.core.endSink(cb)
   for (sid, cb) in drainCbs.mitems:
     conn.core.endDrain(cb, h3SlotFd(conn.slot),
