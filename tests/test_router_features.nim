@@ -191,14 +191,15 @@ block:
     let origin = "http://127.0.0.1:" & $s6.port
     pathSuite("HTTP/1.1", curl, origin)
     pathSuite("HTTP/2", curl & " --http2-prior-knowledge", origin)
-  let h3 = findH3Curl()
-  if h3.len == 0: echo "SKIP: the path over HTTP/3 (no HTTP/3-capable curl found)"
-  else:
-    let (cert, key) = makeCertPair("vortex_router_path_")
-    withServer(r6.toHandler, initVortexConfig(numThreads = 1, certFile = cert,
-                                              keyFile = key), s7):
-      pathSuite("HTTP/3", h3 & " --http3-only", "https://localhost:" & $s7.port)
-    removeDir(cert.parentDir)
+  when not defined(plainHttp):
+    let h3 = findH3Curl()
+    if h3.len == 0: echo "SKIP: the path over HTTP/3 (no HTTP/3-capable curl found)"
+    else:
+      let (cert, key) = makeCertPair("vortex_router_path_")
+      withServer(r6.toHandler, initVortexConfig(numThreads = 1, certFile = cert,
+                                                keyFile = key), s7):
+        pathSuite("HTTP/3", h3 & " --http3-only", "https://localhost:" & $s7.port)
+      removeDir(cert.parentDir)
 
 suite "router: explicit OPTIONS wins over automatic":
   test "a registered OPTIONS handler is used instead of the auto 204":
