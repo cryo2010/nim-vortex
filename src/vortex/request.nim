@@ -1020,7 +1020,7 @@ template lazyQuery(store: untyped, rawQuery: string):
     Table[string, string] =
   if not store.queryCached:
     store.cachedQuery.clear()          # storage is reused across requests
-    for (key, value) in decodeQuery(rawQuery):
+    for (key, value) in urlEncodedPairs(rawQuery):
       store.cachedQuery[key] = value   # duplicate keys: last one wins
     store.queryCached = true
   store.cachedQuery
@@ -1041,7 +1041,7 @@ proc query*(req: Request): Table[string, string] =
   ## `decodeQuery(req.url.query)` directly if you need every occurrence.
   let snap = snapOf(req)
   if snap != nil:
-    for (k, v) in decodeQuery(parseUri(snap.target).query): result[k] = v
+    for (k, v) in urlEncodedPairs(parseUri(snap.target).query): result[k] = v
     return
   if req.offLoopNoSnap: return        # fail closed off the loop (#420)
   let rs = reqState(req)
@@ -1089,9 +1089,13 @@ proc form*(req: Request): FormFields =
   ## are on `req.files`. Reads `req.body` (bounded by `maxBodySize`) and parses on
   ## each call, so bind it once (`let f = req.form`) rather than indexing
   ## repeatedly; loop thread only (not inside `blocking:`).
+  ##
+  ## Raises `FormLimitError` for an urlencoded body with over 10,000 fields and one
+  ## more for every 16 bytes: so many tiny ones would take many times its size in
+  ## memory. Catch it to answer 413.
   case req.mediaType
   of "application/x-www-form-urlencoded":
-    for (k, v) in decodeQuery(req.body): result.s.add (k, v)
+    result.s = parseUrlEncoded(req.body)
   of "multipart/form-data":
     let boundary = multipartBoundary(req.header("content-type"))
     if boundary.len > 0: result.s = parseMultipart(req.body, boundary).fields

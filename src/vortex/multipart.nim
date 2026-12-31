@@ -11,6 +11,10 @@
 import std/strutils
 
 type
+  FormLimitError* = object of ValueError
+    ## `req.form` raises it for an urlencoded body with far more fields than one
+    ## of its size has (see `parseUrlEncoded`).
+
   UploadedFile* = object
     name*: string          ## the form field name (the <input name>)
     filename*: string      ## the client-supplied filename
@@ -67,7 +71,68 @@ proc `[]`*(u: UploadedFiles, name: string): UploadedFile =
     if f.name == name: return f
   raise newException(KeyError, "no uploaded file for form field: " & name)
 
-# --- parsing ----------------------------------------------------------------
+# --- application/x-www-form-urlencoded ----------------------------------------
+
+const
+  freeFields = 10_000     ## fields that a body of any size may have
+  bytesPerField = 16      ## and one more for each so many bytes of it. The smallest
+                          ## part of a multipart body is over twice as long
+
+func hexValue(c: char): int {.inline.} =
+  case c
+  of '0' .. '9': ord(c) - ord('0')
+  of 'a' .. 'f': ord(c) - ord('a') + 10
+  of 'A' .. 'F': ord(c) - ord('A') + 10
+  else: -1
+
+func urlDecoded(data: string, first, last: int): string =
+  ## `data[first .. last]` with `+` and `%xx` decoded. A `%` without two hex digits
+  ## stays as it is.
+  if first > last: return                    # no memory for an empty one
+  result = newStringOfCap(last - first + 1)
+  var i = first
+  while i <= last:
+    var c = data[i]
+    if c == '+': c = ' '
+    elif c == '%' and i + 2 <= last:
+      let hi = hexValue(data[i + 1])
+      let lo = hexValue(data[i + 2])
+      if hi >= 0 and lo >= 0:
+        c = chr(hi shl 4 or lo)
+        i += 2
+    result.add c
+    inc i
+
+iterator urlEncodedPairs*(data: string): (string, string) =
+  ## The pairs of `a=1&b=2`, decoded. As in WHATWG URL 5.1, and other than with
+  ## `decodeQuery` of std/uri, nothing between two `&` is no pair; `=` alone is one
+  ## with an empty name and value.
+  var first = 0
+  while first < data.len:
+    if data[first] == '&':
+      inc first
+      continue
+    var stop = data.find('&', first)
+    if stop < 0: stop = data.len
+    var eq = data.find('=', first, stop - 1)
+    if eq < 0: eq = stop
+    yield (urlDecoded(data, first, eq - 1), urlDecoded(data, eq + 1, stop - 1))
+    first = stop + 1
+
+proc parseUrlEncoded*(body: string): seq[(string, string)] =
+  ## The fields of an `application/x-www-form-urlencoded` body. Each takes 50 bytes of
+  ## memory or more, so a body with fields of two bytes would take many times its size.
+  ## `FormLimitError` for one with over 10,000 fields and one more for every 16 bytes.
+  var count = 0
+  for i in 0 ..< body.len:
+    if body[i] != '&' and (i == 0 or body[i - 1] == '&'): inc count
+  if count > freeFields + body.len div bytesPerField:
+    raise newException(FormLimitError, "too many form fields: " & $count &
+      " in a body of " & $body.len & " bytes")
+  result = newSeqOfCap[(string, string)](count)
+  for pair in urlEncodedPairs(body): result.add pair
+
+# --- multipart/form-data -----------------------------------------------------
 
 proc multipartBoundary*(contentType: string): string =
   ## The `boundary` parameter of a multipart Content-Type (quotes stripped);

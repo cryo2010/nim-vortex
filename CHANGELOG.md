@@ -390,6 +390,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `blocking:` block that answered with the handler's own `res`, passed to it as in
   `req.blocking(id, res): ...`, left its connection held for good: a shutdown waited for
   it until `shutdownHardTimeout`, 15 seconds by default. (#542)
+- `req.form` and `req.query` no longer make an empty field of nothing between two `&`,
+  as in `a=1&&b=2&`, and `req.form` bounds the memory that many tiny fields take. A
+  body of 8 MB of `&` took 850 MB, and one of `a&` 680 MB. An urlencoded body with over
+  10,000 fields, and one more for every 16 bytes, now raises the new `FormLimitError`.
+  (#551)
 - An HTTP/3 client could crash a server built with ngtcp2 1.25, as in Homebrew, or 1.26. A
   request that was answered from its `req.onBody` callback, or refused in the middle of
   its body, was stopped while ngtcp2 delivered parts of it that had arrived out of
