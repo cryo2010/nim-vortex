@@ -3715,10 +3715,20 @@ proc sweepTimeouts(loop: Loop) =
       # Paused, it is the server that is not reading.
       c.setDeadline(loop, dkBody)
       h2BodyDeadlineArmed(c)
+    elif c.dlKind == dkWsPong and c.ws != nil and c.state == csActive:
+      # No answer to the ping. The client may be there all the same, so it is told
+      # why, as over h2 and h3 (wsSweepIdle), but not waited for: with output stuck
+      # the close frame would be behind that (#589).
+      let w = WsConn(c.ws)
+      wsFail(addr loop.core, c, w)
+      wsFlushH1(addr loop.core, c, w)
+      loop.flushOut(c)
+      if c.state == csActive and c.pendingOut > 0:
+        loop.closeConn(c, RequestOutcome.Aborted)
     else:
-      # includes dkWsPong: no reply, peer is gone. An h2 connection gets a
-      # GOAWAY(NO_ERROR) first so the client can tell this server-side timeout
-      # from a network fault and retry what was never processed (#342).
+      # An h2 connection gets a GOAWAY(NO_ERROR) first so the client can tell this
+      # server-side timeout from a network fault and retry what was never processed
+      # (#342).
       loop.closeWithGoaway(c, errNoError)
 
 proc sweepWsIdle(loop: Loop) =

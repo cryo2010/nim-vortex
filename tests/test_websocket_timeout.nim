@@ -1,13 +1,17 @@
-import std/[unittest, net, httpcore]
+import std/[unittest, net, httpcore, atomics, os]
 import vortex/[settings, request, server]
 import ./helper
 import ./wsclient
+
+var closed: Atomic[int]            ## the code that onClose got
 
 proc handler(req: Request, res: Response) {.gcsafe.} =
   if req.isWebSocketUpgrade:
     let ws = req.acceptWebSocket()
     ws.onMessage = proc(ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       ws.send(data, kind)
+    ws.onClose = proc(ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      closed.store(int(code))
   else:
     res.send(Http200, "http")
 
@@ -33,13 +37,21 @@ withServer(RequestHandler(handler),
       check f.ok
       check f.op == 0x9                          # ping opcode
 
-    test "an unanswered ping closes the connection":
+    test "an unanswered ping closes the connection, with 1011 (#589)":
+      closed.store(0)
       let s = openWs(port, timeoutMs = 5000).sock
       defer: s.close()
       check s.readFrame().op == 0x9              # ping arrives
       # Do not pong: the pong deadline elapses and the server drops us.
       let f = s.readFrame()
-      check not f.ok                             # EOF
+      check f.ok
+      check f.op == 0x8
+      check f.payload == "\x03\xf3"               # 1011
+      check not s.readFrame().ok                 # EOF
+      for _ in 1 .. 100:
+        if closed.load == 1011: break          # 1006 is the test before
+        sleep 10
+      check closed.load == 1011
 
     test "answering the ping keeps the connection alive":
       let s = openWs(port, timeoutMs = 5000).sock
