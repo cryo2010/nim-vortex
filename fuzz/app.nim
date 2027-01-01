@@ -24,6 +24,7 @@ type
 var
   answers: seq[Answer]
   serveFiles: RequestHandler
+  withFiles: bool                       ## of this run, see serveAFile
 
 proc makePattern(): string =
   result = newString(150_000)
@@ -188,10 +189,14 @@ proc app(req: Request, res: Response) {.gcsafe.} =
       answer("fields")
     of 'j': answer($lookAtAll(req).len)
     of 'f':                                          # a file, see serveAFile
-      if serveFiles == nil: answer("no files")
+      if not withFiles: answer("no files")
       else:
-        a.body = patternText
-        a.whole = true
+        # Some of it, or none, if that is what was asked for: fuzz_static looks at those.
+        for (name, _) in req.headers:
+          if name == "range" or name.startsWith("if-"): a.refused = true
+        if not a.refused:
+          a.body = patternText
+          a.whole = true
         serveFiles(req, res)
     of 'w':                                          # a WebSocket that echoes
       a.refused = true
@@ -207,10 +212,13 @@ proc app(req: Request, res: Response) {.gcsafe.} =
 
 proc serveAFile() =
   ## For `/file`: one with the text of `patternText`, which HTTP/2 and HTTP/3 stream.
+  withFiles = true
   if serveFiles != nil: return
   let dir = getTempDir() & "vortex-fuzz-file-" & $getCurrentProcessId()
   createDir dir
   writeFile(dir & "/file", patternText)
   serveFiles = proc (req: Request, res: Response) {.gcsafe.} = res.sendFile(dir & "/file")
 
-proc newRun() = answers.setLen 0
+proc newRun() =
+  answers.setLen 0
+  withFiles = false

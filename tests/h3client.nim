@@ -61,7 +61,8 @@ proc varint*(v: uint64): string =
 proc frame*(kind: uint64, payload: string): string =
   varint(kind) & varint(uint64(payload.len)) & payload
 
-proc prefixed(first: uint8, bits, v: int): string =
+proc prefixed*(first: uint8, bits, v: int): string =
+  ## An integer of QPACK's (RFC 9204 4.1.1), with what is before it in the first byte.
   let mask = (1 shl bits) - 1
   if v < mask: return $char(first or uint8(v))
   result.add char(first or uint8(mask))

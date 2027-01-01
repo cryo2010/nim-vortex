@@ -54,9 +54,9 @@ fuzzMain:
   let cuts = (opts and 2048) != 0
 
   let files = (opts and 4096) != 0          # one that is streamed, for /none
-  if files: serveAFile()
 
   newRun()
+  if files: serveAFile()
   var client, other: Client
   var quiet, waits = 0
   var asked = false                     # the last request, which shows that it still works

@@ -22,6 +22,10 @@ const
                (":path", "/again"), ("transfer-encoding", "chunked"), ("", "x"),
                ("content-length", "7"), ("x-sp ", "1"), (":unknown", "x"), ("host", "b"),
                ("content-length", "-1")]
+  tableFields = [("x-a", "1"), ("cookie", "a=1"), ("accept-encoding", "gzip"),
+                 ("x-long", "0123456789012345678901234567890123456789"), ("x-empty", "")]
+  refused = [("PROPFIND", 501), ("CONNECT", 501), ("POST", 413)]
+    ## Requests that the application never sees, and the answer.
 
 type Sent = ref object
   id: int64
@@ -30,6 +34,8 @@ type Sent = ref object
   dropped: bool                 ## or reset the stream
   ws: bool
   echoes: string                ## the WebSocket frames that the server is to send
+  status: int                   ## that the server has to answer with, 0: any
+  field: (string, string)       ## that the application has to see
 
 proc checkFrames(raw: string, ended: bool) =
   ## The frames of a response: heads, then data, then trailers, and nothing else.
@@ -78,9 +84,9 @@ fuzzMain:
   seedRandom(uint64(opts) + 7)
 
   let files = (opts and 1024) != 0          # one that is streamed, for /none
-  if files: serveAFile()
 
   newRun()
+  if files: serveAFile()
   var fair = true
   var refusable = false                 # a body or a head over the limit
   var uploaded = 0                      # DATA, on all streams
@@ -100,11 +106,91 @@ fuzzMain:
     if result.id < 0: return nil
     sent.add result
 
+  var encoder = -1'i64                  # our QPACK encoder stream
+  var table: seq[(string, string)]      # what we have put into the server's dynamic table
+
+  proc inserted(): int =
+    ## Of those, the ones that the server says it has (RFC 9204 4.4).
+    for id in [7'i64, 11]:
+      let raw = client.received(id)
+      if raw.len == 0 or raw[0] != '\3': continue
+      var at = 1
+      while at < raw.len:
+        let first = ord(raw[at])
+        let mask = if first >= 128: 127 else: 63
+        var n = first and mask
+        inc at
+        if n == mask:
+          var shift = 0
+          while true:
+            if at >= raw.len: return
+            n += (ord(raw[at]) and 127) shl shift
+            shift += 7
+            inc at
+            if ord(raw[at - 1]) < 128: break
+        if first < 64: result += n
+        doAssert result <= table.len or not fair, "more entries than were sent"
+
+  proc fromTable() =
+    ## A request with a field that is an entry of the dynamic table. The server lets no
+    ## request wait for one, so only for what it has.
+    let count = if table.len > 0: inserted() else: 0
+    let which = c.nextByte
+    let path = c.pick(paths)
+    if count == 0 or which >= 200:                 # one more entry
+      if table.len >= 20: return
+      if encoder < 0:
+        encoder = client.openUni()
+        if encoder < 0: return
+        client.send(encoder, "\2" & prefixed(0x20, 5, 4096))
+      let (name, value) = tableFields[which mod tableFields.len]
+      table.add (name, value)
+      client.send(encoder, prefixed(0x40, 5, name.len) & name & prefixed(0, 7, value.len) & value)
+      waits = 5
+      return
+    let s = open("GET")
+    if s == nil: return
+    if config.maxHeaderSize == 300: refusable = true
+    let at = which mod count
+    s.field = table[at]
+    s.done = true
+    # Required Insert Count, and the Base is the same: the entry is the last before it.
+    let head = prefixed(0, 8, at + 2) & "\0" & h3.section(h3.request("GET", path)).substr(2) &
+               "\x80"
+    client.send(s.id, h3.frame(1, head), true)
+
+  proc refusedRequest() =
+    let (meth, status) = c.pick(refused)
+    if config.maxHeaderSize == 300: return
+    let s = open(meth)
+    if s == nil: return
+    s.status = status
+    s.done = status == 501
+    client.send(s.id, h3.headers(
+      if meth == "CONNECT": @[(":method", meth), (":protocol", "connect-udp"),
+                              (":scheme", "https"), (":authority", "localhost"), (":path", "/ok")]
+      else: h3.request(meth, "/ok", if status == 413: @[("content-length", "2000000")]
+                                    else: @[])), s.done)
+
+  proc badTrailers() =
+    let s = pickSent(c)
+    let field = c.pick(badFields)
+    if s.done or s.dropped or s.ws: return
+    fair = false
+    s.done = true
+    client.send(s.id, h3.headers([("x-trailer", "1"), field]), true)
+
   proc step() =
     when defined(fuzzTrace):
       echo "pass ", passes, " step ", ord(c.data[c.pos]) mod 18, " at ", c.pos, " streams ",
         sent.len, " fair ", fair
-    case c.nextByte mod 18
+    let what = c.nextByte
+    case what                                      # the others keep their numbers
+    of 252, 253: fromTable(); return
+    of 254: refusedRequest(); return
+    of 255: badTrailers(); return
+    else: discard
+    case what mod 18
     of 0, 1, 2:                                    # a request
       var path = c.pick(paths)
       if files and path == "/none": path = "/file"
@@ -124,7 +210,7 @@ fuzzMain:
       let fin = c.chance(2)
       if s.done or s.dropped or s.ws: return
       uploaded += size
-      if uploaded > config.maxBodySize or config.maxBodySize == 100: refusable = true
+      if config.maxBodySize == 100: refusable = true
       let text = h3.data(pattern(size))
       if (size and 8) != 0:                        # cut inside the frame
         for piece in text.slices(size): client.send(s.id, piece)
@@ -278,8 +364,14 @@ fuzzMain:
       if fair and r.status == 200 and not s.dropped and (window == 0 or grows):
         doAssert r.body.startsWith(s.echoes), "the WebSocket does not echo"
       continue
+    if s.status > 0:
+      doAssert tag.len == 0, "the application was asked for what the server has to refuse"
+      if fair and not s.dropped and (window == 0 or grows):
+        doAssert r.status == s.status, $r.status & " for " & s.meth
     if tag.len == 0: continue
     let a = answers[parseInt(tag)]
+    if s.field[0].len > 0:
+      doAssert s.field in a.fields, "a field of the dynamic table got lost: " & $s.field
     doAssert s.meth.len == 0 or s.meth == $a.meth
     arrived[parseInt(tag)] = r.ended or s.dropped
     if r.ended:
@@ -292,12 +384,15 @@ fuzzMain:
   # What the server has to refuse counts as if the client had reset it.
   if refusable and sent.len > (if config.maxResetStreams == 3: 3 else: 200): fair = false
   if fair:
+    doAssert inserted() == table.len, "the server does not tell what it has in its table"
     doAssert client.closed in [-1'i64, 0x100], "closed with " & $client.closed & " on a fair client"
     for s in sent:
       let code = client.resetCode(s.id)
       if code >= 0 and not refusable and not s.dropped:
         # H3_NO_ERROR, H3_REQUEST_CANCELLED or H3_INTERNAL_ERROR.
-        doAssert code in [0x100'i64, 0x10c, 0x102], "a stream reset with " & $code
+        # H3_REQUEST_REJECTED is for uploads that are too much, one or all together.
+        doAssert code in [0x100'i64, 0x10c, 0x102] or
+          (code == 0x10b and uploaded > config.maxBodySize), "a stream reset with " & $code
     if window == 0 or grows:
       for i, a in answers:
         if a.whole and i in arrived:
