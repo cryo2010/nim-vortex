@@ -68,6 +68,7 @@ same does little. Another intensity, better seeds or a better target does more.
 | | `response` | response heads and trailers | no field that the application did not set |
 | `decode` | `inflate`, `multipart`, `json` | bodies | round trip; output and depth are bounded; JSON that `std/json` writes is taken and means the same |
 | `routing` | `router` | the route tree | finds what a plain search finds |
+| | `dispatch` | a router behind the event loop | methods, captures, `Allow`, and body limits are as a plain table has them |
 | | `static` | static files, through the worker | nothing outside the directory; content and ranges are right |
 
 The connection targets run vortex's event loop itself (`loopharness.nim`). Between two passes

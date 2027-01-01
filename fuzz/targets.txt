@@ -15,6 +15,7 @@ wsconn     ws       base
 values     fields   base
 response   fields   base
 router     routing  base
+dispatch   routing  base
 static     routing  base
 h3conn     http3    base
 quic       http3    base
