@@ -1,0 +1,31 @@
+POST / HTTP/1.1
+Host: a
+Transfer-Encoding: chunked
+
+1
+a
+0
+X-A: 1
+Trailer: 1
+Te: 1
+Keep-Alive: 1
+Upgrade: 1
+Content-Encoding: 1
+Content-Type: 1
+Content-Range: 1
+Authorization: 1
+Proxy-Authorization: 1
+Www-Authenticate: 1
+Proxy-Authenticate: 1
+Set-Cookie: 1
+Cache-Control: 1
+Pragma: 1
+Range: 1
+Max-Forwards: 1
+Host: 1
+Expect: 1
+Connection: 1
+Content-Length: 1
+Transfer-Encoding: 1
+X-B: 2
+

@@ -10,6 +10,12 @@ import std/[httpcore, strutils]
 import vortex/http1/parser
 include ./fuzzlib
 
+const notInTrailers = ["transfer-encoding", "content-length", "host", "trailer", "te",
+  "connection", "keep-alive", "upgrade", "content-encoding", "content-type", "content-range",
+  "authorization", "proxy-authorization", "www-authenticate", "proxy-authenticate",
+  "set-cookie", "cache-control", "expect", "pragma", "range", "max-forwards"]
+  ## RFC 9110 6.5.1. Not the parser's own list, or a name that it lost would go unseen.
+
 type Parsed = object
   meth: HttpMethod
   path, body: string
@@ -62,9 +68,14 @@ proc read(p: RequestParser, buf: string, body: string, start: int): Parsed =
     for c in name: doAssert c in Letters + Digits + {'!', '#', '$', '%', '&', '\'', '*', '+',
                                                      '-', '.', '^', '_', '`', '|', '~'}
     clean value
+  for (name, _) in result.trailers:
+    doAssert name.toLowerAscii notin notInTrailers, "a trailer that may not be one: " & name
 
-proc parseAll(buf: string, limits: ParserLimits, cuts: seq[int], atHead: bool): Outcome =
-  ## Parse `buf` as it arrives: up to each of `cuts`, then all of it.
+proc parseAll(buf: string, limits: ParserLimits, cuts: seq[int], atHead: bool,
+              routeLimit = -1): Outcome =
+  ## Parse `buf` as it arrives: up to each of `cuts`, then all of it. `routeLimit` is the one
+  ## for bodies that a request only gets once its head is there.
+  let bodyLimit = if routeLimit >= 0: routeLimit else: limits.maxBodySize
   var limits = limits
   limits.stopAtHead = atHead
   var p: RequestParser
@@ -80,7 +91,7 @@ proc parseAll(buf: string, limits: ParserLimits, cuts: seq[int], atHead: bool): 
         break
       of prHead:
         doAssert atHead and p.headDone
-        p.limitBody(limits.maxBodySize)
+        p.limitBody(bodyLimit)
       of prError:
         result.error = p.errorStatus.int
         doAssert result.error in 400 .. 599
@@ -88,7 +99,7 @@ proc parseAll(buf: string, limits: ParserLimits, cuts: seq[int], atHead: bool): 
       of prComplete:
         doAssert p.pos <= dataEnd, "read past what has arrived"
         let r = p.read(buf, body, start)
-        doAssert r.body.len <= limits.maxBodySize, "body over the limit"
+        doAssert r.body.len <= bodyLimit, "body over the limit"
         doAssert r.headers.len <= limits.maxHeaderCount
         doAssert r.size > 0, "a request of no bytes"
         result.requests.add r
@@ -126,6 +137,13 @@ fuzzMain:
   let stopping = parseAll(wire, limits, cuts, true)
   doAssert stopping == whole, "a stop at the head changes what is read: " & $whole &
     " / " & $stopping
+
+  # A route's own limit is as good as the server's.
+  var other = limits
+  other.maxBodySize = [5, 200][(pick shr 5) and 1]
+  let routed = parseAll(wire, limits, cuts, true, routeLimit = other.maxBodySize)
+  let plain = parseAll(wire, other, @[], false)
+  doAssert routed == plain, "a route's limit does something else: " & $plain & " / " & $routed
 
   let roomy = ParserLimits(maxHeaderSize: 1 shl 20, maxHeaderCount: 1000,
                            maxBodySize: 1 shl 20)
