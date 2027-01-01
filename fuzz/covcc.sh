@@ -8,6 +8,8 @@ for arg; do
   case "$arg" in
     *.nim.c)
       awk 'BEGIN      { none = "#line 1 \"generated.c\"" }
+           more       { print; more = /\\$/; next }          # of a macro
+           /\\$/      { more = 1; print; next }
            /^#line /  { at = $0; next }
            /^}/       { print; at = ""; print none; next }
            /^[ \t]*LA[0-9]+_:/ { print none; at = "" }   # behind an if, not in it
