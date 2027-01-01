@@ -40,6 +40,19 @@ suite "conditional (pure)":
       checkpoint bad
       check parseHttpDate(bad).isNone
 
+  test "a date that is cut, or has another character in it, is no error":
+    for date in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT",
+                 "Sun Nov  6 08:49:37 1994", "Wed Nov 16 08:49:37 1994"]:
+      for n in 0 ..< date.len:
+        checkpoint date[0 ..< n]
+        check parseHttpDate(date[0 ..< n]).isNone
+        for c in ' ' .. '~':
+          var other = date
+          other[n] = c
+          discard parseHttpDate(other)
+          discard parseHttpDate(other[0 ..< n + 1])
+          discard parseHttpDate(other & c)
+
   test "a year of two digits is at most 50 years ahead":
     proc year(date: string): int =
       parseHttpDate(date, now = fromUnix(1798632000)).get.utc.year   # 2026-12-30 12:00
@@ -56,6 +69,15 @@ suite "conditional (pure)":
     check parseRanges("bytes=-4", 16) == (true, @[(12'i64, 15'i64)])   # last 4
     check parseRanges("bytes=100-200", 16) == (false, newSeq[ByteRange]())  # 416
     check parseRanges("bytes=0-15", 16) == (true, newSeq[ByteRange]())  # whole -> 200
+
+  test "parseRanges takes digits only, as many as there are":
+    let whole = (true, newSeq[ByteRange]())
+    for bad in ["1_0-12", "+1-3", "1-+3", "1--3", "--3", "-+3", "-", "a-b", "0-1,2_0-"]:
+      check parseRanges("bytes=" & bad, 16) == whole
+    let huge = "99999999999999999999999"
+    check parseRanges("bytes=4-" & huge, 16) == (true, @[(4'i64, 15'i64)])
+    check parseRanges("bytes=" & huge & "-", 16) == (false, newSeq[ByteRange]())
+    check parseRanges("bytes=-" & huge, 16) == whole
 
 const bodyStr = "0123456789ABCDEF"          # 16 bytes
 const etag = "\"v1\""

@@ -1,0 +1,5 @@
+:method=CONNECT
+:protocol=websocket
+:scheme=https
+:path=/
+:authority=a

@@ -11,24 +11,21 @@
 #   docker run --rm nhs-bench                      # HTTP/1.1 comparison table
 #   docker run --rm nhs-bench ./bench/perf_http2   # HTTP/2 benchmark
 #   docker run --rm nhs-bench nimble test          # test suite on epoll
-#   docker run --rm nhs-bench sh fuzz/run.sh        # fuzz the decoders
 # (HTTP/3 throughput is measured separately with a real QUIC client via
 #  `nimble h3load`; see conformance/h3load.)
 
 ARG BASE=menci/archlinuxarm:latest
 FROM ${BASE}
 
-# clang + compiler-rt provide the libFuzzer runtime for fuzz/run.sh.
 # --disable-sandbox: pacman's Landlock sandbox cannot apply in a container.
 RUN pacman -Syu --noconfirm --needed --disable-sandbox \
-      nim gcc git curl openssl clang compiler-rt libngtcp2 libnghttp3 && \
+      nim gcc git curl openssl libngtcp2 libnghttp3 && \
     pacman -Scc --noconfirm
 
 WORKDIR /nhs
 COPY vortex.nimble ./
 COPY src ./src
 COPY tests ./tests
-COPY fuzz ./fuzz
 COPY bench/*.nim bench/run.sh ./bench/
 
 # The package index from its source: the sites nimble asks first can fail.

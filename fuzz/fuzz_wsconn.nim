@@ -1,0 +1,395 @@
+## Fuzz target: a WebSocket connection through the real event loop, over HTTP/1.1 or HTTP/2
+## (RFC 8441), with or without permessage-deflate.
+##
+## The input is a script of what the client does: messages whole and in fragments, pings,
+## closes, broken frames. What the client sent is known here without vortex's help. So for a
+## client that keeps to RFC 6455 the application must get exactly those messages, and the
+## client exactly what the application sends. For any other: text is UTF-8, nothing comes
+## after a close, and the application is told of the end once.
+include ./loopharness
+include ./h2peer
+import vortex/websocket/deflate
+import std/[strutils, unicode]
+
+type
+  Message = tuple[kind: WsKind, data: string]
+
+  Ws = ref object                     ## the client's side
+    sent: seq[Message]
+    got: seq[Message]
+    pings: seq[string]
+    fair: bool                        ## has kept to the rules, and read everything
+    closed: int                       ## the code it closed with, -1: it did not
+    over: bool                        ## the server's close frame was read
+    overCode: int
+    at: int
+    part: string                      ## fragments so far
+    partOf: int                       ## their opcode, 0: none
+    partRsv: bool
+    inflator: Inflator
+    deflator: Deflator
+    packed: bool                      ## permessage-deflate is on
+
+  App = ref object                    ## what the application saw
+    got, sent: seq[Message]
+    closes: int
+    code: int
+    ended: bool                       ## it closed by itself
+    aborted: bool
+
+var
+  application: App
+  maxMessage: int
+
+proc accept(req: Request, res: Response) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    if not req.isWebSocketUpgrade:
+      res.send(Http200, "ok")
+      return
+    let a = App()
+    application = a
+    let ws = req.acceptWebSocket(["chat"])
+    proc reply(data: string, kind: WsKind) =
+      if a.ended or a.closes > 0: return
+      a.sent.add (kind, data)
+      ws.send(data, kind)
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      {.cast(gcsafe).}:
+        doAssert a.closes == 0, "a message after onClose"
+        doAssert data.len <= maxMessage, "a message over maxWsMessageSize"
+        doAssert kind != WsKind.Text or validateUtf8(data) < 0, "text that is not UTF-8"
+        a.got.add (kind, data)
+        if data.len == 0: reply(data, kind)
+        else:
+          case data[0]
+          of 'C':
+            if not a.ended:
+              a.ended = true
+              ws.close(4000, "enough")
+          of 'A':
+            a.ended = true
+            a.aborted = true
+            ws.abort()
+          of 'P':
+            ws.pauseReading()
+            after(5, proc () {.gcsafe.} = ws.resumeReading())
+            reply(data, kind)
+          of 'L': reply(repeat("0123456789", 3000), WsKind.Binary)
+          of 'D':
+            let copy = data
+            after(3, proc () {.gcsafe.} =
+              {.cast(gcsafe).}: reply(copy, kind))
+          of 'G':
+            ws.ping("from the server")
+            reply(data, kind)
+          else: reply(data, kind)
+    ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
+      {.cast(gcsafe).}:
+        inc a.closes
+        a.code = int(code)
+        doAssert validateUtf8(reason) < 0, "a reason that is not UTF-8"
+
+proc wsFrame(op, flags: int, payload: string, key: int): string =
+  ## As a client sends it: `flags` are FIN and RSV1 to 3.
+  result.add char((flags and 0xF0) or (op and 15))
+  let n = payload.len
+  if n < 126: result.add char(0x80 or n)
+  elif n < 65536: result.add char(0xFE) & char(n shr 8) & char(n and 255)
+  else:
+    result.add char(0xFF)
+    for i in countdown(7, 0): result.add char((n shr (8 * i)) and 255)
+  let mask = [key, 0x5A, 255 - key, 7]
+  for k in mask: result.add char(k)
+  for i, c in payload: result.add char(ord(c) xor mask[i mod 4])
+
+proc readFrames(w: Ws, got: string) =
+  ## What the server sent, strictly.
+  while got.len - w.at >= 2:
+    let (b0, b1) = (ord(got[w.at]), ord(got[w.at + 1]))
+    var p = w.at + 2
+    var n = b1 and 127
+    doAssert (b1 and 128) == 0, "a masked frame from the server"
+    if n >= 126:
+      let size = if n == 126: 2 else: 8
+      if got.len - p < size: return
+      n = 0
+      for _ in 0 ..< size:
+        n = n shl 8 or ord(got[p])
+        inc p
+      doAssert n >= (if size == 2: 126 else: 65536)
+    if got.len - p < n: return
+    var payload = got.substr(p, p + n - 1)
+    w.at = p + n
+    let (op, fin, rsv) = (b0 and 15, (b0 and 128) != 0, b0 and 0x70)
+    when defined(fuzzTrace): echo "server ws: op ", op, " fin ", fin, " len ", n
+    doAssert not w.over, "a frame after the close frame"
+    if op >= 8:
+      doAssert fin and rsv == 0 and n <= 125, "a bad control frame"
+    case op
+    of 0, 1, 2:
+      doAssert (op == 0) == (w.partOf != 0), "fragments out of order"
+      if op != 0:
+        w.partOf = op
+        w.partRsv = rsv == 0x40
+      doAssert rsv == 0 or (rsv == 0x40 and w.packed and op != 0), "reserved bits"
+      w.part.add payload
+      if fin:
+        if w.partRsv:
+          let (status, text) = w.inflator.decompress(w.part, 1_000_000)
+          doAssert status == dsOk, "the client cannot decompress a message"
+          w.part = text
+        doAssert w.partOf == 2 or validateUtf8(w.part) < 0
+        w.got.add ((if w.partOf == 1: WsKind.Text else: WsKind.Binary), move w.part)
+        w.partOf = 0
+    of 8:
+      w.over = true
+      doAssert n != 1
+      w.overCode = if n == 0: 1005 else: ord(payload[0]) shl 8 or ord(payload[1])
+      doAssert w.overCode in 1000 .. 1014 or w.overCode in 3000 .. 4999,
+        "a close code that must not be sent: " & $w.overCode
+      if n > 2: doAssert validateUtf8(payload.substr(2)) < 0
+    of 9: discard
+    of 10:
+      if w.fair: doAssert payload in w.pings, "a pong for no ping"
+    else: doAssert false, "opcode " & $op
+
+const texts = ["hello", "", "Close", "Abort", "Pause", "Large", "Defer", "Gping", "héllo wörld",
+               "\xF0\x9F\x98\x80 smile \xE2\x82\xAC", "a longer text that goes on for a while"]
+
+fuzzMain:
+  if input.len < 3: return
+  var c = Cursor(data: input)
+  let opts = c.nextByte or c.nextByte shl 8
+  let overH2 = (opts and 1) != 0
+  let small = (opts and 2) != 0
+  let cuts = (opts and 4) != 0
+  fuzzStep = [0, 0, 60_000, 3_000_000][opts shr 3 and 3]
+  maxMessage = if (opts and 32) != 0: 200 else: 100_000
+  let offer = ["", "permessage-deflate",
+               "permessage-deflate; client_no_context_takeover; server_no_context_takeover",
+               "permessage-deflate; server_max_window_bits=9"][opts shr 6 and 3]
+  let config = initVortexConfig(
+    numThreads = 1, shutdownGrace = 1, http3 = false, wsCompression = true,
+    maxWsMessageSize = maxMessage, h2StreamWindow = 1_000_000)
+  application = nil
+
+  let w = Ws(fair: true, closed: -1)
+  let p = newPeer(grants = true)
+  var client, other: Client
+  var quiet, waits = 0
+  var waiting = ""                       # for the HTTP/2 window
+  var id = 0'u32
+  var accepted = false
+  var headEnd = 0
+  # Of a message that the client has begun.
+  var open = 0
+  var goodUntil = -1                     # messages before a frame that breaks the rules
+  var cutOff = false                     # the client has broken off, or let time go by
+
+  proc sendRaw(data: string) =
+    if cuts and data.len < 2000:
+      for piece in data.slices(splitSeed(data)): client.toSend.add piece
+    else: client.toSend.add data
+
+  proc sendFrames(data: string) =
+    if overH2: waiting.add data
+    else: sendRaw(data)
+
+  proc message(kind: WsKind, data: string, parts: int, pinged: bool) =
+    if open != 0 or w.closed >= 0: return
+    if data.len > maxMessage: w.fair = false
+    w.sent.add (kind, data)
+    var wire = data
+    var rsv = 0
+    if w.packed and data.len > 0 and parts mod 2 == 1:
+      wire = w.deflator.compress(data)
+      rsv = 0x40
+    let size = max(1, (wire.len + parts - 1) div parts)
+    for i in 0 ..< parts:
+      let piece = wire.substr(i * size, min((i + 1) * size, wire.len) - 1)
+      var flags = if i == parts - 1: 0x80 else: 0
+      if i == 0: flags = flags or rsv
+      sendFrames wsFrame(if i > 0: 0 elif kind == WsKind.Text: 1 else: 2, flags, piece, i)
+      if pinged and i < parts - 1:
+        w.pings.add "between"
+        sendFrames wsFrame(9, 0x80, "between", 1)
+
+  proc step() =
+    let op = c.nextByte
+    case op mod 15
+    of 0, 1, 2: message(WsKind.Text, c.pick(texts), 1 + c.nextByte mod 4, (op and 128) != 0)
+    of 3: message(WsKind.Binary, c.nextBytes(c.nextByte), 1 + c.nextByte mod 6, (op and 128) != 0)
+    of 4: message(WsKind.Binary, repeat(char(c.nextByte), c.nextByte * 400), 1 + c.nextByte mod 3,
+                  (op and 128) != 0)
+    of 5:
+      if w.closed < 0:
+        let data = c.nextBytes(c.nextByte mod 126)
+        w.pings.add data
+        sendFrames wsFrame(9, 0x80, data, 3)
+    of 6:
+      if w.closed < 0: sendFrames wsFrame(10, 0x80, c.nextBytes(c.nextByte mod 126), 3)
+    of 7:                                          # close, with a code that is allowed
+      if w.closed < 0:
+        let code = c.pick([1000, 1001, 1005, 3000, 4999, 1011])
+        w.closed = code
+        sendFrames wsFrame(8, 0x80, if code == 1005: "" else: char(code shr 8) &
+                           char(code and 255) & "bye", 9)
+    of 8: waits = 1 + c.nextByte mod 20
+    of 9:                                          # text from the input
+      let data = c.nextBytes(c.nextByte)
+      if validateUtf8(data) >= 0: w.fair = false
+      message(WsKind.Text, data, 1 + c.nextByte mod 5, false)
+    of 10:                                         # any frame
+      w.fair = false
+      sendFrames wsFrame(c.nextByte, c.nextByte, c.nextBytes(c.nextByte), 0)
+    of 11:                                         # bytes
+      w.fair = false
+      sendFrames c.nextBytes(c.nextByte)
+    of 12:                                         # a break in the connection, or time
+      w.fair = false
+      cutOff = true
+      case c.nextByte mod 4
+      of 0: client.halfClose()
+      of 1: client.close()
+      of 2: fuzzNs += int64(1 + c.nextByte mod 90) * 1_000_000_000
+      else:
+        if overH2: sendRaw frame(3, 0, id, "\0\0\0\8")
+    of 14:                                         # against RFC 6455 in a known way
+      if not w.fair or w.closed >= 0: return
+      w.fair = false
+      goodUntil = w.sent.len
+      sendFrames(case c.nextByte mod 15
+        of 0: wsFrame(1, 0, "ab", 0) & wsFrame(1, 0x80, "x", 1)     # inside another message
+        of 1: wsFrame(0, 0x80, "x", 1)                               # continues nothing
+        of 2: wsFrame(3, 0x80, "x", 1)
+        of 3: wsFrame(11, 0x80, "x", 1)
+        of 4: wsFrame(1, 0xA0, "x", 1)
+        of 5: wsFrame(9, 0x80, repeat('p', 126), 1)
+        of 6: wsFrame(9, 0, "x", 1)
+        of 7: wsFrame(1, 0x80, "a\xFFb", 1)
+        of 8: wsFrame(1, 0x80, "\xED\xA0\x80", 1)                   # a surrogate
+        of 9: wsFrame(1, 0, "\xC0", 1) & wsFrame(0, 0x80, "\xAF", 1) # too long a form
+        of 10: wsFrame(8, 0x80, "\x03\xED", 1)                      # 1005
+        of 11: wsFrame(8, 0x80, "\x03", 1)
+        of 12: wsFrame(8, 0x80, "\x03\xE8\xFF", 1)
+        of 13: "\x81\x02hi"                                         # not masked
+        else: (if w.packed: wsFrame(0xC, 0x80, "", 1) else: wsFrame(1, 0xC0, "x", 1)))
+    else:                                          # another request, next to it
+      if overH2: sendRaw p.request("GET", "/ok", [], last = true)
+
+  serve(config, accept, nil, proc (): bool =
+    if passes == 1:
+      client = newClient(if small: 3000 else: high(int))
+      other = newClient()
+      other.toSend = @["GET /canary HTTP/1.1\r\nHost: canary\r\n\r\n"]
+      if overH2:
+        client.toSend.add connectionPreface & frame(4, 0, 0, "")
+        p.noteSent(client.toSend[0])
+        id = p.nextId
+        p.nextId += 2
+        var hpack = ""
+        for (n, v) in {":method": "CONNECT", ":protocol": "websocket", ":scheme": "http",
+                       ":authority": "a", ":path": "/", "sec-websocket-version": "13"}:
+          hpack.encodeHeader(n, v)
+        if offer.len > 0: hpack.encodeHeader("sec-websocket-extensions", offer)
+        let head = frame(1, 4, id, hpack)
+        p.noteSent(head)
+        p.streams[id].meth = "CONNECT"
+        client.toSend.add head
+      else:
+        client.toSend.add "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n" &
+          "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: chat\r\n" &
+          (if offer.len > 0: "Sec-WebSocket-Extensions: " & offer & "\r\n" else: "") & "\r\n"
+      return true
+    if passes == 2 and small: smallBuffers()
+    client.pass()
+    other.pass()
+
+    var extensions = ""
+    if overH2:
+      p.read(client.got)
+      if p.owed.len > 0:
+        let owed = move p.owed
+        p.noteSent(owed)
+        client.toSend.add owed
+      let s = p.streams[id]
+      if s.status == 200 and not accepted:
+        accepted = true
+        extensions = s.fields.get("sec-websocket-extensions")
+      if s.status != 0: w.readFrames(s.body)
+      if s.ended or s.resetBy >= 0 or p.goaway >= 0: waiting.setLen 0
+      let n = int(max(0, min(min(s.upload, p.upload), int64(min(waiting.len, 16384)))))
+      if n > 0:
+        s.upload -= n
+        p.upload -= n
+        sendRaw frame(0, 0, id, waiting.substr(0, n - 1))
+        waiting = waiting.substr(n)
+    else:
+      if not accepted and "\r\n\r\n" in client.got:
+        accepted = true
+        headEnd = client.got.find("\r\n\r\n") + 4
+        let head = client.got.substr(0, headEnd - 1)
+        doAssert head.startsWith("HTTP/1.1 101 ")
+        doAssert "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in head, "the accept key is wrong"
+        for l in head.splitLines:
+          if l.toLowerAscii.startsWith("sec-websocket-extensions:"): extensions = l
+      if accepted: w.readFrames(client.got.substr(headEnd))
+    if extensions.len > 0:
+      doAssert offer.len > 0, "an extension that nobody offered"
+      w.packed = true
+      w.inflator = initInflator("server_no_context_takeover" in extensions)
+      w.deflator = initDeflator(15, "client_no_context_takeover" in extensions)
+    # A client answers a close.
+    if w.over and w.closed < 0:
+      w.closed = w.overCode
+      if w.fair: sendFrames wsFrame(8, 0x80, "\x03\xE8", 1)
+
+    if client.moved or other.moved or working() or waiting.len > 0: quiet = 0
+    else: inc quiet
+    if passes > 4000:
+      w.fair = false
+      return false
+    if not accepted: return quiet < quietPasses
+    if client.toSend.len > 0 or waiting.len > 0: return true
+    if waits > 0:
+      dec waits
+      return true
+    if not c.done:
+      step()
+      return true
+    quiet < quietPasses)
+
+  if overH2:
+    p.read(client.got)
+    w.readFrames(p.streams[id].body)
+  elif accepted: w.readFrames(client.got.substr(headEnd))
+  doAssert other.got.startsWith("HTTP/1.1 200") and other.got.endsWith("ok"),
+    "the other client was not served"
+  doAssert accepted and application != nil, "the handshake failed"
+  let a = application
+  doAssert a.closes == 1, "onClose was called " & $a.closes & " times"
+  if goodUntil >= 0:
+    doAssert a.got.len <= goodUntil and a.got == w.sent[0 ..< a.got.len],
+      "a message from a frame that breaks the rules, or after it"
+    # Cut off while the application paused, the server has not seen the broken frame.
+    if not a.ended and not cutOff and passes <= 4000:
+      doAssert a.code in [1002, 1007], "onClose says " & $a.code & " for broken frames"
+  if w.fair:
+    doAssert a.got.len <= w.sent.len and a.got == w.sent[0 ..< a.got.len],
+      "the application got other messages than were sent"
+    if not a.ended: doAssert a.got.len == w.sent.len, "messages got lost on the way in"
+    doAssert w.got.len <= a.sent.len and w.got == a.sent[0 ..< w.got.len],
+      "the client got other messages than were sent"
+    if not a.aborted:
+      # What a client may not see: answers after it has closed.
+      if w.closed < 0 or a.ended: doAssert w.got.len == a.sent.len, "messages got lost on the way out"
+      doAssert w.over, "no close frame"
+      if a.ended: doAssert w.overCode == 4000 or w.closed != 4000
+    if w.closed >= 0 and not a.ended and w.overCode notin [1001, 1006]:
+      doAssert a.code == w.closed, "onClose says " & $a.code & " for " & $w.closed
+  if w.packed:
+    w.inflator.close()
+    w.deflator.close()
+  client.close()
+  other.close()

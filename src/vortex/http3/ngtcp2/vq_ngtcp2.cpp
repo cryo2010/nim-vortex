@@ -370,17 +370,27 @@ bool keyed(Engine *e, const char *what, const uint8_t *data, size_t len,
 
 constexpr size_t kCidTag = 6;
 
+#ifdef VORTEX_FUZZ
+// The fuzz targets' ports are whatever the kernel gives them. With them as they are in
+// the ids, an input would not make the same connection twice: see fuzz/h3harness.nim.
+extern "C" uint16_t vortexFuzzPort(uint16_t port);
+#else
+inline uint16_t vortexFuzzPort(uint16_t port) { return port; }
+#endif
+
 // What stands in an id for the client's address and port, and for the port of ours.
 bool addrTag(Engine *e, const void *addr, uint8_t *tag) {
   uint8_t at[20] = {};
-  at[18] = static_cast<uint8_t>(e->cfg.local_port >> 8);
-  at[19] = static_cast<uint8_t>(e->cfg.local_port);
+  const uint16_t ours = vortexFuzzPort(e->cfg.local_port);
+  at[18] = static_cast<uint8_t>(ours >> 8);
+  at[19] = static_cast<uint8_t>(ours);
   const auto *sa = static_cast<const sockaddr *>(addr);
   if (sa && sa->sa_family == AF_INET) {
     const auto *v4 = static_cast<const sockaddr_in *>(addr);
     at[10] = at[11] = 0xff;                    // as a dual-stack socket has it
     memcpy(at + 12, &v4->sin_addr, 4);
-    memcpy(at + 16, &v4->sin_port, 2);
+    const uint16_t port = htons(vortexFuzzPort(ntohs(v4->sin_port)));
+    memcpy(at + 16, &port, 2);
   } else if (sa && sa->sa_family == AF_INET6) {
     const auto *v6 = static_cast<const sockaddr_in6 *>(addr);
     memcpy(at, &v6->sin6_addr, 16);

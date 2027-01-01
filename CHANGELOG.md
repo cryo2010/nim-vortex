@@ -362,6 +362,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A malformed date from a client, such as `If-Modified-Since: Sun, 06 Nov 1994 08:69:37 GMT`
+  or one that stops within its `GMT`, raised a Defect in `std/times`, which ends a server
+  built with `--panics:on`. It is ignored like any other malformed date.
+- An HTTP/1.1 client that sent further requests behind a body before that had arrived in
+  full could have its connection reset without an answer, once more than `maxHeaderSize` +
+  `maxBodySize` of them was there to read at a time. Two uploads in a row, each within the
+  limit, were enough. The further requests now wait their turn.
+- A `Range` with numbers such as `1_0` or `+3` is malformed and ignored, and one that ends
+  past the largest 64-bit number goes to the end of the file instead of being ignored.
+- A chunked HTTP/1.1 request could carry a trailer line over `maxHeaderSize` if it arrived
+  in one piece. It gets a `431`, as in several. The status of a line that is both too long
+  and malformed no longer depends on that either.
+- An IPv4-mapped IPv6 entry in `trustedProxies`, such as `::ffff:10.0.0.1` or
+  `::ffff:10.0.0.0/104`, matched nobody. It means the IPv4 addresses.
 - An async handler or `ws.doAsync` body that waits for `ws.onDrain` ends when its client
   goes or never reads. Nobody called it then, so the body stayed for good and kept its
   place among the running handlers: a few of them on one HTTP/2 connection could use up

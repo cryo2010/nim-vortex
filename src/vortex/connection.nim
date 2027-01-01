@@ -3,10 +3,11 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[atomics, locks, options, uri, tables, json, hashes, monotimes,
+import std/[atomics, locks, options, uri, tables, json, hashes,
             sets, deques]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
+import ./clock
 import ./http1/parser
 import ./lifecycle
 import ./oplog
@@ -770,7 +771,7 @@ type
                                         ## (loop-thread only, precomputed once)
     nowSec*: int64            ## coarse monotonic seconds, as of the event being
                               ## handled. A timeout that starts now: deadlineIn
-    turnEnds*: int64          ## getMonoTime ticks until which the connection the
+    turnEnds*: int64          ## monoNs until which the connection the
                               ## loop is busy with may go on, see turnOver
     phaseEnds*: int64         ## see beginTurn
     turnAsked: int64          ## when turnOver last read the clock,
@@ -1368,22 +1369,22 @@ proc conn*(core: ptr LoopCore, fd: int32, gen: uint32): ptr Connection =
 
 # --- the clock --------------------------------------------------------------
 
-when defined(linux):
+when defined(linux) and not defined(vortexFuzz):
   const clockMonotonicCoarse = posix.ClockId(6)
     ## CLOCK_MONOTONIC_COARSE (Linux 2.6.32+, stable kernel ABI value 6): a
     ## cheaper, vDSO-served monotonic clock. Only whole seconds are needed, so
     ## its coarser (~jiffy) resolution is irrelevant; this avoids the finer
     ## CLOCK_MONOTONIC read getMonoTime() does. Hardcoding the value (vs importing
     ## the C macro) keeps it independent of feature-test macros. Falls back to
-    ## getMonoTime if the call ever fails.
+    ## monoNs if the call ever fails.
   proc monoSec*(): int64 {.inline.} =
     var ts: posix.Timespec
     if posix.clock_gettime(clockMonotonicCoarse, ts) == 0:
       return int64(clong(ts.tv_sec))
-    getMonoTime().ticks div 1_000_000_000
+    monoNs() div 1_000_000_000
 else:
   proc monoSec*(): int64 {.inline.} =
-    getMonoTime().ticks div 1_000_000_000
+    monoNs() div 1_000_000_000
 
 const
   turnNs = 2_000_000
@@ -1404,17 +1405,17 @@ proc startTurn(core: ptr LoopCore, now: int64) {.inline.} =
 
 proc beginPhase*(core: ptr LoopCore) =
   ## The first turn begins with it.
-  let now = getMonoTime().ticks
+  let now = monoNs()
   core.phaseEnds = now + phaseNs
   core.startTurn(now)
 
 proc beginTurn*(core: ptr LoopCore) =
   ## The loop turns to the next connection: from now on `turnOver` tells when that
   ## has had its share.
-  core.startTurn(getMonoTime().ticks)
+  core.startTurn(monoNs())
 
 proc phaseOver*(core: ptr LoopCore): bool =
-  getMonoTime().ticks >= core.phaseEnds
+  monoNs() >= core.phaseEnds
 
 const
   quickNs = 100_000
@@ -1423,7 +1424,7 @@ const
     ## Most of them that go by between two looks at the clock.
 
 proc askClock(core: ptr LoopCore): bool =
-  let now = getMonoTime().ticks
+  let now = monoNs()
   core.turnStep = if now - core.turnAsked < quickNs: min(2 * core.turnStep, quickUnits)
                   else: 1
   core.turnSkip = core.turnStep - 1
@@ -2027,16 +2028,16 @@ proc isSlow*(core: ptr LoopCore): bool {.inline.} =
 
 proc noteSlow*(core: ptr LoopCore) =
   ## Called ahead of an addition.
-  if not core.isSlow: core.slowAt = getMonoTime().ticks + slowNs
+  if not core.isSlow: core.slowAt = monoNs() + slowNs
 
 proc slowWait*(core: ptr LoopCore): int =
   ## Milliseconds until they are due.
-  int(clamp((core.slowAt - getMonoTime().ticks + 999_999) div 1_000_000, 0, 1000))
+  int(clamp((core.slowAt - monoNs() + 999_999) div 1_000_000, 0, 1000))
 
 proc runSlow*(core: ptr LoopCore,
               kick: proc (core: ptr LoopCore): int {.nimcall, raises: [], gcsafe.}) =
-  if not core.isSlow or getMonoTime().ticks < core.slowAt: return
-  core.slowAt = getMonoTime().ticks + slowNs
+  if not core.isSlow or monoNs() < core.slowAt: return
+  core.slowAt = monoNs() + slowNs
   if core.slowKicks.len > 0:
     let others = move core.drainKicks
     core.drainKicks = move core.slowKicks

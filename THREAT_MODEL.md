@@ -146,8 +146,6 @@ These are future work, not open holes:
   `newRateLimiter` for one that holds for the whole process.
 - **OCSP stapling is static:** a configured response is stapled but not refreshed
   automatically; rotate it yourself.
-- **No persisted fuzz corpus:** the libFuzzer harnesses run in CI, but each run
-  starts from the small seed corpus rather than a growing OSS-Fuzz-style corpus.
 - **Observability hooks pending:** no built-in request/lifecycle logging or
   metrics callbacks yet (relevant to Repudiation).
 
@@ -177,12 +175,15 @@ Security behavior is covered at several levels.
 - **Sanitizers.** AddressSanitizer + UBSan over the test suite, and
   ThreadSanitizer over the handler-race and blocking-request stress
   (`testrace`).
-- **Fuzzing.** Coverage-guided libFuzzer harnesses in `fuzz/` for the decoders
-  that consume untrusted bytes: `fuzz_http1` (whole-buffer and split feed, to
-  exercise resumability), `fuzz_hpack` (across multiple blocks so dynamic-table
-  state carries between inputs), and `fuzz_wsdeflate`. They build with clang and
-  `-fsanitize=fuzzer,address`, with Nim's bound/overflow checks on and
-  `-d:useMalloc` so ASan sees Nim allocations. (QPACK is no longer fuzzed here:
-  it moved to nghttp3 with the ngtcp2 migration.) Run with `nimble fuzz`.
+- **Fuzzing.** Coverage-guided libFuzzer targets in `fuzz/`, with ASan, UBSan and
+  Nim's own checks, for everything that consumes untrusted bytes: the parsers and
+  decoders (HTTP/1.1, HPACK, WebSocket frames and compression, the PROXY header,
+  field values, bodies), the router and static files, and whole HTTP/1.1, HTTP/2,
+  HTTP/3 and WebSocket connections through the real event loop, down to QUIC
+  datagrams. They check behavior too: request boundaries, flow control, no header
+  injection, nothing served from outside the directory. CI runs them briefly on each
+  pull request and for 30 minutes per target every night, from a corpus that is kept.
+  What is inside OpenSSL, ngtcp2 and nghttp3 (QPACK, for one) is left to their own
+  fuzzers. See `fuzz/README.md`.
 
 Run the suite with `bash tests/run.sh` (or `nimble test`).

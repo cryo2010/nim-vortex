@@ -85,6 +85,9 @@ app.get("/accept", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, "ok"))
 app.post("/early", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http403, "no"), streaming = true)
+app.post("/count", proc (req: Request, res: Response) {.gcsafe.} =
+  calls.atomicInc
+  res.send(Http200, "got " & $req.body.len))
 app.get("/size/:n", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, repeat('w', parseInt(req.param("n")))))
 app.get("/cut/:how/:n", proc (req: Request, res: Response) {.gcsafe.} =
@@ -116,9 +119,11 @@ proc get(path: string, extra = ""): string =
 const upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
   "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
 
-proc serve(tls = false, writeTimeout = 30, hook = false, grace = 1): Vortex =
+proc serve(tls = false, writeTimeout = 30, hook = false, grace = 1,
+           maxBody = 1024 * 1024): Vortex =
   var cfg = initVortexConfig(numThreads = 1, workerThreads = 2,
-                             writeTimeout = writeTimeout, shutdownGrace = grace)
+                             writeTimeout = writeTimeout, shutdownGrace = grace,
+                             maxBodySize = maxBody)
   if tls:
     cfg.certFile = cert
     cfg.keyFile = key
@@ -237,19 +242,21 @@ suite "a response that is cut leaves the ones before it whole (#544)":
     var srv = serve()
     # Some of the response before it has to wait in the server, or that has nothing
     # to hold. Linux doubles both sizes.
-    let s = smallWindow(srv.port, 8 * 1024)
-    s.send(get("/narrow") & get("/size/60000") & get("/cut/abort/4000000"))
-    var h = held(srv.port)
-    for _ in 0 ..< 100:
-      if calls.load == 0 and h.output in 1 .. 70_000: break
-      sleep(20)
-      h = held(srv.port)
+    var h: Held
+    for _ in 0 ..< 10:
+      let s = smallWindow(srv.port, 8 * 1024)
+      s.send(get("/narrow") & get("/size/60000") & get("/cut/abort/4000000"))
+      for _ in 0 ..< 50:
+        h = held(srv.port)
+        if h.output in 1 .. 70_000: break
+        sleep(20)
+      let got = s.recvUntilClose(10_000)
+      let whole = "\r\n\r\n" & repeat('w', 60_000) in got
+      check whole
+      s.close()
+      if h.output > 0: break               # macOS now and then takes all of it at once
     checkpoint $h
     check h.output in 1 .. 70_000
-    let got = s.recvUntilClose(10_000)
-    let whole = "\r\n\r\n" & repeat('w', 60_000) in got
-    check whole
-    s.close()
     srv.close()
 
 suite "a client that pipelines and does not read costs one response (#453)":
@@ -469,6 +476,39 @@ suite "pipelined requests that had to wait (#453)":
     let got = s.recvAvailable(20_000) & s.recvUntilClose(1000)
     check got.endsWith("no")               # the rest is that body, not a request
     check calls.load == 50
+    s.close()
+    srv.close()
+
+  test "requests behind a body that comes in pieces, more than one may be long":
+    # With all that it had received over maxHeaderSize + maxBodySize, the server took
+    # them for one request that is too large, and reset the connection.
+    for tls in [false, true]:
+      var srv = serve(tls, maxBody = 20_000)
+      let post = "POST /count HTTP/1.1\r\nHost: x\r\nContent-Length: 20000\r\n\r\n" &
+                 repeat('b', 20_000)
+      let (first, rest) = (post[0 ..< 1000], post[1000 .. ^1] & post.repeat(9) &
+                           get("/", "Connection: close\r\n"))
+      proc converse[T](s: T) =
+        s.send(first)
+        sleep(100)                         # the server has the head, and waits
+        s.send(rest)
+        let got = s.recvUntilClose()
+        check got.count("got 20000") == 10
+        check got.endsWith("ok")
+        check calls.load == 11
+        s.close()
+      if tls: converse(connectTls(srv.port))
+      else: converse(connectTimeout(srv.port, 20_000))
+      srv.close()
+
+  test "a body over the limit gets its answer, whatever follows it":
+    var srv = serve(maxBody = 1000)
+    let s = connectTimeout(srv.port, 20_000)
+    s.send("POST /count HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n")
+    sleep(100)
+    s.send("aaaaa\r\n" & ("400\r\n" & repeat('b', 1024) & "\r\n").repeat(100))
+    check s.recvUntilClose(5000).startsWith("HTTP/1.1 413")
+    check calls.load == 0
     s.close()
     srv.close()
 

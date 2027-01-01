@@ -24,6 +24,7 @@ proc cBegin(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.import
 proc cCopies(p: pointer, n: cint) {.importc: "h3c_copies", cdecl.}
 proc cPathLimit(p: pointer, n: csize_t): csize_t {.importc: "h3c_path_limit", cdecl.}
 proc cStateless(p: pointer): cint {.importc: "h3c_stateless", cdecl.}
+proc cGrow(p: pointer, id: clonglong, n: uint64) {.importc: "h3c_grow", cdecl.}
 proc cAim(p: pointer, port: cint) {.importc: "h3c_aim", cdecl.}
 proc cHandshaked(p: pointer): cint {.importc: "h3c_handshaked", cdecl.}
 proc cMove(p: pointer, newCid: cint): cint {.importc: "h3c_move", cdecl.}
@@ -104,7 +105,16 @@ proc openUni*(c: H3Raw): int64 = cOpen(c.p, 1)
 proc closed*(c: H3Raw): int64 = cClosed(c.p)
   ## The code the server closed the connection with, -1 while it is open.
 
+proc h3Begin*(port: int, window = 0, uniWindow = 1 shl 20): H3Raw =
+  ## Like h3Connect, but nothing is sent yet. `poll` does the handshake; the control
+  ## stream is the caller's business.
+  result = H3Raw(p: cBegin(cint(port), uint64(window), uint64(uniWindow), 1), control: -1)
+  doAssert result.p != nil
+
 proc poll*(c: H3Raw, ms = 10) = discard cPoll(c.p, cint(ms))
+
+proc tryOpen*(c: H3Raw): int64 = cOpen(c.p, 0)
+  ## A request stream, -1 while the server allows none.
 
 proc open*(c: H3Raw): int64 =
   ## Waits for the server to allow another stream.
@@ -195,6 +205,14 @@ proc received*(c: H3Raw, id: int64): string =
   ## The bytes that have arrived on the stream.
   result = newString(int(cInLen(c.p, id)))
   if result.len > 0: copyMem(addr result[0], cIn(c.p, id), result.len)
+
+proc receivedLen*(c: H3Raw, id: int64): int = int(cInLen(c.p, id))
+proc ended*(c: H3Raw, id: int64): bool = cFin(c.p, id) != 0
+  ## Has the server ended the stream?
+proc grow*(c: H3Raw, id: int64, n: int) = cGrow(c.p, id, uint64(n))
+  ## Take `n` more bytes on the stream, of a client with a `window`.
+proc resetCode*(c: H3Raw, id: int64): int64 = cReset(c.p, id)
+  ## The code of its RESET_STREAM, -1 without one.
 
 proc answer*(c: H3Raw, id: int64): Answer =
   ## What has arrived on the stream.

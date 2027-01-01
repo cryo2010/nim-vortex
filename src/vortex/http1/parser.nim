@@ -386,10 +386,12 @@ proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
         if dataEnd - p.reqStart > limits.maxHeaderSize:
           return p.fail(if p.phase == ppReqLine: Http414 else: Http431)
         return prNeedMore
-      if nl == p.pos or buf[nl-1] != '\r': return p.fail(Http400)
-      let lineEnd = nl - 1   # exclusive end, before CR
+      # Before anything else, so that a line over the limit gets the same answer
+      # whether it arrives whole or, as above, in pieces.
       if nl - p.reqStart > limits.maxHeaderSize:
         return p.fail(if p.phase == ppReqLine: Http414 else: Http431)
+      if nl == p.pos or buf[nl-1] != '\r': return p.fail(Http400)
+      let lineEnd = nl - 1   # exclusive end, before CR
       if p.phase == ppReqLine:
         if lineEnd == p.pos:
           # Tolerate a stray CRLF before the request line (RFC 9112 2.2).
@@ -511,6 +513,7 @@ proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
       if nl < 0:
         if dataEnd - p.pos > limits.maxHeaderSize: return p.fail(Http431)
         return prNeedMore
+      if nl - p.pos > limits.maxHeaderSize: return p.fail(Http431)
       if nl == p.pos or buf[nl-1] != '\r': return p.fail(Http400)
       let lineEnd = nl - 1        # exclusive end, before CR
       if lineEnd == p.pos:

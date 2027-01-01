@@ -12,10 +12,10 @@ tests/t*
 !tests/t*.nims
 tests/websocket_deflate
 !tests/websocket_deflate.nim
-fuzz/fuzz_http1
-fuzz/fuzz_hpack
-fuzz/fuzz_qpack
+# what fuzzing leaves (the committed starting inputs are in fuzz/seeds)
 fuzz/corpus/
+fuzz/findings/
+fuzz/coverage/
 crash-*
 conformance/redbot_server
 conformance/reports/

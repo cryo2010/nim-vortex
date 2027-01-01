@@ -161,8 +161,8 @@ proc isTrustedProxy*(peer: string, trusted: openArray[string]): bool =
   ## True if `peer` (a direct-peer IP string) is allowed to supply a PROXY
   ## header. An empty `trusted` list trusts any direct peer -- only safe when the
   ## listener is not publicly reachable (the LB is the sole ingress). Entries are
-  ## plain IPs or CIDR ranges (`10.0.0.0/8`, `2001:db8::/32`); IPv4-mapped IPv6
-  ## peers are matched against IPv4 entries.
+  ## plain IPs or CIDR ranges (`10.0.0.0/8`, `2001:db8::/32`). An IPv4-mapped IPv6
+  ## address, `::ffff:10.0.0.1`, is the IPv4 one, as the peer and in an entry.
   if trusted.len == 0: return true
   var pip: IpAddress
   try: pip = toV4(parseIpAddress(peer))
@@ -173,10 +173,14 @@ proc isTrustedProxy*(peer: string, trusted: openArray[string]): bool =
     try:
       if '/' in e:
         let slash = e.rfind('/')
-        let net = parseIpAddress(e[0 ..< slash])
-        let bits = parseInt(e[slash + 1 .. ^1])
+        let given = parseIpAddress(e[0 ..< slash])
+        let net = toV4(given)
+        var bits = parseInt(e[slash + 1 .. ^1])
+        if net.family != given.family:
+          if bits < 96: continue         # more than the mapped addresses: no IPv4 range
+          bits -= 96
         if inNetwork(pip, net, bits): return true
-      elif parseIpAddress(e) == pip:
+      elif toV4(parseIpAddress(e)) == pip:
         return true
     except ValueError, OverflowDefect:
       continue

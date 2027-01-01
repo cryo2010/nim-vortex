@@ -13,7 +13,8 @@
 ## set of buckets for the whole process: the limit holds however many loops
 ## there are, at the cost of a lock (split over the keys) per call.
 
-import std/[tables, hashes, monotimes, locks, atomics, math]
+import std/[tables, hashes, locks, atomics, math]
+import ./clock
 import ./entropy
 import nimcrypto/sha2
 
@@ -97,7 +98,7 @@ proc rateLimit*(key: string, ratePerSec: float, burst: int): bool =
   ##
   ## Per loop thread; see `newRateLimiter` for a limit shared by all loops.
   if disabled(ratePerSec, burst): return true
-  let now = getMonoTime().ticks
+  let now = monoNs()
   let id = BucketId(key: storedKey(key), ratePerSec: ratePerSec, burst: burst)
   # Lazy prune: drop full (idle) buckets so memory stays bounded under many keys.
   if buckets.len > 0 and now - lastPrune >= pruneIntervalNs: pruneStale(now)
@@ -252,7 +253,7 @@ proc allow*(limiter: RateLimiter, key: string): bool =
   let slot = h and st.slotMask
   acquire(sh.lock)
   defer: release(sh.lock)
-  let now = getMonoTime().ticks         # under the lock, so it never runs back
+  let now = monoNs()                    # under the lock, so it never runs back
   if sh.count > 0 and now - sh.lastPrune >= pruneIntervalNs:
     pruneShard(st, sh, now)
   var n = find(sh.slots[slot], h, stored)

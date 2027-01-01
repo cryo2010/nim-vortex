@@ -121,6 +121,16 @@ suite "PROXY protocol":
     check rawIp(srvA.port, "PROXY TCP6 2001:DB8::1 2001:db8::2 0 65535\r\n") ==
       "2001:db8::1"
 
+  test "IPv4-mapped addresses are IPv4 ones, as peers and in trustedProxies":
+    for entry in ["10.1.2.3", "10.0.0.0/8", "::ffff:10.1.2.3", "::ffff:10.0.0.0/104"]:
+      for peer in ["10.1.2.3", "::ffff:10.1.2.3"]:
+        check isTrustedProxy(peer, [entry])
+      check not isTrustedProxy("11.1.2.3", [entry])
+      check not isTrustedProxy("2001:db8::1", [entry])
+    check not isTrustedProxy("10.1.2.3", ["::/0"])        # as before, IPv6 only
+    check isTrustedProxy("2001:db8::1", ["::/0"])
+    check not isTrustedProxy("10.1.2.3", ["::ffff:0.0.0.0/95"])
+
   test "the parser needs no more than it is given":
     let whole = v2(60_000)
     check parseProxyHeader(whole.toOpenArray(0, proxyPeek - 1)) ==

@@ -517,15 +517,44 @@ jobs:
         run: sh conformance/h1spec/run.sh
 
   fuzz:
+    # Every seed once, then a short look for something new. fuzz.yml does the long runs.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [http1, http2, http3, ws, fields, decode, routing]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image
+        run: >-
+          docker build -f fuzz/Dockerfile -t vortex-fuzz
+          --build-arg BASE=archlinux:latest .
+      - name: Replay the seeds
+        run: docker run --rm -e VORTEX_FUZZ_MODE=replay vortex-fuzz ${{ matrix.group }}
+      - name: Fuzz for 2 minutes per target
+        run: |
+          mkdir -p fuzz/findings
+          docker run --rm -v "$PWD/fuzz/findings:/vortex/fuzz/findings" \
+            -e VORTEX_FUZZ_SECONDS=120 -e VORTEX_FUZZ_JOBS=4 -e VORTEX_FUZZ_INTENSITY=light \
+            vortex-fuzz ${{ matrix.group }}
+      - name: Keep what was found
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-findings-${{ matrix.group }}
+          path: fuzz/findings
+          if-no-files-found: ignore
+
+  fuzz-selftest:
+    # Does the runner report a bug when there is one?
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Fuzz the parser/HPACK decoders
-        # 30s per target; a crash writes a reproducer and exits non-zero.
-        run: |
+      - run: bash fuzz/report_test.sh
+      - run: |
           docker build -f fuzz/Dockerfile -t vortex-fuzz \
             --build-arg BASE=archlinux:latest .
-          docker run --rm -e DUR=30 vortex-fuzz
+          docker run --rm --entrypoint bash vortex-fuzz fuzz/selftest.sh
 
   # The Autobahn job is paused: it runs ~11 min per PR, dominated by the
   # permessage-deflate cases (12-13 are ~96% of the case time). The harness

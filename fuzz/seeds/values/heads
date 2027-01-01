@@ -1,0 +1,8 @@
+:method=GET
+:scheme=https
+:path=/a?b
+:authority=a.example:443
+host=a.example
+cookie=a=1
+cookie=b=2
+te=trailers

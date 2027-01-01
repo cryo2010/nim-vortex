@@ -4,7 +4,8 @@
 ## A leaf module: settings and the protocol codecs both import it, so it knows
 ## neither a `Request` nor a connection.
 
-import std/[times, monotimes, strutils]
+import std/[times, strutils]
+import ./clock
 
 type
   HttpProtocol* {.pure.} = enum
@@ -80,7 +81,7 @@ func header*(info: RequestInfo, name: string): string =
     if cmpIgnoreCase(n, name) == 0: return v
 
 proc newRequestLife*(): RequestLife =
-  RequestLife(started: getMonoTime().ticks)
+  RequestLife(started: monoNs())
 
 proc setTarget*(info: var RequestInfo, target: string) =
   ## Split a raw request target into path and query.
@@ -119,4 +120,4 @@ proc conclude*(life: RequestLife, outcome: RequestOutcome) =
   life.over = true
   life.info.outcome = outcome
   life.info.duration = initDuration(
-    nanoseconds = getMonoTime().ticks - life.started)
+    nanoseconds = monoNs() - life.started)

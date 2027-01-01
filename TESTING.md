@@ -42,7 +42,10 @@ docker run --rm -v "$PWD:/vortex:ro" fedora:43 sh /vortex/tests/packaging/distro
 
 # Docker conformance / load (each builds images and exits non-zero on failure):
 nimble h1spec h2spec h3spec h3websocket autobahn redbot \
-       zap testssl h2load h3load interop brotli fuzz
+       zap testssl h2load h3load interop brotli
+
+# Fuzzing (Docker), a minute per target
+nimble fuzz            # or fuzzHttp1 fuzzHttp2 fuzzHttp3 fuzzWs fuzzFields fuzzDecode fuzzRouting
 
 # Stress soaks (pass/fail, checksum-verified; Docker):
 nimble stressRequests stressWs stressSse stressStreamUpload stressStreamDownload
@@ -511,9 +514,24 @@ is now the per-workload soaks above.) See `conformance/stress/README.md`.
 
 ## Fuzzing
 
-| Task | CI | Verifies |
-|------|----|----------|
-| `nimble fuzz` | **yes** (`fuzz`) | libFuzzer targets over the HTTP/1.1 parser, the HPACK decoder and the WebSocket permessage-deflate path (30s per target in CI); a crash writes a reproducer and exits non-zero. |
+libFuzzer with AddressSanitizer and UBSan over everything that takes bytes from a client: the
+parsers and decoders, and whole HTTP/1.1, HTTP/2, HTTP/3 and WebSocket connections through the
+event loop. Each target compares with a model or a second implementation, so it finds wrong
+answers as well as crashes.
+
+| Task | Fuzzes |
+|------|--------|
+| `nimble fuzz` | every target, or those in `VORTEX_FUZZ_TARGET` |
+| `nimble fuzzHttp1`, `fuzzHttp2`, `fuzzHttp3`, `fuzzWs` | one protocol: its parsers and a connection |
+| `nimble fuzzFields` | field values, the PROXY header, response heads |
+| `nimble fuzzDecode` | gzip, brotli, zstd, multipart, JSON |
+| `nimble fuzzRouting` | the router and static files |
+
+Knobs: `VORTEX_FUZZ_SECONDS` (per target, 60), `VORTEX_FUZZ_INTENSITY` (`light`, `normal`,
+`deep`), `VORTEX_FUZZ_JOBS`, `VORTEX_FUZZ_MODE` (`run`, `replay`, `merge`, `coverage`,
+`minimize`). CI replays the seeds and fuzzes for 2 minutes per target on each pull request
+(`fuzz`, `fuzz-selftest`), and for 30 minutes per target every night (`fuzz.yml`), which opens an
+issue for what it finds. See `fuzz/README.md`.
 
 ---
 

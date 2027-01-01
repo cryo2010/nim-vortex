@@ -71,11 +71,16 @@ struct Client {
   }
 };
 
+#ifdef VORTEX_FUZZ
+extern "C" uint64_t vortexFuzzNow(void);   // the clock of fuzz/h3harness.nim
+uint64_t now() { return vortexFuzzNow(); }
+#else
 uint64_t now() {
   return static_cast<uint64_t>(
       std::chrono::steady_clock::now().time_since_epoch() /
       std::chrono::nanoseconds(1));
 }
+#endif
 
 thread_local Client *reading = nullptr;   // the one whose packets are decrypted
 
@@ -430,6 +435,11 @@ void h3c_abandon(void *p, long long id, unsigned long long code) {
   auto *c = static_cast<Client *>(p);
   c->streams[id].stopped = true;
   ngtcp2_conn_shutdown_stream(c->conn, 0, id, code);
+}
+
+// Let the server send `n` more bytes on a stream, for a client with a `window`.
+void h3c_grow(void *p, long long id, uint64_t n) {
+  ngtcp2_conn_extend_max_stream_offset(static_cast<Client *>(p)->conn, id, n);
 }
 
 // Whether a stateless reset ended the connection.

@@ -16,7 +16,7 @@ and, in detail, how to run the tests and benchmarks.
   when compiling a single test file by hand.
 - **Docker** for the manual conformance and fuzz checks (`nimble redbot`,
   `nimble fuzz`), which package their toolchains in an image. Both also
-  have host-only paths (`sh conformance/run.sh`, `sh fuzz/run.sh`) if you
+  have host-only paths (`sh conformance/run.sh`, `bash fuzz/run.sh`) if you
   would rather not use Docker.
 
 vortex is developed and tested on Linux and macOS. Windows is not yet
@@ -91,26 +91,16 @@ h2spec -t -k -p <port>
 
 vortex passes 145/146 (1 skipped, 0 failed).
 
-**Fuzzing.** Fuzz the HTTP/1.1 parser and the HPACK / QPACK decoders with
-libFuzzer. The simplest path needs only Docker:
+**Fuzzing.** If you change code that reads what a client sends, fuzz it. This needs only
+Docker:
 
 ```sh
-nimble fuzz             # build an image with clang + libFuzzer, fuzz each target
+nimble fuzz                                                  # every target, a minute each
+VORTEX_FUZZ_TARGET=hpack,h2conn VORTEX_FUZZ_SECONDS=600 nimble fuzz
 ```
 
-`fuzz/Dockerfile` bundles clang and the libFuzzer runtime, fuzzes each
-target for 30s by default, and exits non-zero on a crash. Override the
-duration or pick targets on the `docker run`:
-
-```sh
-docker run --rm -e DUR=120 vortex-fuzz      # 120s per target
-docker run --rm vortex-fuzz hpack           # a single target
-```
-
-On a host with clang and compiler-rt (the libFuzzer runtime) you can skip
-Docker with `sh fuzz/run.sh` (`DUR=60 sh fuzz/run.sh`, or a target name to
-narrow it). Apple clang does not ship libFuzzer, so macOS hosts want the
-Docker path or Homebrew LLVM.
+The last line of the output is the verdict. `fuzz/README.md` has the targets, the settings, and
+what to do with a finding.
 
 ### Benchmarks
 

@@ -1,0 +1,20 @@
+# The fuzz targets: name, group (`nimble fuzz<Group>`), image (always fuzz/Dockerfile; the
+# column is there because navi has more than one). run.sh, vortex.nimble and the CI
+# workflows all read this list.
+h1         http1    base
+hpack      http2    base
+wsframe    ws       base
+wsdeflate  ws       base
+proxy      fields   base
+inflate    decode   base
+multipart  decode   base
+json       decode   base
+h1conn     http1    base
+h2conn     http2    base
+wsconn     ws       base
+values     fields   base
+response   fields   base
+router     routing  base
+static     routing  base
+h3conn     http3    base
+quic       http3    base
