@@ -191,14 +191,51 @@ task testrace, "ThreadSanitizer regressions for the cross-thread races":
          "--passC:-fsanitize=thread --passL:-fsanitize=thread --debugger:native " &
          "-p:src -o:tests/" & t & " tests/" & t & ".nim"
 
-task fuzz, "Fuzz the HTTP/1.1 parser / HPACK / ws-deflate in Docker (needs docker)":
-  # The Dockerfile bundles clang + the libFuzzer runtime; the image's
-  # default base is arm64, so override it on x86_64 hosts. Fuzzes each
-  # target for 30s (override with `-e DUR=<seconds>` on the docker run).
+# Fuzzing, in Docker as libFuzzer does not come with macOS's clang. A task for all targets
+# and one per group; VORTEX_FUZZ_TARGET picks single ones. Knobs: VORTEX_FUZZ_{TARGET,
+# SECONDS,INTENSITY,JOBS,MODE,SEED,INPUT} and VORTEX_RUN_ID, which keeps runs at the same
+# time apart. The corpus, what was found and the coverage reports stay in fuzz/. The last
+# line of the output is the verdict. See fuzz/README.md.
+proc runFuzz(targets = "") =
+  var id = ""
+  for ch in getEnv("VORTEX_RUN_ID"):
+    if ch in {'a'..'z', 'A'..'Z', '0'..'9', '_', '-'}: id.add ch.toLowerAscii
+  let name = "vortex-fuzz" & (if id.len > 0: "-" & id else: "")
   let base =
     if hostCPU == "amd64": " --build-arg BASE=archlinux:latest" else: ""
-  exec "docker build -f fuzz/Dockerfile -t vortex-fuzz" & base & " ."
-  exec "docker run --rm vortex-fuzz"
+  exec "docker build -f fuzz/Dockerfile -t " & name & base & " ."
+  var run = "docker run --rm --stop-timeout 60"     # time to save the corpus
+  if id.len > 0: run.add " --name " & name
+  for dir in ["corpus", "findings", "coverage"]:
+    mkDir "fuzz/" & dir
+    run.add " -v \"" & getCurrentDir() & "/fuzz/" & dir & ":/vortex/fuzz/" & dir & "\""
+  for knob in ["TARGET", "SECONDS", "INTENSITY", "JOBS", "MODE", "SEED", "INPUT"]:
+    if existsEnv("VORTEX_FUZZ_" & knob): run.add " -e VORTEX_FUZZ_" & knob
+  exec run & " " & name & " " & targets
+
+task fuzz, "Fuzz every target, or those in VORTEX_FUZZ_TARGET (Docker)":
+  runFuzz()
+
+task fuzzHttp1, "Fuzz HTTP/1.1: the parser, and a connection through the event loop (Docker)":
+  runFuzz("http1")
+
+task fuzzHttp2, "Fuzz HTTP/2: HPACK, and a connection through the event loop (Docker)":
+  runFuzz("http2")
+
+task fuzzHttp3, "Fuzz HTTP/3: streams over QUIC, and the datagrams themselves (Docker)":
+  runFuzz("http3")
+
+task fuzzWs, "Fuzz WebSocket: frames, compression, and a connection (Docker)":
+  runFuzz("ws")
+
+task fuzzFields, "Fuzz field values, the PROXY header and response heads (Docker)":
+  runFuzz("fields")
+
+task fuzzDecode, "Fuzz body decoding: gzip, brotli, zstd, multipart, JSON (Docker)":
+  runFuzz("decode")
+
+task fuzzRouting, "Fuzz the router and static files (Docker)":
+  runFuzz("routing")
 
 task redbot, "HTTP conformance check with REDbot in Docker (needs docker)":
   # The Dockerfile bundles Nim + REDbot; the image's default base is
