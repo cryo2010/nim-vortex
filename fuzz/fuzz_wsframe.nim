@@ -3,6 +3,7 @@
 ## The input is what a client sends. Frames come out the same however it arrives, a payload
 ## is never over the limit, a broken or too large frame ends it, and both directions of
 ## vortex's framing agree with a second, simple implementation here.
+from std/strutils import repeat
 import vortex/websocket/frames
 include ./fuzzlib
 
@@ -75,10 +76,23 @@ fuzzMain:
     doAssert readServer(sent) == f, "sent differently"
   doAssert parseAll(again, @[], maxPayload).frames == whole.frames, "read differently"
 
-  # A frame with the whole input as its payload, for the long lengths.
-  let big = WsFrame(fin: true, opcode: opBinary, payload: wire)
-  let parsed = parseAll(big.masked([1'u8, 2, 3, 4]), @[], wire.len)
+  # A frame with the whole input as its payload, for the long lengths. No input is so long
+  # that it needs 64 bits for that: now and then it is repeated up to 65534 bytes or more.
+  var payload = wire
+  if (ord(input[0]) and 0x3C) == 0x3C and wire.len > 0:
+    payload = wire.repeat(65535 div wire.len + 1)
+    payload.setLen 65534 + ord(input[0]) shr 6
+  let big = WsFrame(fin: true, opcode: opBinary, payload: payload)
+  let parsed = parseAll(big.masked([1'u8, 2, 3, 4]), @[], payload.len)
   doAssert parsed.frames == @[big], "a masked payload is read wrongly"
+  doAssert parseAll(big.masked([1'u8, 2, 3, 4]), @[], payload.len - 1).last == wpTooBig or
+    payload.len == 0, "a payload over the limit"
+  var sent = ""
+  sent.appendFrame(opBinary, payload)
+  doAssert readServer(sent) == big, "a long frame is sent differently"
   var close = ""
   close.appendClose(1000, wire)
   doAssert readServer(close).payload.len <= 125
+  close.setLen 0
+  close.appendClose(closeNoStatus, wire)
+  doAssert close == "\x88\0", "a close frame with no status has a payload"
