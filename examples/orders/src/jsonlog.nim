@@ -13,10 +13,24 @@ var
   dropped: Atomic[int]
   writer: Thread[void]
 
+proc isUtf8(s: string): bool =
+  ## Strictly: std's check lets surrogates, some long forms and what is above U+10FFFF
+  ## pass.
+  if validateUtf8(s) >= 0: return false
+  for i, c in s:               # the first bytes; no continuation byte looks like one
+    case c
+    of '\xE0': (if s[i + 1] < '\xA0': return false)
+    of '\xED': (if s[i + 1] > '\x9F': return false)
+    of '\xF0': (if s[i + 1] < '\x90': return false)
+    of '\xF4': (if s[i + 1] > '\x8F': return false)
+    of '\xF5' .. '\xFF': return false
+    else: discard
+  true
+
 proc addJson*(dst: var string, value: string) =
   ## `value` as a JSON string. Request data may hold any bytes: what is not UTF-8
   ## is written byte by byte as \u00XX, so a line is always valid JSON.
-  let utf8 = validateUtf8(value) < 0
+  let utf8 = value.isUtf8
   dst.add '"'
   for c in value:
     case c
