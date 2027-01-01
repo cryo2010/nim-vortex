@@ -9,7 +9,7 @@
 include ./loopharness
 include ./h2peer
 import vortex/websocket/deflate
-import std/[strutils, unicode]
+import std/strutils
 
 type
   Message = tuple[kind: WsKind, data: string]
@@ -41,6 +41,24 @@ var
   application: App
   maxMessage: int
 
+proc isUtf8(s: string): bool =
+  ## As RFC 3629 has it. std's validateUtf8 takes surrogates, some forms that are too long and
+  ## what is above U+10FFFF.
+  var i = 0
+  while i < s.len:
+    let first = ord(s[i])
+    let more = if first < 0x80: 0 elif first shr 5 == 6: 1 elif first shr 4 == 14: 2
+               elif first shr 3 == 30: 3 else: return false
+    if i + more >= s.len: return false
+    var code = if more == 0: first else: first and (0x3F shr more)
+    for k in 1 .. more:
+      if ord(s[i + k]) shr 6 != 2: return false
+      code = code shl 6 or (ord(s[i + k]) and 0x3F)
+    if code < [0, 0x80, 0x800, 0x10000][more] or code > 0x10FFFF or code in 0xD800 .. 0xDFFF:
+      return false
+    i += more + 1
+  true
+
 proc accept(req: Request, res: Response) {.gcsafe.} =
   {.cast(gcsafe).}:
     if not req.isWebSocketUpgrade:
@@ -57,7 +75,7 @@ proc accept(req: Request, res: Response) {.gcsafe.} =
       {.cast(gcsafe).}:
         doAssert a.closes == 0, "a message after onClose"
         doAssert data.len <= maxMessage, "a message over maxWsMessageSize"
-        doAssert kind != WsKind.Text or validateUtf8(data) < 0, "text that is not UTF-8"
+        doAssert kind != WsKind.Text or isUtf8(data), "text that is not UTF-8"
         a.got.add (kind, data)
         if data.len == 0: reply(data, kind)
         else:
@@ -87,7 +105,7 @@ proc accept(req: Request, res: Response) {.gcsafe.} =
       {.cast(gcsafe).}:
         inc a.closes
         a.code = int(code)
-        doAssert validateUtf8(reason) < 0, "a reason that is not UTF-8"
+        doAssert isUtf8(reason), "a reason that is not UTF-8"
 
 proc wsFrame(op, flags: int, payload: string, key: int): string =
   ## As a client sends it: `flags` are FIN and RSV1 to 3.
@@ -138,7 +156,7 @@ proc readFrames(w: Ws, got: string) =
           let (status, text) = w.inflator.decompress(w.part, 1_000_000)
           doAssert status == dsOk, "the client cannot decompress a message"
           w.part = text
-        doAssert w.partOf == 2 or validateUtf8(w.part) < 0
+        doAssert w.partOf == 2 or isUtf8(w.part)
         w.got.add ((if w.partOf == 1: WsKind.Text else: WsKind.Binary), move w.part)
         w.partOf = 0
     of 8:
@@ -147,7 +165,7 @@ proc readFrames(w: Ws, got: string) =
       w.overCode = if n == 0: 1005 else: ord(payload[0]) shl 8 or ord(payload[1])
       doAssert w.overCode in 1000 .. 1014 or w.overCode in 3000 .. 4999,
         "a close code that must not be sent: " & $w.overCode
-      if n > 2: doAssert validateUtf8(payload.substr(2)) < 0
+      if n > 2: doAssert isUtf8(payload.substr(2))
     of 9: discard
     of 10:
       if w.fair: doAssert payload in w.pings, "a pong for no ping"
@@ -237,7 +255,7 @@ fuzzMain:
     of 8: waits = 1 + c.nextByte mod 20
     of 9:                                          # text from the input
       let data = c.nextBytes(c.nextByte)
-      if validateUtf8(data) >= 0: w.fair = false
+      if not isUtf8(data): w.fair = false
       message(WsKind.Text, data, 1 + c.nextByte mod 5, false)
     of 10:                                         # any frame
       w.fair = false
