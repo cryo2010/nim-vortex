@@ -53,6 +53,9 @@ fuzzMain:
     compress = (opts and 1024) != 0)
   let cuts = (opts and 2048) != 0
 
+  let files = (opts and 4096) != 0          # one that is streamed, for /none
+  if files: serveAFile()
+
   newRun()
   var client, other: Client
   var quiet, waits = 0
@@ -88,7 +91,8 @@ fuzzMain:
       for s in p.streams.values:
         if not (s.ended and s.sentEnd) and not s.dropped and s.resetBy < 0: inc open
       if open >= maxStreams: refusable = true
-      let path = c.pick(paths)
+      var path = c.pick(paths)
+      if files and path == "/none": path = "/file"
       let flags = c.nextByte
       let meth = methods[(flags and 7) mod methods.len]
       var fields: seq[(string, string)]

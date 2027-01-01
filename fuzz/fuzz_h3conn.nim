@@ -77,9 +77,13 @@ fuzzMain:
   let grows = (opts and 512) != 0                       # but for more, little by little
   seedRandom(uint64(opts) + 7)
 
+  let files = (opts and 1024) != 0          # one that is streamed, for /none
+  if files: serveAFile()
+
   newRun()
   var fair = true
   var refusable = false                 # a body or a head over the limit
+  var uploaded = 0                      # DATA, on all streams
   var client: H3Raw
   var other: Client
   var sent: seq[Sent]
@@ -102,7 +106,8 @@ fuzzMain:
         sent.len, " fair ", fair
     case c.nextByte mod 18
     of 0, 1, 2:                                    # a request
-      let path = c.pick(paths)
+      var path = c.pick(paths)
+      if files and path == "/none": path = "/file"
       let flags = c.nextByte
       let meth = methods[(flags and 7) mod methods.len]
       var fields: h3.Fields
@@ -118,7 +123,8 @@ fuzzMain:
       let size = c.nextByte * 70
       let fin = c.chance(2)
       if s.done or s.dropped or s.ws: return
-      if config.maxBodySize == 100: refusable = true
+      uploaded += size
+      if uploaded > config.maxBodySize or config.maxBodySize == 100: refusable = true
       let text = h3.data(pattern(size))
       if (size and 8) != 0:                        # cut inside the frame
         for piece in text.slices(size): client.send(s.id, piece)

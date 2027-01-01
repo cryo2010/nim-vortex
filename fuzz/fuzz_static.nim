@@ -1,10 +1,13 @@
 ## Fuzz target: static files, through the event loop and the worker. The input is a few
-## requests: a path made of names that matter, or any, and a Range or a precondition.
+## requests: a path made of names that matter, or any, and a Range or a precondition. An
+## option byte at the end says how the client reads, which matters for a file that is
+## streamed.
 ##
 ## Next to the directory served lies a secret, and links in it lead there. Nothing that is
 ## sent may have it, and what is in the directory comes as it is there.
 include ./loopharness
 import vortex/[routing, staticfiles]
+import vortex/gzip
 import std/strutils
 from std/os import createDir, createSymlink, symlinkExists, `/`
 
@@ -27,9 +30,9 @@ proc makeFiles() =
   writeFile(top / "secret.txt", secret)
   writeFile(top / "private" / "index.html", secret)
   writeFile(top / "public-not" / "secret.txt", secret)
-  var large = newString(200_000)
+  var large = newString(600_000)        # over twice fileChunkCap: this one is streamed
   for i in 0 ..< large.len: large[i] = char(32 + (i * 7 + i div 97) mod 95)
-  files = @{"index.html": "<p>index</p>", "a.txt": "0123456789", "..x": "two dots",
+  files = @{"index.html": repeat("<p>index</p>", 500), "a.txt": "0123456789", "..x": "two dots",
             "sub/b c.css": "b {}", "sub/index.html": "sub index", "%41": "percent",
             "sub/deep/z": "", "large.bin": large}
   for (name, content) in files: writeFile(root / name, content)
@@ -72,6 +75,10 @@ fuzzMain:
   makeFiles()
   var c = Cursor(data: input)
   var asked: seq[tuple[meth, path, range, match: string, first, last: int]]
+  let opts = if input.len > 0: ord(input[^1]) else: 0
+  let slow = (opts and 1) != 0                   # reads a little at a time
+  let leaves = (opts and 6) == 6                 # and is gone halfway
+  let packs = (opts and 24) == 24                # takes gzip
   while not c.done and asked.len < 6:
     var path = ""
     for _ in 0 .. c.nextByte mod 5:
@@ -82,38 +89,49 @@ fuzzMain:
       else: path.add c.pick(names).replace(" ", "%20")
     var range, match = ""
     var first, last = -1                         # of a range that is well formed
-    case c.nextByte mod 5
+    let kind = c.nextByte
+    case kind mod 5
     of 0:
       first = c.nextByte
-      last = c.nextByte * 900
+      last = c.nextByte * 2500
       range = "bytes=" & $first & "-" & $last
     of 1:
       range = "bytes="
       for ch in c.nextBytes(c.nextByte mod 20):
         if ch > ' ' and ch < '\x7f': range.add ch
-    of 2: match = "*"
+    of 2:                                        # preconditions, and what comes of them
+      match = ["If-None-Match: *", "If-Match: \"other\"", "If-Match: *",
+               "If-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT",
+               "If-Unmodified-Since: Sat, 01 Jan 2000 00:00:00 GMT",
+               "If-Range: \"other\"\r\nRange: bytes=1-2",
+               "If-Range: Sat, 01 Jan 2000 00:00:00 GMT\r\nRange: bytes=1-2"][kind div 5 mod 7]
     else: discard
     asked.add (c.pick(["GET", "GET", "GET", "HEAD"]), path, range, match, first, last)
   var wire = ""
   for r in asked:
     wire.add r.meth & " /f" & r.path & " HTTP/1.1\r\nHost: a\r\n"
     if r.range.len > 0: wire.add "Range: " & r.range & "\r\n"
-    if r.match.len > 0: wire.add "If-None-Match: " & r.match & "\r\n"
+    if r.match.len > 0: wire.add r.match & "\r\n"
+    if packs: wire.add "Accept-Encoding: gzip\r\n"
     wire.add "\r\n"
   var client: Client
   var quiet = 0
-  serve(initVortexConfig(numThreads = 1, shutdownGrace = 1, http3 = false), handler, nil,
+  serve(initVortexConfig(numThreads = 1, shutdownGrace = 1, http3 = false, compress = packs),
+        handler, nil,
         proc (): bool =
     if passes == 1:
-      client = newClient()
+      client = newClient(if slow: 20_000 else: high(int))
       client.toSend = @[wire]
       return true
+    if passes == 2 and slow: smallBuffers()
     client.pass()
+    if leaves and client.got.len > 100_000: client.close()
     if client.moved or working(): quiet = 0
     else: inc quiet
     quiet < quietPasses)
   doAssert secret notin client.got, "a file outside the directory was served"
 
+  if client.fd < 0: return                       # it has left
   var at = 0
   for r in asked:
     let stop = client.got.find("\r\n\r\n", at)
@@ -123,14 +141,19 @@ fuzzMain:
     let status = parseInt(head[0][9 .. 11])
     var length = 0
     var contentRange = ""
+    var packed = false
     for l in head:
       if l.startsWith("Content-Length: "): length = parseInt(l.substr(16))
       if l.startsWith("Content-Range: "): contentRange = l.substr(15)
+      if l == "content-encoding: gzip": packed = true
     var body = ""
-    if r.meth == "GET" and status != 304:
+    if r.meth == "GET" and status notin [304, 412]:
       body = client.got.substr(at, at + length - 1)
       doAssert body.len == length, "a body cut short"
       at += length
+      if packed:
+        doAssert packs and status == 200
+        body = gunzip(body, 1_000_000).data
     # What the path means, if it is a plain one.
     var parts: seq[string]
     var plain = true
@@ -153,8 +176,8 @@ fuzzMain:
           contentRange & " for " & r.range
     case status
     of 200:
-      doAssert r.match == ""
-      doAssert length == content.len
+      doAssert r.match == "" or r.match == "If-Match: *" or r.match.startsWith("If-Range")
+      doAssert packed or length == content.len
       if r.meth == "GET": doAssert body == content, "another content for " & r.path
     of 206:
       let (span, total) = (contentRange.split({' ', '/'})[1], contentRange.split('/')[1])
@@ -162,7 +185,8 @@ fuzzMain:
       doAssert parseInt(total) == content.len and r.range.len > 0
       doAssert length == last - first + 1
       if r.meth == "GET": doAssert body == content[first .. last], "another range"
-    of 304: doAssert r.match == "*"
+    of 304: doAssert r.match.startsWith("If-None-Match") or r.match.startsWith("If-Modified")
+    of 412: doAssert r.match == "If-Match: \"other\"" or r.match.startsWith("If-Unmodified")
     of 416: doAssert r.range.len > 0 and contentRange == "bytes */" & $content.len
     else: doAssert false, $status & " for " & r.path
   doAssert at == client.got.len, "more than the answers"

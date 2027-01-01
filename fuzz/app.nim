@@ -5,6 +5,8 @@
 ## compares: what the application sent is what arrives, all of it or visibly cut.
 
 from vortex/routing import routePath
+from vortex/staticfiles import sendFile
+from std/os import createDir
 import std/[tables, uri, json, strutils]
 
 type
@@ -176,9 +178,12 @@ proc app(req: Request, res: Response) {.gcsafe.} =
       except ValueError: discard                     # refused, as documented
       answer("fields")
     of 'j': answer($lookAtAll(req).len)
-    of 'f':
-      a.refused = true                               # fuzz_static compares contents
-      if serveFiles != nil: serveFiles(req, res)
+    of 'f':                                          # a file, see serveAFile
+      if serveFiles == nil: answer("no files")
+      else:
+        a.body = patternText
+        a.whole = true
+        serveFiles(req, res)
     of 'w':                                          # a WebSocket that echoes
       a.refused = true
       if req.isWebSocketUpgrade:
@@ -190,5 +195,13 @@ proc app(req: Request, res: Response) {.gcsafe.} =
       res.redirect(a.target.decodeUrl)
       a.refused = true
     else: answer("ok")
+
+proc serveAFile() =
+  ## For `/file`: one with the text of `patternText`, which HTTP/2 and HTTP/3 stream.
+  if serveFiles != nil: return
+  let dir = getTempDir() & "vortex-fuzz-file-" & $getCurrentProcessId()
+  createDir dir
+  writeFile(dir & "/file", patternText)
+  serveFiles = proc (req: Request, res: Response) {.gcsafe.} = res.sendFile(dir & "/file")
 
 proc newRun() = answers.setLen 0
