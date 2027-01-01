@@ -40,6 +40,19 @@ suite "conditional (pure)":
       checkpoint bad
       check parseHttpDate(bad).isNone
 
+  test "a date that is cut, or has another character in it, is no error":
+    for date in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT",
+                 "Sun Nov  6 08:49:37 1994", "Wed Nov 16 08:49:37 1994"]:
+      for n in 0 ..< date.len:
+        checkpoint date[0 ..< n]
+        check parseHttpDate(date[0 ..< n]).isNone
+        for c in ' ' .. '~':
+          var other = date
+          other[n] = c
+          discard parseHttpDate(other)
+          discard parseHttpDate(other[0 ..< n + 1])
+          discard parseHttpDate(other & c)
+
   test "a year of two digits is at most 50 years ahead":
     proc year(date: string): int =
       parseHttpDate(date, now = fromUnix(1798632000)).get.utc.year   # 2026-12-30 12:00

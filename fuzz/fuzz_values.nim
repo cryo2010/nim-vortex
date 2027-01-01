@@ -59,10 +59,42 @@ proc dates(c: var Cursor) =
   doAssert codec.httpDate(t.toUnix) == conditional.httpDate(t), "two notions of a date"
   let text = c.nextBytes(high(int))
   let got = parseHttpDate(text, t)
-  if got.isSome and ',' in text and text.strip.find(',') == 3:
+  if got.isSome and ',' in text and text.strip.find(',') == 3 and ":60 " notin text:
     # The name of the day says nothing that the date does not.
     doAssert cmpIgnoreCase(conditional.httpDate(got.get).substr(3), text.strip.substr(3)) == 0,
       "another date than was written"
+
+proc writtenDates(c: var Cursor) =
+  ## Of any numbers, in each of the three forms: a time if there is one, and else none.
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                  "Dec", "Foo"]
+  let form = c.nextByte mod 3
+  let month = c.nextByte mod 13
+  let (day, hour, minute, second) = (c.nextByte mod 40, c.nextByte mod 30, c.nextByte mod 70,
+                                     c.nextByte mod 70)
+  let year = if form == 1: 1970 + c.nextByte mod 100 else: (c.nextByte * 256 + c.nextByte) mod 10000
+  let clock = intToStr(hour, 2) & ":" & intToStr(minute, 2) & ":" & intToStr(second, 2)
+  let text = case form
+    of 0: "Sun, " & intToStr(day, 2) & " " & months[month] & " " & intToStr(year, 4) & " " &
+          clock & " GMT"
+    of 1: "Wednesday, " & intToStr(day, 2) & "-" & months[month] & "-" &
+          intToStr(year mod 100, 2) & " " & clock & " GMT"
+    else: "Sun " & months[month] & " " & align($day, 2) & " " & clock & " " & intToStr(year, 4)
+  let leap = year mod 4 == 0 and (year mod 100 != 0 or year mod 400 == 0)
+  let days = [31, if leap: 29 else: 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 0][month]
+  let good = year > 0 and day in 1 .. days and hour < 24 and minute < 60 and second <= 60
+  # The last second of 2019: two digits stand for the years from 1970 to 2069.
+  let now = fromUnix(1_577_836_799)
+  let got = parseHttpDate(text, now)
+  doAssert got.isSome == good, text & " is " & $got
+  if good and second < 60:
+    doAssert cmpIgnoreCase(conditional.httpDate(got.get).substr(5), intToStr(day, 2) & " " &
+      months[month] & " " & intToStr(year, 4) & " " & clock & " GMT") == 0, text & " is " & $got
+  # Cut, or with another byte in it: no more than that it gets through.
+  var other = text
+  other[c.nextByte mod other.len] = char(c.nextByte)
+  discard parseHttpDate(other, now)
+  doAssert parseHttpDate(text[0 ..< c.nextByte mod text.len], now).isNone
 
 proc tags(c: var Cursor) =
   let weak = c.chance(2)
@@ -209,7 +241,7 @@ proc forwarded(c: var Cursor) =
 fuzzMain:
   if input.len == 0: return
   var c = Cursor(data: input)
-  case c.nextByte mod 9
+  case c.nextByte mod 10
   of 0: ranges(c)
   of 1: dates(c)
   of 2: tags(c)
@@ -217,4 +249,5 @@ fuzzMain:
   of 4, 5: heads(c)
   of 6: names(c)
   of 7: quotes(c)
+  of 8: writtenDates(c)
   else: forwarded(c)

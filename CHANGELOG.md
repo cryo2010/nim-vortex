@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A malformed date from a client, such as `If-Modified-Since: Sun, 06 Nov 1994 08:69:37 GMT`
+  or one that stops within its `GMT`, raised a Defect in `std/times`, which ends a server
+  built with `--panics:on`. It is ignored like any other malformed date.
 - An HTTP/1.1 client that sent further requests behind a body before that had arrived in
   full could have its connection reset without an answer, once more than `maxHeaderSize` +
   `maxBodySize` of them was there to read at a time. Two uploads in a row, each within the

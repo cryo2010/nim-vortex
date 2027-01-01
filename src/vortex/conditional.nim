@@ -6,10 +6,44 @@
 import std/[strutils, times, options]
 
 const httpDateFmt* = "ddd, dd MMM yyyy HH:mm:ss 'GMT'"
-  ## RFC 9110 5.6.7 IMF-fixdate; the only format we emit and the primary one we parse.
+  ## RFC 9110 5.6.7 IMF-fixdate; the only format we emit.
   ## http1/codec.httpDate renders the same format std/times-free; keep in sync.
 
 proc httpDate*(t: Time): string = t.utc.format(httpDateFmt)
+
+const
+  dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+  monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                "Dec"]
+
+func matches(s, form: string): bool =
+  ## Is `s` of this form? `0` stands for a digit, `a` for a letter.
+  if s.len != form.len: return false
+  for i, c in form:
+    let ok = case c
+             of '0': s[i] in Digits
+             of 'a': s[i] in Letters
+             else: s[i] == c
+    if not ok: return false
+  true
+
+func number(s: string, at, len: int): int =
+  for i in at ..< at + len: result = result * 10 + ord(s[i]) - ord('0')
+
+func dayIn(name: string, full: bool): bool =
+  for day in dayNames:
+    if cmpIgnoreCase(name, if full: day else: day[0 .. 2]) == 0: return true
+
+proc timeOf(year: int, monthName: string, day: int, clock: string): Option[Time] =
+  ## `clock` is `00:00:00`, digits for sure. None if there is no such time.
+  var month = 0
+  for i, name in monthNames:
+    if cmpIgnoreCase(name, monthName) == 0: month = i + 1
+  let (hour, minute, second) = (clock.number(0, 2), clock.number(3, 2), clock.number(6, 2))
+  if year < 1 or month == 0 or day < 1 or day > getDaysInMonth(Month(month), year) or
+      hour > 23 or minute > 59 or second > 60: return none(Time)        # 60: a leap second
+  some(dateTime(year, Month(month), MonthdayRange(day), HourRange(hour), MinuteRange(minute),
+                SecondRange(second), 0, utc()).toTime)
 
 proc parseHttpDate*(s: string, now = getTime()): Option[Time] =
   ## Parse an HTTP date in any of the three forms of RFC 9110 5.6.7: IMF-fixdate
@@ -17,30 +51,32 @@ proc parseHttpDate*(s: string, now = getTime()): Option[Time] =
   ## and the obsolete RFC 850 (`Sunday, 06-Nov-94 08:49:37 GMT`) and asctime
   ## (`Sun Nov  6 08:49:37 1994`) ones. Returns none on anything unparseable.
   ## `now` tells which century a year of two digits is in.
+  # Not with `parse` of std/times: `08:69:37` and a date cut within its GMT are Defects
+  # there, which a client could end the server with.
   let date = s.strip()
+  if date.matches("aaa, 00 aaa 0000 00:00:00 GMT"):
+    if not dayIn(date[0 .. 2], full = false): return none(Time)
+    return timeOf(date.number(12, 4), date[8 .. 10], date.number(5, 2), date[17 .. 24])
+  # A day below 10 has a space in front.
+  if date.matches("aaa aaa 00 00:00:00 0000") or date.matches("aaa aaa  0 00:00:00 0000"):
+    if not dayIn(date[0 .. 2], full = false): return none(Time)
+    let day = if date[8] == ' ': date.number(9, 1) else: date.number(8, 2)
+    return timeOf(date.number(20, 4), date[4 .. 6], day, date[11 .. 18])
   let comma = date.find(',')
-  try:
-    if comma == 3: return some(date.parse(httpDateFmt, utc()).toTime)
-    if comma < 0:
-      # A day below 10 has a space in front.
-      if date.len != 24: return none(Time)
-      return some(date.parse(if date[8] == ' ': "ddd MMM  d HH:mm:ss yyyy"
-                             else: "ddd MMM dd HH:mm:ss yyyy", utc()).toTime)
-    # The year in full, so that a 29 February is judged by the right one. More than 50
-    # years ahead means the last such year that has passed.
-    const yearAt = len(", dd-MMM-")
-    if date.len != comma + len(", dd-MMM-yy HH:mm:ss GMT"): return none(Time)
-    let digits = date[comma + yearAt .. comma + yearAt + 1]
-    if not digits.allCharsInSet({'0' .. '9'}): return none(Time)
-    let today = now.utc
-    var year = today.year div 100 * 100 + parseInt(digits)
-    template inYear(y: int): Time =
-      (date[0 ..< comma + yearAt] & intToStr(y, 4) & date[comma + yearAt + 2 .. ^1]).parse(
-        "dddd, dd-MMM-yyyy HH:mm:ss 'GMT'", utc()).toTime
-    if year > today.year + 50: year -= 100
-    elif year == today.year + 50 and year.inYear > now + 50.years: year -= 100
-    some(year.inYear)
-  except CatchableError: none(Time)
+  if comma < 0 or not date.substr(comma).matches(", 00-aaa-00 00:00:00 GMT") or
+      not dayIn(date[0 ..< comma], full = true): return none(Time)
+  # The year in full, so that a 29 February is judged by the right one. More than 50
+  # years ahead means the last such year that has passed.
+  let at = comma + 2
+  template inYear(y: int): Option[Time] =
+    timeOf(y, date[at + 3 .. at + 5], date.number(at, 2), date[at + 10 .. at + 17])
+  let today = now.utc
+  var year = today.year div 100 * 100 + date.number(at + 7, 2)
+  if year > today.year + 50: year -= 100
+  elif year == today.year + 50:
+    let then = year.inYear
+    if then.isSome and then.get > now + 50.years: year -= 100
+  year.inYear
 
 proc etagIn*(headerVal, etag: string, strong: bool): bool =
   ## True if `etag` matches any entry in a comma-separated If-Match /
