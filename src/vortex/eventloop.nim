@@ -1498,16 +1498,13 @@ proc dropRawChunks(c: ptr Connection) =
   ## Compact the raw receive buffer under a chunked body. The parser copied the
   ## consumed chunk data into c.chunkBody, but its raw framing still occupies rbuf
   ## up to parser.pos. Drop it: keep the request head [reqStart, bodyStart), which
-  ## req.header still reads, and the unparsed tail [pos, rlen). Otherwise rbuf
-  ## grows to the whole raw body on each connection. Not once a trailer field is
-  ## in: the parser's slices point at it.
-  if c.parser.pos <= c.parser.bodyStart or c.parser.trailers.len > 0: return
-  let headEnd = c.parser.bodyStart
-  let tailLen = c.rlen - c.parser.pos
-  if tailLen > 0:
-    moveMem(addr c.rbuf[headEnd], addr c.rbuf[c.parser.pos], tailLen)
-  c.rlen = headEnd + tailLen
-  c.parser.pos = headEnd
+  ## req.header still reads, the trailer fields and what is not parsed. Otherwise rbuf
+  ## grows to the whole raw body on each connection.
+  let (start, size) = c.parser.dropParsedBody()
+  if size == 0: return
+  let tail = c.rlen - start - size
+  if tail > 0: moveMem(addr c.rbuf[start], addr c.rbuf[start + size], tail)
+  c.rlen = start + tail
 
 proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   ## Deliver newly-arrived request-body bytes to a streaming handler's onBody.
@@ -2374,12 +2371,15 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           # rather than keeping the body twice. The parser also counts it now, so
           # one over the limit gets its 413 however fast the client sends.
           compactThenRetry()
-        let cap =
+        let most =
           if c.ws != nil: wsHoldCap(WsConn(c.ws))
           elif c.rs.reqStreaming: satAdd(loop.settings.maxHeaderSize,
                                          loop.settings.maxBodySize)
           else: satAdd(loop.settings.maxHeaderSize,
                        max(loop.settings.maxBodySize, int(c.parser.maxBody)))
+        # The trailer section may be as large as the head, and is kept beside it.
+        let cap = if c.ws == nil and c.parser.chunked: satAdd(most, loop.settings.maxHeaderSize)
+                  else: most
         if c.rlen > cap:
           # More than one request can be: what follows the body that was awaited are
           # the next ones, sent ahead. One that is too large gets its 413 here.

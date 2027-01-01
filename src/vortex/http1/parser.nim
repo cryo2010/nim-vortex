@@ -75,6 +75,8 @@ type
     chunkTotal: int64         ## decoded size of the chunks announced so far
     chunkRemaining: int64
     trailerCount: int         ## trailer fields seen (bounded like headers)
+    trailerBytes: int         ## and the size of their lines
+    trailersStart*: int       ## where their section begins, once the last chunk is in
     seenContentLength: bool
     seenTE: bool              ## a Transfer-Encoding field line was already seen
     seenHost: bool
@@ -159,6 +161,8 @@ proc reset*(p: var RequestParser, reqStart: int) =
   p.limitTotal = false
   p.chunkTotal = 0
   p.trailerCount = 0
+  p.trailerBytes = 0
+  p.trailersStart = 0
   p.seenContentLength = false
   p.seenTE = false
   p.seenHost = false
@@ -374,6 +378,19 @@ proc parseHeaderLine(p: var RequestParser, buf: openArray[char],
   p.headers.add h
   p.processHeader(buf, h)
 
+proc dropParsedBody*(p: var RequestParser): tuple[start, size: int] =
+  ## For a chunked body that is still arriving: the bytes of the buffer behind the head
+  ## that are not needed any more, as the chunks in them were decoded. The caller removes
+  ## them, and the parser goes on as if they had never been there. Trailer fields stay,
+  ## whose slices point into the buffer.
+  let until = if p.trailers.len > 0: p.trailersStart else: p.pos
+  result = (p.bodyStart, max(0, until - p.bodyStart))
+  p.pos -= result.size
+  p.trailersStart = p.bodyStart
+  for t in p.trailers.mitems:
+    t.nameStart -= int32(result.size)
+    t.valStart -= int32(result.size)
+
 proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
             limits: ParserLimits, chunkBody: var string): ParseResult =
   ## Advance the parser over buf[p.pos ..< dataEnd]. Chunked body bytes are
@@ -486,6 +503,7 @@ proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
       if p.limitTotal: p.chunkTotal += size
       p.pos = nl + 1
       p.chunkRemaining = size
+      p.trailersStart = p.pos
       p.phase = if size == 0: ppTrailers else: ppChunkData
 
     of ppChunkData:
@@ -511,9 +529,10 @@ proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
     of ppTrailers:
       let nl = findByte(buf, p.pos, dataEnd, '\n')
       if nl < 0:
-        if dataEnd - p.pos > limits.maxHeaderSize: return p.fail(Http431)
+        if p.trailerBytes + dataEnd - p.pos > limits.maxHeaderSize: return p.fail(Http431)
         return prNeedMore
-      if nl - p.pos > limits.maxHeaderSize: return p.fail(Http431)
+      # The section as a whole, as for the head: see there.
+      if p.trailerBytes + nl - p.pos > limits.maxHeaderSize: return p.fail(Http431)
       if nl == p.pos or buf[nl-1] != '\r': return p.fail(Http400)
       let lineEnd = nl - 1        # exclusive end, before CR
       if lineEnd == p.pos:
@@ -555,6 +574,7 @@ proc parse*(p: var RequestParser, buf: openArray[char], dataEnd: int,
         p.trailers.add HeaderSlice(
           nameStart: int32(p.pos), nameLen: int32(colon - p.pos),
           valStart: int32(vs), valLen: int32(ve - vs))
+      p.trailerBytes += nl + 1 - p.pos
       p.pos = nl + 1
 
     of ppComplete:

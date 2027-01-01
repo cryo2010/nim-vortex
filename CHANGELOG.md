@@ -362,6 +362,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The trailer section of a chunked HTTP/1.1 request was bounded line by line only. One
+  that was large in all could have its connection closed without an answer, depending on how
+  it arrived. The section may be as large as `maxHeaderSize`, as on HTTP/2 and HTTP/3, and
+  one that is larger gets a `431`.
 - A malformed date from a client, such as `If-Modified-Since: Sun, 06 Nov 1994 08:69:37 GMT`
   or one that stops within its `GMT`, raised a Defect in `std/times`, which ends a server
   built with `--panics:on`. It is ignored like any other malformed date.
