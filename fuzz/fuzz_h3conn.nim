@@ -204,12 +204,13 @@ fuzzMain:
         client.leave()
 
   proc drive(): bool =
-    ## Did anything arrive?
+    ## Did anything arrive, or go out? An upload through a small window takes many passes in
+    ## which the server has nothing to say but that it may go on.
     if grows and window > 0 and passes mod 3 == 0 and client.closed == -1:
       for s in sent:
         if not s.dropped and not client.ended(s.id): client.grow(s.id, 5000)
     client.poll(0)
-    var n = int(client.closed != -1) + client.serverControl
+    var n = int(client.closed != -1) + client.serverControl + client.sentLen
     for s in sent: n += client.receivedLen(s.id) + int(client.ended(s.id)) + int(client.resetCode(s.id))
     result = n != seen
     seen = n

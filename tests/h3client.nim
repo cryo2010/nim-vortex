@@ -38,6 +38,7 @@ proc cSend(p: pointer, id: clonglong, data: cstring, n: csize_t, fin: cint)
 proc cAbandon(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_abandon", cdecl.}
 proc cResetOurs(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_reset_ours", cdecl.}
 proc cLeave(p: pointer, code: culonglong) {.importc: "h3c_leave", cdecl.}
+proc cSent(p: pointer): uint64 {.importc: "h3c_sent", cdecl.}
 proc cInLen(p: pointer, id: clonglong): csize_t {.importc: "h3c_in_len", cdecl.}
 proc cIn(p: pointer, id: clonglong): pointer {.importc: "h3c_in", cdecl.}
 proc cFin(p: pointer, id: clonglong): cint {.importc: "h3c_fin", cdecl.}
@@ -207,6 +208,8 @@ proc received*(c: H3Raw, id: int64): string =
   if result.len > 0: copyMem(addr result[0], cIn(c.p, id), result.len)
 
 proc receivedLen*(c: H3Raw, id: int64): int = int(cInLen(c.p, id))
+proc sentLen*(c: H3Raw): int = int(cSent(c.p))
+  ## Bytes that went out on all streams. What waits for the server's window is not in it.
 proc ended*(c: H3Raw, id: int64): bool = cFin(c.p, id) != 0
   ## Has the server ended the stream?
 proc grow*(c: H3Raw, id: int64, n: int) = cGrow(c.p, id, uint64(n))

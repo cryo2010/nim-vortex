@@ -52,6 +52,7 @@ struct Client {
   uint64_t window = 0;       // of a request stream that is never read, or 0
   bool deaf = false;         // drop what arrives, as a lossy network would
   long long dropped = 0;     // datagrams lost that way
+  uint64_t sent = 0;         // stream bytes that went out, each counted once
   uint64_t closeCode = 0;
   bool hold = false;         // keep what is to go out in `held`
   int copies = 1;
@@ -208,6 +209,7 @@ void flush(Client *c) {
         sizeof buf, &took, flags, id, s ? &v : nullptr, s ? 1 : 0, now());
     if (s && took >= 0) {
       s->sent += static_cast<size_t>(took);
+      c->sent += static_cast<uint64_t>(took);
       if (s->at < s->out.size() && s->sent == s->out[s->at].size()) {
         ++s->at;
         s->sent = 0;
@@ -484,6 +486,8 @@ void h3c_leave(void *p, unsigned long long code) {
   if (n > 0) send(c->fd, buf, static_cast<size_t>(n), 0);
   c->closed = true;
 }
+
+uint64_t h3c_sent(void *p) { return static_cast<Client *>(p)->sent; }
 
 size_t h3c_in_len(void *p, long long id) {
   return static_cast<Client *>(p)->streams[id].in.size();
