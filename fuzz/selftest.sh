@@ -54,15 +54,17 @@ if [ "${1:-}" != replay ]; then           # these need libFuzzer
   grep -lx 'BUG' "$corpus"/* > /dev/null || { echo "== fuzz selftest: FAILED (an input is gone) =="; exit 1; }
   # What was found is there although the run was stopped.
   rm -f fuzz/findings/selftest/*
-  PLANTED="" VORTEX_FUZZ_SECONDS=600 VORTEX_FUZZ_JOBS=2 bash fuzz/run.sh selftest > "$tmp/out" 2>&1 &
+  # (Put there by hand: a worker that finds a bug ends, and the run may before it is stopped.)
+  PLANTED=none VORTEX_FUZZ_SECONDS=600 VORTEX_FUZZ_JOBS=2 bash fuzz/run.sh selftest > "$tmp/out" 2>&1 &
   run=$!
   for _ in $(seq 120); do
     sleep 1
-    ! ls /tmp/tmp.*/selftest/found/crash-* > /dev/null 2>&1 || break
+    ! ls /tmp/tmp.*/selftest/log.1 > /dev/null 2>&1 || break       # the workers run
   done
+  for dir in /tmp/tmp.*/selftest/found; do echo BUG > "$dir/crash-stopped"; done
   kill -TERM $run
   wait $run || true
-  ls fuzz/findings/selftest/crash-* > /dev/null 2>&1 ||
+  ls fuzz/findings/selftest/crash-stopped > /dev/null 2>&1 ||
     { cat "$tmp/out"; echo "== fuzz selftest: FAILED (a finding is gone) =="; exit 1; }
   echo "ok: stopped"
   # Coverage is that of src/, which the selftest has nothing of.

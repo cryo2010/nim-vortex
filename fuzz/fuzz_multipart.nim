@@ -42,30 +42,31 @@ fuzzMain:
     const boundary = "----b0undary"
     var want: MultipartForm
     var body, encoded = ""
+    var pairs: seq[(string, string)]
     while not cur.done:
       let kind = cur.nextByte
       var name = cur.nameFrom
       let content = cur.nextBytes(cur.nextByte).replace(boundary, "")
       let isFile = (kind and 1) != 0
+      if encoded.len > 0: encoded.add '&'
+      encoded.add encodeUrl(name) & "=" & encodeUrl(content)
+      pairs.add (name, content)
       if name.len == 0: name = "n"
       body.add "--" & boundary & "\r\n"
       if (kind and 2) != 0: body.add "X-Other: a; name=\"wrong\"\r\n"
       body.add "Content-Disposition: form-data; name=\"" & name.quoted & "\""
+      if (kind and 4) != 0: body.add "; name=second"        # the first of each counts
       if isFile:
         let filename = cur.nameFrom
-        body.add "; filename=\"" & filename.quoted & "\"\r\nContent-Type: text/x"
+        body.add "; filename=\"" & filename.quoted & "\""
+        if (kind and 8) != 0: body.add "; filename=second; filename*=utf-8''third"
+        body.add "\r\nContent-Type: text/x"
         want.files.add UploadedFile(name: name, filename: filename, contentType: "text/x",
                                     content: content)
       else: want.fields.add (name, content)
       body.add "\r\n\r\n" & content & "\r\n"
-      if encoded.len > 0: encoded.add '&'
-      encoded.add encodeUrl(name) & "=" & encodeUrl(content)
     body.add "--" & boundary & "--\r\n"
     let form = parseMultipart(body, multipartBoundary("multipart/form-data; boundary=" & boundary))
     doAssert form.fields == want.fields, "fields: " & $form.fields & " / " & $want.fields
     doAssert form.files == want.files, "files: " & $form.files & " / " & $want.files
-    var pairs = 0
-    for (name, value) in parseUrlEncoded(encoded):
-      doAssert encodeUrl(name) & "=" & encodeUrl(value) in encoded
-      inc pairs
-    doAssert pairs == want.fields.len + want.files.len
+    doAssert parseUrlEncoded(encoded) == pairs, "not the pairs of " & encoded

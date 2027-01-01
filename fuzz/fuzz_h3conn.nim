@@ -83,7 +83,7 @@ fuzzMain:
   var client: H3Raw
   var other: Client
   var sent: seq[Sent]
-  var ready, asked, left, moved = false
+  var ready, asked, left, moved, spoken = false
   var quiet, waits, seen, resets = 0
   var last: Sent
 
@@ -241,6 +241,11 @@ fuzzMain:
       step()
       quiet = 0                                    # what it sent has yet to be answered
       return true
+    if moved and not spoken and fair and client.closed == -1:
+      # The server finds out where the client is now when that says something.
+      spoken = true
+      quiet = 0
+      client.send(client.control, h3.frame(0x21, ""))
     if quiet < (if moved: quietMoved else: quietQuic): return true
     if not asked and fair and client.closed == -1:
       asked = true

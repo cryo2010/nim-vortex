@@ -101,11 +101,26 @@ proc lengths(c: var Cursor) =
       if verdict == clOk: doAssert value == n
   if verdict != clOk: doAssert value == -7, "a value from a refused length"
 
+proc cookiesJoined(fields: seq[(string, string)]) =
+  ## All cookies in one, where the first one was.
+  var joined = fields
+  joinCookies(joined)
+  var want: seq[(string, string)]
+  var at = -1
+  for (name, value) in fields:
+    if name != "cookie": want.add (name, value)
+    elif at < 0:
+      at = want.len
+      want.add (name, value)
+    else: want[at][1].add "; " & value
+  doAssert joined == want
+
 proc heads(c: var Cursor) =
   var fields: seq[(string, string)]
   for line in c.nextBytes(high(int)).split('\n'):
     let at = line.find('=')
     if at >= 0: fields.add (line[0 ..< at], line.substr(at + 1))
+  cookiesJoined(fields)
   var meth, path, scheme, authority, protocol: string
   var cookies = 0
   let verdict = classifyRequestHead(fields, meth, path, scheme, authority, protocol, cookies)
@@ -139,18 +154,6 @@ proc heads(c: var Cursor) =
   doAssert authority.len > 0 or hosts == 1, "no target"
   doAssert (verdict in {rhWebSocket, rhProtocol}) == (protocol.len > 0 or meth == "CONNECT")
   doAssert '@' notin authority and '/' notin authority
-  # All cookies in one, where the first one was.
-  var joined = fields
-  joinCookies(joined)
-  var want: seq[(string, string)]
-  var at = -1
-  for (name, value) in fields:
-    if name != "cookie": want.add (name, value)
-    elif at < 0:
-      at = want.len
-      want.add (name, value)
-    else: want[at][1].add "; " & value
-  doAssert joined == want
 
 proc names(c: var Cursor) =
   let text = c.nextBytes(high(int))
