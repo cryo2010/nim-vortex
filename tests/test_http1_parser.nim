@@ -258,6 +258,18 @@ suite "Host header (RFC 9112 3.2)":
     check res == prError
     check p.errorStatus == Http431
 
+  test "an oversized line gets the same answer whole and in pieces":
+    let big = repeat('a', 300)
+    for (data, status) in {
+        "GET /" & big & "\n": Http414,
+        "GET / HTTP/1.1\r\nX: " & big & "\n": Http431,
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: " &
+          big & "\r\n\r\n": Http431}:
+      for (res, p, _) in [parseAll(data, limits(maxHeaderSize = 128)),
+                          parseByByte(data, limits(maxHeaderSize = 128))]:
+        check res == prError
+        check p.errorStatus == status
+
 suite "bodies":
   test "content-length body":
     let data = "POST /e HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world"
