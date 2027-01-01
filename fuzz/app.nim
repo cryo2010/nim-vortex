@@ -63,6 +63,15 @@ proc lookAtAll(req: Request): string {.gcsafe.} =
   for hop in req.forwardedFor: result.add hop
   result.add req.forwardedProto & req.forwardedHost & req.clientIp & req.scheme
   doAssert req.scheme in ["http", "https"]
+  let hops = req.forwardedFor
+  if not req.fromTrustedProxy:
+    doAssert req.clientIp == req.remoteAddress and req.forwardedProto == "" and
+      req.forwardedHost == "", "believes a client what only a proxy may say"
+  elif "forwarded" notin req.headers and hops.len > 0 and req.clientIp != req.remoteAddress:
+    # Nothing that is left of the first hop that no proxy of ours is.
+    var known = false
+    for hop in hops: known = known or req.clientIp in hop
+    doAssert known, "a client that nobody named: " & req.clientIp
   result.add req.host & req.origin & $req.originAllowed(["https://a.example", "null"])
   tried: result.add $req.url
   tried:

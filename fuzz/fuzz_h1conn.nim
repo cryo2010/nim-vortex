@@ -173,7 +173,12 @@ fuzzMain:
     proxyProtocol = if (opts and 512) != 0: ProxyProtocol.Optional
                     else: ProxyProtocol.Disabled,
     decompressRequest = (opts and 1024) != 0,
-    compress = (opts and 2048) != 0)
+    compress = (opts and 2048) != 0,
+    # The client is a proxy then, and says who is behind it.
+    trustedProxies = if (opts and 4096) != 0: @["127.0.0.0/8", "10.0.0.0/8", "2001:db8::/32"]
+                     else: @[],
+    forwardedHeaders = if (opts and 8192) != 0: ForwardedHeaders.Forwarded
+                       else: ForwardedHeaders.XForwarded)
   let whole = converse(config, @[wire], opts)
   var pieces: seq[string]
   for piece in wire.slices(splitSeed(wire)): pieces.add piece

@@ -116,7 +116,32 @@ proc tags(c: var Cursor) =
       doAssert verdict == (if not hit: pcProceed elif get: pcNotModified else: pcFailed)
     doAssert evalPreconditions(list, "", "", "", etag, now, get) ==
       (if list.len == 0 or etagIn(list, etag, true): pcProceed else: pcFailed)
-  discard ifRangeApplies(list, etag, now)
+  doAssert ifRangeApplies("", etag, now)
+  if list.len > 0 and (list[0] == '"' or list.startsWith("W/")):
+    doAssert ifRangeApplies(list, etag, now) == etagIn(list, etag, strong = true)
+  else: discard ifRangeApplies(list, etag, now)
+
+proc since(c: var Cursor) =
+  ## The preconditions with a date, and how an entity tag goes before them.
+  let changed = 1_700_000_000'i64 + c.nextByte
+  let at = 1_700_000_000'i64 + c.nextByte
+  let date = conditional.httpDate(fromUnix(at))
+  let last = some(fromUnix(changed))
+  const etag = "\"a\""
+  let other = c.pick(["", "", "\"a\"", "\"b\"", "*"])     # the tag that goes before the date
+  let hit = other in ["\"a\"", "*"]
+  for get in [false, true]:
+    doAssert evalPreconditions(other, "", "", date, etag, last, get) ==
+      (if other.len > 0: (if hit: pcProceed else: pcFailed)
+       elif changed > at: pcFailed else: pcProceed)
+    doAssert evalPreconditions("", other, date, "", etag, last, get) ==
+      (if other.len > 0: (if not hit: pcProceed elif get: pcNotModified else: pcFailed)
+       elif get and changed <= at: pcNotModified else: pcProceed)
+    # No time to compare with, or no date: as if it had not been sent.
+    doAssert evalPreconditions("", "", date, date, etag, none(Time), get) == pcProceed
+    doAssert evalPreconditions("", "", "x" & date, "x" & date, etag, last, get) == pcProceed
+  doAssert ifRangeApplies(date, etag, last) == (changed == at)
+  doAssert not ifRangeApplies(date, etag, none(Time))
 
 proc lengths(c: var Cursor) =
   let before = c.nextByte - 1
@@ -228,11 +253,14 @@ proc quotes(c: var Cursor) =
 proc forwarded(c: var Cursor) =
   ## Whatever a client writes, the element that the proxy put behind it is read as it is.
   let text = c.nextBytes(high(int))
-  for proxy in ["for=192.0.2.7;proto=https;host=a.example", "for=\"[2001:db8::7]:99\";proto=http"]:
+  for proxy in ["for=192.0.2.7;proto=https;host=a.example", "for=\"192.0.2.7:99\"",
+                "for=\"[2001:db8::7]:99\";proto=http"]:
     let elems = parseForwarded(text & ", " & proxy)
     doAssert elems.len > 0
     let last = elems[^1]
-    if proxy[4] == '1':
+    if proxy[5] == '1':
+      doAssert fwdIp(last.forr) == "192.0.2.7" and last.proto == "" and last.host == ""
+    elif proxy[4] == '1':
       doAssert last == ("192.0.2.7", "https", "a.example"), "a client hides the proxy's element"
     else:
       doAssert fwdIp(last.forr) == "2001:db8::7" and last.proto == "http" and last.host == ""
@@ -241,7 +269,11 @@ proc forwarded(c: var Cursor) =
 fuzzMain:
   if input.len == 0: return
   var c = Cursor(data: input)
-  case c.nextByte mod 10
+  let what = c.nextByte
+  if what >= 250:                                # the others keep their numbers
+    since(c)
+    return
+  case what mod 10
   of 0: ranges(c)
   of 1: dates(c)
   of 2: tags(c)
