@@ -362,6 +362,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `Range` with numbers such as `1_0` or `+3` is malformed and ignored, and one that ends
+  past the largest 64-bit number goes to the end of the file instead of being ignored.
 - A chunked HTTP/1.1 request could carry a trailer line over `maxHeaderSize` if it arrived
   in one piece. It gets a `431`, as in several. The status of a line that is both too long
   and malformed no longer depends on that either.

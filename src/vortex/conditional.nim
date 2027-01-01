@@ -114,6 +114,16 @@ const maxRanges = 64
   ## Cap on the number of ranges honored (a huge range set is a small-DoS
   ## amplifier: many 206 parts from one request). Beyond this, serve the whole.
 
+func bytePos(s: string): int64 =
+  ## `1*DIGIT` (RFC 9110 14.1.1), -1 for anything else: parseBiggestInt takes `+1` and
+  ## `1_0` too. A number too large for an int64 is past the end of any file all the same.
+  if s.len == 0: return -1
+  for ch in s:
+    if ch notin '0'..'9': return -1
+    let digit = int64(ord(ch) - ord('0'))
+    result = if result > (int64.high - digit) div 10: int64.high
+             else: result * 10 + digit
+
 proc parseRanges*(hdr: string, size: int64): (bool, seq[ByteRange]) =
   ## Parse a `bytes=` Range header against a known `size`. Returns
   ## (satisfiable, ranges):
@@ -136,17 +146,15 @@ proc parseRanges*(hdr: string, size: int64): (bool, seq[ByteRange]) =
     let startS = p[0..<dash].strip()
     let endS = p[dash+1..^1].strip()
     var s, e: int64
-    try:
-      if startS.len == 0:                          # -N : final N bytes
-        if endS.len == 0: return (true, @[])
-        let nlast = parseBiggestInt(endS)
-        if nlast <= 0: sawUnsatisfiable = true; continue
-        s = max(0'i64, size - nlast); e = size - 1
-      else:
-        s = parseBiggestInt(startS)
-        e = if endS.len == 0: size - 1 else: parseBiggestInt(endS)
-    except ValueError:
-      return (true, @[])                           # malformed: serve whole
+    if startS.len == 0:                            # -N : final N bytes
+      let nlast = bytePos(endS)
+      if nlast < 0: return (true, @[])             # malformed: serve whole
+      if nlast == 0: sawUnsatisfiable = true; continue
+      s = max(0'i64, size - nlast); e = size - 1
+    else:
+      s = bytePos(startS)
+      e = if endS.len == 0: size - 1 else: bytePos(endS)
+      if s < 0 or e < 0: return (true, @[])
     if s > e or s >= size: sawUnsatisfiable = true; continue  # this one 416s
     if e >= size: e = size - 1
     ranges.add (s, e)

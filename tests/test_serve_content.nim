@@ -57,6 +57,15 @@ suite "conditional (pure)":
     check parseRanges("bytes=100-200", 16) == (false, newSeq[ByteRange]())  # 416
     check parseRanges("bytes=0-15", 16) == (true, newSeq[ByteRange]())  # whole -> 200
 
+  test "parseRanges takes digits only, as many as there are":
+    let whole = (true, newSeq[ByteRange]())
+    for bad in ["1_0-12", "+1-3", "1-+3", "1--3", "--3", "-+3", "-", "a-b", "0-1,2_0-"]:
+      check parseRanges("bytes=" & bad, 16) == whole
+    let huge = "99999999999999999999999"
+    check parseRanges("bytes=4-" & huge, 16) == (true, @[(4'i64, 15'i64)])
+    check parseRanges("bytes=" & huge & "-", 16) == (false, newSeq[ByteRange]())
+    check parseRanges("bytes=-" & huge, 16) == whole
+
 const bodyStr = "0123456789ABCDEF"          # 16 bytes
 const etag = "\"v1\""
 const lmUnix = 1700000000                   # Tue, 14 Nov 2023 22:13:20 GMT
