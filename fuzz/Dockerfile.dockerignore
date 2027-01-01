@@ -1,0 +1,7 @@
+*
+!src
+!tests
+!fuzz
+fuzz/corpus
+fuzz/findings
+fuzz/coverage
