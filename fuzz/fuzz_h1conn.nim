@@ -115,7 +115,7 @@ proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
     client.pass()
     other.pass()
     if leaves and client.toSend.len == 0: client.halfClose()
-    if client.moved or other.moved or toDo.len > 0: quiet = 0
+    if client.moved or other.moved or working(): quiet = 0
     else: inc quiet
     quiet < quietPasses)
   let (replies, rest) = readReplies(client.got, client.ended)

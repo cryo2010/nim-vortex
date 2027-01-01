@@ -2,8 +2,21 @@
 ## CI fails if it does not.
 include ./fuzzlib
 
+let planted = getEnv("PLANTED")       # one of the others, which then is the only bug
+
 fuzzMain:
-  if input.len >= 3 and input[0] == 'B' and input[1] == 'U' and input[2] == 'G':
+  if planted.len > 0:
+    if input != planted: return
+    case planted
+    of "HANG":
+      while true: discard posix.usleep(1000)
+    of "MEMORY":
+      var hoard: seq[string]
+      while true: hoard.add newString(64 * 1024 * 1024)
+    of "FAST":                               # only in the build without sanitizers
+      when defined(release): doAssert false, "planted"
+    else: discard
+  elif input.len >= 3 and input[0] == 'B' and input[1] == 'U' and input[2] == 'G':
     # libFuzzer alone would see neither of them.
     if input.len >= 4 and input[3] == '!':
       raise newException(IOError, "planted")

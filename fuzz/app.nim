@@ -139,7 +139,10 @@ proc app(req: Request, res: Response) {.gcsafe.} =
       raise newException(ValueError, "as asked")
     of 'a':
       a.refused = true
-      res.abort()
+      res.sendHead(Http200, "text/plain")
+      res.write("the beginning")
+      if a.target.len mod 2 == 0: res.abort()
+      else: after(2, proc () {.gcsafe.} = res.abort())
     of 'n': a.refused = true                         # no answer at all
     of 'k':
       a.body = a.input

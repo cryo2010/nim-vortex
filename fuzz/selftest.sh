@@ -5,10 +5,12 @@ cd "$(dirname "$0")/.."
 tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp:?}"' EXIT
 
+target=selftest
+
 # expect <exit code> <pattern> <environment...>
 expect() {
   local want="$1" pattern="$2" rc=0; shift 2
-  env "$@" bash fuzz/run.sh selftest > "$tmp/out" 2>&1 || rc=$?
+  env "$@" bash fuzz/run.sh "$target" > "$tmp/out" 2>&1 || rc=$?
   if [ "$rc" != "$want" ] || ! grep -qE "$pattern" "$tmp/out"; then
     cat "$tmp/out"
     echo "== fuzz selftest: FAILED ($*: exit code $rc, no '$pattern') =="
@@ -25,8 +27,36 @@ expect 0 "$ok" VORTEX_FUZZ_MODE=replay
 expect 1 "$finding$tmp/defect" VORTEX_FUZZ_MODE=replay VORTEX_FUZZ_INPUT="$tmp/defect"
 expect 1 "$finding$tmp/exception" VORTEX_FUZZ_MODE=replay VORTEX_FUZZ_INPUT="$tmp/exception"
 if [ "${1:-}" != replay ]; then           # these need libFuzzer
-  expect 1 "${finding}fuzz/findings/selftest/crash-" VORTEX_FUZZ_SECONDS=60
-  expect 1 "${finding}fuzz/findings/selftest/crash-" VORTEX_FUZZ_SECONDS=60 VORTEX_FUZZ_JOBS=4
-  expect 1 "${finding}fuzz/findings/selftest/crash-" VORTEX_FUZZ_SECONDS=60 VORTEX_FUZZ_INTENSITY=deep
+  corpus=fuzz/corpus/selftest
+  mkdir -p "$corpus"
+  trap 'rm -rf "${tmp:?}"; rm -f "$corpus/planted"' EXIT
+  found="${finding}fuzz/findings/selftest"
+  expect 1 "$found/crash-" VORTEX_FUZZ_SECONDS=060
+  expect 1 "$found/crash-" VORTEX_FUZZ_SECONDS=60 VORTEX_FUZZ_JOBS=4
+  # Those that the fuzzer would not come up with itself are in its corpus.
+  plant() {
+    printf '%s' "$1" > "$corpus/planted"
+    export PLANTED="$1"
+  }
+  plant HANG;   expect 1 "$found/timeout-" VORTEX_FUZZ_SECONDS=30
+  plant MEMORY; expect 1 "$found/oom-" VORTEX_FUZZ_SECONDS=30
+  plant FAST;   expect 1 "$found/crash-" VORTEX_FUZZ_SECONDS=09 VORTEX_FUZZ_INTENSITY=deep \
+                       VORTEX_FUZZ_SEED=1
+  PLANTED="" expect 0 '^minimized: .*\(3 bytes\)' VORTEX_FUZZ_MODE=minimize VORTEX_FUZZ_SECONDS=20 \
+    VORTEX_FUZZ_INPUT="$tmp/defect"
+  error='^== fuzz selftest: ERROR ==$'
+  plant FAST;   expect 1 "$error" VORTEX_FUZZ_MODE=minimize VORTEX_FUZZ_INPUT="$corpus/planted"
+  expect 0 "$ok" VORTEX_FUZZ_MODE=merge
+  # Coverage is that of src/, which the selftest has nothing of.
+  target=json expect 0 "$ok" VORTEX_FUZZ_MODE=coverage
+  # A tool that fails is no success, and takes no corpus with it.
+  mkdir "$tmp/bin"
+  printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/cp"
+  chmod +x "$tmp/bin/cp"
+  plant FAST
+  expect 1 "$error" PATH="$tmp/bin:$PATH" VORTEX_FUZZ_MODE=merge
+  [ -f "$corpus/planted" ] || { echo "== fuzz selftest: FAILED (the corpus is gone) =="; exit 1; }
+  mv "$tmp/bin/cp" "$tmp/bin/genhtml"
+  target=json expect 1 '^== fuzz json: ERROR ==$' PATH="$tmp/bin:$PATH" VORTEX_FUZZ_MODE=coverage
 fi
 echo "== fuzz selftest: the planted bugs were reported =="

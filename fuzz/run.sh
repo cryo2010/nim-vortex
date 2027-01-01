@@ -32,7 +32,7 @@ die() { echo "run.sh: $*" >&2; exit 2; }
 select_targets() {
   local want name group image picked=" "
   local -a wanted
-  IFS=', ' read -ra wanted <<< "$1"
+  IFS=', ' read -ra wanted <<< "${1:-all}"
   for want in "${wanted[@]}"; do
     local found=0
     while read -r name group image; do
@@ -51,13 +51,13 @@ select_targets() {
 }
 
 if [ "${1:-}" = --list ] || [ "${1:-}" = --json ]; then
-  names="$(select_targets "${2:-all}")"
+  names="$(select_targets "${*:2}")"
   if [ "$1" = --list ]; then printf '%s\n' "${names// /$'\n'}"
   else printf '["%s"]\n' "$(echo "$names" | sed 's/ /","/g')"; fi
   exit 0
 fi
 
-targets="$(select_targets "${1:-${VORTEX_FUZZ_TARGET:-all}}")"
+targets="$(select_targets "${*:-${VORTEX_FUZZ_TARGET:-all}}")"
 mode="${VORTEX_FUZZ_MODE:-run}"
 seconds="${VORTEX_FUZZ_SECONDS:-60}"
 jobs="${VORTEX_FUZZ_JOBS:-1}"
@@ -68,6 +68,7 @@ only="${VORTEX_FUZZ_INPUT:-}"
 for n in "$seconds" "$jobs" "$seed"; do
   case "$n" in ''|*[!0-9]*) die "not a number: '$n'" ;; esac
 done
+seconds=$((10#$seconds)) jobs=$((10#$jobs)) seed=$((10#$seed))     # 08 is not octal
 { [ "$seconds" -gt 0 ] && [ "$jobs" -gt 0 ]; } || die "seconds and jobs must be at least 1"
 case "$mode" in run|replay|merge|coverage|minimize) ;; *) die "no such mode: '$mode'" ;; esac
 case "$intensity" in light|normal|deep) ;; *) die "no such intensity: '$intensity'" ;; esac
@@ -186,13 +187,15 @@ merge() {
   # fails is left out.
   "$work/fuzzer" -merge=1 -use_value_profile=1 -timeout=10 -artifact_prefix="$work/" \
     "$work/merged" "$corpus" "$seeds" || rc=$?
-  if [ $rc = 0 ] && [ -n "$(ls -A "$work/merged")" ]; then
-    echo "merge: $(find "$corpus" -type f | wc -l) inputs, now $(find "$work/merged" -type f | wc -l)"
-    find "$corpus" -type f -delete
-    find "$work/merged" -type f -print0 | xargs -0 cp -t "$corpus"
-    runs=1
-  fi
-  return $rc
+  [ $rc = 0 ] && [ -n "$(ls -A "$work/merged")" ] || return 3
+  echo "merge: $(find "$corpus" -type f | wc -l) inputs, now $(find "$work/merged" -type f | wc -l)"
+  # First add, then delete what is not needed any more: nothing is lost if this fails halfway.
+  # (`set -e` is off in here, as the caller looks at the exit code.)
+  find "$work/merged" -type f -print0 | xargs -0 cp -t "$corpus" || return 3
+  find "$corpus" -type f -print0 | while IFS= read -r -d '' file; do
+    [ -e "$work/merged/${file##*/}" ] || rm "$file" || exit 3
+  done || return 3
+  runs=1
 }
 
 coverage() {
@@ -204,24 +207,28 @@ coverage() {
   VORTEX_FUZZ_AT="$work/at" "$work/cov" "$seeds" "$corpus" 2>&1 | tee "$work/log" || rc=$?
   [ $rc = 0 ] || return $rc
   runs="$(sed -nE 's/^replayed ([0-9]+) inputs/\1/p' "$work/log")"
-  mkdir -p "$out"
+  mkdir -p "$out" || return 3
   lcov --quiet --capture --directory "$work/cov.cache" --output-file "$work/all.info" \
-    --ignore-errors source,gcov,negative,unused,range,mismatch,inconsistent
+    --ignore-errors source,gcov,negative,unused,range,range,mismatch,inconsistent,inconsistent || return 3
   lcov --quiet --extract "$work/all.info" "$root/src/*" --output-file "$out/coverage.info" \
-    --ignore-errors unused,inconsistent,negative
+    --ignore-errors unused,inconsistent,inconsistent,negative || return 3
   genhtml --quiet "$out/coverage.info" --output-directory "$out" \
-    --ignore-errors source,inconsistent,negative,range,category
-  lcov --list "$out/coverage.info" --ignore-errors inconsistent,negative || true
+    --ignore-errors source,inconsistent,inconsistent,negative,range,range,category || return 3
+  lcov --list "$out/coverage.info" --ignore-errors inconsistent,inconsistent,negative,range,range || true
 }
 
 minimize() {
   build_fuzzer "$1" || return 3
+  if "$work/fuzzer" -timeout=10 -rss_limit_mb=2048 -detect_leaks=0 "$only" > "$work/log" 2>&1; then
+    echo "minimize: this input does not fail"
+    return 3
+  fi
   # The exit code says nothing: the input is there because it fails.
-  "$work/fuzzer" -minimize_crash=1 -max_total_time="$seconds" -timeout=10 \
+  "$work/fuzzer" -minimize_crash=1 -max_total_time="$seconds" -timeout=10 -detect_leaks=0 \
     -exact_artifact_path="$work/minimized" "$only" || true
-  runs=1
   [ -f "$work/minimized" ] || cp "$only" "$work/minimized"      # already as small as it gets
-  cp "$work/minimized" "$found/minimized"
+  cp "$work/minimized" "$found/minimized" || return 3
+  runs=1
   echo "minimized: fuzz/findings/$1/minimized ($(wc -c < "$found/minimized") bytes)"
 }
 
@@ -249,9 +256,14 @@ for target in $targets; do
       [ -f "$file" ] || continue
       name="$(basename "$file")"
       cp "$file" "$found/"
-      for log in "$work"/log.*; do                       # of the worker that found it
-        if grep -qF "$name" "$log"; then tail -n 200 "$log" > "$found/$name.log"; fi
+      # Once more by itself, for a trace: a worker that was stopped may not have left one.
+      # Deep's last round finds what only the fast build does.
+      for bin in "$work/fuzzer" "$work/fast"; do
+        [ -x "$bin" ] || continue
+        "$bin" -timeout=10 -rss_limit_mb=2048 -detect_leaks=0 "$file" \
+          > "$found/$name.log" 2>&1 || break
       done
+      grep -m 3 -E 'Error: unhandled|ERROR: |runtime error' "$found/$name.log" || true
       verdict="FINDING fuzz/findings/$target/$name"
       echo "replay it: VORTEX_FUZZ_MODE=replay VORTEX_FUZZ_TARGET=$target" \
            "VORTEX_FUZZ_INPUT=fuzz/findings/$target/$name nimble fuzz"

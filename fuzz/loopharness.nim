@@ -68,7 +68,8 @@ proc pass(c: Client) =
   ## What this client does in one pass of the loop.
   c.moved = false
   if c.fd < 0: return
-  if c.toSend.len > 0 and not c.shut:
+  if c.shut: c.toSend.setLen 0
+  if c.toSend.len > 0:
     let piece = c.toSend[0]
     let n = if piece.len == 0: 0
             else: posix.send(SocketHandle(c.fd), unsafeAddr piece[0], piece.len, noSignal)
@@ -170,6 +171,16 @@ proc pump(): int {.nimcall, gcsafe.} =
   {.cast(gcsafe).}:
     inc passes
     fuzzNs += passNs
+    when defined(fuzzTrace):                  # for one input, to see what goes on
+      if passes < 200 or passes mod 10_000 == 0:
+        echo "pass ", passes, " later ", toDo.len, " conns ", theLoop.connCount,
+          " draining ", theLoop.draining, " stopping ", stopping, " turns ", theLoop.turns.len, " resumes ",
+          theLoop.core.resumes.len, " next ", theLoop.core.nextPass.len, " slow ",
+          theLoop.core.slowPass.len, "/", theLoop.core.slowKicks.len
+        for c in theLoop.core.conns.slots:
+          if c.state != csFree:
+            echo "  fd ", c.fd, " ", c.state, " rlen ", c.rlen, " out ", c.pendingOut,
+              " turn ", c.turnQueued, " inputLeft ", c.inputLeft, " kind ", c.dlKind
     doAssert passes < maxPasses, "the loop goes on for ever"
     discard runOneTask()
     var i = 0
@@ -249,6 +260,12 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
     if cint(fd) < 0: break
     discard posix.close(fd)
   doAssert lowestFree() == free, "descriptors are left open"
+
+proc working(): bool =
+  ## Is the application or the loop to go on by itself?
+  let core = addr theLoop.core
+  toDo.len > 0 or theLoop.turns.len > 0 or core.resumes.len > 0 or core.unheld.len > 0 or
+    core.wsDue.len > 0 or core.nextPass.len > 0 or core.isSlow or pool.tasks.len > 0
 
 proc smallBuffers() =
   ## For the connections there are now: the server soon cannot write on.
