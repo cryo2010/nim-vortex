@@ -4106,7 +4106,7 @@ proc drainSweep(loop: Loop) =
         # Final GOAWAY (once), after beginDrain's notice went out on a prior
         # iteration: completes the RFC 9114 5.2 two-step drain so the peer learns
         # the last-accepted stream id before the connection closes.
-        h3Shutdown(h3c)
+        if h3Shutdown(h3c): loop.h3FlushPending = true
         if h3c.h3CloseDue(monoMs()):
           # No in-flight request streams left: close cleanly. The shim flushes
           # the queued final GOAWAY, then emits CONNECTION_CLOSE and reaps the
@@ -4114,6 +4114,7 @@ proc drainSweep(loop: Loop) =
           # the slot here instead would set c->closed immediately and the GOAWAY
           # /CONNECTION_CLOSE would never reach the wire -- the old bug.)
           h3GracefulClose(h3c)
+          loop.h3FlushPending = true
     if loop.h3FlushPending and loop.udpFd >= 0:
       # Put the close frames on the wire now rather than after the next wait.
       try: loop.h3Drive()

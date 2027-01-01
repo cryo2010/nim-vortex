@@ -454,7 +454,7 @@ const h3NoError = 0x0100'u64                   # RFC 9114 8.1
 proc h3GracefulClose*(conn: H3Conn, code = h3NoError) {.gcsafe.}
 proc h3StreamAbort*(conn: H3Conn, sid: uint64) {.gcsafe.}
 proc h3Goaway*(conn: H3Conn) {.gcsafe.}
-proc h3Shutdown*(conn: H3Conn) {.gcsafe.}
+proc h3Shutdown*(conn: H3Conn): bool {.discardable, gcsafe.}
 
 proc h3Fail*(conn: H3Conn) =
   ## Something raised past the handling of what the application lets escape, which
@@ -1821,13 +1821,15 @@ proc h3Goaway*(conn: H3Conn) =
   conn.goneAway = true
   vqConnGoaway(conn.vq)
 
-proc h3Shutdown*(conn: H3Conn) =
+proc h3Shutdown*(conn: H3Conn): bool {.discardable.} =
   ## Final GOAWAY (RFC 9114 5.2): the definitive last-accepted stream id. Sent
   ## after h3Goaway's notice, once the drain has given in-flight requests a
-  ## chance to finish, so the peer learns the request boundary.
+  ## chance to finish, so the peer learns the request boundary. True if it was not sent
+  ## before.
   if conn.vq == nil or conn.finalGoaway: return
   conn.finalGoaway = true
   vqConnShutdown(conn.vq)
+  true
 
 proc h3GracefulClose*(conn: H3Conn, code = h3NoError) =
   ## Complete a clean shutdown of this connection: flush the final GOAWAY, then
