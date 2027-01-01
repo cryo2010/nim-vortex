@@ -270,6 +270,7 @@ type
     idleSince: int64        ## nowSec from which keepAliveTimeout counts
     opened, openedSeen: int ## request streams so far, and at the last h3SweepIdle
     finalGoaway: bool       ## final GOAWAY (nghttp3_conn_shutdown) sent
+    drainedAt: int64        ## ms, from which h3CloseDue counts; 0: not drained
 
 # One engine + core + UDP fd per loop thread.
 var
@@ -379,6 +380,19 @@ proc h3Drained*(conn: H3Conn): bool =
     if conn.vq != nil and vqStreamUnacked(conn.vq, int64(sid)) > 0 and
         vqStreamWriteShut(conn.vq, int64(sid)) == 0: return false
   true
+
+const closeDelayMs = 20
+
+proc h3CloseDue*(conn: H3Conn, nowMs: int64): bool =
+  ## Has it been drained for long enough to close it? What ends the last request may
+  ## be a packet of the client's, and with a close right behind its acknowledgment the
+  ## client can read both at once. curl then reports a transfer that is complete as
+  ## failed (exit code 56).
+  if not conn.h3Drained:
+    conn.drainedAt = 0
+    return false
+  if conn.drainedAt == 0: conn.drainedAt = nowMs
+  nowMs - conn.drainedAt >= closeDelayMs
 
 proc bufferedMax(h3c: H3Conn): int =
   ## As in the h2 codec, as are the four below.

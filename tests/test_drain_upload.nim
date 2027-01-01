@@ -10,6 +10,9 @@ import vortex/http2/frames
 import ./helper
 import ./drainhelper
 import ./h2client
+when not defined(plainHttp):
+  import std/[monotimes, times]
+  import ./h3client as h3
 
 var got: Atomic[int]                  # bytes the streaming route was given
 
@@ -127,6 +130,29 @@ suite "a request still arriving at the drain finishes (#430)":
       check k.finishClose() < prompt
 
   when not defined(plainHttp):
+    test "h3: the connection closes a moment after the last request has ended":
+      # With both in one read, curl reports the transfer as failed.
+      let (cert, key) = makeCertPair("vortex_drain_up_")
+      defer: removeDir(cert.parentDir)
+      let srv = newVortex(router.toHandler, initVortexConfig(numThreads = 1,
+        shutdownGrace = 20, certFile = cert, keyFile = key),
+        router.streamPredicate).start(0)
+      let c = h3Connect(int(srv.port))
+      let id = c.start(h3.headers(h3.request("PUT", "/buffered")) & h3.data("hello"), fin = false)
+      c.settle(200)
+      var k: Closer
+      k.beginClose(srv)
+      c.settle(300)
+      c.send(id, h3.data("world"), fin = true)
+      let sent = getMonoTime()
+      check c.waitFor(10, c.closed != -1)
+      check (getMonoTime() - sent).inMilliseconds >= 20
+      let a = c.answer(id)
+      check a.ended
+      check a.body == "buffered 10"
+      c.close()
+      check k.finishClose() < prompt
+
     let curl = findH3Curl()
     for path in ["/buffered", "/streamed"]:
       test "h3: a body on " & path:

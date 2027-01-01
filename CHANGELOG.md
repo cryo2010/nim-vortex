@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: on a graceful shutdown a connection was closed in the moment in which its last
+  request had ended. curl could then report an upload that was complete and answered as
+  failed (exit code 56). vortex waits for 20 ms now.
 - The trailer section of a chunked HTTP/1.1 request was bounded line by line only. One
   that was large in all could have its connection closed without an answer, depending on how
   it arrived. The section may be as large as `maxHeaderSize`, as on HTTP/2 and HTTP/3, and

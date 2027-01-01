@@ -4107,7 +4107,7 @@ proc drainSweep(loop: Loop) =
         # iteration: completes the RFC 9114 5.2 two-step drain so the peer learns
         # the last-accepted stream id before the connection closes.
         h3Shutdown(h3c)
-        if h3c.h3Drained:
+        if h3c.h3CloseDue(monoMs()):
           # No in-flight request streams left: close cleanly. The shim flushes
           # the queued final GOAWAY, then emits CONNECTION_CLOSE and reaps the
           # connection, which fires on_conn_close -> the slot is freed. (Freeing
@@ -4364,6 +4364,7 @@ proc run*(loop: Loop) =
       timeoutMs = if loop.drainOnWorkers: 5
                   elif loop.udpFd >= 0 and
                       (loop.quicLeaveAt != 0 or not loop.servesQuic): 10  # leaveQuic
+                  elif loop.activeH3Conns > 0: 20      # h3CloseDue
                   else: 100
     elif loop.drainAt != 0:             # serving out drainDelay
       timeoutMs = int(clamp(loop.drainAt - monoMs(), 1'i64, 1000'i64))
