@@ -5,7 +5,8 @@
 ## closes, broken frames. What the client sent is known here without vortex's help. So for a
 ## client that keeps to RFC 6455 the application must get exactly those messages, and the
 ## client exactly what the application sends. For any other: text is UTF-8, nothing comes
-## after a close, and the application is told of the end once.
+## after a close, and the application is told of the end once. What the handshake offers may
+## be odd or wrong too, and it is known here what the server has to make of it.
 include ./loopharness
 include ./h2peer
 import vortex/websocket/deflate
@@ -36,6 +37,7 @@ type
     code: int
     ended: bool                       ## it closed by itself
     aborted: bool
+    owedDrain, drained: bool          ## bufferedAmount said that onDrain will come
 
 var
   application: App
@@ -62,7 +64,8 @@ proc isUtf8(s: string): bool =
 proc accept(req: Request, res: Response) {.gcsafe.} =
   {.cast(gcsafe).}:
     if not req.isWebSocketUpgrade:
-      res.send(Http200, "ok")
+      if req.isWebSocketIntent: res.send(HttpCode(426), "")
+      else: res.send(Http200, "ok")
       return
     let a = App()
     application = a
@@ -93,6 +96,14 @@ proc accept(req: Request, res: Response) {.gcsafe.} =
             after(5, proc () {.gcsafe.} = ws.resumeReading())
             reply(data, kind)
           of 'L': reply(repeat("0123456789", 3000), WsKind.Binary)
+          of 'S':                            # a lot, and more when that has gone
+            reply(repeat("0123456789", 6000), WsKind.Binary)
+            if ws.bufferedAmount > 0: a.owedDrain = true
+            ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
+              {.cast(gcsafe).}:
+                if a.drained: return
+                a.drained = true
+                reply("drained", WsKind.Text)
           of 'D':
             let copy = data
             after(3, proc () {.gcsafe.} =
@@ -174,6 +185,71 @@ proc readFrames(w: Ws, got: string) =
 const texts = ["hello", "", "Close", "Abort", "Pause", "Large", "Defer", "Gping", "héllo wörld",
                "\xF0\x9F\x98\x80 smile \xE2\x82\xAC", "a longer text that goes on for a while"]
 
+proc oddOffer(c: var Cursor): tuple[offer, want: string] =
+  ## Extensions from a few parts, and the answer that RFC 7692 and vortex's documentation
+  ## have for them: the first offer that is valid, of 16 at the most.
+  const params = [("server_no_context_takeover", true), ("client_no_context_takeover", true),
+                  ("server_max_window_bits=10", true), ("server_max_window_bits=\"12\"", true),
+                  ("server_max_window_bits=15", true), ("client_max_window_bits", true),
+                  ("client_max_window_bits=8", true), ("Client_No_Context_Takeover", true),
+                  ("server_max_window_bits=8", false), ("server_max_window_bits", false),
+                  ("server_max_window_bits=09", false), ("client_max_window_bits=16", false),
+                  ("server_no_context_takeover=1", false), ("unknown", false)]
+  for i in 0 .. c.nextByte mod 20:
+    let name = c.pick(["permessage-deflate", "Permessage-Deflate", "x-webkit-deflate-frame"])
+    if i > 0: result.offer.add ", "
+    result.offer.add name
+    var good = name[0] != 'x' and i < 16
+    var seen: seq[string]
+    var window = ""
+    for _ in 1 .. c.nextByte mod 5:
+      let (param, valid) = c.pick(params)
+      result.offer.add "; " & param
+      let key = param.split('=')[0].toLowerAscii
+      if not valid or key in seen: good = false
+      seen.add key
+      if key == "server_max_window_bits" and valid:
+        let bits = param.split('=')[1].strip(chars = {'"'})
+        if bits != "15": window = "; server_max_window_bits=" & bits
+    if good and result.want.len == 0:
+      result.want = "permessage-deflate"
+      for key in ["server_no_context_takeover", "client_no_context_takeover"]:
+        if key in seen: result.want.add "; " & key
+      result.want.add window
+
+const wrongHandshakes = [                # what is wrong, and whether it still asks for a WebSocket
+  ("Sec-WebSocket-Version: 8", true), ("Sec-WebSocket-Version: ", true),
+  ("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=", true), ("Sec-WebSocket-Key: ", true),
+  ("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", true),
+  ("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25j!Q==", true),
+  ("Connection: keep-alive", true), ("Upgrade: websockets", false)]
+
+proc wrongHandshake(which: int) =
+  ## It gets an answer like any other request, and no WebSocket.
+  let (line, asks) = wrongHandshakes[which mod wrongHandshakes.len]
+  let old = which >= 128                 # HTTP/1.0, where no upgrade is
+  var head = "GET / HTTP/1." & (if old: "0" else: "1") & "\r\nHost: a\r\n"
+  for l in ["Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="]:
+    head.add (if l.split(':')[0] == line.split(':')[0]: line else: l) & "\r\n"
+  var client: Client
+  var quiet = 0
+  application = nil
+  serve(initVortexConfig(numThreads = 1, shutdownGrace = 1, http3 = false), accept, nil,
+        proc (): bool =
+    if passes == 1:
+      client = newClient()
+      client.toSend = @[head & "\r\n"]
+      return true
+    client.pass()
+    if client.moved or working(): quiet = 0
+    else: inc quiet
+    quiet < quietPasses)
+  doAssert application == nil, "a WebSocket from a wrong handshake: " & line
+  doAssert client.got.startsWith(if asks and not old: "HTTP/1.1 426 " else: "HTTP/1.1 200 "),
+    "another answer for " & line & ": " & client.got
+  client.close()
+
 fuzzMain:
   if input.len < 3: return
   var c = Cursor(data: input)
@@ -183,12 +259,21 @@ fuzzMain:
   let cuts = (opts and 4) != 0
   fuzzStep = [0, 0, 60_000, 3_000_000][opts shr 3 and 3]
   maxMessage = if (opts and 32) != 0: 200 else: 100_000
-  let offer = ["", "permessage-deflate",
+  if (opts and 4096) != 0:
+    wrongHandshake(c.nextByte)
+    return
+  let early = (opts and 512) != 0              # a message comes with the handshake
+  let protocols = ["chat", "", "x, chat ,y", "Chat, chat2"][opts shr 10 and 3]
+  let limited = (opts and 8192) != 0
+  var (offer, want) = (["", "permessage-deflate",
                "permessage-deflate; client_no_context_takeover; server_no_context_takeover",
-               "permessage-deflate; server_max_window_bits=9"][opts shr 6 and 3]
+               "permessage-deflate; server_max_window_bits=9"][opts shr 6 and 3], "")
+  let odd = (opts and 256) != 0
+  if odd: (offer, want) = oddOffer(c)
   let config = initVortexConfig(
     numThreads = 1, shutdownGrace = 1, http3 = false, wsCompression = true,
-    maxWsMessageSize = maxMessage, h2StreamWindow = 1_000_000)
+    maxWsMessageSize = maxMessage, h2StreamWindow = 1_000_000,
+    maxWsSendBacklog = if limited: 50_000 else: 64 * 1024 * 1024)
   application = nil
 
   let w = Ws(fair: true, closed: -1)
@@ -203,6 +288,7 @@ fuzzMain:
   var open = 0
   var goodUntil = -1                     # messages before a frame that breaks the rules
   var cutOff = false                     # the client has broken off, or let time go by
+  var finished = false                   # it has ended its side of the HTTP/2 stream
 
   proc sendRaw(data: string) =
     if cuts and data.len < 2000:
@@ -210,6 +296,7 @@ fuzzMain:
     else: client.toSend.add data
 
   proc sendFrames(data: string) =
+    if finished: return
     if overH2: waiting.add data
     else: sendRaw(data)
 
@@ -268,10 +355,17 @@ fuzzMain:
       cutOff = true
       case c.nextByte mod 4
       of 0: client.halfClose()
-      of 1: client.close()
+      of 1:
+        if overH2 and (op and 128) != 0:
+          if not finished: sendRaw frame(0, 1, id, "")
+          finished = true
+          waiting.setLen 0
+        else: client.close()
       of 2: fuzzNs += int64(1 + c.nextByte mod 90) * 1_000_000_000
       else:
-        if overH2: sendRaw frame(3, 0, id, "\0\0\0\8")
+        if overH2:
+          p.fair = false                           # it may go on to send on that stream
+          sendRaw frame(3, 0, id, "\0\0\0\8")
     of 14:                                         # against RFC 6455 in a known way
       if not w.fair or w.closed >= 0: return
       w.fair = false
@@ -300,6 +394,10 @@ fuzzMain:
       client = newClient(if small: 3000 else: high(int))
       other = newClient()
       other.toSend = @["GET /canary HTTP/1.1\r\nHost: canary\r\n\r\n"]
+      var first = ""
+      if early:
+        w.sent.add (WsKind.Text, "early")
+        first = wsFrame(1, 0x80, "early", 1)
       if overH2:
         client.toSend.add connectionPreface & frame(4, 0, 0, "")
         p.noteSent(client.toSend[0])
@@ -310,21 +408,30 @@ fuzzMain:
                        ":authority": "a", ":path": "/", "sec-websocket-version": "13"}:
           hpack.encodeHeader(n, v)
         if offer.len > 0: hpack.encodeHeader("sec-websocket-extensions", offer)
+        if protocols.len > 0: hpack.encodeHeader("sec-websocket-protocol", protocols)
         let head = frame(1, 4, id, hpack)
         p.noteSent(head)
-        p.streams[id].meth = "CONNECT"
-        client.toSend.add head
+        let s = p.streams[id]
+        s.meth = "CONNECT"
+        if early:
+          s.upload -= first.len
+          p.upload -= first.len
+          first = frame(0, 0, id, first)
+        client.toSend.add head & first
       else:
         client.toSend.add "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n" &
           "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" &
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: chat\r\n" &
-          (if offer.len > 0: "Sec-WebSocket-Extensions: " & offer & "\r\n" else: "") & "\r\n"
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" &
+          (if protocols.len > 0: "Sec-WebSocket-Protocol: " & protocols & "\r\n" else: "") &
+          (if offer.len > 0: "Sec-WebSocket-Extensions: " & offer & "\r\n" else: "") & "\r\n" &
+          first
       return true
     if passes == 2 and small: smallBuffers()
     client.pass()
     other.pass()
 
-    var extensions = ""
+    var extensions, protocol = ""
+    let before = accepted
     if overH2:
       p.read(client.got)
       if p.owed.len > 0:
@@ -335,7 +442,7 @@ fuzzMain:
       if s.status == 200 and not accepted:
         accepted = true
         extensions = s.fields.get("sec-websocket-extensions")
-      if s.status != 0: w.readFrames(s.body)
+        protocol = s.fields.get("sec-websocket-protocol")
       if s.ended or s.resetBy >= 0 or p.goaway >= 0: waiting.setLen 0
       let n = int(max(0, min(min(s.upload, p.upload), int64(min(waiting.len, 16384)))))
       if n > 0:
@@ -351,13 +458,22 @@ fuzzMain:
         doAssert head.startsWith("HTTP/1.1 101 ")
         doAssert "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in head, "the accept key is wrong"
         for l in head.splitLines:
-          if l.toLowerAscii.startsWith("sec-websocket-extensions:"): extensions = l
-      if accepted: w.readFrames(client.got.substr(headEnd))
+          let at = l.find(':')
+          if at < 0: continue
+          case l[0 ..< at].toLowerAscii
+          of "sec-websocket-extensions": extensions = l.substr(at + 1).strip
+          of "sec-websocket-protocol": protocol = l.substr(at + 1).strip
+          else: discard
+    if accepted and not before:
+      doAssert protocol == (if "chat" in protocols.split({',', ' '}): "chat" else: ""),
+        "subprotocol " & protocol & " for " & protocols
+      if odd: doAssert extensions == want, "extensions " & extensions & " for " & offer
     if extensions.len > 0:
       doAssert offer.len > 0, "an extension that nobody offered"
       w.packed = true
       w.inflator = initInflator("server_no_context_takeover" in extensions)
       w.deflator = initDeflator(15, "client_no_context_takeover" in extensions)
+    if accepted: w.readFrames(if overH2: p.streams[id].body else: client.got.substr(headEnd))
     # A client answers a close.
     if w.over and w.closed < 0:
       w.closed = w.overCode
@@ -387,6 +503,9 @@ fuzzMain:
   doAssert accepted and application != nil, "the handshake failed"
   let a = application
   doAssert a.closes == 1, "onClose was called " & $a.closes & " times"
+  if limited and a.code == 1006:                 # dropped: it has read too slowly
+    w.fair = false
+    cutOff = true
   if goodUntil >= 0:
     doAssert a.got.len <= goodUntil and a.got == w.sent[0 ..< a.got.len],
       "a message from a frame that breaks the rules, or after it"
@@ -399,6 +518,8 @@ fuzzMain:
     if not a.ended: doAssert a.got.len == w.sent.len, "messages got lost on the way in"
     doAssert w.got.len <= a.sent.len and w.got == a.sent[0 ..< w.got.len],
       "the client got other messages than were sent"
+    if a.owedDrain and w.closed < 0 and not a.ended:
+      doAssert a.drained, "onDrain was not called"
     if not a.aborted:
       # What a client may not see: answers after it has closed.
       if w.closed < 0 or a.ended: doAssert w.got.len == a.sent.len, "messages got lost on the way out"
