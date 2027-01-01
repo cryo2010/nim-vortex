@@ -21,6 +21,7 @@ proc makeFiles() =
   root = top / "public"
   createDir root / "sub" / "deep"
   createDir root / "empty"
+  createDir root / "linked"                 # whose index leads out
   createDir top / "public-not"
   createDir top / "private"
   writeFile(top / "secret.txt", secret)
@@ -34,7 +35,7 @@ proc makeFiles() =
   for (name, content) in files: writeFile(root / name, content)
   for (link, target) in {"out": top / "secret.txt", "outdir": top / "private",
                          "beside": top / "public-not", "up": "../secret.txt",
-                         "inside": "a.txt"}:
+                         "inside": "a.txt", "linked/index.html": "../../secret.txt"}:
     if not symlinkExists(root / link): createSymlink(target, root / link)
   let router = newRouter()
   let serveRoot = staticHandler(root)
@@ -55,7 +56,7 @@ proc contentAt(path: string): string =
 const names = ["a.txt", "sub", "..", ".", "out", "outdir", "beside", "up", "inside", "%2e%2e",
                "secret.txt", "index.html", "b c.css", "b%20c.css", "large.bin", "..x", "deep",
                "z", "%2541", "%41", "private", "..%2fsecret.txt", "%2F", "%00", "empty", "",
-               "public-not", "a.txt%00", "A.TXT", "..%5csecret.txt"]
+               "public-not", "a.txt%00", "A.TXT", "..%5csecret.txt", "linked"]
 
 proc percentDecoded(s: string): string =
   var i = 0

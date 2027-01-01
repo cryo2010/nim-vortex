@@ -2,7 +2,7 @@
 ## nonblocking accept/read/write, request dispatch, and a coarse 1-second
 ## timeout sweep (slowloris protection without per-connection timers).
 
-import std/[selectors, httpcore, times, monotimes, atomics, options, oserrors,
+import std/[selectors, httpcore, times, atomics, options, oserrors,
             deques]
 when defined(nimdoc):
   # `nim doc` defines `nimdoc`, which flips std/net & std/nativesockets to their

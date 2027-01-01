@@ -195,7 +195,8 @@ fuzzMain:
       if calm: calmAt = passes
       return true
     fuzzNs += 8_000_000                           # lost packets are sent again by time
-    if (client.closed == -1 and not settled()) and passes < calmAt + 2500: return true
+    if fresh == nil and client.closed == -1 and not settled() and passes < calmAt + 2500:
+      return true
     if fresh == nil:
       # Room for it under maxConnections: the others have gone by then.
       if (opts and 1) != 0: fuzzNs += 200_000_000_000
@@ -211,6 +212,8 @@ fuzzMain:
 
   doAssert freshId >= 0 and fresh.answer(freshId).body == "ok",
     "a new client is not served: closed " & $fresh.closed
+  if lost <= 2 and not useElsewhere and (opts and 1) == 0:
+    doAssert started, "no handshake, closed " & $client.closed
   for id in ids:
     let r = client.answer(id)
     let tag = r.fields.get("x-seq")

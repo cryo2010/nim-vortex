@@ -233,7 +233,10 @@ fuzzMain:
     if not asked and fair and client.closed == -1:
       asked = true
       quiet = 0
+      var busy = 0
+      for s in sent: busy += ord(s.dropped or not (s.done and client.ended(s.id)))
       last = open("GET")
+      doAssert last != nil or busy >= maxStreams, "no more streams, with " & $busy & " in use"
       if last != nil:
         last.done = true
         client.send(last.id, h3.headers(h3.request("GET", "/ok")), true)

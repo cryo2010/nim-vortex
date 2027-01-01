@@ -39,9 +39,27 @@ proc read(p: RequestParser, buf: string, body: string, start: int): Parsed =
     size: p.pos - start,
     body: if p.chunked: body else: slice(int32(p.bodyStart), int32(p.bodyLen)))
   clean result.path
+  # One way of framing, and the body is that. With two a proxy may go by the other one.
+  var lengths, codings = 0
+  for (name, value) in result.headers:
+    case name.toLowerAscii
+    of "content-length":
+      inc lengths
+      doAssert value.len > 0 and value.allCharsInSet(Digits) and
+        value.strip(trailing = false, chars = {'0'}) ==
+        (if result.body.len == 0: "" else: $result.body.len), "not the length of the body"
+    of "transfer-encoding":
+      inc codings
+      doAssert cmpIgnoreCase(value.split(',')[^1].strip, "chunked") == 0 and p.minor == 1
+    else: discard
+  doAssert lengths + codings <= 1, "a request with two framings"
+  doAssert p.chunked == (codings == 1)
+  if lengths + codings == 0: doAssert result.body.len == 0, "a body that nobody announced"
   for (name, value) in result.headers & result.trailers:
     doAssert name.len > 0
-    clean name & value
+    for c in name: doAssert c in Letters + Digits + {'!', '#', '$', '%', '&', '\'', '*', '+',
+                                                     '-', '.', '^', '_', '`', '|', '~'}
+    clean value
 
 proc parseAll(buf: string, limits: ParserLimits, cuts: seq[int], atHead: bool): Outcome =
   ## Parse `buf` as it arrives: up to each of `cuts`, then all of it.

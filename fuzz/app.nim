@@ -94,7 +94,11 @@ proc app(req: Request, res: Response) {.gcsafe.} =
   {.cast(gcsafe).}:
     let n = answers.len
     let a = Answer(meth: req.method, target: req.path, status: 200)
-    for (name, value) in req.headers: a.fields.add (name, value)
+    var framings = 0
+    for (name, value) in req.headers:
+      a.fields.add (name, value)
+      if name.toLowerAscii in ["content-length", "transfer-encoding"]: inc framings
+    doAssert framings <= 1, "a request with two framings"
     if not req.isStreamed:
       a.input = req.body
       a.inputEnded = true

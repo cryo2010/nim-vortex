@@ -5,7 +5,7 @@
 ## (one engine per thread). Building HTTP/3 (any non -d:plainHttp build) links
 ## ngtcp2 + nghttp3 (see transport/ossl_link).
 
-import std/[tables, strutils, json, options, os, monotimes, atomics, deques]
+import std/[tables, strutils, json, options, os, atomics, deques]
 from std/posix import errno, EMSGSIZE
 from std/httpcore import HttpCode, Http413, Http501, Http503, `$`
 import ../../clock

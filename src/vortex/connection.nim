@@ -3,7 +3,7 @@
 ## worker threads or deferred handlers) can never touch a connection that
 ## has since been closed and reused.
 
-import std/[atomics, locks, options, uri, tables, json, hashes, monotimes,
+import std/[atomics, locks, options, uri, tables, json, hashes,
             sets, deques]
 from std/posix import nil
 from std/oserrors import raiseOSError, osLastError
@@ -771,7 +771,7 @@ type
                                         ## (loop-thread only, precomputed once)
     nowSec*: int64            ## coarse monotonic seconds, as of the event being
                               ## handled. A timeout that starts now: deadlineIn
-    turnEnds*: int64          ## getMonoTime ticks until which the connection the
+    turnEnds*: int64          ## monoNs until which the connection the
                               ## loop is busy with may go on, see turnOver
     phaseEnds*: int64         ## see beginTurn
     turnAsked: int64          ## when turnOver last read the clock,
@@ -1376,7 +1376,7 @@ when defined(linux) and not defined(vortexFuzz):
     ## its coarser (~jiffy) resolution is irrelevant; this avoids the finer
     ## CLOCK_MONOTONIC read getMonoTime() does. Hardcoding the value (vs importing
     ## the C macro) keeps it independent of feature-test macros. Falls back to
-    ## getMonoTime if the call ever fails.
+    ## monoNs if the call ever fails.
   proc monoSec*(): int64 {.inline.} =
     var ts: posix.Timespec
     if posix.clock_gettime(clockMonotonicCoarse, ts) == 0:

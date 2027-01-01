@@ -37,10 +37,29 @@ proc ordinary(n: JsonNode): bool =
     true
   else: true
 
+proc depth(text: string): int =
+  ## The deepest nesting of arrays and objects, by their brackets outside of strings.
+  var open = 0
+  var i = 0
+  var quoted = false
+  while i < text.len:
+    case text[i]
+    of '"': quoted = not quoted
+    of '\\': (if quoted: inc i)
+    of '[', '{':
+      if not quoted:
+        inc open
+        result = max(result, open)
+    of ']', '}': (if not quoted: dec open)
+    else: discard
+    inc i
+
 fuzzMain:
   var node: JsonNode
   try: node = parseClientJson(input)
   except JsonParsingError: return
+  # Or a few bytes each could use up the stack.
+  doAssert input.depth <= 1001, "nested too deeply"
   let text = $node
   var again: JsonNode
   try: again = parseClientJson(text)

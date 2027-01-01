@@ -183,6 +183,7 @@ fuzzMain:
   var headEnd = 0
   # Of a message that the client has begun.
   var open = 0
+  var goodUntil = -1                     # messages before a frame that breaks the rules
 
   proc sendRaw(data: string) =
     if cuts and data.len < 2000:
@@ -214,7 +215,7 @@ fuzzMain:
 
   proc step() =
     let op = c.nextByte
-    case op mod 14
+    case op mod 15
     of 0, 1, 2: message(WsKind.Text, c.pick(texts), 1 + c.nextByte mod 4, (op and 128) != 0)
     of 3: message(WsKind.Binary, c.nextBytes(c.nextByte), 1 + c.nextByte mod 6, (op and 128) != 0)
     of 4: message(WsKind.Binary, repeat(char(c.nextByte), c.nextByte * 400), 1 + c.nextByte mod 3,
@@ -251,6 +252,26 @@ fuzzMain:
       of 2: fuzzNs += int64(1 + c.nextByte mod 90) * 1_000_000_000
       else:
         if overH2: sendRaw frame(3, 0, id, "\0\0\0\8")
+    of 14:                                         # against RFC 6455 in a known way
+      if not w.fair or w.closed >= 0: return
+      w.fair = false
+      goodUntil = w.sent.len
+      sendFrames(case c.nextByte mod 15
+        of 0: wsFrame(1, 0, "ab", 0) & wsFrame(1, 0x80, "x", 1)     # inside another message
+        of 1: wsFrame(0, 0x80, "x", 1)                               # continues nothing
+        of 2: wsFrame(3, 0x80, "x", 1)
+        of 3: wsFrame(11, 0x80, "x", 1)
+        of 4: wsFrame(1, 0xA0, "x", 1)
+        of 5: wsFrame(9, 0x80, repeat('p', 126), 1)
+        of 6: wsFrame(9, 0, "x", 1)
+        of 7: wsFrame(1, 0x80, "a\xFFb", 1)
+        of 8: wsFrame(1, 0x80, "\xED\xA0\x80", 1)                   # a surrogate
+        of 9: wsFrame(1, 0, "\xC0", 1) & wsFrame(0, 0x80, "\xAF", 1) # too long a form
+        of 10: wsFrame(8, 0x80, "\x03\xED", 1)                      # 1005
+        of 11: wsFrame(8, 0x80, "\x03", 1)
+        of 12: wsFrame(8, 0x80, "\x03\xE8\xFF", 1)
+        of 13: "\x81\x02hi"                                         # not masked
+        else: (if w.packed: wsFrame(0xC, 0x80, "", 1) else: wsFrame(1, 0xC0, "x", 1)))
     else:                                          # another request, next to it
       if overH2: sendRaw p.request("GET", "/ok", [], last = true)
 
@@ -346,6 +367,11 @@ fuzzMain:
   doAssert accepted and application != nil, "the handshake failed"
   let a = application
   doAssert a.closes == 1, "onClose was called " & $a.closes & " times"
+  if goodUntil >= 0:
+    doAssert a.got.len <= goodUntil and a.got == w.sent[0 ..< a.got.len],
+      "a message from a frame that breaks the rules, or after it"
+    if not a.ended and not client.shut and passes <= 4000 and client.fd >= 0:
+      doAssert a.code in [1002, 1007], "onClose says " & $a.code & " for broken frames"
   if w.fair:
     doAssert a.got.len <= w.sent.len and a.got == w.sent[0 ..< a.got.len],
       "the application got other messages than were sent"
