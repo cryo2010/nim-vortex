@@ -9,3 +9,4 @@ proxy      fields   base
 inflate    decode   base
 multipart  decode   base
 json       decode   base
+h1conn     http1    base

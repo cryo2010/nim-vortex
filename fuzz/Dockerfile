@@ -16,11 +16,14 @@ FROM ${BASE}
 RUN for i in 1 2 3 4 5; do \
       pacman -Syu --noconfirm --needed --disable-sandbox \
         nim gcc clang compiler-rt llvm lcov pkgconf openssl zlib brotli zstd \
-        libngtcp2 libnghttp3 && break; \
+        libngtcp2 libnghttp3 nimble git && break; \
       [ "$i" = 5 ] && exit 1; \
       echo "pacman failed (attempt $i/5); retrying in 15s"; sleep 15; \
     done && \
     pacman -Scc --noconfirm
+
+COPY conformance/nimble_seed.sh /tmp/nimble_seed.sh
+RUN sh /tmp/nimble_seed.sh && nimble install -y "nimcrypto@>= 0.6.0"   # signed cookies
 
 WORKDIR /vortex
 COPY src ./src

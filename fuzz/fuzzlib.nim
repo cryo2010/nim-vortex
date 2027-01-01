@@ -97,7 +97,7 @@ template fuzzMain*(body: untyped) =
     proc main =
       var runs = 0
       let at = getEnv("VORTEX_FUZZ_AT")
-      proc run(path: string) =
+      proc runFile(path: string) =
         # Noted before it runs: a Defect (--panics:on) and a sanitizer end the process, so
         # nothing could tell afterwards which input it was.
         if at.len > 0: writeFile(at, path)
@@ -110,8 +110,8 @@ template fuzzMain*(body: untyped) =
       for i in 1 .. paramCount():
         let p = paramStr(i)
         if dirExists(p):
-          for f in walkDirRec(p): run(f)
-        elif fileExists(p): run(p)
+          for f in walkDirRec(p): runFile(f)
+        elif fileExists(p): runFile(p)
         else: quit("no such input: " & p, 2)
       discard posix.alarm(0)
       echo "replayed ", runs, " inputs"

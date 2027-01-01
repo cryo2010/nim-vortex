@@ -8,6 +8,7 @@
 import std/[tables, strutils, json, options, os, monotimes, atomics, deques]
 from std/posix import errno, EMSGSIZE
 from std/httpcore import HttpCode, Http413, Http501, Http503, `$`
+import ../../clock
 import ../../connection
 import ../../lifecycle
 import ../../fieldrules   # pseudo-header machine shared with the h2 codec
@@ -301,7 +302,7 @@ var
   gRecvBufSize: Atomic[int]
   gTruncDrops: Atomic[uint64]
 
-proc ngNowNs*(): uint64 = getMonoTime().ticks.uint64
+proc ngNowNs*(): uint64 = monoNs().uint64
   ## The one clock this loop thread hands ngtcp2 -- every entry point (recv,
   ## pump, expiry, next-expiry) stamps its call with it, and ngtcp2 arms its idle,
   ## keep-alive and loss-detection timers against it.

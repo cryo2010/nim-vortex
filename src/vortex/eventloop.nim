@@ -31,6 +31,7 @@ when defined(nimdoc):
   proc close(socket: SocketHandle) = discard   # nativesockets' close is void
 else:
   import std/[net, nativesockets, posix]
+import ./clock
 import ./settings
 import ./connection
 import ./entropy
@@ -497,10 +498,10 @@ proc openListeners*(settings: VortexConfig, quic: bool,
         raise
 
 proc refreshDate(loop: Loop) =
-  let wallSec = getTime().toUnix
-  if wallSec != loop.lastWallSec:
-    loop.lastWallSec = wallSec
-    loop.core.dateStr = httpDate(wallSec)
+  let now = wallSec()
+  if now != loop.lastWallSec:
+    loop.lastWallSec = now
+    loop.core.dateStr = httpDate(now)
 
 proc newLoop(core: ptr LoopCore, settings: VortexConfig, handler: RawClosure,
              shared: ptr ServerShared, listenFd: SocketHandle,
@@ -4046,7 +4047,7 @@ proc beginDrain(loop: Loop) =
   let grace = max(0, loop.settings.shutdownGrace)
   loop.drainDeadline = if grace > 0: deadlineIn(grace) else: loop.core.nowSec
 
-proc monoMs(): int64 = getMonoTime().ticks div 1_000_000
+proc monoMs(): int64 = monoNs() div 1_000_000
 
 proc drainDue(loop: Loop): bool =
   ## A stop was requested: has `drainDelay` passed since this loop saw it? Until

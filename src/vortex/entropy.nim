@@ -2,7 +2,13 @@
 
 import std/[bitops, hashes]
 
-when defined(macosx):
+when defined(vortexFuzz):
+  # See clock.nim.
+  {.warning: "-d:vortexFuzz is for fuzzing only: nothing in this program is random".}
+  proc urandom*(size: Natural): seq[byte] =
+    result = newSeq[byte](size)
+    for i in 0 ..< size: result[i] = byte(i * 37 + 1)
+elif defined(macosx):
   # std/sysrand links Security.framework, and with it Apple's own libssl gets
   # loaded into every program that uses vortex.
   import std/oserrors

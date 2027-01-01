@@ -78,11 +78,13 @@ if [ -n "$only" ]; then
 fi
 
 top="$(mktemp -d)"            # builds and logs, one directory per target
-trap 'rm -rf "${top:?}"' EXIT
+pids=()                       # the workers that run
+trap 'save_corpus; rm -rf "${top:?}"' EXIT
+trap 'kill "${pids[@]}" 2> /dev/null; exit 130' INT TERM    # the above runs then
 
 export ASAN_OPTIONS="detect_leaks=0:abort_on_error=1"
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
-sanitize="-fsanitize=address,undefined -g -fno-omit-frame-pointer"
+sanitize="-O1 -fsanitize=address,undefined -g -fno-omit-frame-pointer"
 
 # compile <target> <binary> <nim options...>. What one target needs besides (libraries,
 # defines) is in its fuzz_<target>.nims.
@@ -110,24 +112,30 @@ build_fast() {
 # The workers share the corpus: each reads what the others add to it. libFuzzer's own -fork
 # does not do, its parent process crashes in clang 23 (GlobalEnv::RunOneMergeJob).
 round() {
-  local target="$1" bin="$2" secs="$3" rc=0 i n; shift 3
-  local -a opts=("-max_total_time=$secs" -timeout=10 -rss_limit_mb=2048 -reload=1
+  local target="$1" bin="$2" secs="$3" rc=0 i n show; shift 3
+  local -a opts=("-max_total_time=$secs" -timeout=10 -rss_limit_mb=2048 -reload=1 -detect_leaks=0
                  -print_final_stats=1 "-artifact_prefix=$work/found/")
-  local -a pids=()
   [ -f "$here/dict/$target.dict" ] && opts+=("-dict=$here/dict/$target.dict")
-  for ((i = 1; i < jobs; i++)); do
-    "$bin" "${opts[@]}" "-seed=$((seed == 0 ? 0 : seed + i))" "$@" "$corpus" "$seeds" \
+  pids=()
+  for ((i = 0; i < jobs; i++)); do
+    "$bin" "${opts[@]}" "-seed=$((seed == 0 ? 0 : seed + i))" "$@" "$work/corpus" "$seeds" \
       > "$work/log.$i" 2>&1 &
     pids+=($!)
   done
-  "$bin" "${opts[@]}" "-seed=$seed" "$@" "$corpus" "$seeds" 2>&1 | tee "$work/log.0" || rc=$?
-  for ((i = 1; i < jobs; i++)); do
-    if ! wait "${pids[i - 1]}"; then
-      rc=1
+  # In the background, so that a signal is not put off until they end.
+  tail -n +1 -f "$work/log.0" &
+  show=$!
+  for ((i = 0; i < jobs; i++)); do
+    wait "${pids[i]}" && continue
+    rc=1
+    if [ $i -gt 0 ]; then
       echo "-- worker $i:"
       tail -n 60 "$work/log.$i"
     fi
   done
+  pids=()
+  sleep 0.3                                       # for the last lines
+  kill "$show" && wait "$show" 2> /dev/null || true
   for ((i = 0; i < jobs; i++)); do
     n="$(sed -nE 's/^stat::number_of_executed_units: *([0-9]+).*/\1/p' "$work/log.$i" | tail -1)"
     runs=$((runs + ${n:-0}))
@@ -135,8 +143,17 @@ round() {
   return $rc
 }
 
+# The workers reread the corpus all the time, which is slow on a directory mounted from the
+# host: they have a copy. This puts back what is new in it.
+save_corpus() {
+  [ -n "${work:-}" ] && [ -d "$work/corpus" ] || return 0
+  find "$work/corpus" -type f -print0 | xargs -0 -r cp -n -t "$corpus" 2> /dev/null || true
+}
+
 fuzz() {
   local target="$1"
+  mkdir "$work/corpus"
+  find "$corpus" -type f -print0 | xargs -0 -r cp -t "$work/corpus"
   build_fuzzer "$target" || return 3
   case "$intensity" in
     light) round "$target" "$work/fuzzer" "$seconds" -max_len=1024 ;;
@@ -172,7 +189,7 @@ merge() {
   if [ $rc = 0 ] && [ -n "$(ls -A "$work/merged")" ]; then
     echo "merge: $(find "$corpus" -type f | wc -l) inputs, now $(find "$work/merged" -type f | wc -l)"
     find "$corpus" -type f -delete
-    find "$work/merged" -type f -exec cp {} "$corpus"/ \;   # may be too many for one cp
+    find "$work/merged" -type f -print0 | xargs -0 cp -t "$corpus"
     runs=1
   fi
   return $rc
@@ -221,7 +238,9 @@ for target in $targets; do
   rc=0
   echo "== fuzz $target: $mode =="
   case "$mode" in
-    run) fuzz "$target" || rc=$? ;;
+    run)
+      fuzz "$target" || rc=$?
+      save_corpus ;;
     *) "$mode" "$target" || rc=$? ;;
   esac
   verdict=ok

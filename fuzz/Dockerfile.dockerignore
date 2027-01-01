@@ -5,3 +5,4 @@
 fuzz/corpus
 fuzz/findings
 fuzz/coverage
+!conformance/nimble_seed.sh
