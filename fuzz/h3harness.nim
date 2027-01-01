@@ -43,6 +43,9 @@ proc quicConfig(): VortexConfig =
 
 const quietQuic = 60
   ## Passes in which nothing happens: longer than an acknowledgment may be put off.
+const quietMoved = 1500
+  ## The same for a client that has changed its port. What was on its way to the old one is
+  ## lost, and sent again when a timer runs out, which takes longer each time.
 
 proc get(fields: h3.Fields, name: string): string =
   for (n, v) in fields:

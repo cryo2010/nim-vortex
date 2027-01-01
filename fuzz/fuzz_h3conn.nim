@@ -83,7 +83,7 @@ fuzzMain:
   var client: H3Raw
   var other: Client
   var sent: seq[Sent]
-  var ready, asked, left = false
+  var ready, asked, left, moved = false
   var quiet, waits, seen, resets = 0
   var last: Sent
 
@@ -192,8 +192,10 @@ fuzzMain:
       if c.chance(3):                              # time goes by
         fair = false
         fuzzNs += int64(1 + c.nextByte mod 90) * 1_000_000_000
-      elif c.chance(2): client.rebind()
-      else: discard client.migrate()
+      else:
+        moved = true
+        if c.chance(2): client.rebind()
+        else: discard client.migrate()
       waits = 20
     else:
       if c.chance(3) and not left:
@@ -239,7 +241,7 @@ fuzzMain:
       step()
       quiet = 0                                    # what it sent has yet to be answered
       return true
-    if quiet < quietQuic: return true
+    if quiet < (if moved: quietMoved else: quietQuic): return true
     if not asked and fair and client.closed == -1:
       asked = true
       quiet = 0
@@ -288,7 +290,7 @@ fuzzMain:
       for i, a in answers:
         if a.whole and i in arrived:
           doAssert arrived[i], "an answer got lost: " & $a.meth & " " & a.target
-  if asked and last != nil:
+  if asked and fair and last != nil:
     let r = client.answer(last.id)
     doAssert r.status == 200 or refusable,
       "the connection does not work any more: " & $r & ", closed " & $client.closed

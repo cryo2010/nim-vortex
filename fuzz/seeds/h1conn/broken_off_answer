@@ -1,0 +1,22 @@
+«GET /large HTTP/1.1
+Host: a
+
+GET /stÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿream1 HTTP/1.1
+HoConteAccept: /ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿT /larg% HTTP/1.1
+Host: a
+
+GET /stÿÿÿÿÿÿÿÿÿÿÿdeÿÿÿÿÿÿÿÿÿÿÿÿream1 HTTP/1.1
+HoConteAccept: rge HTTP/1.1
+Host: a
+
+GET /as1mter? HTTP/1.1
+Host:0ka
+
+GET /ConteA TCP4 Â1.2.3.4 5.6.7.8 1 2
+GE: gzip
+1
+HosÅßòõòõa
+
+GET /ok HTTP/1.1
+HostÊ a
+

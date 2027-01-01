@@ -184,6 +184,7 @@ fuzzMain:
   # Of a message that the client has begun.
   var open = 0
   var goodUntil = -1                     # messages before a frame that breaks the rules
+  var cutOff = false                     # the client has broken off, or let time go by
 
   proc sendRaw(data: string) =
     if cuts and data.len < 2000:
@@ -246,6 +247,7 @@ fuzzMain:
       sendFrames c.nextBytes(c.nextByte)
     of 12:                                         # a break in the connection, or time
       w.fair = false
+      cutOff = true
       case c.nextByte mod 4
       of 0: client.halfClose()
       of 1: client.close()
@@ -370,7 +372,8 @@ fuzzMain:
   if goodUntil >= 0:
     doAssert a.got.len <= goodUntil and a.got == w.sent[0 ..< a.got.len],
       "a message from a frame that breaks the rules, or after it"
-    if not a.ended and not client.shut and passes <= 4000 and client.fd >= 0:
+    # Cut off while the application paused, the server has not seen the broken frame.
+    if not a.ended and not cutOff and passes <= 4000:
       doAssert a.code in [1002, 1007], "onClose says " & $a.code & " for broken frames"
   if w.fair:
     doAssert a.got.len <= w.sent.len and a.got == w.sent[0 ..< a.got.len],
