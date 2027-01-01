@@ -362,6 +362,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- permessage-deflate: after a message that ends in a final block (RFC 7692 7.2.3.4), which
+  few clients send, all later compressed messages of that client arrived empty.
 - HTTP/3: on a graceful shutdown a connection was closed in the moment in which its last
   request had ended. curl could then report an upload that was complete and answered as
   failed (exit code 56). vortex waits for 20 ms now.

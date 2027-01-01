@@ -13,6 +13,7 @@ when not defined(wsDeflate):
   {.error: "websocket/deflate requires -d:wsDeflate".}
 
 import ../zlibffi
+from ../boundedinflate import maxParts
 
 const
   # RFC 7692 7.2.1/7.2.2: the sync-flush trailer stripped/appended per message.
@@ -102,6 +103,8 @@ proc decompress*(inf: var Inflator, data: openArray[char],
                  maxOut: int): tuple[status: DecompressStatus, data: string] =
   ## Inflate one message: append the 4-byte tail, then inflate into a buffer
   ## bounded by `maxOut`. Aborting at the cap is the decompression-bomb guard.
+  ## A block may be a final one (BFINAL, RFC 7692 7.2.3.4). For zlib the stream ends
+  ## there, but what follows, here or in the next message, goes on with the same window.
   var input = newStringOfCap(data.len + 4)
   for c in data: input.add c
   input.add deflateTail
@@ -110,6 +113,7 @@ proc decompress*(inf: var Inflator, data: openArray[char],
   var outbuf = newString(min(maxOut + 1, max(256, data.len * 4)))
   var total = 0
   var status = dsOk
+  var endsLeft = maxParts(maxOut)          # each costs a call, for two bytes of input
   while true:
     if total == outbuf.len:
       if outbuf.len > maxOut:
@@ -127,7 +131,14 @@ proc decompress*(inf: var Inflator, data: openArray[char],
     if total > maxOut:
       status = dsTooBig
       break
-    if inf.strm.availOut != 0 or rc == zStreamEnd:
+    if rc == zStreamEnd:
+      if inflateResetKeep(addr inf.strm[]) != zOk or endsLeft == 0:
+        status = dsError
+        break
+      dec endsLeft
+      # With nothing but our own tail left, that ends the message.
+      if int(inf.strm.availIn) <= deflateTail.len: break
+    elif inf.strm.availOut != 0:
       break                      # all available input processed
   if status != dsOk:
     return (status, "")

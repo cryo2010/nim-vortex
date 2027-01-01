@@ -59,4 +59,6 @@ proc inflateInit2*(strm: ptr ZStream, windowBits: cint, version: cstring,
                    streamSize: cint): cint {.importc: "inflateInit2_", cdecl.}
 proc inflate*(strm: ptr ZStream, flush: cint): cint {.importc, cdecl.}
 proc inflateReset*(strm: ptr ZStream): cint {.importc, cdecl.}
+proc inflateResetKeep*(strm: ptr ZStream): cint {.importc, cdecl.}
+  ## inflateReset, but the window stays, for the next stream to refer to.
 proc inflateEnd*(strm: ptr ZStream): cint {.importc, cdecl.}
