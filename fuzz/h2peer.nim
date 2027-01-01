@@ -213,7 +213,10 @@ proc read(p: Peer, got: string) =
     of 3:
       doAssert h.length == 4
       doAssert p.streams.len > 0, "RST_STREAM for an idle stream"
-      if s != nil: s.resetBy = int64(get32(payload, 0))
+      if s != nil:
+        # What is on its way to a stream that the server has reset is to be ignored.
+        doAssert s.resetBy < 0 or not p.fair, "a second RST_STREAM"
+        s.resetBy = int64(get32(payload, 0))
     of 4:
       if (h.flags and 1) != 0:
         doAssert h.length == 0

@@ -140,14 +140,14 @@ type
     # (RFC 9113 5.1, h2spec 5.1). Bounded FIFO so it cannot grow without limit.
     earlyClosed*: HashSet[uint32]
     earlyClosedQ*: Deque[uint32]
-    # Streams the SERVER reset with RST_STREAM(NO_ERROR) after a complete
-    # response while the client was still sending (completeStream, #404), each
+    # Streams the SERVER reset while the client was still sending: after a
+    # complete response (completeStream, #404), for an error, or refused. Each is
     # mapped to the stream receive window the client still held at that moment.
     # RFC 9113 5.1 has an endpoint that sent RST_STREAM ignore the frames it
     # then receives on the stream for a while, so late DATA on these ids is
     # dropped silently (connection credit returned, no reply, no budget charge)
     # until it overruns that window. Kept apart from earlyClosed, which also
-    # holds ids the CLIENT reset or the server refused: DATA on those still
+    # holds ids the CLIENT reset: DATA on those still
     # draws RST_STREAM(STREAM_CLOSED) (h2spec 5.1). Bounded FIFO, like
     # earlyClosed: that bound is the RFC's "limited period".
     serverReset*: Table[uint32, int]
@@ -488,9 +488,8 @@ proc recordEarlyClosed(h2: H2Conn, sid: uint32) {.raises: [].} =
     h2.earlyClosed.excl h2.earlyClosedQ.popFirst()
 
 proc recordServerReset(h2: H2Conn, sid: uint32, window: int) {.raises: [].} =
-  ## Remember that we reset `sid` with RST_STREAM(NO_ERROR) after its complete
-  ## response, with `window` bytes of stream receive window still granted to the
-  ## client (#404). FIFO-bounded at maxEarlyClosed like recordEarlyClosed; an id
+  ## Remember that we reset `sid` while the client was still sending, with `window`
+  ## bytes of stream receive window still granted to it (#404). FIFO-bounded at maxEarlyClosed like recordEarlyClosed; an id
   ## consumed early (absorbAfterReset, END_STREAM or an overrun) leaves a stale
   ## queue slot whose eviction is a no-op `del`. Ids are never reused, so an id
   ## is recorded at most once.
@@ -502,7 +501,7 @@ proc recordServerReset(h2: H2Conn, sid: uint32, window: int) {.raises: [].} =
 
 proc absorbAfterReset(h2: H2Conn, sid: uint32, length: int,
                       endStream: bool): bool {.raises: [].} =
-  ## Late DATA on a stream we reset after its complete response (#404): true
+  ## Late DATA on a stream we reset (#404): true
   ## means drop the frame silently (RFC 9113 5.1). The frame is charged against
   ## the stream window the client held at reset, so the drop is bounded by
   ## exactly what it was allowed to send; one that overruns it is a flow-control
@@ -714,6 +713,8 @@ proc resetStream(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
   if h2.gone(c): return
   if sid != 0 and sid <= h2.lastStreamId:
     c.wbuf.addRstStream(sid, err)
+  h2.streams.withValue(sid, st):
+    if not st.endStreamSeen: h2.recordServerReset(sid, st.recvRemaining)
   h2.teardownStream(c, sid)
 
 proc noteReset(h2: H2Conn, c: ptr Connection) =
@@ -2416,8 +2417,8 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   var withheld = 0               # of the connection's credit, see below
   if sid notin h2.streams and
       h2.absorbAfterReset(sid, fh.length, (fh.flags and flagEndStream) != 0):
-    # We reset this stream with NO_ERROR after its complete response, and the
-    # client is still within the window it held: ignore the frame (RFC 9113
+    # We reset this stream while the client was sending, and the client is still
+    # within the window it held: ignore the frame (RFC 9113
     # 5.1, #404). Its connection credit is returned eagerly below. An empty one
     # takes nothing from that window, so the control-frame budget bounds those.
     if fh.length == 0: h2.noteControlFrame(c)
@@ -2634,8 +2635,8 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     # else: trailers (allowed); the deprecated priority flag is ignored
   elif sid <= h2.lastStreamId:
     if sid in h2.serverReset:
-      # We reset this stream with NO_ERROR after its complete response (#404)
-      # and this is the client's racing trailer section: RFC 9113 5.1 has it
+      # We reset this stream while the client was sending (#404), and this is
+      # its racing trailer section: RFC 9113 5.1 has it
       # ignored. Decode the block (HPACK sync) but neither reply nor charge
       # the budget, and end the tolerance: a trailer section is the client's
       # last frame on the stream.
@@ -2674,7 +2675,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # RST_STREAM to minimally process and discard those frames (updating the
       # header-compression state for a HEADERS among them) for a period, not to
       # treat them as a violation. Record the id so the racing trailer section
-      # takes the earlyClosed branch above (decode, then RST_STREAM) instead of
+      # takes the serverReset branch above (decode, then silence) instead of
       # a GOAWAY that aborts every other request on the connection -- the
       # HEADERS flavour of the pipelined-frame teardown in #233. An END_STREAM
       # refusal needs no tolerance: the client has nothing left to send, so a
@@ -2685,6 +2686,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # record would hand a peer a free way to churn the 256-slot ring and evict
       # the genuinely server-early-closed ids whose tolerance #239 is about.
       h2.recordEarlyClosed(sid)
+      h2.recordServerReset(sid, h2.streamRecvWindow)
     if refuseErr == 0:
       h2.streams[sid] = H2Stream(
         sendWindow: h2.peerInitialWindow,

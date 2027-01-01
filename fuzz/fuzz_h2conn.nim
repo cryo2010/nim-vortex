@@ -60,6 +60,7 @@ fuzzMain:
   var last = 0'u32
   var endedEarly = false                # not with the shutdown
   var refusable = false                 # more streams than allowed, a body too large, ...
+  var uploaded = 0                      # DATA, on all streams
 
   proc send(data: string) =
     if data.len == 0: return
@@ -77,6 +78,7 @@ fuzzMain:
     p.upload -= n
     if last: s.sentEnd = true
     send frame(0, if last: 1 else: 0, id, pattern(n))
+    uploaded += n
     if config.maxBodySize == 100: refusable = true
 
   proc step() =
@@ -233,7 +235,10 @@ fuzzMain:
       if s.resetBy > 0 and not refusable and not s.dropped:
         # CANCEL or INTERNAL_ERROR for what the application gave up; STREAM_CLOSED and
         # the like would say that the client did something wrong.
-        doAssert s.resetBy in [int64(errCancel), int64(errInternal)],
+        # REFUSED_STREAM is for uploads beside each other that are too much together.
+        doAssert s.resetBy in [int64(errCancel), int64(errInternal)] or
+            (s.resetBy == int64(errRefusedStream) and
+             uploaded > max(config.maxBodySize, config.h2ConnWindow)),
           "RST_STREAM " & $s.resetBy & " for a fair client"
     if p.grants:
       for i, a in answers:
