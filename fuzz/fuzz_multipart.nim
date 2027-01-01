@@ -20,6 +20,15 @@ fuzzMain:
   if input.len < 1: return
   var cur = Cursor(data: input)
   let options = cur.nextByte
+  if input.len == 2:
+    # As many fields of one byte as there may be, or one more. No input has the length.
+    const most = 11428                        # 10,000, and one per 16 bytes of the body
+    let n = most + cur.nextByte mod 2
+    var count = 0
+    try: count = parseUrlEncoded("a&".repeat(n)[0 .. ^2]).len
+    except FormLimitError: discard
+    doAssert count == (if n > most: 0 else: n), $n & " fields: " & $count
+    return
   if (options and 1) == 0:
     let stop = input.find('\n', 1)
     if stop < 0: return
