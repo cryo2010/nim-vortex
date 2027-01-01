@@ -238,13 +238,13 @@ proc checkCompleted(compressed: bool, most = high(int)) =
   ## onComplete was told of every request that the application had, once.
   if not tracks: return
   doAssert completed.len <= most, $completed.len & " requests are over, of " & $most
-  type Seen = tuple[asked, over: int, sizes: seq[int]]
+  type Seen = tuple[asked, over, fine: int, sizes: seq[int]]
   var all: Table[string, Seen]
   for a in answers:
     let q = a.target.find('?')
     let path = if q < 0: a.target elif q == 0: "/" else: a.target.substr(0, q - 1)
     let query = if q < 0: "" else: a.target.substr(q + 1)
-    let s = addr all.mgetOrPut($a.meth & " " & path & "?" & query, (0, 0, @[]))
+    let s = addr all.mgetOrPut($a.meth & " " & path & "?" & query, (0, 0, 0, @[]))
     inc s.asked
     s.sizes.add(if a.whole: a.body.len else: -1)
   for info in completed:
@@ -253,9 +253,13 @@ proc checkCompleted(compressed: bool, most = high(int)) =
     if key notin all: continue                       # answered by the server itself
     let s = addr all[key]
     inc s.over
+    if info.status == 200: inc s.fine
     if info.outcome == RequestOutcome.Completed and info.status == 200 and -1 notin s.sizes and
         not compressed:
       doAssert int(info.bytesSent) in (if info.httpMethod == "HEAD": @[0] else: s.sizes),
         $info.bytesSent & " bytes for " & key
   for key, s in all:
     doAssert s.over >= s.asked, key & " came " & $s.asked & " times and ended " & $s.over
+    # The server itself may have refused more of them, but only a handler says 200.
+    doAssert s.fine <= s.asked, key & " came " & $s.asked & " times and ended well " &
+      $s.fine

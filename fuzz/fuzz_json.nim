@@ -57,8 +57,12 @@ proc build(c: var Cursor, level = 0): JsonNode =
     let obj = newJObject()
     let size = c.nextByte
     # Now and then more than `uncountedKeys`, from where on the slots are counted.
-    for i in 0 ..< (if size >= 250 and level == 0: 120 + c.nextByte else: size mod 6):
-      obj["k" & $i & c.nextBytes(1).toHex] = c.build(level + 1)
+    let wide = size >= 250 and level == 0
+    for i in 0 ..< (if wide: 120 + c.nextByte else: size mod 6):
+      let more = c.nextBytes(1).toHex
+      # The input has no say in the keys of a wide one: it could choose them to collide,
+      # which is refused.
+      obj["k" & $i & (if wide: "" else: more)] = c.build(level + 1)
     obj
 
 proc depth(text: string): int =
