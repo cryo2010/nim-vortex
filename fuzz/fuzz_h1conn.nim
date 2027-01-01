@@ -149,8 +149,11 @@ proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
         if r.get("x-seq") == $i: found = r.whole
       doAssert found, "an answer got lost: " & $a.meth & " " & a.target
   for i, r in replies:
-    # Of one that the application broke off, the head may have gone out before or not.
-    if r.whole and (not result.limited or i < result.asked.len):
+    # Of one that the application broke off, more or less may have gone out before. Over
+    # HTTP/1.0 it may look whole.
+    let tag = r.get("x-seq")
+    let broken = not r.whole or (r.byClose and tag.len > 0 and not answers[parseInt(tag)].whole)
+    if not broken and (not result.limited or i < result.asked.len):
       result.got.add (r.status, r.body)
   client.close()
   other.close()
