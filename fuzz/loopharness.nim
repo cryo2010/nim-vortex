@@ -160,6 +160,9 @@ var
   passNs = 2_000_000                ## how long a pass takes
   atStop: proc ()                   ## once per pass while the loop shuts down, or nil
   udpPort: int                      ## where it listens with QUIC
+  tracks: bool                      ## of this run: onComplete is set
+  completed: seq[RequestInfo]       ## what it was told
+  awaiting: int                     ## handlers that wait for something, see awaits
 
 const
   quietPasses = 12
@@ -170,6 +173,24 @@ const
 proc after(passCount: int, run: proc () {.gcsafe.}) =
   ## For the application: `run` is called that many passes later.
   toDo.add (passes + passCount, run)
+
+proc awaits(req: Request, passCount: int, run: proc () {.gcsafe.}) =
+  ## As an async handler that suspends, and goes on that many passes later: what an adapter's
+  ## `watch` does. The request stays readable until then.
+  let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+  let core = req.core
+  core.handlerWaits key
+  inc awaiting
+  after(passCount, proc () {.gcsafe.} =
+    {.cast(gcsafe).}:
+      run()
+      dec awaiting
+      core.handlerDone key
+      if core.hooks.kick != nil:
+        core.hooks.kick(core.loopPtr, req.fd, req.gen, req.stream, req.serial))
+
+proc awaitsAny(): bool {.nimcall, gcsafe.} =
+  {.cast(gcsafe).}: awaiting > 0
 
 proc pump(): int {.nimcall, gcsafe.} =
   {.cast(gcsafe).}:
@@ -234,6 +255,8 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
   ## Start a loop, call `script` once per pass until it returns false, shut down.
   listen()
   let free = lowestFree()
+  completed.setLen 0
+  awaiting = 0
   validateConfig(config)
   fuzzNs = 1_000_000_000_000
   passes = 0
@@ -249,16 +272,21 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
   core.shared = theShared
   loopOfThread = core
   guardThread()
-  # Or each error of the application's would be a line in the log.
-  let ignore: ErrorHook = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} = discard
-  core.config.onError = cast[RawClosure](ignore)
-  core.config.tracksRequests = true
   block:
     theLoop = newLoop(core, config.withinBounds, cast[RawClosure](handler), theShared,
                       SocketHandle(posix.dup(listener)), pool, nil,
                       if quic: newUdp() else: osInvalidSocket,
                       cast[RawClosure](streamRoute), nil, nil)
     theLoop.core.hooks.pumpHook = pump
+    # What runLoopThread does with the two hooks.
+    let onError: ErrorHook = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
+      doAssert e of ValueError, "an error that is not the application's: " & e.msg
+    let onComplete: CompleteHook = proc (info: RequestInfo) {.gcsafe.} =
+      {.cast(gcsafe).}: completed.add info
+    theLoop.core.config.onError = cast[RawClosure](onError)    # or each is a line in the log
+    if tracks: theLoop.core.config.onComplete = cast[RawClosure](onComplete)
+    theLoop.core.config.tracksRequests = true
+    theLoop.core.hooks.pendingHook = awaitsAny
     theLoop.gate = gate
     theLoop.noWait = true                       # the first pass, before any pump
     theLoop.run()

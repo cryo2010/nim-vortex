@@ -37,10 +37,12 @@ type
     code: int
     ended: bool                       ## it closed by itself
     aborted: bool
+    raised: bool                      ## in a callback
     owedDrain, drained: bool          ## bufferedAmount said that onDrain will come
 
 var
   application: App
+  acceptLate, listenLate: bool        ## of this run
   maxMessage: int
 
 proc isUtf8(s: string): bool =
@@ -61,7 +63,7 @@ proc isUtf8(s: string): bool =
     i += more + 1
   true
 
-proc accept(req: Request, res: Response) {.gcsafe.} =
+proc acceptNow(req: Request, res: Response) {.gcsafe.} =
   {.cast(gcsafe).}:
     if not req.isWebSocketUpgrade:
       if req.isWebSocketIntent: res.send(HttpCode(426), "")
@@ -74,7 +76,7 @@ proc accept(req: Request, res: Response) {.gcsafe.} =
       if a.ended or a.closes > 0: return
       a.sent.add (kind, data)
       ws.send(data, kind)
-    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+    let onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
       {.cast(gcsafe).}:
         doAssert a.closes == 0, "a message after onClose"
         doAssert data.len <= maxMessage, "a message over maxWsMessageSize"
@@ -91,6 +93,10 @@ proc accept(req: Request, res: Response) {.gcsafe.} =
             a.ended = true
             a.aborted = true
             ws.abort()
+          of 'R':
+            a.ended = true
+            a.raised = true
+            raise newException(ValueError, "as asked")
           of 'P':
             ws.pauseReading()
             after(5, proc () {.gcsafe.} = ws.resumeReading())
@@ -112,11 +118,20 @@ proc accept(req: Request, res: Response) {.gcsafe.} =
             ws.ping("from the server")
             reply(data, kind)
           else: reply(data, kind)
+    # What comes before an async handler has set this has to wait for it.
+    if listenLate: req.awaits(6, proc () {.gcsafe.} = ws.onMessage = onMessage)
+    else: ws.onMessage = onMessage
     ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
       {.cast(gcsafe).}:
         inc a.closes
         a.code = int(code)
         doAssert isUtf8(reason), "a reason that is not UTF-8"
+
+proc accept(req: Request, res: Response) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    if acceptLate and req.isWebSocketUpgrade:
+      req.awaits(6, proc () {.gcsafe.} = acceptNow(req, res))
+    else: acceptNow(req, res)
 
 proc wsFrame(op, flags: int, payload: string, key: int): string =
   ## As a client sends it: `flags` are FIN and RSV1 to 3.
@@ -258,6 +273,8 @@ fuzzMain:
   let small = (opts and 2) != 0
   let cuts = (opts and 4) != 0
   fuzzStep = [0, 0, 60_000, 3_000_000][opts shr 3 and 3]
+  listenLate = (opts and 16384) != 0
+  acceptLate = (opts and 32768) != 0
   maxMessage = if (opts and 32) != 0: 200 else: 100_000
   if (opts and 4096) != 0:
     wrongHandshake(c.nextByte)
@@ -524,7 +541,8 @@ fuzzMain:
       # What a client may not see: answers after it has closed.
       if w.closed < 0 or a.ended: doAssert w.got.len == a.sent.len, "messages got lost on the way out"
       doAssert w.over, "no close frame"
-      if a.ended: doAssert w.overCode == 4000 or w.closed != 4000
+      if a.raised: doAssert w.overCode == 1011, "close code " & $w.overCode & " for a raise"
+      elif a.ended: doAssert w.overCode == 4000 or w.closed != 4000
     if w.closed >= 0 and not a.ended and w.overCode notin [1001, 1006]:
       doAssert a.code == w.closed, "onClose says " & $a.code & " for " & $w.closed
   if w.packed:

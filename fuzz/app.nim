@@ -25,6 +25,7 @@ var
   answers: seq[Answer]
   serveFiles: RequestHandler
   withFiles: bool                       ## of this run, see serveAFile
+  holds: bool                           ## of this run: /defer is an async handler
 
 proc makePattern(): string =
   result = newString(150_000)
@@ -124,7 +125,15 @@ proc app(req: Request, res: Response) {.gcsafe.} =
     case kind
     of 'e': answer(a.input)
     of 'd':
-      after(3, proc () {.gcsafe.} =
+      if holds: req.awaits(20, proc () {.gcsafe.} =
+        {.cast(gcsafe).}:
+          if not a.inputEnded: return
+          # Without its body only if the client has left (docs/guide/middleware.md).
+          doAssert req.path == a.target, "the request changed while its handler waited"
+          doAssert req.body == a.input or (req.body.len == 0 and not req.isAlive),
+            "the body changed while its handler waited"
+          answer("late " & a.input))
+      else: after(3, proc () {.gcsafe.} =
         {.cast(gcsafe).}: answer("late " & a.input))
     of 'l': answer(pattern(150_000))
     of 's', 'S':                                     # streamed, S: with a length
@@ -222,3 +231,31 @@ proc serveAFile() =
 proc newRun() =
   answers.setLen 0
   withFiles = false
+  holds = false
+  tracks = false
+
+proc checkCompleted(compressed: bool, most = high(int)) =
+  ## onComplete was told of every request that the application had, once.
+  if not tracks: return
+  doAssert completed.len <= most, $completed.len & " requests are over, of " & $most
+  type Seen = tuple[asked, over: int, sizes: seq[int]]
+  var all: Table[string, Seen]
+  for a in answers:
+    let q = a.target.find('?')
+    let path = if q < 0: a.target elif q == 0: "/" else: a.target.substr(0, q - 1)
+    let query = if q < 0: "" else: a.target.substr(q + 1)
+    let s = addr all.mgetOrPut($a.meth & " " & path & "?" & query, (0, 0, @[]))
+    inc s.asked
+    s.sizes.add(if a.whole: a.body.len else: -1)
+  for info in completed:
+    doAssert info.bytesSent >= 0 and info.status in 0 .. 599
+    let key = info.httpMethod & " " & info.path & "?" & info.query
+    if key notin all: continue                       # answered by the server itself
+    let s = addr all[key]
+    inc s.over
+    if info.outcome == RequestOutcome.Completed and info.status == 200 and -1 notin s.sizes and
+        not compressed:
+      doAssert int(info.bytesSent) in (if info.httpMethod == "HEAD": @[0] else: s.sizes),
+        $info.bytesSent & " bytes for " & key
+  for key, s in all:
+    doAssert s.over >= s.asked, key & " came " & $s.asked & " times and ended " & $s.over

@@ -78,6 +78,8 @@ fuzzMain:
   config.maxConcurrentStreams = maxStreams
   config.maxResetStreams = if (opts and 32) != 0: 3 else: 512
   if (opts and 64) != 0: config.h3StreamWindow = 2000
+  # Bodies for so much wait for each other's handlers, or the client for credit.
+  if (opts and 16384) != 0: config.h3ConnWindow = 65536
   config.compress = (opts and 128) != 0
   let window = if (opts and 256) != 0: 3000 else: 0     # all that it takes on a stream
   let grows = (opts and 512) != 0                       # but for more, little by little
@@ -86,6 +88,9 @@ fuzzMain:
   let files = (opts and 1024) != 0          # one that is streamed, for /none
 
   newRun()
+  tracks = (opts and 2048) != 0
+  holds = (opts and 4096) != 0
+  config.responseTimeout = if (opts and 8192) != 0: 30 else: 0
   if files: serveAFile()
   var fair = true
   var refusable = false                 # a body or a head over the limit
@@ -353,6 +358,7 @@ fuzzMain:
         return true
     false, quic = true)
 
+  checkCompleted(config.compress, sent.len + 1)
   doAssert other.got.startsWith("HTTP/1.1 200") and other.got.endsWith("ok"),
     "the other client was not served"
   var arrived: Table[int, bool]                    # answers, and whether all of them came
@@ -392,7 +398,7 @@ fuzzMain:
         # H3_NO_ERROR, H3_REQUEST_CANCELLED or H3_INTERNAL_ERROR.
         # H3_REQUEST_REJECTED is for uploads that are too much, one or all together.
         doAssert code in [0x100'i64, 0x10c, 0x102] or
-          (code == 0x10b and uploaded > config.maxBodySize), "a stream reset with " & $code
+          (code == 0x10b and uploaded > max(config.maxBodySize, config.h3ConnWindow)), "a stream reset with " & $code
     if window == 0 or grows:
       for i, a in answers:
         if a.whole and i in arrived:

@@ -100,6 +100,8 @@ const canary = "GET /canary HTTP/1.1\r\nHost: canary\r\n\r\n"
 
 proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
   newRun()
+  tracks = (options and 16384) != 0
+  holds = (options and 32768) != 0
   var client, other: Client
   var quiet = 0
   let small = (options and 1) != 0
@@ -118,6 +120,7 @@ proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
     if client.moved or other.moved or working(): quiet = 0
     else: inc quiet
     quiet < quietPasses)
+  checkCompleted(config.compress)
   let (replies, rest) = readReplies(client.got, client.ended)
   var last = -1
   for r in replies:

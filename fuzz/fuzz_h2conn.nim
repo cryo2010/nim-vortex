@@ -50,12 +50,15 @@ fuzzMain:
     maxResetStreams = if (opts and 128) != 0: 3 else: 512,
     h2StreamWindow = if (opts and 256) != 0: 2000 else: 1_000_000,
     h2ConnWindow = if (opts and 512) != 0: 65535 else: 1_000_000,
-    compress = (opts and 1024) != 0)
+    compress = (opts and 1024) != 0,
+    responseTimeout = if (opts and 32768) != 0: 30 else: 0)
   let cuts = (opts and 2048) != 0
 
   let files = (opts and 4096) != 0          # one that is streamed, for /none
 
   newRun()
+  tracks = (opts and 8192) != 0
+  holds = (opts and 16384) != 0
   if files: serveAFile()
   var client, other: Client
   var quiet, waits = 0
@@ -214,6 +217,7 @@ fuzzMain:
     false)
 
   p.read(client.got)
+  checkCompleted(config.compress)
   doAssert other.got.startsWith("HTTP/1.1 200") and other.got.endsWith("ok"),
     "the other client was not served"
   var ofStream: Table[int, PeerStream]
