@@ -178,7 +178,7 @@ suite "maxWsSendBacklog (#431)":
     let fr = c.readFrames(10_000, until = proc(fr: seq[Frame]): bool =
       fr.rstError(1) >= 0)
     check fr.rstError(1) == int(errCancel)
-    check closes.load == 1
+    check until(proc(): bool = closes.load == 1)  # the client may see the reset first
     check closeCode.load == 1006
     check named.load
     check peak.load in 1 .. cap
