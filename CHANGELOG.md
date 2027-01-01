@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- WebSockets over HTTP/1.1: of several messages that came before an async handler set
+  `onMessage` or read `ws.messages`, with a close behind them, those after the first 2 ms
+  of handling could be lost.
 - permessage-deflate: after a message that ends in a final block (RFC 7692 7.2.3.4), which
   few clients send, all later compressed messages of that client arrived empty.
 - HTTP/3: on a graceful shutdown a connection was closed in the moment in which its last

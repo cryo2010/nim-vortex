@@ -77,6 +77,7 @@ proc early(req: Request, res: Response) {.async.} =
         ws.send(msg)
   else:
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      if how == "slow": sleep 5            # longer than a turn of the loop
       ws.send(data)
   closes.atomicInc
 
@@ -231,7 +232,7 @@ for how in ["messages", "tasks", "callback", "worker", "stuck", "feed", "loop",
 for m in [HttpGet, HttpConnect]:          # by hand, not with app.ws
   app.addRoute(m, "/callbacks", RequestHandler(callbacks))
   app.addRoute(m, "/request/once/:ms", toHandler(answers))
-for how in ["messages", "callback", "blocking", "sends"]: app.ws("/early/" & how, early)
+for how in ["messages", "callback", "blocking", "sends", "slow"]: app.ws("/early/" & how, early)
 app.get("/list", RequestHandler(listed))
 app.addRoute(HttpConnect, "/list", RequestHandler(listed))
 
@@ -387,6 +388,18 @@ for kind in kinds:
       check p.frames.len == 0
       go.store(true)
       check p.sees(p.closeCode == 4001)
+      check p.texts == ["one", "two", "three"]
+      p.close()
+      srv.close()
+
+    test "messages sent before the handler asked, which take longer than a turn":
+      let srv = start(kind)
+      var p = open(kind, srv, "/early/slow")
+      for t in ["one", "two", "three"]: p.send text(t)
+      p.send buildFrame(opClose, "\x03\xe8")
+      p.take(100)
+      go.store(true)
+      check p.sees(p.closeCode == 1000)
       check p.texts == ["one", "two", "three"]
       p.close()
       srv.close()

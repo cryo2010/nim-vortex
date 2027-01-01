@@ -1038,7 +1038,10 @@ proc wsInput*(core: ptr LoopCore, c: ptr Connection) =
   let w = WsConn(c.ws)
   let had = c.rlen
   let consumed = wsPump(core, c, w, c.rbuf, c.rlen)
-  if w.peerEnd: wsSettle(core, c, w)
+  if w.peerEnd:
+    # The connection gets no turn to read for a WebSocket that is over.
+    if w.cut: wsQueuePump(core, w)
+    wsSettle(core, c, w)
   wsFlushH1(core, c, w)                     # may set close
   if w.isOver:
     c.rlen = 0
