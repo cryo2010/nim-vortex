@@ -158,6 +158,8 @@ var
   onPass: proc (): bool             ## the script: false ends the run
   stopping: bool
   passNs = 2_000_000                ## how long a pass takes
+  atStop: proc ()                   ## once per pass while the loop shuts down, or nil
+  udpPort: int                      ## where it listens with QUIC
 
 const
   quietPasses = 12
@@ -195,14 +197,27 @@ proc pump(): int {.nimcall, gcsafe.} =
     if stopping:
       fuzzNs += 100_000_000                     # so that the grace period ends
       for c in clients: c.pass()
+      if atStop != nil: atStop()
     elif not onPass():
       stopping = true
       theShared.stop.store(ord(slStopNow), moRelease)
+    theLoop.noWait = true                       # not for a timer of QUIC's either
   0                                           # never wait
 
 proc lowestFree(): cint =
   result = posix.fcntl(listener, F_DUPFD, 0)
   discard posix.close(result)
+
+proc newUdp(): SocketHandle =
+  ## Bound to the loopback interface, on any port.
+  result = posix.socket(posix.AF_INET, posix.SOCK_DGRAM, 0)
+  var at = Sockaddr_in(sin_family: TSa_Family(posix.AF_INET))
+  at.sin_addr.s_addr = posix.htonl(INADDR_LOOPBACK)
+  var size = SockLen(sizeof(at))
+  doAssert bindSocket(result, cast[ptr SockAddr](addr at), size) == 0
+  doAssert posix.getsockname(result, cast[ptr SockAddr](addr at), addr size) == 0
+  udpPort = int(posix.ntohs(at.sin_port))
+  setBlocking(result, false)
 
 proc freeCore(core: ptr LoopCore) =
   ## vortex keeps what is left of a loop for handles that outlive it. Here none do.
@@ -215,7 +230,7 @@ proc freeCore(core: ptr LoopCore) =
   deallocShared(core)
 
 proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRouteCb,
-           script: proc (): bool) =
+           script: proc (): bool, quic = false) =
   ## Start a loop, call `script` once per pass until it returns false, shut down.
   listen()
   let free = lowestFree()
@@ -240,7 +255,8 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
   core.config.tracksRequests = true
   block:
     theLoop = newLoop(core, config.withinBounds, cast[RawClosure](handler), theShared,
-                      SocketHandle(posix.dup(listener)), pool, nil, osInvalidSocket,
+                      SocketHandle(posix.dup(listener)), pool, nil,
+                      if quic: newUdp() else: osInvalidSocket,
                       cast[RawClosure](streamRoute), nil, nil)
     theLoop.core.hooks.pumpHook = pump
     theLoop.gate = gate
@@ -248,10 +264,13 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
     theLoop.run()
     for c in clients: c.pass()                  # the last that it sent
     doAssert theLoop.connCount == 0, "connections are left"
+    when not defined(plainHttp):
+      doAssert theLoop.activeH3Conns == 0, "HTTP/3 connections are left"
     doAssert pool.tasks.len == 0, "tasks are left"
     theLoop = nil
   toDo.setLen 0
   onPass = nil
+  atStop = nil
   forgetReported()
   retireCore(core)
   unguardThread()

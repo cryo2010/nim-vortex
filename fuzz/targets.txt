@@ -12,3 +12,9 @@ json       decode   base
 h1conn     http1    base
 h2conn     http2    base
 wsconn     ws       base
+values     fields   base
+response   fields   base
+router     routing  base
+static     routing  base
+h3conn     http3    base
+quic       http3    base

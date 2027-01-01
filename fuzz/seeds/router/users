@@ -1,0 +1,6 @@
+/users/:id
+/users/me
+/users/{id}/posts/*rest
+/users/me
+/users/j%6Fe
+/users/1/posts/a/b/

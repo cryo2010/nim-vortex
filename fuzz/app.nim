@@ -70,6 +70,18 @@ proc lookAtAll(req: Request): string {.gcsafe.} =
     for (k, v) in req.form: result.add k & v
   tried:
     for f in req.files: result.add f.name & f.filename
+  # A middleware that guards by routePath has to see the path that the router matches.
+  var routed = ""
+  for raw in req.path.split('?')[0].split('/'):
+    if raw.len == 0: continue
+    let name = try: decodeUrl(raw, decodePlus = false)
+               except ValueError: raw
+    routed.add '/' & name.multiReplace(("%", "%25"), ("/", "%2F"))
+  # Without an escape a segment is as it was sent.
+  if '%' in req.path:
+    doAssert req.routePath == (if routed.len == 0: "/" else: routed), "routePath is another path"
+  else:
+    doAssert req.routePath.split('/').join == req.path.split('?')[0].split('/').join
   result.add req.mediaType & req.routePath & $req.contentLength
   let offered = ["text/html", "application/json"]
   for choice in [req.accepts(offered), req.acceptsLanguage("en", "de-AT"),
@@ -163,6 +175,13 @@ proc app(req: Request, res: Response) {.gcsafe.} =
     of 'f':
       a.refused = true                               # fuzz_static compares contents
       if serveFiles != nil: serveFiles(req, res)
+    of 'w':                                          # a WebSocket that echoes
+      a.refused = true
+      if req.isWebSocketUpgrade:
+        let ws = req.acceptWebSocket()
+        ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+          ws.send(data, kind)
+      else: res.send(Http404, "")
     of 'x':
       res.redirect(a.target.decodeUrl)
       a.refused = true

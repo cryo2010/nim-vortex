@@ -71,11 +71,16 @@ struct Client {
   }
 };
 
+#ifdef VORTEX_FUZZ
+extern "C" uint64_t vortexFuzzNow(void);   // the clock of fuzz/h3harness.nim
+uint64_t now() { return vortexFuzzNow(); }
+#else
 uint64_t now() {
   return static_cast<uint64_t>(
       std::chrono::steady_clock::now().time_since_epoch() /
       std::chrono::nanoseconds(1));
 }
+#endif
 
 thread_local Client *reading = nullptr;   // the one whose packets are decrypted
 

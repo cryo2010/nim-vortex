@@ -141,6 +141,7 @@ round() {
     n="$(sed -nE 's/^stat::number_of_executed_units: *([0-9]+).*/\1/p' "$work/log.$i" | tail -1)"
     runs=$((runs + ${n:-0}))
   done
+  echo "$target: $runs runs so far, $(find "$work/corpus" -type f | wc -l) inputs in the corpus"
   return $rc
 }
 
