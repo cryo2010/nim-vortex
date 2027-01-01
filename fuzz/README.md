@@ -45,7 +45,7 @@ same does little. Another intensity, better seeds or a better target does more.
 |---|---|
 | `run` | look for new inputs |
 | `replay` | run the seeds and the corpus once, or `VORTEX_FUZZ_INPUT` |
-| `merge` | shrink the corpus to the inputs that matter |
+| `merge` | shrink the corpus to the inputs that matter, and those that fail |
 | `coverage` | an HTML report in `fuzz/coverage/<target>` of the lines that were reached |
 | `minimize` | make `VORTEX_FUZZ_INPUT` as small as it can be, in `VORTEX_FUZZ_SECONDS` |
 
@@ -60,20 +60,22 @@ same does little. Another intensity, better seeds or a better target does more.
 | `http2` | `hpack` | the header codec | round trip; table and list sizes within bounds |
 | | `h2conn` | a connection | every server frame is checked against a model of the client |
 | `http3` | `h3conn` | request streams over QUIC | as `h2conn`, for clients that keep to the rules |
-| | `quic` | datagrams: lost, late, changed, from elsewhere, made up | no more than 3 times what an unknown address sent; new clients are served |
+| | `quic` | datagrams: lost, late, changed, from elsewhere, made up | no more than 3 times what an address sent that has not answered yet; new clients are served |
 | `ws` | `wsframe`, `wsdeflate` | frames, compression | round trip; the same in pieces; output is bounded |
 | | `wsconn` | a WebSocket over HTTP/1.1 and HTTP/2 | messages arrive exactly, text is UTF-8, `onClose` runs once |
 | `fields` | `values` | names, lengths, ranges, dates, tags, cookies, `Forwarded` | agrees with a plain second implementation |
 | | `proxy` | the PROXY header, trusted proxies | the same in pieces; the address is one |
 | | `response` | response heads and trailers | no field that the application did not set |
-| `decode` | `inflate`, `multipart`, `json` | bodies | round trip; output and depth are bounded; agrees with `std/json` |
+| `decode` | `inflate`, `multipart`, `json` | bodies | round trip; output and depth are bounded; JSON that `std/json` writes is taken and means the same |
 | `routing` | `router` | the route tree | finds what a plain search finds |
 | | `static` | static files, through the worker | nothing outside the directory; content and ranges are right |
 
 The connection targets run vortex's event loop itself (`loopharness.nim`). Between two passes
 of it the harness plays the clients, the application and the worker. They are built with
 `-d:vortexFuzz`, which replaces the clock and the random numbers (`src/vortex/clock.nim`,
-`entropy.nim`), so that an input always does the same and a timeout takes no time.
+`entropy.nim`), so that an input always does the same and a timeout takes no time. For QUIC,
+OpenSSL's random numbers, the certificate and the ports in connection ids are fixed too
+(`h3harness.nim`).
 
 Not covered: the async adapters and the real worker pool, whose threads make no two runs alike
 (the stress runs and ThreadSanitizer are for those), and what is inside OpenSSL, ngtcp2 and
@@ -98,8 +100,9 @@ The Claude skill `/vortex-fuzz` does all this from a prompt, such as
 - On a pull request (`ci.yml`): the seeds, then 2 minutes per target at `light`.
 - Every night at 02:00 UTC (`fuzz.yml`, also by hand): 30 minutes per target with 4 workers. The
   corpus is kept from night to night. A finding fails the job, is kept as an artifact, and gets
-  an issue with the label `fuzz`. On Sundays there are coverage reports too.
-- `selftest.sh` plants bugs and checks that the runner reports them.
+  an issue with the label `fuzz`. So does a job that failed without one. On Sundays there are coverage reports too.
+- `selftest.sh` plants bugs and checks that the runner reports them, `report_test.sh` checks the
+  script that opens the issues.
 
 ## A new target
 

@@ -24,6 +24,7 @@ proc cBegin(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.import
 proc cCopies(p: pointer, n: cint) {.importc: "h3c_copies", cdecl.}
 proc cPathLimit(p: pointer, n: csize_t): csize_t {.importc: "h3c_path_limit", cdecl.}
 proc cStateless(p: pointer): cint {.importc: "h3c_stateless", cdecl.}
+proc cGrow(p: pointer, id: clonglong, n: uint64) {.importc: "h3c_grow", cdecl.}
 proc cAim(p: pointer, port: cint) {.importc: "h3c_aim", cdecl.}
 proc cHandshaked(p: pointer): cint {.importc: "h3c_handshaked", cdecl.}
 proc cMove(p: pointer, newCid: cint): cint {.importc: "h3c_move", cdecl.}
@@ -208,6 +209,8 @@ proc received*(c: H3Raw, id: int64): string =
 proc receivedLen*(c: H3Raw, id: int64): int = int(cInLen(c.p, id))
 proc ended*(c: H3Raw, id: int64): bool = cFin(c.p, id) != 0
   ## Has the server ended the stream?
+proc grow*(c: H3Raw, id: int64, n: int) = cGrow(c.p, id, uint64(n))
+  ## Take `n` more bytes on the stream, of a client with a `window`.
 proc resetCode*(c: H3Raw, id: int64): int64 = cReset(c.p, id)
   ## The code of its RESET_STREAM, -1 without one.
 

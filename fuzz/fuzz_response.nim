@@ -50,13 +50,9 @@ fuzzMain:
   let (keepAlive, head) = ((opts and 1) != 0, (opts and 2) != 0)
   const date = "Thu, 01 Jan 1970 00:00:00 GMT"
   let want = expected(extra)
-  var ours = 0
   proc count(fields: seq[(string, string)], name: string): int =
     for (n, _) in fields:
       if cmpIgnoreCase(n, name) == 0: inc result
-  proc value(fields: seq[(string, string)], name: string): string =
-    for (n, v) in fields:
-      if cmpIgnoreCase(n, name) == 0: return v
 
   # A whole response, with another behind it.
   var wire = ""
@@ -68,24 +64,18 @@ fuzzMain:
   doAssert r.status == code
   let bodiless = code in [204, 304]
   doAssert r.rest == (if head or bodiless: "" else: body) & next, "not the body"
-  if bodiless: doAssert r.fields.count("content-length") == 0 or code == 304
-  else:
-    doAssert r.fields.count("content-length") == 1
-    doAssert parseInt(r.fields.value("content-length")) == body.len
-  doAssert r.fields.count("transfer-encoding") == 0
-  doAssert r.fields.count("connection") == ord(not keepAlive or (opts and 4) != 0)
-  if r.fields.count("x-frame-options") != max(1, want.count("x-frame-options")):
-    doAssert false, "the security headers are there twice or not at all"
-  # The application's, in order, as the last but for the security header.
-  for f in r.fields:
-    if ours < want.len and f == want[ours]: inc ours
-  doAssert ours == want.len, "fields got lost: " & $r.fields & " for " & $want
-  var own = 0
-  for name in ["server", "date", "x-frame-options"]:
-    own += ord(want.count(name) == 0)
-  own += ord(not bodiless) + ord(contentType.len > 0 and not bodiless) +
-         r.fields.count("connection")
-  doAssert r.fields.len <= want.len + own + 1, "fields that nobody set: " & $r.fields
+  # All of its fields and no other, one that was smuggled in by a value included.
+  var all: seq[(string, string)]
+  if want.count("server") == 0: all.add ("Server", "vortex")
+  if want.count("date") == 0: all.add ("Date", date)
+  let common = all
+  if contentType.len > 0 and not bodiless: all.add ("Content-Type", cleaned(contentType))
+  if not bodiless: all.add ("Content-Length", $body.len)
+  if not keepAlive: all.add ("Connection", "close")
+  elif (opts and 4) != 0: all.add ("Connection", "keep-alive")
+  all.add want
+  if want.count("x-frame-options") == 0: all.add ("X-Frame-Options", "DENY")
+  doAssert r.fields == all, "other fields: " & $r.fields & " instead of " & $all
 
   # The same in chunks, with the fields as trailers.
   wire = ""
@@ -95,8 +85,11 @@ fuzzMain:
   wire.appendLastChunk(extra)
   wire.add next
   let s = readHead(wire)
-  doAssert s.fields.value("transfer-encoding") == "chunked"
-  doAssert s.fields.count("transfer-encoding") == 1 and s.fields.count("content-length") == 0
+  all = common
+  if contentType.len > 0: all.add ("Content-Type", cleaned(contentType))
+  all.add ("Transfer-Encoding", "chunked")
+  if not keepAlive: all.add ("Connection", "close")
+  doAssert s.fields == all & want, "other fields: " & $s.fields & " instead of " & $(all & want)
   var at = 0
   var got = ""
   while true:

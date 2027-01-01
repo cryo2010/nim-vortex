@@ -1,7 +1,6 @@
 ## For the targets that talk QUIC to the loop: a certificate, a clock for the client of
 ## tests/h3client.nim and fixed random numbers for OpenSSL. Included after loopharness.
 
-import std/osproc
 import ../tests/h3client as h3
 {.compile: "fixed_random.c".}
 
@@ -9,18 +8,36 @@ proc seedRandom(seed: uint64) {.importc: "vortex_fuzz_seed", cdecl.}
 
 proc vortexFuzzNow(): uint64 {.exportc, cdecl.} = uint64(fuzzNs)
 
-var certPem, keyPem: string
+var portsSeen: seq[uint16]
+
+proc vortexFuzzPort(port: uint16): uint16 {.exportc, cdecl.} =
+  ## The first port that a run comes across is 1, the next 2.
+  if port notin portsSeen: portsSeen.add port
+  uint16(portsSeen.find(port) + 1)
+
+# For localhost, and nothing but the fuzzing. Always the same: another one has another length,
+# and with it an input would make another connection.
+const
+  certPem = """-----BEGIN CERTIFICATE-----
+MIIBXTCCAQSgAwIBAgIUaiYVF+uDtuWVCRidx+euoZHrFJkwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI3MDEwMTAzMjkzMFoYDzIxMjYxMjA4
+MDMyOTMwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASwgq+j3EtQHucz8okvtCU4xz3t92+VO2WuQcD3rfyAV2WnsF4A+hV5
+YJWAa8eq/Y9dtdAbHcHRa7RtLWik+UyWozIwMDAdBgNVHQ4EFgQUCfw7U0oedNlN
+zd6NlNicgOcszLEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBC
+ND41M9i8reV6qdSxmagKoH7sJdtm0CI5KmRloP1VAgIgVpdXO8UujcTis20pyQ0d
+u/v/scuhXp6rgkOwiHBIikg=
+-----END CERTIFICATE-----
+"""
+  keyPem = """-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWs+QPLYOCxOuHOsq
+4uZs5Yo31n01B5KdOf0PtflB7N+hRANCAASwgq+j3EtQHucz8okvtCU4xz3t92+V
+O2WuQcD3rfyAV2WnsF4A+hV5YJWAa8eq/Y9dtdAbHcHRa7RtLWik+UyW
+-----END PRIVATE KEY-----
+"""
 
 proc quicConfig(): VortexConfig =
-  if certPem.len == 0:
-    let dir = getTempDir() & "vortex-fuzz-cert-" & $getCurrentProcessId()
-    let (text, code) = execCmdEx("openssl req -x509 -newkey ec -pkeyopt " &
-      "ec_paramgen_curve:prime256v1 -nodes -keyout " & dir & ".key -out " & dir &
-      ".pem -days 3650 -subj /CN=localhost")
-    doAssert code == 0, text
-    certPem = readFile(dir & ".pem")
-    keyPem = readFile(dir & ".key")
-    for ending in [".pem", ".key"]: discard posix.unlink(cstring(dir & ending))
+  portsSeen.setLen 0
   initVortexConfig(numThreads = 1, shutdownGrace = 1, certPem = certPem, keyPem = keyPem,
                    h3ResetKey = "0123456789abcdef0123456789abcdef")
 

@@ -37,6 +37,7 @@ type
     maxFrame: int
     upload: int64               ## the server's window for the connection
     uploadInitial: int64
+    controls, resets: int       ## such frames that the client has sent
     pings: seq[string]
     goaway: int64               ## error code of the last GOAWAY, -1: none
     goawayLast: uint32
@@ -86,6 +87,10 @@ proc noteSent(p: Peer, data: string) =
     let payload = p.sent.substr(at + 9, at + 8 + h.length)
     at += 9 + h.length
     when defined(fuzzTrace): echo "pass ", passes, " client: ", h
+    # vortex ends a connection for a flood of these (maxControlFrames, maxResetStreams).
+    if h.typ notin {0'u8, 1, 9}: inc p.controls
+    if h.typ == 3: inc p.resets
+    if p.controls > 400 or p.resets > 200: p.fair = false
     case h.typ
     of 1:
       let s = p.open(h.streamId)

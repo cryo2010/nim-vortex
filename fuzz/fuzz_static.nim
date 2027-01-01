@@ -71,7 +71,7 @@ proc percentDecoded(s: string): string =
 fuzzMain:
   makeFiles()
   var c = Cursor(data: input)
-  var asked: seq[tuple[meth, path, range, match: string]]
+  var asked: seq[tuple[meth, path, range, match: string, first, last: int]]
   while not c.done and asked.len < 6:
     var path = ""
     for _ in 0 .. c.nextByte mod 5:
@@ -81,15 +81,19 @@ fuzzMain:
           if ch > ' ' and ch < '\x7f' and ch notin {'?', '#'}: path.add ch
       else: path.add c.pick(names).replace(" ", "%20")
     var range, match = ""
+    var first, last = -1                         # of a range that is well formed
     case c.nextByte mod 5
-    of 0: range = "bytes=" & $c.nextByte & "-" & $(c.nextByte * 900)
+    of 0:
+      first = c.nextByte
+      last = c.nextByte * 900
+      range = "bytes=" & $first & "-" & $last
     of 1:
       range = "bytes="
       for ch in c.nextBytes(c.nextByte mod 20):
         if ch > ' ' and ch < '\x7f': range.add ch
     of 2: match = "*"
     else: discard
-    asked.add (c.pick(["GET", "GET", "GET", "HEAD"]), path, range, match)
+    asked.add (c.pick(["GET", "GET", "GET", "HEAD"]), path, range, match, first, last)
   var wire = ""
   for r in asked:
     wire.add r.meth & " /f" & r.path & " HTTP/1.1\r\nHost: a\r\n"
@@ -139,6 +143,14 @@ fuzzMain:
     if content == "\0":
       doAssert status == 404, $status & " for " & r.path
       continue
+    if r.first >= 0 and content.len > 0:
+      let stop = min(r.last, content.len - 1)
+      doAssert status == (if r.first > stop: 416
+                          elif r.first == 0 and stop == content.len - 1: 200 else: 206),
+        $status & " for " & r.range & " of " & $content.len & " bytes"
+      if status == 206:
+        doAssert contentRange == "bytes " & $r.first & "-" & $stop & "/" & $content.len,
+          contentRange & " for " & r.range
     case status
     of 200:
       doAssert r.match == ""

@@ -37,6 +37,27 @@ proc ordinary(n: JsonNode): bool =
     true
   else: true
 
+proc build(c: var Cursor, level = 0): JsonNode =
+  ## Some value, of what the input says.
+  case c.nextByte mod (if level < 6: 9 else: 7)
+  of 0: newJNull()
+  of 1: newJBool(c.chance(2))
+  of 2: newJInt(int64(c.nextByte) shl (c.nextByte mod 55))
+  of 3: newJInt(-int64(c.nextByte))
+  of 4: newJFloat(float(c.nextByte) / 8)
+  of 5, 6:
+    var text = ""
+    for ch in c.nextBytes(c.nextByte mod 20): text.add(if ch < '\x80': $ch else: "\xC3\xA9")
+    newJString(text)
+  of 7:
+    let list = newJArray()
+    for _ in 0 ..< c.nextByte mod 6: list.add c.build(level + 1)
+    list
+  else:
+    let obj = newJObject()
+    for i in 0 ..< c.nextByte mod 6: obj["k" & $i & c.nextBytes(1).toHex] = c.build(level + 1)
+    obj
+
 proc depth(text: string): int =
   ## The deepest nesting of arrays and objects, by their brackets outside of strings.
   var open = 0
@@ -55,6 +76,13 @@ proc depth(text: string): int =
     inc i
 
 fuzzMain:
+  # What std/json writes is valid: it must be taken, and mean the same.
+  var c = Cursor(data: input)
+  let made = c.build()
+  for text in [$made, made.pretty]:
+    try: doAssert same(parseClientJson(text), made), "changed: " & text
+    except JsonParsingError as e: doAssert false, "refuses valid JSON: " & text & ": " & e.msg
+
   var node: JsonNode
   try: node = parseClientJson(input)
   except JsonParsingError: return

@@ -437,6 +437,11 @@ void h3c_abandon(void *p, long long id, unsigned long long code) {
   ngtcp2_conn_shutdown_stream(c->conn, 0, id, code);
 }
 
+// Let the server send `n` more bytes on a stream, for a client with a `window`.
+void h3c_grow(void *p, long long id, uint64_t n) {
+  ngtcp2_conn_extend_max_stream_offset(static_cast<Client *>(p)->conn, id, n);
+}
+
 // Whether a stateless reset ended the connection.
 int h3c_stateless(void *p) { return static_cast<Client *>(p)->stateless; }
 

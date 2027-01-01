@@ -550,6 +550,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - run: bash fuzz/report_test.sh
       - run: |
           docker build -f fuzz/Dockerfile -t vortex-fuzz \
             --build-arg BASE=archlinux:latest .

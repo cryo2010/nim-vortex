@@ -80,7 +80,7 @@ fi
 
 top="$(mktemp -d)"            # builds and logs, one directory per target
 pids=()                       # the workers that run
-trap 'save_corpus; rm -rf "${top:?}"' EXIT
+trap 'save_corpus; save_found; rm -rf "${top:?}"' EXIT
 trap 'kill "${pids[@]}" 2> /dev/null; exit 130' INT TERM    # the above runs then
 
 export ASAN_OPTIONS="detect_leaks=0:abort_on_error=1"
@@ -119,6 +119,7 @@ round() {
   [ -f "$here/dict/$target.dict" ] && opts+=("-dict=$here/dict/$target.dict")
   pids=()
   for ((i = 0; i < jobs; i++)); do
+    : > "$work/log.$i"                            # there for `tail` at once
     "$bin" "${opts[@]}" "-seed=$((seed == 0 ? 0 : seed + i))" "$@" "$work/corpus" "$seeds" \
       > "$work/log.$i" 2>&1 &
     pids+=($!)
@@ -145,17 +146,33 @@ round() {
   return $rc
 }
 
+# copy_new <from> <to>: the files that are not there yet. Without `cp -t`, which macOS lacks.
+copy_new() {
+  local file rc=0
+  for file in "$1"/*; do
+    [ -f "$file" ] || continue
+    [ -e "$2/${file##*/}" ] || cp "$file" "$2/" || rc=1
+  done
+  return $rc
+}
+
 # The workers reread the corpus all the time, which is slow on a directory mounted from the
 # host: they have a copy. This puts back what is new in it.
 save_corpus() {
   [ -n "${work:-}" ] && [ -d "$work/corpus" ] || return 0
-  find "$work/corpus" -type f -print0 | xargs -0 -r cp -n -t "$corpus" 2> /dev/null || true
+  copy_new "$work/corpus" "$corpus" || echo "warning: not all of the corpus was saved" >&2
+}
+
+# What was found until a run is stopped.
+save_found() {
+  [ -n "${work:-}" ] && [ -d "$work/found" ] || return 0
+  copy_new "$work/found" "$found"
 }
 
 fuzz() {
   local target="$1"
   mkdir "$work/corpus"
-  find "$corpus" -type f -print0 | xargs -0 -r cp -t "$work/corpus"
+  copy_new "$corpus" "$work/corpus" || return 3
   build_fuzzer "$target" || return 3
   case "$intensity" in
     light) round "$target" "$work/fuzzer" "$seconds" -max_len=1024 ;;
@@ -181,18 +198,27 @@ replay() {
 }
 
 merge() {
-  local rc=0
+  local rc=0 name
   build_fuzzer "$1" || return 3
   mkdir "$work/merged"
-  # -use_value_profile as in the runs, or it would drop what only that kept. An input that
-  # fails is left out.
-  "$work/fuzzer" -merge=1 -use_value_profile=1 -timeout=10 -artifact_prefix="$work/" \
+  # -use_value_profile as in the runs, or it would drop what only that kept.
+  "$work/fuzzer" -merge=1 -use_value_profile=1 -timeout=10 -rss_limit_mb=2048 \
+    -detect_leaks=0 -artifact_prefix="$work/found/" \
     "$work/merged" "$corpus" "$seeds" || rc=$?
   [ $rc = 0 ] && [ -n "$(ls -A "$work/merged")" ] || return 3
+  # It leaves out what fails. That stays: one bug must not cost the corpus.
+  local file failing=0
+  for file in "$work/found"/*; do
+    [ -f "$file" ] || continue
+    name="${file##*/}"
+    cp "$file" "$work/merged/${name#*-}" || return 3      # crash-<hash>, as in the corpus
+    failing=$((failing + 1))
+  done
+  [ $failing = 0 ] || echo "merge: kept $failing inputs that fail"
   echo "merge: $(find "$corpus" -type f | wc -l) inputs, now $(find "$work/merged" -type f | wc -l)"
   # First add, then delete what is not needed any more: nothing is lost if this fails halfway.
   # (`set -e` is off in here, as the caller looks at the exit code.)
-  find "$work/merged" -type f -print0 | xargs -0 cp -t "$corpus" || return 3
+  copy_new "$work/merged" "$corpus" || return 3
   find "$corpus" -type f -print0 | while IFS= read -r -d '' file; do
     [ -e "$work/merged/${file##*/}" ] || rm "$file" || exit 3
   done || return 3

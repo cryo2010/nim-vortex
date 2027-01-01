@@ -40,6 +40,7 @@ if [ "${1:-}" != replay ]; then           # these need libFuzzer
   }
   plant HANG;   expect 1 "$found/timeout-" VORTEX_FUZZ_SECONDS=30
   plant MEMORY; expect 1 "$found/oom-" VORTEX_FUZZ_SECONDS=30
+  plant MEMSAFE; expect 1 "$found/crash-" VORTEX_FUZZ_SECONDS=30
   plant FAST;   expect 1 "$found/crash-" VORTEX_FUZZ_SECONDS=09 VORTEX_FUZZ_INTENSITY=deep \
                        VORTEX_FUZZ_SEED=1
   PLANTED="" expect 0 '^minimized: .*\(3 bytes\)' VORTEX_FUZZ_MODE=minimize VORTEX_FUZZ_SECONDS=20 \
@@ -47,6 +48,23 @@ if [ "${1:-}" != replay ]; then           # these need libFuzzer
   error='^== fuzz selftest: ERROR ==$'
   plant FAST;   expect 1 "$error" VORTEX_FUZZ_MODE=minimize VORTEX_FUZZ_INPUT="$corpus/planted"
   expect 0 "$ok" VORTEX_FUZZ_MODE=merge
+  # An input that fails is kept, and so is the rest.
+  printf 'BUG' > "$corpus/2f5f9a"
+  PLANTED="" expect 0 '^merge: kept [1-9]' VORTEX_FUZZ_MODE=merge
+  grep -lx 'BUG' "$corpus"/* > /dev/null || { echo "== fuzz selftest: FAILED (an input is gone) =="; exit 1; }
+  # What was found is there although the run was stopped.
+  rm -f fuzz/findings/selftest/*
+  PLANTED="" VORTEX_FUZZ_SECONDS=600 VORTEX_FUZZ_JOBS=2 bash fuzz/run.sh selftest > "$tmp/out" 2>&1 &
+  run=$!
+  for _ in $(seq 120); do
+    sleep 1
+    ! ls /tmp/tmp.*/selftest/found/crash-* > /dev/null 2>&1 || break
+  done
+  kill -TERM $run
+  wait $run || true
+  ls fuzz/findings/selftest/crash-* > /dev/null 2>&1 ||
+    { cat "$tmp/out"; echo "== fuzz selftest: FAILED (a finding is gone) =="; exit 1; }
+  echo "ok: stopped"
   # Coverage is that of src/, which the selftest has nothing of.
   target=json expect 0 "$ok" VORTEX_FUZZ_MODE=coverage
   # A tool that fails is no success, and takes no corpus with it.

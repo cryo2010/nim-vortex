@@ -15,6 +15,11 @@ fuzzMain:
       while true: hoard.add newString(64 * 1024 * 1024)
     of "FAST":                               # only in the build without sanitizers
       when defined(release): doAssert false, "planted"
+    of "MEMSAFE":                            # for AddressSanitizer
+      let p = cast[ptr UncheckedArray[char]](alloc(8))
+      p[8 + input.len - 7] = 'x'
+      echo p[8 + input.len - 7]
+      dealloc p
     else: discard
   elif input.len >= 3 and input[0] == 'B' and input[1] == 'U' and input[2] == 'G':
     # libFuzzer alone would see neither of them.

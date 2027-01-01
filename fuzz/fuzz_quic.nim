@@ -14,6 +14,7 @@ type
     fd: SocketHandle
     port: int
     toServer, toClient: int         ## bytes
+    reached, answered: bool         ## the client got something sent there, and then wrote
   Datagram = tuple[at: int, data: string, outward: bool, via: Gate]
 
 var gates: seq[Gate]
@@ -66,17 +67,25 @@ fuzzMain:
   var started = false
   var calm = false                                # nothing is disturbed any more
   var calmAt = 0
-  var useElsewhere = false
+  var useElsewhere, moved = false
 
   proc deliver(d: Datagram) =
     if d.outward:
+      # On whatever path its answer goes, it shows that the client is there (RFC 9000 8.2.3).
+      for g in gates:
+        if g.reached: g.answered = true
       d.via.toServer += d.data.len
+      when defined(fuzzTrace):
+        echo "pass ", passes, " gate ", gates.find(d.via), " sent ", d.data.len, " first ",
+          d.data[0].ord, " answered ", d.via.answered
       d.via.sendTo(udpPort, d.data)
-    elif clientPort != 0: main.sendTo(clientPort, d.data)
+    elif clientPort != 0:
+      d.via.reached = true
+      main.sendTo(clientPort, d.data)
 
-  proc disturb(data: string, outward: bool) =
+  proc disturb(data: string, outward: bool, at: Gate) =
     ## What becomes of one datagram of the client's or for it.
-    let via = if outward and useElsewhere: elsewhere else: main
+    let via = if outward and useElsewhere: elsewhere else: at
     var d: Datagram = (passes, data, outward, via)
     if calm or c.done or not outward and not bothWays:
       deliver d
@@ -127,7 +136,9 @@ fuzzMain:
         let g = if c.chance(2): stranger else: main
         g.toServer += first.len
         g.sendTo(udpPort, first)
-    of 5: useElsewhere = not useElsewhere
+    of 5:
+      useElsewhere = not useElsewhere
+      moved = true
     of 6:                                         # a request
       if started and ids.len < 20:
         let id = client.tryOpen()
@@ -148,10 +159,13 @@ fuzzMain:
         if data.len == 0: break
         if port == udpPort:
           g.toClient += data.len
-          if g != stranger: disturb(data, outward = false)
+          when defined(fuzzTrace):
+            echo "pass ", passes, " gate ", gates.find(g), " got ", data.len, " sum ", g.toClient,
+              " for ", g.toServer, " first ", data[0].ord, " answered ", g.answered, " ns ", fuzzNs
+          if g != stranger: disturb(data, outward = false, g)
         elif g == main:
           clientPort = port
-          disturb(data, outward = true)
+          disturb(data, outward = true, g)
         else:                                     # a knock: only the first time
           if g == stranger and passes < 100_000:
             g.toServer += data.len
@@ -163,9 +177,11 @@ fuzzMain:
         held.delete i
         deliver d
       else: inc i
-    doAssert stranger.toClient <= 3 * stranger.toServer,
-      "more than three times what an unknown address sent: " & $stranger.toClient & " for " &
-      $stranger.toServer
+    # Also of the client, until it has answered and so shown that it is there.
+    for g in [stranger, main, elsewhere]:
+      doAssert g.answered or g.toClient <= 3 * g.toServer,
+        "more than three times what an unknown address sent: " & $g.toClient & " for " &
+        $g.toServer
 
   proc settled(): bool =
     for id in ids:
@@ -212,13 +228,16 @@ fuzzMain:
 
   doAssert freshId >= 0 and fresh.answer(freshId).body == "ok",
     "a new client is not served: closed " & $fresh.closed
-  if lost <= 2 and not useElsewhere and (opts and 1) == 0:
+  # Closed with H3_NO_ERROR: for too long nobody had anything to say, as the input moved the
+  # clock on.
+  let fair = lost <= 2 and not moved and (opts and 1) == 0 and client.closed != 0x100
+  if fair:
     doAssert started, "no handshake, closed " & $client.closed
   for id in ids:
     let r = client.answer(id)
     let tag = r.fields.get("x-seq")
     if r.ended and tag.len > 0: doAssert r.body == answers[parseInt(tag)].body, "another body"
-    if lost <= 2 and not useElsewhere and (opts and 1) == 0:
+    if fair:
       doAssert r.ended, "an answer got lost, closed " & $client.closed
   for k in knocks: k.close()
   client.close()

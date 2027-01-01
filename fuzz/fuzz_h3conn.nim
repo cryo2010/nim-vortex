@@ -74,6 +74,7 @@ fuzzMain:
   if (opts and 64) != 0: config.h3StreamWindow = 2000
   config.compress = (opts and 128) != 0
   let window = if (opts and 256) != 0: 3000 else: 0     # all that it takes on a stream
+  let grows = (opts and 512) != 0                       # but for more, little by little
   seedRandom(uint64(opts) + 7)
 
   newRun()
@@ -83,7 +84,7 @@ fuzzMain:
   var other: Client
   var sent: seq[Sent]
   var ready, asked, left = false
-  var quiet, waits, seen = 0
+  var quiet, waits, seen, resets = 0
   var last: Sent
 
   proc pickSent(c: var Cursor): Sent =
@@ -96,6 +97,9 @@ fuzzMain:
     sent.add result
 
   proc step() =
+    when defined(fuzzTrace):
+      echo "pass ", passes, " step ", ord(c.data[c.pos]) mod 18, " at ", c.pos, " streams ",
+        sent.len, " fair ", fair
     case c.nextByte mod 18
     of 0, 1, 2:                                    # a request
       let path = c.pick(paths)
@@ -126,6 +130,8 @@ fuzzMain:
       if s.id < 0 or s.dropped: return
       if config.maxResetStreams == 3: fair = false
       s.dropped = true
+      inc resets
+      if resets > 200: fair = false                # a flood, see maxResetStreams
       if c.chance(2): client.abandon(s.id)
       else: client.resetOurs(s.id)
     of 6:                                          # trailers
@@ -197,6 +203,9 @@ fuzzMain:
 
   proc drive(): bool =
     ## Did anything arrive?
+    if grows and window > 0 and passes mod 3 == 0 and client.closed == -1:
+      for s in sent:
+        if not s.dropped and not client.ended(s.id): client.grow(s.id, 5000)
     client.poll(0)
     var n = int(client.closed != -1) + client.serverControl
     for s in sent: n += client.receivedLen(s.id) + int(client.ended(s.id)) + int(client.resetCode(s.id))
@@ -228,6 +237,7 @@ fuzzMain:
       return true
     if not c.done and client.closed == -1:
       step()
+      quiet = 0                                    # what it sent has yet to be answered
       return true
     if quiet < quietQuic: return true
     if not asked and fair and client.closed == -1:
@@ -251,7 +261,7 @@ fuzzMain:
     let r = client.answer(s.id)
     let tag = r.fields.get("x-seq")
     if s.ws:
-      if fair and r.status == 200 and not s.dropped and window == 0:
+      if fair and r.status == 200 and not s.dropped and (window == 0 or grows):
         doAssert r.body.startsWith(s.echoes), "the WebSocket does not echo"
       continue
     if tag.len == 0: continue
@@ -272,7 +282,7 @@ fuzzMain:
       if code >= 0 and not refusable and not s.dropped:
         # H3_NO_ERROR, H3_REQUEST_CANCELLED or H3_INTERNAL_ERROR.
         doAssert code in [0x100'i64, 0x10c, 0x102], "a stream reset with " & $code
-    if window == 0:
+    if window == 0 or grows:
       for i, a in answers:
         if a.whole and i in arrived:
           doAssert arrived[i], "an answer got lost: " & $a.meth & " " & a.target
