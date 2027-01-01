@@ -224,6 +224,8 @@ fuzzMain:
         let body = if s.fields.get("content-encoding") == "gzip": gunzip(s.body, 1_000_000).data
                    else: s.body
         doAssert body == a.body, "a body that the application did not send: " & a.target
+  # What the server has to refuse counts as if the client had reset it.
+  if refusable and p.streams.len > (if (opts and 128) != 0: 3 else: 200): p.fair = false
   if p.fair:
     doAssert p.goaway <= 0, "GOAWAY with error " & $p.goaway & " for a fair client"
     doAssert not endedEarly, "the connection was closed on a fair client"

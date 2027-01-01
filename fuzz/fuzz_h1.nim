@@ -50,7 +50,9 @@ proc read(p: RequestParser, buf: string, body: string, start: int): Parsed =
         (if result.body.len == 0: "" else: $result.body.len), "not the length of the body"
     of "transfer-encoding":
       inc codings
-      doAssert cmpIgnoreCase(value.split(',')[^1].strip, "chunked") == 0 and p.minor == 1
+      # Empty elements of a list say nothing (RFC 9110 5.6.1.2).
+      let final = value.strip(chars = {',', ' ', '\t'}).split(',')[^1].strip
+      doAssert cmpIgnoreCase(final, "chunked") == 0 and p.minor == 1, "not chunked: " & value
     else: discard
   doAssert lengths + codings <= 1, "a request with two framings"
   doAssert p.chunked == (codings == 1)

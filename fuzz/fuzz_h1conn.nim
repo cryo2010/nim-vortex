@@ -65,7 +65,7 @@ proc readReplies(wire: string, ended: bool): tuple[replies: seq[Reply], rest: st
               break
             let colon = t.find(':')
             doAssert colon > 0, "no trailer: " & t
-            if t[0 ..< colon] == "x-sum":
+            if t[0 ..< colon] == "x-sum" and r.get("content-encoding") == "":
               doAssert parseInt(t[colon + 1 .. ^1].strip) == r.body.len
           break
         r.body.add wire.substr(p, p + size - 1)

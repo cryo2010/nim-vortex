@@ -1,0 +1,19 @@
+[GET /large HTTP/1.1
+Host: a
+
+GET /stяяяяяяяяяяяяяяяяяream1 HTTP/1.1
+HoConteAccept: /яяяяяяяяяяяяяяяя%яяяяяAяяяяяяяяяяяяяяяяяяяяяяяяGET /large HTTP/1.1
+Host: a
+
+GET /stяяяяяяяяяяяяяяяяяream0 HTTP/1.1
+HoConteAccept: /яяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяя/stяяяяяяяяяgE HTTP/1.1
+Host: a
+accept-Encoding: gzip
+
+{{{{{{{{{{{{{{{{{{{{TP/1.1{y{{яяяяяяяяяяяяяяяяяяяяяяяяяream1 HTTP/2.1
+HoConteAc17pt: Ш“ћЌge HTTPteAccept: /яяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяяGET /large HTTP/1.1
+Host: a
+
+GET /stяяяяяяяяяяяяяяяя/ok HTTP/1.1
+Host: a
+
