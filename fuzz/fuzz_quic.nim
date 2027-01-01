@@ -67,6 +67,7 @@ fuzzMain:
   var started = false
   var calm = false                                # nothing is disturbed any more
   var calmAt = 0
+  var leaving = 0                                 # the pass in which the others went
   var useElsewhere, moved = false
 
   proc deliver(d: Datagram) =
@@ -214,8 +215,16 @@ fuzzMain:
     if fresh == nil and client.closed == -1 and not settled() and passes < calmAt + 2500:
       return true
     if fresh == nil:
-      # Room for it under maxConnections: the others have gone by then.
-      if (opts and 1) != 0: fuzzNs += 200_000_000_000
+      if (opts and 1) != 0:
+        # Room for it under maxConnections: the others have to go first. They are not to
+        # send their first packet again, which would take the place once more, and what
+        # they have sent has to arrive before their time is over.
+        if leaving == 0:
+          for k in knocks: k.close()
+          knocks.setLen 0
+          leaving = passes
+        if passes == leaving + 10: fuzzNs += 200_000_000_000
+        if passes < leaving + 20: return true
       fresh = h3Begin(udpPort)
       calmAt = passes
       return true
