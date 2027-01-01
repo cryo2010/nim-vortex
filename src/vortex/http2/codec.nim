@@ -457,8 +457,8 @@ proc creditConn(h2: H2Conn, c: ptr Connection, n: int) {.gcsafe, raises: [].}
 
 const refuseSilent = high(uint32)
   ## handleHeaders refusal sentinel: decode the block, dispatch nothing, and
-  ## send no RST_STREAM (a trailer section on a stream we reset after its
-  ## complete response, #404). Not a valid error code on the wire.
+  ## send no RST_STREAM (a trailer section on a stream we have reset, #404). Not a
+  ## valid error code on the wire.
 
 const maxEarlyClosed = 256
   ## Cap on remembered server-early-closed stream ids (bounds the racing-frame
@@ -489,10 +489,12 @@ proc recordEarlyClosed(h2: H2Conn, sid: uint32) {.raises: [].} =
 
 proc recordServerReset(h2: H2Conn, sid: uint32, window: int) {.raises: [].} =
   ## Remember that we reset `sid` while the client was still sending, with `window`
-  ## bytes of stream receive window still granted to it (#404). FIFO-bounded at maxEarlyClosed like recordEarlyClosed; an id
-  ## consumed early (absorbAfterReset, END_STREAM or an overrun) leaves a stale
-  ## queue slot whose eviction is a no-op `del`. Ids are never reused, so an id
-  ## is recorded at most once.
+  ## bytes of stream receive window still granted to it (#404). A stream whose last
+  ## frame is the one in error may be in here too, and needs it not: that costs this
+  ## connection a slot, no more. FIFO-bounded at maxEarlyClosed like
+  ## recordEarlyClosed; an id consumed early (absorbAfterReset, END_STREAM or an
+  ## overrun) leaves a stale queue slot whose eviction is a no-op `del`. Ids are
+  ## never reused, so an id is recorded at most once.
   if sid in h2.serverReset: return
   h2.serverReset[sid] = max(window, 0)
   h2.serverResetQ.addLast sid

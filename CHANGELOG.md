@@ -366,10 +366,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that was large in all could have its connection closed without an answer, depending on how
   it arrived. The section may be as large as `maxHeaderSize`, as on HTTP/2 and HTTP/3, and
   one that is larger gets a `431`.
-- HTTP/2: after vortex had reset a stream for an error or refused it, each frame that the
-  client had already sent on it was answered with one more `RST_STREAM`, `STREAM_CLOSED`. A
+- HTTP/2: after vortex had reset a stream for an error or refused it, the DATA and trailers
+  that the client had already sent on it were each answered with one more `RST_STREAM`, `STREAM_CLOSED`. A
   client could take that for its own mistake instead of a `REFUSED_STREAM`, which it may
-  send again. Such frames are ignored now, as RFC 9113 wants it.
+  send again. They are ignored now, as RFC 9113 wants it.
 - A malformed date from a client, such as `If-Modified-Since: Sun, 06 Nov 1994 08:69:37 GMT`
   or one that stops within its `GMT`, raised a Defect in `std/times`, which ends a server
   built with `--panics:on`. It is ignored like any other malformed date.

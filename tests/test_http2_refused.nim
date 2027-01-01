@@ -115,6 +115,10 @@ proc bodyOf(frames: seq[Frame], sid: uint32): string =
   for f in frames:
     if f.typ == uint8(ftData) and f.streamId == sid: result.add f.payload
 
+proc resets(frames: seq[Frame], sid: uint32): int =
+  for f in frames:
+    if f.typ == uint8(ftRstStream) and f.streamId == sid: inc result
+
 proc addCapFill(buf: var string) =
   ## Zero the peer's initial window, then open `cap` /park streams: their
   ## response HEADERS go out but the DATA cannot, so the streams stay in the
@@ -201,6 +205,8 @@ suite "HTTP/2 refused streams":
     check fs.goawayError() == -1
     let p = c.probe()
     check p.goawayError() == -1
+    # What came behind is ignored: another reset would name an error of its own.
+    check resets(fs & p, refusedSid) == 1
     check p.bodyOf(probeSid) == probeValue
     c.close()
 
@@ -223,6 +229,8 @@ suite "HTTP/2 refused streams":
     check fs.goawayError() == -1
     let p = c.probe()
     check p.goawayError() == -1
+    # What came behind is ignored: another reset would name an error of its own.
+    check resets(fs & p, refusedSid) == 1
     check p.bodyOf(probeSid) == probeValue
     c.close()
 
