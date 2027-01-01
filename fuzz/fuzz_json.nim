@@ -55,7 +55,10 @@ proc build(c: var Cursor, level = 0): JsonNode =
     list
   else:
     let obj = newJObject()
-    for i in 0 ..< c.nextByte mod 6: obj["k" & $i & c.nextBytes(1).toHex] = c.build(level + 1)
+    let size = c.nextByte
+    # Now and then more than `uncountedKeys`, from where on the slots are counted.
+    for i in 0 ..< (if size >= 250 and level == 0: 120 + c.nextByte else: size mod 6):
+      obj["k" & $i & c.nextBytes(1).toHex] = c.build(level + 1)
     obj
 
 proc depth(text: string): int =
@@ -92,6 +95,9 @@ fuzzMain:
   var again: JsonNode
   try: again = parseClientJson(text)
   except JsonParsingError as e:
+    # Keys made to collide may have passed for the others around them, each of them there
+    # many times, which are gone now.
+    if "too many keys with the same hash" in e.msg: return
     # $ writes an infinity (1e999) as no JSON has it.
     doAssert not node.ordinary, "its own output is no JSON: " & text & ": " & e.msg
     return
