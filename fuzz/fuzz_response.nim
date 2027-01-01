@@ -104,3 +104,18 @@ fuzzMain:
   let trailers = readHead("HTTP/1.1 200 OK\r\n" & s.rest.substr(at))
   doAssert trailers.fields == want, "the trailers are others"
   doAssert trailers.rest == next
+
+  # A streamed one without chunks: of a known length, or up to the end of the connection.
+  let length = if (opts and 8) != 0: body.len else: -1
+  wire = ""
+  wire.appendStreamHead(HttpCode(code), date, "vortex", contentType, extra, chunked = false,
+                        keepAlive = keepAlive, announceKeepAlive = (opts and 4) != 0,
+                        contentLength = length)
+  let t = readHead(wire)
+  all = common
+  if contentType.len > 0: all.add ("Content-Type", cleaned(contentType))
+  if length >= 0: all.add ("Content-Length", $length)
+  if not keepAlive or length < 0: all.add ("Connection", "close")
+  elif (opts and 4) != 0: all.add ("Connection", "keep-alive")
+  doAssert t.status == code and t.rest == ""
+  doAssert t.fields == all & want, "other fields: " & $t.fields & " instead of " & $(all & want)
