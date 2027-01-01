@@ -5,7 +5,7 @@
 ## the form of responses. What it cannot read is a finding.
 
 import vortex/http2/[frames, hpack]
-import std/tables
+import std/[strutils, tables]
 
 type
   PeerStream = ref object

@@ -58,6 +58,7 @@ fuzzMain:
   var quiet, waits = 0
   var asked = false                     # the last request, which shows that it still works
   var last = 0'u32
+  var endedEarly = false                # not with the shutdown
   var refusable = false                 # more streams than allowed, a body too large, ...
 
   proc send(data: string) =
@@ -176,6 +177,7 @@ fuzzMain:
     client.pass()
     other.pass()
     p.read(client.got)
+    if client.ended: endedEarly = true
     if p.owed.len > 0:
       let owed = move p.owed
       send owed
@@ -205,6 +207,7 @@ fuzzMain:
         return true
     false)
 
+  p.read(client.got)
   doAssert other.got.startsWith("HTTP/1.1 200") and other.got.endsWith("ok"),
     "the other client was not served"
   var ofStream: Table[int, PeerStream]
@@ -223,7 +226,7 @@ fuzzMain:
         doAssert body == a.body, "a body that the application did not send: " & a.target
   if p.fair:
     doAssert p.goaway <= 0, "GOAWAY with error " & $p.goaway & " for a fair client"
-    doAssert not client.ended, "the connection was closed on a fair client"
+    doAssert not endedEarly, "the connection was closed on a fair client"
     for id, s in p.streams:
       if s.resetBy > 0 and not refusable and not s.dropped:
         # CANCEL or INTERNAL_ERROR for what the application gave up; STREAM_CLOSED and

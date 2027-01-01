@@ -11,3 +11,4 @@ multipart  decode   base
 json       decode   base
 h1conn     http1    base
 h2conn     http2    base
+wsconn     ws       base

@@ -29,6 +29,7 @@ type Client = ref object
   shut: bool                ## half closed by the client
   moved: bool               ## something happened in this pass
 
+var clients: seq[Client]    ## of this run
 var listener: cint = -1
 var listenAt: Sockaddr_un
 
@@ -52,7 +53,8 @@ proc newClient(readMax = high(int)): Client =
   doAssert cint(fd) >= 0
   doAssert connect(fd, cast[ptr SockAddr](addr listenAt), SockLen(sizeof(listenAt))) == 0
   setBlocking(fd, false)
-  Client(fd: cint(fd), readMax: readMax)
+  result = Client(fd: cint(fd), readMax: readMax)
+  clients.add result
 
 proc close(c: Client) =
   if c.fd >= 0: discard posix.close(c.fd)
@@ -190,7 +192,9 @@ proc pump(): int {.nimcall, gcsafe.} =
         toDo.delete i
         run()
       else: inc i
-    if stopping: fuzzNs += 100_000_000        # so that the grace period ends
+    if stopping:
+      fuzzNs += 100_000_000                     # so that the grace period ends
+      for c in clients: c.pass()
     elif not onPass():
       stopping = true
       theShared.stop.store(ord(slStopNow), moRelease)
@@ -219,6 +223,7 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
   fuzzNs = 1_000_000_000_000
   passes = 0
   toDo.setLen 0
+  clients.setLen 0
   stopping = false
   onPass = script
   theShared = createShared(ServerShared)
@@ -241,6 +246,7 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
     theLoop.gate = gate
     theLoop.noWait = true                       # the first pass, before any pump
     theLoop.run()
+    for c in clients: c.pass()                  # the last that it sent
     doAssert theLoop.connCount == 0, "connections are left"
     doAssert pool.tasks.len == 0, "tasks are left"
     theLoop = nil
