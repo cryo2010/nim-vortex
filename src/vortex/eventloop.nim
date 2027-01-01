@@ -2381,6 +2381,9 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           else: satAdd(loop.settings.maxHeaderSize,
                        max(loop.settings.maxBodySize, int(c.parser.maxBody)))
         if c.rlen > cap:
+          # More than one request can be: what follows the body that was awaited are
+          # the next ones, sent ahead. One that is too large gets its 413 here.
+          if c.ws == nil: compactThenRetry()
           loop.closeConn(c, RequestOutcome.Aborted)
           return
         c.rbuf.setLen(c.rbuf.len * 2)

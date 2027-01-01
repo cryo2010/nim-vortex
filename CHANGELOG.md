@@ -362,6 +362,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP/1.1 client that sent further requests behind a body before that had arrived in
+  full could have its connection reset without an answer, once more than `maxHeaderSize` +
+  `maxBodySize` of them was there to read at a time. Two uploads in a row, each within the
+  limit, were enough. The further requests now wait their turn.
 - A `Range` with numbers such as `1_0` or `+3` is malformed and ignored, and one that ends
   past the largest 64-bit number goes to the end of the file instead of being ignored.
 - A chunked HTTP/1.1 request could carry a trailer line over `maxHeaderSize` if it arrived
