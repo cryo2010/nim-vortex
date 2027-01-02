@@ -18,7 +18,8 @@ type
     resetBy: int64              ## the server's error code, -1: none
     dropped: bool               ## the client reset it
     sentEnd: bool               ## the client sent END_STREAM
-    meth: string
+    meth, path: string
+    sent, declared: int         ## of its body
     upload: int64               ## what the client may still send
     pausedBody: bool            ## never given more credit
 
@@ -273,3 +274,4 @@ proc request(p: Peer, meth, path: string, fields: openArray[(string, string)],
     result.add frame(if i == 0: 1 else: 9, flags, id, piece)
   let s = p.open(id)
   s.meth = meth
+  s.path = path

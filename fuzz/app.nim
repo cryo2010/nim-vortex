@@ -37,11 +37,22 @@ proc pattern(n: int): string = patternText.substr(0, n - 1)
 
 proc streamed(req: Request): bool =
   let p = req.path
-  p.len > 1 and p[1] in {'b', 'B', 'p'}
+  p.len > 1 and p[1] in {'b', 'B', 'p', 'M', 'U'}
+
+proc routeLimit(path: string): int =
+  ## The `maxBodySize` of a route, -1 for the server's: one below it and one that may be above.
+  if path.len < 2: return -1
+  case path[1]
+  of 'm', 'M': 50
+  of 'u', 'U': 3000
+  else: -1
 
 proc bodyAsItComes(core: ptr LoopCore, fd: int32, gen: uint32,
                    stream: uint32): bool {.gcsafe.} =
-  streamed(requestFor(core, fd, gen, stream))
+  let req = requestFor(core, fd, gen, stream)
+  let limit = routeLimit(req.path)
+  if limit >= 0: req.setBodyLimit(limit)
+  streamed(req)
 
 proc noInjection(s: string): bool =
   for c in s:
@@ -115,6 +126,8 @@ proc app(req: Request, res: Response) {.gcsafe.} =
     if not req.isStreamed:
       a.input = req.body
       a.inputEnded = true
+    let limit = routeLimit(a.target)
+    doAssert limit < 0 or a.input.len <= limit, "a body over the limit of its route"
     answers.add a
     res.headers["x-seq"] = $n
     template answer(text: string) =
@@ -123,7 +136,7 @@ proc app(req: Request, res: Response) {.gcsafe.} =
       res.send(Http200, a.body)
     let kind = if a.target.len > 1: a.target[1] else: '/'
     case kind
-    of 'e': answer(a.input)
+    of 'e', 'm', 'u': answer(a.input)
     of 'd':
       if holds: req.awaits(20, proc () {.gcsafe.} =
         {.cast(gcsafe).}:
@@ -156,13 +169,14 @@ proc app(req: Request, res: Response) {.gcsafe.} =
           else:
             res.onDrain(proc (res: Response) {.gcsafe.} = go(left - 1))
       go(pieces)
-    of 'b', 'B':                                     # the body as it comes
+    of 'b', 'B', 'M', 'U':                           # the body as it comes
       a.input = ""
       req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
         {.cast(gcsafe).}:
           let at = a.input.len
           a.input.setLen at + chunk.len
           for i, c in chunk: a.input[at + i] = c
+          doAssert limit < 0 or a.input.len <= limit, "more of a body than its route takes"
           if kind == 'B' and chunk.len > 0:
             let size = chunk.len
             after(2, proc () {.gcsafe.} = req.ackBody(size))

@@ -24,12 +24,15 @@ const
                ("content-length", "-1")]
   tableFields = [("x-a", "1"), ("cookie", "a=1"), ("accept-encoding", "gzip"),
                  ("x-long", "0123456789012345678901234567890123456789"), ("x-empty", "")]
+  limited = ["/m", "/M", "/up", "/Up"]      ## with a limit of their own, see routeLimit
   refused = [("PROPFIND", 501), ("CONNECT", 501), ("POST", 413)]
     ## Requests that the application never sees, and the answer.
 
 type Sent = ref object
   id: int64
   meth: string
+  path: string
+  size, declared: int           ## of its body
   done: bool                    ## the client has ended its side
   dropped: bool                 ## or reset the stream
   ws: bool
@@ -177,6 +180,29 @@ fuzzMain:
       else: h3.request(meth, "/ok", if status == 413: @[("content-length", "2000000")]
                                     else: @[])), s.done)
 
+  proc toLimited() =
+    ## A body for a route with a limit of its own, which may say how long it is.
+    let path = c.pick(limited)
+    let flags = c.nextByte
+    let size = c.nextByte * (if (flags and 4) != 0: 20 else: 1)
+    let s = open("POST")
+    if s == nil: return
+    refusable = true
+    s.path = path
+    s.size = size
+    s.done = (flags and 2) != 0
+    uploaded += size
+    var fields: h3.Fields
+    if (flags and 1) != 0:
+      s.declared = size
+      fields.add ("content-length", $size)
+      if not s.done: fair = false                  # it may end with another length
+    client.send(s.id, h3.headers(h3.request("POST", path, fields)))
+    if (flags and 8) != 0:                         # in two frames
+      client.send(s.id, h3.data(pattern(size div 2)))
+      client.send(s.id, h3.data(pattern(size - size div 2)), s.done)
+    else: client.send(s.id, h3.data(pattern(size)), s.done)
+
   proc badTrailers() =
     let s = pickSent(c)
     let field = c.pick(badFields)
@@ -192,6 +218,7 @@ fuzzMain:
     let what = c.nextByte
     case what                                      # the others keep their numbers
     of 252, 253: fromTable(); return
+    of 251: toLimited(); return
     of 254: refusedRequest(); return
     of 255: badTrailers(); return
     else: discard
@@ -207,6 +234,7 @@ fuzzMain:
       if config.maxHeaderSize == 300 or ("expect", "100-continue") in fields: refusable = true
       let s = open(meth)
       if s == nil: return
+      s.path = path
       s.done = (flags and 16) != 0
       client.send(s.id, h3.headers(h3.request(meth, path, fields)), s.done)
     of 3, 4:                                       # some of its body
@@ -215,6 +243,7 @@ fuzzMain:
       let fin = c.chance(2)
       if s.done or s.dropped or s.ws: return
       uploaded += size
+      s.size += size
       if config.maxBodySize == 100: refusable = true
       let text = h3.data(pattern(size))
       if (size and 8) != 0:                        # cut inside the frame
@@ -393,6 +422,14 @@ fuzzMain:
     doAssert inserted() == table.len, "the server does not tell what it has in its table"
     doAssert client.closed in [-1'i64, 0x100], "closed with " & $client.closed & " on a fair client"
     for s in sent:
+      if s.path.len > 0:
+        let r = client.answer(s.id)
+        let limit = if routeLimit(s.path) >= 0: routeLimit(s.path) else: config.maxBodySize
+        if r.status == 413:
+          doAssert max(s.size, s.declared) > limit, "413 for " & $s.size & " bytes to " & s.path
+        let tag = r.fields.get("x-seq")
+        if tag.len > 0 and s.done and not s.dropped and answers[parseInt(tag)].inputEnded:
+          doAssert answers[parseInt(tag)].input.len == s.size, "a body was cut: " & s.path
       let code = client.resetCode(s.id)
       if code >= 0 and not refusable and not s.dropped:
         # H3_NO_ERROR, H3_REQUEST_CANCELLED or H3_INTERNAL_ERROR.

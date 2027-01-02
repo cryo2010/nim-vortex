@@ -22,6 +22,7 @@ const
                (":path", "/again"), ("transfer-encoding", "chunked"), ("", "x"),
                ("content-length", "7"), ("x-sp ", "1"), (":unknown", "x"), ("host", "b"),
                ("content-length", "-1")]
+  limited = ["/m", "/M", "/up", "/Up"]      ## with a limit of their own, see routeLimit
   sizes = [0'u32, 1, 100, 1000, 65535, 1_000_000, 0x7fffffff, 0xffffffff'u32]
 
 proc pickStream(c: var Cursor, p: Peer): uint32 =
@@ -82,13 +83,42 @@ fuzzMain:
     let n = int(max(0, min(int64(min(size, 16384)), min(s.upload, p.upload))))
     s.upload -= n
     p.upload -= n
+    s.sent += n
     if last: s.sentEnd = true
     send frame(0, if last: 1 else: 0, id, pattern(n))
     uploaded += n
     if config.maxBodySize == 100: refusable = true
 
+  proc toLimited() =
+    ## A body for a route with a limit of its own, which may say how long it is.
+    let path = c.pick(limited)
+    let flags = c.nextByte
+    let size = c.nextByte * (if (flags and 4) != 0: 20 else: 1)
+    let declares = (flags and 1) != 0
+    let last = (flags and 2) != 0
+    var open = 0
+    for s in p.streams.values:
+      if not (s.ended and s.sentEnd) and not s.dropped and s.resetBy < 0: inc open
+    if open >= maxStreams or p.goaway >= 0: return
+    refusable = true
+    let id = p.nextId
+    send p.request("POST", path, if declares: @[("content-length", $size)] else: @[],
+                   last = false)
+    if (flags and 8) != 0:                         # in two frames
+      upload(id, size div 2, false)
+      upload(id, size - size div 2, last)
+    else: upload(id, size, last)
+    let s = p.streams[id]
+    if declares:
+      s.declared = size
+      if s.sent != size or not last: p.fair = false     # it may end with another length
+
   proc step() =
-    case c.nextByte mod 18
+    let what = c.nextByte
+    if what == 255:                                # the others keep their numbers
+      toLimited()
+      return
+    case what mod 18
     of 0, 1, 2:                                    # a request
       var open = 0
       for s in p.streams.values:
@@ -240,6 +270,12 @@ fuzzMain:
     doAssert p.goaway <= 0, "GOAWAY with error " & $p.goaway & " for a fair client"
     doAssert not endedEarly, "the connection was closed on a fair client"
     for id, s in p.streams:
+      let limit = if routeLimit(s.path) >= 0: routeLimit(s.path) else: config.maxBodySize
+      if s.status == 413:
+        doAssert max(s.sent, s.declared) > limit, "413 for " & $s.sent & " bytes to " & s.path
+      let tag = s.fields.get("x-seq")
+      if tag.len > 0 and s.sentEnd and answers[parseInt(tag)].inputEnded:
+        doAssert answers[parseInt(tag)].input.len == s.sent, "a body was cut: " & s.path
       if s.resetBy > 0 and not refusable and not s.dropped:
         # CANCEL or INTERNAL_ERROR for what the application gave up; STREAM_CLOSED and
         # the like would say that the client did something wrong.
