@@ -224,6 +224,8 @@ proc readFrames(w: Ws, got: string) =
       if w.fair: doAssert payload in w.pings, "a pong for no ping"
     else: doAssert false, "opcode " & $op
 
+const backlogLimit = 50_000          ## of the clients that are dropped for it
+
 const texts = ["hello", "", "Close", "Abort", "Pause", "Large", "Defer", "Gping", "héllo wörld",
                "\xF0\x9F\x98\x80 smile \xE2\x82\xAC", "a longer text that goes on for a while"]
 
@@ -320,7 +322,7 @@ fuzzMain:
   let config = initVortexConfig(
     numThreads = 1, shutdownGrace = 1, http3 = false, wsCompression = true,
     maxWsMessageSize = maxMessage, h2StreamWindow = 1_000_000,
-    maxWsSendBacklog = if limited: 50_000 else: 64 * 1024 * 1024,
+    maxWsSendBacklog = if limited: backlogLimit else: 64 * 1024 * 1024,
     # So few that the client is held up while nobody listens.
     maxWsReceiveQueue = if listenLate and maxMessage == 200: 300 else: 1024 * 1024)
   application = nil
@@ -597,9 +599,15 @@ fuzzMain:
   doAssert accepted and application != nil, "the handshake failed"
   let a = application
   doAssert a.closes == 1, "onClose was called " & $a.closes & " times"
-  if limited and a.code == 1006:                 # dropped: it has read too slowly
-    w.fair = false
-    cutOff = true
+  if limited:
+    # Dropped, as it has read too slowly. If it had closed first, onClose has its own code;
+    # then there is no close frame, and more was sent to it than the limit.
+    var unread = 0
+    for (_, data) in a.sent: unread += data.len + 64         # with what goes around it
+    for (_, data) in w.got: unread -= data.len
+    if a.code == 1006 or (w.closed >= 0 and not w.over and unread > backlogLimit):
+      w.fair = false
+      cutOff = true
   if w.overCode == 1011 and w.wasAsked and not a.raised:
     w.fair = false                               # its answer to a ping was held up too long
   if w.fair and not limited:
