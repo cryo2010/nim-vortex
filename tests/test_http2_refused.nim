@@ -348,6 +348,9 @@ suite "HTTP/2 refused streams":
     g.addRawHeaders(drainRefusedSid, reqBlock("/"), headersDone)
     g.addContinuation(drainRefusedSid, "")
     c.sendAll(g)
+    # The server has to read them while the socket is still full. Once this client
+    # reads on, it may write the rest and close before it gets to them.
+    sleep(300)
     let fs = c.readFrames(4000)          # drains the pad, then EOF on the close
     c.close()
     # The refusal itself: a stream error, not a connection error, and no response.

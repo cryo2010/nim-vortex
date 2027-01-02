@@ -373,7 +373,11 @@ suite "onComplete over HTTP/2":
       f = ""
       f.addRequest(7, fields("GET", "/big"))       # past the initial window
       c.sendRaw f
-      sleep 200
+      var arrived = 0
+      while arrived < 65507:
+        let frames = c.readFrames(5000, maxFrames = 1)
+        if frames.len == 0: break
+        if frames[0].typ == uint8(ftData): arrived += frames[0].payload.len
       check reported() == 0
       c.close()
       let i = take1()
