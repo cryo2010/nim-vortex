@@ -9,7 +9,7 @@ when not defined(plainHttp):
   import vortex/http3/ngtcp2/backend {.all.}
 
 when not defined(plainHttp):
-  import ./h3client
+  import ./[h3client, tlsclient]
   let certs = makeCertPair("vortex_h3_mtu_")
   const size = 3_000_000
 
@@ -20,9 +20,15 @@ when not defined(plainHttp):
     res.send(Http200, repeat('x', size)))
   app.post("/upload", proc (req: Request, res: Response) {.gcsafe.} =
     res.send(Http200, "whole"))
-  app.get("/busy", proc (req: Request, res: Response) {.gcsafe.} =
-    sleep 2500                                    # holds up the loop
-    res.send(Http200, "ok"))
+  # These hold up the loop.
+  proc holds(path: string, ms: int) =
+    app.get(path, proc (req: Request, res: Response) {.gcsafe.} =
+      sleep ms
+      res.send(Http200, "ok"))
+  holds("/busy", 2500)
+  holds("/held", 1300)
+  holds("/half", 600)
+  holds("/short", 150)
   var srv = app.start(0, config = initVortexConfig(numThreads = 1,
     certFile = certs.cert, keyFile = certs.key))
   let port = int(srv.port)
@@ -126,7 +132,8 @@ when not defined(plainHttp):
     test "also not if some packets got lost just before":
       # Nothing could be repeated while the loop did not run: that time does not count.
       # It took one connection in three for such a path, so there are several.
-      for _ in 1 .. 2:
+      for (path, tcp) in {"/busy": false, "/held": false, "/held": true}:
+        checkpoint path & (if tcp: " over TCP" else: "")
         var conns: seq[(H3Raw, int64)]
         for _ in 1 .. 8:
           let c = h3Connect(port)
@@ -134,21 +141,47 @@ when not defined(plainHttp):
           check c.waitFor(10, c.received(id).len > size div 8)
           c.pathLimit(1250)
           conns.add (c, id)
-        let busy = conns[0][0].start(headers(request("GET", "/busy")))
         proc turns(ms: int) =
           let until = getMonoTime() + initDuration(milliseconds = ms)
           while getMonoTime() < until:
             for (c, _) in conns: c.settle 2
-        turns 500                                     # the loop is held up by now
+        var s: TlsClient
+        var busy = -1'i64
+        if tcp:
+          s = connectTls(Port(port))
+          s.send("GET " & path & " HTTP/1.1\r\nHost: x\r\n\r\n")
+        else: busy = conns[0][0].start(headers(request("GET", path)))
+        turns 400                                     # the loop is held up by now
         for (c, _) in conns: c.pathLimit()
         turns 3000
-        check conns[0][0].finish(busy, 20).body == "ok"
+        if tcp: s.close()
+        else: check conns[0][0].finish(busy, 20).body == "ok"
         for (c, id) in conns:
           check c.finish(id, 20).body.len == size
           c.pathLimit()
           check c.get("/big").body.len == size
           check c.pathLimit() > 1250
           c.close()
+
+    test "such a path is found beside handlers that hold up the loop":
+      for path in ["/short", "/half"]:
+        let c = h3Connect(port)
+        let id = c.start(headers(request("GET", "/big")))
+        check c.waitFor(10, c.received(id).len > size div 4)
+        c.pathLimit(1250)
+        let beside = h3Connect(port)
+        var busy = -1'i64
+        let began = getMonoTime()
+        while c.received(id).len < size and
+            getMonoTime() - began < initDuration(seconds = 20):
+          if busy < 0 or beside.answer(busy).ended:
+            busy = beside.start(headers(request("GET", path)))
+          c.settle 5
+          beside.settle 5
+        checkpoint path & ": " & $(getMonoTime() - began).inMilliseconds & " ms"
+        check c.received(id).len >= size
+        c.close()
+        beside.close()
 
     test "its packets are never fragmented by IP":
       let both = quicSocket(srv.port)              # for IPv6, and IPv4 clients

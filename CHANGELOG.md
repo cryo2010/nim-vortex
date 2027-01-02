@@ -365,6 +365,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: after a handler had held up the event loop for a second or more, a connection that
   had lost packets just before went on with small ones for half a minute, as if its path
   took no others.
+- HTTP/3: beside handlers that hold up the event loop all the time, it could go unnoticed
+  that a connection's path takes smaller packets than before, so that the response hung.
 - HTTP/2, only without `-d:release`: a connection could be closed after an upload to a
   streaming route was refused because of its `Content-Length`. The check of the codec's
   own counters had it wrong.

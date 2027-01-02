@@ -204,6 +204,7 @@ struct Stream {
   uint64_t txSent = 0, txAcked = 0;   // up to where: sent, all acknowledged
   uint64_t txBig = 0;                 // the end of the last that a big packet had
   uint64_t txStillSince = 0;          // when txAcked, or txBig past it, last moved
+  bool pauseForgiven = false;         // since then, see forgivePause
   RequestReader rd;
   void *conn_ud = nullptr;    // vortex per-conn context (cached for callbacks)
 };
@@ -259,6 +260,7 @@ struct Conn {
   uint64_t trialEnd = 0;              // the last moment for an answer to the first
                                       // of the trial, 0 until that is sent
   uint64_t holeCheckAt = 0;
+  bool holeCheckDue = false;          // a timer has fired since the last one
   int64_t bigSid = -1;                // the first big packet since then had data
   uint64_t bigEnd = 0;                // of this stream, up to there: once that is
                                       // acknowledged, the path takes them again
@@ -343,8 +345,6 @@ struct Engine {
                                        // cfg.reset_key
   std::string resetKey;                // empty without cfg.reset_key
   bool draining = false;               // see vq_engine_drain
-  uint64_t ranAt = 0;                  // the last vq_engine_handle_expiry
-  uint64_t resumedAt = 0;              // the loop ran again after it was held up
   // Scratch set on entry to vq_engine_recv so on_send/accept can address replies.
   const void *cur_peer = nullptr; size_t cur_peer_len = 0;
   const void *cur_local = nullptr; size_t cur_local_len = 0;
@@ -1279,6 +1279,7 @@ int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t offset,
   if (Stream *s = c->stream(stream_id); s && datalen) {
     s->txAcked = offset + datalen;
     s->txStillSince = c->readAt;
+    s->pauseForgiven = false;
     if (c->trialEnd) endTrial(c);
     if (stream_id == c->bigSid && s->txAcked >= c->bigEnd) c->smallFor = 0;
   }
@@ -1908,8 +1909,7 @@ void notePacket(Conn *c, size_t n, uint64_t now_ns) {
 // that is acknowledged at once, it was the size (endTrial).
 //
 // Called when a timer has fired, unless the loop has not read the socket for a while:
-// the answer may lie there. Nor does time count in which the loop did not run: what was
-// lost before it could not be repeated. If it was not the probe timer, ngtcp2 repeats nothing yet.
+// the answer may lie there. If it was not the probe timer, ngtcp2 repeats nothing yet.
 void lookForBlackHole(Conn *c, uint64_t now_ns) {
   if (c->trial || c->smallUntil || now_ns < c->holeCheckAt) return;
   c->holeCheckAt = now_ns + NGTCP2_SECONDS / 10;
@@ -1917,8 +1917,7 @@ void lookForBlackHole(Conn *c, uint64_t now_ns) {
   const uint64_t still = std::max<uint64_t>(3 * ngtcp2_conn_get_pto(c->conn),
                                             NGTCP2_SECONDS);
   for (auto &[sid, s] : c->streams)
-    if (s->txBig > s->txAcked && !s->writeShut &&
-        now_ns >= std::max(s->txStillSince, c->engine->resumedAt) + still) {
+    if (s->txBig > s->txAcked && !s->writeShut && now_ns >= s->txStillSince + still) {
       c->trial = true;
       c->bigSid = -1;                          // what it had is repeated in small ones
       return;
@@ -1937,8 +1936,23 @@ void endTrial(Conn *c) {
   c->trialEnd = 0;
 }
 
+// Called before all that may move the connection's timer. If that is long overdue,
+// something has held up the loop. What was lost before could not be repeated, so that time
+// does not count as silence of the client. Only once, or a path that loses big packets is
+// never found beside handlers that do so all the time.
+void forgivePause(Conn *c, uint64_t now_ns) {
+  const uint64_t due = ngtcp2_conn_get_expiry(c->conn);
+  if (due >= now_ns || now_ns - due <= NGTCP2_SECONDS / 2) return;
+  for (auto &[sid, s] : c->streams)
+    if (!s->pauseForgiven) {
+      s->pauseForgiven = true;
+      s->txStillSince = now_ns;
+    }
+}
+
 void writeConn(Conn *c, uint64_t now_ns) {
   if (!c->conn || c->closed) return;
+  forgivePause(c, now_ns);
   uint8_t buf[kMaxUdpPayload];
   ngtcp2_path_storage ps;
   ngtcp2_path_storage_zero(&ps);
@@ -2907,6 +2921,7 @@ static void feedConn(Conn *c, const uint8_t *pkt, size_t len, const void *peer,
       const_cast<sockaddr *>(reinterpret_cast<const sockaddr *>(peer)),
       static_cast<socklen_t>(peer_len), nullptr);
   ngtcp2_pkt_info pi{};
+  forgivePause(c, now_ns);
   c->reading = true;
   c->readAt = now_ns;
   int r = ngtcp2_conn_read_pkt(c->conn, &ps.path, &pi, pkt, len, now_ns);
@@ -3056,15 +3071,21 @@ void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns, uint64_t read_ns) {
   ticketKeyTick();
   while (!e->closed.empty() && e->closed.front()->until <= now_ns)
     forgetOldestClosed(e);
-  // A handler has held up the loop, or the process was stopped.
-  if (now_ns > read_ns + NGTCP2_SECONDS / 2 || now_ns > e->ranAt + 3 * NGTCP2_SECONDS / 2)
-    e->resumedAt = now_ns;
-  e->ranAt = now_ns;
-  for (auto &c : e->conns)
-    if (c->conn && ngtcp2_conn_get_expiry(c->conn) <= now_ns) {
-      if (ngtcp2_conn_handle_expiry(c->conn, now_ns) != 0) c->closed = true;
-      else if (now_ns < read_ns + NGTCP2_SECONDS / 20) lookForBlackHole(c.get(), now_ns);
+  for (auto &c : e->conns) {
+    if (!c->conn) continue;
+    if (ngtcp2_conn_get_expiry(c->conn) <= now_ns) {
+      forgivePause(c.get(), now_ns);
+      if (ngtcp2_conn_handle_expiry(c->conn, now_ns) != 0) {
+        c->closed = true;
+        continue;
+      }
+      c->holeCheckDue = true;
     }
+    if (c->holeCheckDue && now_ns < read_ns + NGTCP2_SECONDS / 20) {
+      c->holeCheckDue = false;
+      lookForBlackHole(c.get(), now_ns);
+    }
+  }
 }
 
 int vq_engine_closing(VqEngine *eng, uint64_t now_ns) {

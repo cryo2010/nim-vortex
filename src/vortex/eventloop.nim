@@ -2847,6 +2847,9 @@ when not defined(plainHttp):
         $loop.settings.maxConnections & " reached for HTTP/3 on this loop thread; " &
         "refusing a new QUIC connection (raise maxConnections, or add loop " &
         "threads: the cap is per thread)")
+    # Before the handlers, which may take long: what clients send meanwhile is not read
+    # yet, and must not look as if it were missing.
+    ngHandleExpiry()
     loop.beginTurn()
     var next: tuple[slot: int, gen: uint32, sid: uint64]
     var some = false
@@ -2887,7 +2890,6 @@ when not defined(plainHttp):
         except Exception as e:
           reportWsError(addr loop.core, h3SlotFd(slot), uint32(sid), e)
           h3Fail(ready)
-    ngHandleExpiry()
     # Everything buffered up to here goes out in this pump, so a flush request
     # from a send earlier in this pass is satisfied; only a send after it (none
     # today) needs another pass (#262).
