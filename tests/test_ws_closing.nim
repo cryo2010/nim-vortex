@@ -551,13 +551,21 @@ for kind in kinds:
         var p = open(kind, srv, "/answers/drain/0")
         p.send text("go") & bye
         let began = getMonoTime()
+        var last = began
+        var pause = 0'i64                        # the longest of this client
         while p.closeCode == 0 and p.reset < 0 and not p.ended and
             (getMonoTime() - began).inSeconds < 30:
+          let now = getMonoTime()
+          pause = max(pause, (now - last).inMilliseconds)
+          last = now
           p.take(5)
           var more = ""                          # some 800 KB a second, no more
           for id in [0'u32, 1]: more.addWindowUpdate(id, 125_000)
           p.c.sendRaw(more)
           sleep 150
+        # One that does not get to read for seconds is rightly given up.
+        checkpoint "after " & $(getMonoTime() - began) & ", reset " & $p.reset &
+          ", the client paused for up to " & $pause & " ms"
         check (getMonoTime() - began).inMilliseconds > 3000
         check p.texts.len == paced
         check p.closeCode == 4001
