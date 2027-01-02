@@ -13,6 +13,7 @@ type
     pattern: string
     streaming: bool
     limit: int                           ## maxBodySize, -1 for the server's
+    mounted: bool                        ## in a router of its own, which is under /m
 
 const
   serverLimit = 100
@@ -28,7 +29,9 @@ const
     Route(meth: HttpOptions, pattern: "/o", limit: -1),
     Route(meth: HttpHead, pattern: "/h", limit: 7),
     Route(meth: HttpGet, pattern: "/h", streaming: true, limit: -1),
-    Route(meth: HttpGet, pattern: "/:x/z/:y", limit: -1)]
+    Route(meth: HttpGet, pattern: "/:x/z/:y", limit: -1),
+    Route(meth: HttpPost, pattern: "/m", limit: 15, mounted: true),
+    Route(meth: HttpGet, pattern: "/m/:k", streaming: true, limit: -1, mounted: true)]
   methods = [HttpGet, HttpPost, HttpPut, HttpDelete, HttpHead, HttpOptions, HttpPatch]
 
 proc seen(pattern: string, params: Params, size: int, streaming: bool): string =
@@ -52,6 +55,13 @@ proc handlerFor(r: Route): RequestHandler =
       res.send(Http200, "", {"X-Seen": seen(r.pattern, params, req.body.len, false)})
 
 var router: Router
+
+proc marks(name: string): Middleware =
+  ## It notes that it ran, and how often.
+  proc (next: RequestHandler): RequestHandler =
+    proc (req: Request, res: Response) {.gcsafe.} =
+      res.headers[name] = res.headers[name] & "+"
+      next(req, res)
 
 proc decoded(s: string): string =
   ## Percent-decoded, or as it is if an escape is broken.
@@ -82,6 +92,8 @@ proc find(path: string): tuple[pattern: string, params: Params] =
     return ("/a/:id/b", @[("id", decoded(raw[1]))])
   if first == "r" and raw.len > 1: return ("/r/*", @[("*", path.substr(second))])
   if first in ["o", "h"] and raw.len == 1: return ("/" & first, @[])
+  if first == "m" and raw.len == 1: return ("/m", @[])
+  if first == "m" and raw.len == 2: return ("/m/:k", @[("k", decoded(raw[1]))])
   if raw.len == 3 and decoded(raw[1]) == "z":
     return ("/:x/z/:y", @[("x", first), ("y", decoded(raw[2]))])
 
@@ -94,9 +106,13 @@ type Asked = object
 fuzzMain:
   if router == nil:
     router = newRouter()
+    let child = newRouter()
     for r in routes:
-      router.addRoute(r.meth, r.pattern, handlerFor(r), streaming = r.streaming,
-                      maxBodySize = r.limit)
+      if r.mounted: child.addRoute(r.meth, r.pattern.substr(2), handlerFor(r), r.streaming, r.limit)
+      else: router.addRoute(r.meth, r.pattern, handlerFor(r), r.streaming, r.limit)
+    child.use marks("X-Inner")
+    router.use("/m", child)
+    router.use marks("X-Outer")
   var c = Cursor(data: input)
   var asked: seq[Asked]
   while not c.done and asked.len < 6:
@@ -108,7 +124,7 @@ fuzzMain:
           if ch > ' ' and ch < '\x7f' and ch != '#': a.target.add ch
       else:
         a.target.add c.pick(["a", "b", "r", "o", "h", "z", "", "%61", "%2F", "%7a", "*", ":id",
-                             "%", "%4", "..", "a?b", "?", "%3F", "A", "%00"])
+                             "%", "m", "..", "a?b", "?", "%3F", "A", "%00"])
     if a.meth == HttpOptions and c.chance(8): a.target = "*"
     a.size = c.nextByte mod 130
     asked.add a
@@ -137,10 +153,12 @@ fuzzMain:
     a.client.close()
     doAssert got.startsWith("HTTP/1.1 ") and "\r\n\r\n" in got, what & "no answer"
     let status = parseInt(got[9 .. 11])
-    var allow, tag = ""
+    var allow, tag, inner, outer = ""
     for l in got.splitLines:
       if l.startsWith("Allow: "): allow = l.substr(7)
       if l.startsWith("X-Seen: "): tag = l.substr(8)
+      if l.startsWith("X-Inner: "): inner = l.substr(9)
+      if l.startsWith("X-Outer: "): outer = l.substr(9)
     let (pattern, params) = find(a.target.split('?')[0])
     var route, get = -1
     var names: seq[string]
@@ -151,6 +169,11 @@ fuzzMain:
       if r.meth == HttpGet: get = i
     if route < 0 and a.meth == HttpHead: route = get
     let limit = if route >= 0 and routes[route].limit >= 0: routes[route].limit else: serverLimit
+    # Each once: the router's around all that it answers, the child's around its routes.
+    if status != 413:
+      doAssert outer == "+", what & "middleware " & outer
+      doAssert inner == (if route >= 0 and routes[route].mounted: "+" else: ""),
+        what & "middleware of the child " & inner
     if a.size > limit: doAssert status == 413, what & $status
     elif a.target == "*": doAssert status == 204 and tag == "" and allow == "", what & $status
     elif pattern.len == 0: doAssert status == 404 and tag == "", what & $status

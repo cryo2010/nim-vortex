@@ -9,9 +9,14 @@ include ./loopharness
 import vortex/[routing, staticfiles]
 import vortex/gzip
 import std/strutils
-from std/os import createDir, createSymlink, symlinkExists, `/`
+from std/os import createDir, createSymlink, symlinkExists, setLastModificationTime, `/`
+from std/times import fromUnix
+from std/posix import mkfifo, Mode
 
-const secret = "THE SECRET"
+const
+  secret = "THE SECRET"
+  written = 784111777                    ## when all of the files were, as in RFC 9110
+  writtenDate = "Sun, 06 Nov 1994 08:49:37 GMT"
 
 var
   root: string
@@ -35,7 +40,10 @@ proc makeFiles() =
   files = @{"index.html": repeat("<p>index</p>", 500), "a.txt": "0123456789", "..x": "two dots",
             "sub/b c.css": "b {}", "sub/index.html": "sub index", "%41": "percent",
             "sub/deep/z": "", "large.bin": large}
-  for (name, content) in files: writeFile(root / name, content)
+  for (name, content) in files:
+    writeFile(root / name, content)
+    setLastModificationTime(root / name, fromUnix(written))
+  doAssert mkfifo(cstring(root / "pipe"), Mode(0o600)) == 0    # nobody writes to it
   for (link, target) in {"out": top / "secret.txt", "outdir": top / "private",
                          "beside": top / "public-not", "up": "../secret.txt",
                          "inside": "a.txt", "linked/index.html": "../../secret.txt"}:
@@ -59,7 +67,19 @@ proc contentAt(path: string): string =
 const names = ["a.txt", "sub", "..", ".", "out", "outdir", "beside", "up", "inside", "%2e%2e",
                "secret.txt", "index.html", "b c.css", "b%20c.css", "large.bin", "..x", "deep",
                "z", "%2541", "%41", "private", "..%2fsecret.txt", "%2F", "%00", "empty", "",
-               "public-not", "a.txt%00", "A.TXT", "..%5csecret.txt", "linked"]
+               "public-not", "a.txt%00", "A.TXT", "..%5csecret.txt", "linked", "pipe"]
+
+proc matching(which: int, content: string): tuple[fields: string, status: int] =
+  ## Preconditions with the validators that the file has, and what has to come of them.
+  let tag = "\"" & $content.len & "-" & $written & "-0\""
+  let part = if content.len > 2: 206 else: 200         # an empty file has no ranges
+  const second = "Sun, 06 Nov 1994 08:49:36 GMT"
+  const range = "\r\nRange: bytes=1-2"
+  [("If-None-Match: " & tag, 304), ("If-None-Match: \"x\", W/" & tag, 304),
+   ("If-Match: " & tag, 200), ("If-Match: W/" & tag, 412),
+   ("If-Range: " & tag & range, part), ("If-Range: W/" & tag & range, 200),
+   ("If-Range: " & writtenDate & range, part), ("If-Range: " & second & range, 200),
+   ("If-Modified-Since: " & writtenDate, 304), ("If-Unmodified-Since: " & second, 412)][which]
 
 proc percentDecoded(s: string): string =
   var i = 0
@@ -71,10 +91,20 @@ proc percentDecoded(s: string): string =
       result.add s[i]
       inc i
 
+proc meant(path: string): string =
+  ## What the directory has for `path`, if that is a plain one.
+  var parts: seq[string]
+  for raw in path.split('/'):
+    if raw.len == 0: continue
+    let name = percentDecoded(raw)
+    if name in [".", ".."] or '/' in name or '\0' in name: return "\0"
+    parts.add name
+  contentAt(parts.join("/"))
+
 fuzzMain:
   makeFiles()
   var c = Cursor(data: input)
-  var asked: seq[tuple[meth, path, range, match: string, first, last: int]]
+  var asked: seq[tuple[meth, path, range, match: string, first, last, status: int]]
   let opts = if input.len > 0: ord(input[^1]) else: 0
   let slow = (opts and 1) != 0                   # reads a little at a time
   let leaves = (opts and 6) == 6                 # and is gone halfway
@@ -88,6 +118,7 @@ fuzzMain:
           if ch > ' ' and ch < '\x7f' and ch notin {'?', '#'}: path.add ch
       else: path.add c.pick(names).replace(" ", "%20")
     var range, match = ""
+    var status = 0                               # that has to come, 0: see below
     var first, last = -1                         # of a range that is well formed
     let kind = c.nextByte
     case kind mod 5
@@ -105,8 +136,9 @@ fuzzMain:
                "If-Unmodified-Since: Sat, 01 Jan 2000 00:00:00 GMT",
                "If-Range: \"other\"\r\nRange: bytes=1-2",
                "If-Range: Sat, 01 Jan 2000 00:00:00 GMT\r\nRange: bytes=1-2"][kind div 5 mod 7]
+      if kind div 5 >= 40: (match, status) = matching((kind div 5 - 40) mod 10, meant(path))
     else: discard
-    asked.add (c.pick(["GET", "GET", "GET", "HEAD"]), path, range, match, first, last)
+    asked.add (c.pick(["GET", "GET", "GET", "HEAD"]), path, range, match, first, last, status)
   var wire = ""
   for r in asked:
     wire.add r.meth & " /f" & r.path & " HTTP/1.1\r\nHost: a\r\n"
@@ -154,15 +186,7 @@ fuzzMain:
       if packed:
         doAssert packs and status == 200
         body = gunzip(body, 1_000_000).data
-    # What the path means, if it is a plain one.
-    var parts: seq[string]
-    var plain = true
-    for raw in r.path.split('/'):
-      if raw.len == 0: continue
-      let name = percentDecoded(raw)
-      if name in [".", ".."] or '/' in name or '\0' in name: plain = false
-      parts.add name
-    let content = if plain: contentAt(parts.join("/")) else: "\0"
+    let content = meant(r.path)
     if content == "\0":
       doAssert status == 404, $status & " for " & r.path
       continue
@@ -174,19 +198,22 @@ fuzzMain:
       if status == 206:
         doAssert contentRange == "bytes " & $r.first & "-" & $stop & "/" & $content.len,
           contentRange & " for " & r.range
+    if r.status > 0 and not packs:               # packed, it has another tag
+      doAssert status == r.status, $status & " for " & r.match
     case status
     of 200:
-      doAssert r.match == "" or r.match == "If-Match: *" or r.match.startsWith("If-Range")
+      doAssert r.status > 0 or r.match == "" or r.match == "If-Match: *" or
+        r.match.startsWith("If-Range") or r.match.startsWith("If-Unmodified")
       doAssert packed or length == content.len
       if r.meth == "GET": doAssert body == content, "another content for " & r.path
     of 206:
       let (span, total) = (contentRange.split({' ', '/'})[1], contentRange.split('/')[1])
       let (first, last) = (parseInt(span.split('-')[0]), parseInt(span.split('-')[1]))
-      doAssert parseInt(total) == content.len and r.range.len > 0
+      doAssert parseInt(total) == content.len and (r.range.len > 0 or r.match.startsWith("If-Range"))
       doAssert length == last - first + 1
       if r.meth == "GET": doAssert body == content[first .. last], "another range"
     of 304: doAssert r.match.startsWith("If-None-Match") or r.match.startsWith("If-Modified")
-    of 412: doAssert r.match == "If-Match: \"other\"" or r.match.startsWith("If-Unmodified")
+    of 412: doAssert r.status == 412 or r.match == "If-Match: \"other\""
     of 416: doAssert r.range.len > 0 and contentRange == "bytes */" & $content.len
     else: doAssert false, $status & " for " & r.path
   doAssert at == client.got.len, "more than the answers"
