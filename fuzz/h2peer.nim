@@ -20,6 +20,7 @@ type
     sentEnd: bool               ## the client sent END_STREAM
     meth, path: string
     sent, declared: int         ## of its body
+    expect: int                 ## the status that the server has to answer with, 0: any
     upload: int64               ## what the client may still send
     pausedBody: bool            ## never given more credit
 

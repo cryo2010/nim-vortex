@@ -158,6 +158,9 @@ var
   onPass: proc (): bool             ## the script: false ends the run
   stopping: bool
   passNs = 2_000_000                ## how long a pass takes
+  seconds: int                      ## that are to go by, one in each pass. All at once they
+                                    ## would be taken for a stop of the whole process, which
+                                    ## no client has to answer for (creditStall).
   atStop: proc ()                   ## once per pass while the loop shuts down, or nil
   udpPort: int                      ## where it listens with QUIC
   dualStack: bool                   ## of this run: for IPv6 as well
@@ -197,6 +200,9 @@ proc pump(): int {.nimcall, gcsafe.} =
   {.cast(gcsafe).}:
     inc passes
     fuzzNs += passNs
+    if seconds > 0:
+      dec seconds
+      fuzzNs += 1_000_000_000
     when defined(fuzzTrace):                  # for one input, to see what goes on
       if passes < 200 or passes mod 10_000 == 0:
         echo "pass ", passes, " later ", toDo.len, " conns ", theLoop.connCount,
@@ -208,6 +214,9 @@ proc pump(): int {.nimcall, gcsafe.} =
             echo "  fd ", c.fd, " ", c.state, " rlen ", c.rlen, " out ", c.pendingOut,
               " turn ", c.turnQueued, " inputLeft ", c.inputLeft, " kind ", c.dlKind
     doAssert passes < maxPasses, "the loop goes on for ever"
+    # A UNIX socket has no address. Nobody has sent anything on a new one yet.
+    for c in theLoop.core.conns.slots:
+      if c.state != csFree and c.remoteAddr.len == 0: c.remoteAddr = "127.0.0.1"
     discard runOneTask()
     var i = 0
     while i < toDo.len:
@@ -272,6 +281,7 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
   let free = lowestFree()
   completed.setLen 0
   awaiting = 0
+  seconds = 0
   validateConfig(config)
   fuzzNs = 1_000_000_000_000
   passes = 0
@@ -333,7 +343,7 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
 proc working(): bool =
   ## Is the application or the loop to go on by itself?
   let core = addr theLoop.core
-  toDo.len > 0 or theLoop.turns.len > 0 or core.resumes.len > 0 or core.unheld.len > 0 or
+  seconds > 0 or toDo.len > 0 or theLoop.turns.len > 0 or core.resumes.len > 0 or core.unheld.len > 0 or
     core.wsDue.len > 0 or core.nextPass.len > 0 or core.isSlow or pool.tasks.len > 0
 
 proc smallBuffers() =

@@ -22,7 +22,7 @@ const
                (":path", "/again"), ("transfer-encoding", "chunked"), ("", "x"),
                ("content-length", "7"), ("x-sp ", "1"), (":unknown", "x"), ("host", "b"),
                ("content-length", "-1")]
-  limited = ["/m", "/M", "/up", "/Up"]      ## with a limit of their own, see routeLimit
+  limited = ["/m", "/M", "/up", "/Up", "/M-begins", "/U-begins", "/U!", "/U-begins!"]      ## with a limit of their own, see routeLimit
   sizes = [0'u32, 1, 100, 1000, 65535, 1_000_000, 0x7fffffff, 0xffffffff'u32]
 
 proc pickStream(c: var Cursor, p: Peer): uint32 =
@@ -45,7 +45,8 @@ fuzzMain:
   let maxStreams = if (opts and 16) != 0: 4 else: 100
   let config = initVortexConfig(
     numThreads = 1, shutdownGrace = 1, http3 = false,
-    maxBodySize = if (opts and 32) != 0: 100 else: 1_000_000,
+    # The second with a small window of the connection: bodies wait for each other then.
+    maxBodySize = if (opts and 32) == 0: 1_000_000 elif (opts and 512) == 0: 100 else: 20_000,
     maxHeaderSize = if (opts and 64) != 0: 300 else: 16384,
     maxConcurrentStreams = maxStreams,
     maxResetStreams = if (opts and 128) != 0: 3 else: 512,
@@ -68,11 +69,15 @@ fuzzMain:
   var endedEarly = false                # not with the shutdown
   var refusable = false                 # more streams than allowed, a body too large, ...
   var uploaded = 0                      # DATA, on all streams
+  var joins = false                     # all goes out at once
+  var joined = ""
+  var resets = 0
 
   proc send(data: string) =
     if data.len == 0: return
     p.noteSent(data)
-    if cuts and data.len < 2000:
+    if joins: joined.add data
+    elif cuts and data.len < 2000:
       for piece in data.slices(splitSeed(data)): client.toSend.add piece
     else: client.toSend.add data
 
@@ -87,7 +92,77 @@ fuzzMain:
     if last: s.sentEnd = true
     send frame(0, if last: 1 else: 0, id, pattern(n))
     uploaded += n
-    if config.maxBodySize == 100: refusable = true
+    if config.maxBodySize < 1_000_000: refusable = true
+
+  proc tooMany(): bool =
+    var open = 0
+    for s in p.streams.values:
+      if not (s.ended and s.sentEnd) and not s.dropped and s.resetBy < 0: inc open
+    open >= maxStreams
+
+  proc burst() =
+    ## Several requests in one piece, some of them reset at once, while their handlers run.
+    let n = 1 + c.nextByte mod 8
+    let path = c.pick(["/defer", "/k", "/ok", "/echo"])
+    let flags = c.nextByte
+    let size = c.nextByte * 70
+    joins = true
+    for i in 0 ..< n:
+      if p.goaway >= 0: break
+      if tooMany(): refusable = true
+      let id = p.nextId
+      send p.request("POST", path, [], last = (flags and 2) == 0)
+      if (flags and 2) != 0: upload(id, size, last = true)
+      if (flags and 1) != 0 and i >= (flags shr 2 and 3):
+        inc resets
+        if (opts and 128) != 0 or resets > 200: p.fair = false
+        send frame(3, 0, id, "\0\0\0\x08")
+    joins = false
+    client.toSend.add move joined
+
+  proc special() =
+    ## Requests that the application never sees, and the answer, and odd priorities.
+    let which = c.nextByte mod 5
+    if p.goaway >= 0: return
+    if tooMany(): refusable = true
+    let id = p.nextId
+    if which == 1:
+      p.nextId += 2
+      var hpack = ""
+      for (n, v) in {":method": "CONNECT", ":protocol": "connect-udp", ":scheme": "http",
+                     ":authority": "a", ":path": "/ok"}: hpack.encodeHeader(n, v)
+      send frame(1, 5, id, hpack)
+      p.streams[id].meth = "CONNECT"
+    else:
+      send p.request(if which == 0: "PROPFIND" elif which == 2: "POST" else: "GET", "/ok",
+                     if which == 2: @[("content-length", "2000000")]
+                     elif which == 3: @[("priority", "i=?0, u=x")]
+                     elif which == 4: @[("priority", "u=9, i=2")] else: @[], last = which != 2)
+    let s = p.streams[id]
+    s.expect = [501, 501, 413, 200, 200][which]
+    if which == 2:
+      s.declared = 2_000_000
+      s.sentEnd = true                             # nothing more of it is sent
+
+  proc manyFields() =
+    ## A head with very many small fields, which take more memory than bytes.
+    let n = c.nextByte * 3
+    let flags = c.nextByte
+    if p.goaway >= 0: return
+    refusable = true
+    let id = p.nextId
+    p.nextId += 2
+    var hpack = ""
+    for (n, v) in {":method": "GET", ":scheme": "http", ":authority": "a", ":path": "/defer"}:
+      hpack.encodeHeader(n, v)
+    hpack.add repeat('\x95', n)                    # age, without a value
+    # Four times over the limit it is not decoded to the end, which has to close the
+    # connection (RFC 9113 4.3, docs/guide/limits.md). Below that only the stream goes.
+    if 171 + 35 * n > 4 * config.maxHeaderSize: p.fair = false
+    let last = if (flags and 1) != 0: 1 else: 0
+    if (flags and 2) != 0:
+      send frame(1, last, id, hpack.substr(0, 49)) & frame(9, 4, id, hpack.substr(50))
+    else: send frame(1, last or 4, id, hpack)
 
   proc toLimited() =
     ## A body for a route with a limit of its own, which may say how long it is.
@@ -96,10 +171,7 @@ fuzzMain:
     let size = c.nextByte * (if (flags and 4) != 0: 20 else: 1)
     let declares = (flags and 1) != 0
     let last = (flags and 2) != 0
-    var open = 0
-    for s in p.streams.values:
-      if not (s.ended and s.sentEnd) and not s.dropped and s.resetBy < 0: inc open
-    if open >= maxStreams or p.goaway >= 0: return
+    if tooMany() or p.goaway >= 0: return
     refusable = true
     let id = p.nextId
     send p.request("POST", path, if declares: @[("content-length", $size)] else: @[],
@@ -115,15 +187,16 @@ fuzzMain:
 
   proc step() =
     let what = c.nextByte
-    if what == 255:                                # the others keep their numbers
-      toLimited()
-      return
+    case what                                      # the others keep their numbers
+    of 251: manyFields(); return
+    of 252: send frame(6, 1, 0, pattern(8)); return  # the answer to no PING
+    of 253: special(); return
+    of 254: burst(); return
+    of 255: toLimited(); return
+    else: discard
     case what mod 18
     of 0, 1, 2:                                    # a request
-      var open = 0
-      for s in p.streams.values:
-        if not (s.ended and s.sentEnd) and not s.dropped and s.resetBy < 0: inc open
-      if open >= maxStreams: refusable = true
+      if tooMany(): refusable = true
       var path = c.pick(paths)
       if files and path == "/none": path = "/file"
       let flags = c.nextByte
@@ -197,7 +270,7 @@ fuzzMain:
       p.fair = false
     of 16:                                         # time goes by
       p.fair = false
-      fuzzNs += int64(1 + c.nextByte mod 90) * 1_000_000_000
+      seconds += 1 + c.nextByte mod 90
       waits = 2
     else:                                          # no frames any more
       p.fair = false
@@ -273,6 +346,8 @@ fuzzMain:
       let limit = if routeLimit(s.path) >= 0: routeLimit(s.path) else: config.maxBodySize
       if s.status == 413:
         doAssert max(s.sent, s.declared) > limit, "413 for " & $s.sent & " bytes to " & s.path
+      if s.expect > 0 and p.grants and not s.dropped and not refusable:
+        doAssert s.status == s.expect, $s.status & " instead of " & $s.expect
       let tag = s.fields.get("x-seq")
       if tag.len > 0 and s.sentEnd and answers[parseInt(tag)].inputEnded:
         doAssert answers[parseInt(tag)].input.len == s.sent, "a body was cut: " & s.path

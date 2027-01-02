@@ -106,6 +106,10 @@ proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
   var quiet = 0
   let small = (options and 1) != 0
   let leaves = (options and 2) != 0             # half closes when it has sent all
+  let breaksOff = leaves and small and (options and 8192) != 0     # or is gone then
+  let idles = tracks and holds                  # says nothing for a long time at the end
+  var leaps = 0
+  var closed = false                            # before the shutdown
   serve(config, app, bodyAsItComes, proc (): bool =
     if passes == 1:
       client = newClient(if small: 3000 else: high(int))
@@ -116,12 +120,27 @@ proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
     if passes == 2 and small: smallBuffers()
     client.pass()
     other.pass()
-    if leaves and client.toSend.len == 0: client.halfClose()
+    if client.toSend.len == 0:
+      if breaksOff: client.close()
+      elif leaves: client.halfClose()
     if client.moved or other.moved or working(): quiet = 0
     else: inc quiet
-    quiet < quietPasses)
+    if quiet < quietPasses: return true
+    closed = client.ended
+    if not idles or leaps == 2: return false
+    inc leaps
+    seconds = 14                                # longer than any of the timeouts
+    quiet = 0
+    true)
   checkCompleted(config.compress)
+  if breaksOff:
+    other.close()
+    return Seen(limited: true)
   let (replies, rest) = readReplies(client.got, client.ended)
+  if idles:
+    var talks = false                           # a WebSocket gets pings
+    for a in answers: talks = talks or a.target.startsWith("/w")
+    doAssert closed or talks, "a connection that nothing happens on is never closed"
   var last = -1
   for r in replies:
     let tag = r.get("x-seq")
@@ -182,6 +201,9 @@ fuzzMain:
                      else: @[],
     forwardedHeaders = if (opts and 8192) != 0: ForwardedHeaders.Forwarded
                        else: ForwardedHeaders.XForwarded)
+  if (opts and 49152) == 49152:
+    for t in [addr config.responseTimeout, addr config.headerTimeout, addr config.bodyTimeout,
+              addr config.keepAliveTimeout, addr config.writeTimeout]: t[] = 10
   let whole = converse(config, @[wire], opts)
   var pieces: seq[string]
   for piece in wire.slices(splitSeed(wire)): pieces.add piece

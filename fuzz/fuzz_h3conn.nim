@@ -24,7 +24,7 @@ const
                ("content-length", "-1")]
   tableFields = [("x-a", "1"), ("cookie", "a=1"), ("accept-encoding", "gzip"),
                  ("x-long", "0123456789012345678901234567890123456789"), ("x-empty", "")]
-  limited = ["/m", "/M", "/up", "/Up"]      ## with a limit of their own, see routeLimit
+  limited = ["/m", "/M", "/up", "/Up", "/M-begins", "/U-begins", "/U!", "/U-begins!"]      ## with a limit of their own, see routeLimit
   refused = [("PROPFIND", 501), ("CONNECT", 501), ("POST", 413)]
     ## Requests that the application never sees, and the answer.
 
@@ -76,7 +76,9 @@ fuzzMain:
   fuzzStep = [0, 0, 0, 60_000][opts and 3]
   let maxStreams = if (opts and 4) != 0: 4 else: 100
   var config = quicConfig()
-  config.maxBodySize = if (opts and 8) != 0: 100 else: 1_000_000
+  # The second with a small window of the connection: bodies wait for each other then.
+  config.maxBodySize = if (opts and 8) == 0: 1_000_000 elif (opts and 16384) == 0: 100 else: 20_000
+  let atOnce = if (opts and 32768) != 0: 8 else: 1      # steps in one pass
   config.maxHeaderSize = if (opts and 16) != 0: 300 else: 16384
   config.maxConcurrentStreams = maxStreams
   config.maxResetStreams = if (opts and 32) != 0: 3 else: 512
@@ -244,7 +246,7 @@ fuzzMain:
       if s.done or s.dropped or s.ws: return
       uploaded += size
       s.size += size
-      if config.maxBodySize == 100: refusable = true
+      if config.maxBodySize < 1_000_000: refusable = true
       let text = h3.data(pattern(size))
       if (size and 8) != 0:                        # cut inside the frame
         for piece in text.slices(size): client.send(s.id, piece)
@@ -317,7 +319,7 @@ fuzzMain:
     of 16:
       if c.chance(3):                              # time goes by
         fair = false
-        fuzzNs += int64(1 + c.nextByte mod 90) * 1_000_000_000
+        seconds += 1 + c.nextByte mod 90
       else:
         moved = true
         if c.chance(2): client.rebind()
@@ -365,7 +367,8 @@ fuzzMain:
       dec waits
       return true
     if not c.done and client.closed == -1:
-      step()
+      for _ in 1 .. atOnce:
+        if not c.done and waits == 0: step()
       quiet = 0                                    # what it sent has yet to be answered
       return true
     if moved and not spoken and fair and client.closed == -1:

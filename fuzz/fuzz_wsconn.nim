@@ -43,6 +43,9 @@ type
 var
   application: App
   acceptLate, listenLate: bool        ## of this run
+  neverListens: bool                  ## the handler ends without an onMessage
+  lateBy: int                         ## passes
+  beside: seq[(string, seq[Message])] ## of the other WebSockets: the path, what came
   maxMessage: int
 
 proc isUtf8(s: string): bool =
@@ -68,6 +71,15 @@ proc acceptNow(req: Request, res: Response) {.gcsafe.} =
     if not req.isWebSocketUpgrade:
       if req.isWebSocketIntent: res.send(HttpCode(426), "")
       else: res.send(Http200, "ok")
+      return
+    if req.path.startsWith("/beside"):           # one of several, which echo
+      let ws = req.acceptWebSocket()
+      let i = beside.len
+      beside.add (req.path, @[])
+      ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+        {.cast(gcsafe).}:
+          beside[i][1].add (kind, data)
+          ws.send(data, kind)
       return
     let a = App()
     application = a
@@ -105,10 +117,15 @@ proc acceptNow(req: Request, res: Response) {.gcsafe.} =
           of 'S':                            # a lot, and more when that has gone
             reply(repeat("0123456789", 6000), WsKind.Binary)
             if ws.bufferedAmount > 0: a.owedDrain = true
+            let raises = data == "S!"
             ws.onDrain = proc (ws: WebSocket) {.gcsafe.} =
               {.cast(gcsafe).}:
                 if a.drained: return
                 a.drained = true
+                if raises and not a.ended:
+                  a.ended = true
+                  a.raised = true
+                  raise newException(ValueError, "as asked")
                 reply("drained", WsKind.Text)
           of 'D':
             let copy = data
@@ -119,7 +136,8 @@ proc acceptNow(req: Request, res: Response) {.gcsafe.} =
             reply(data, kind)
           else: reply(data, kind)
     # What comes before an async handler has set this has to wait for it.
-    if listenLate: req.awaits(6, proc () {.gcsafe.} = ws.onMessage = onMessage)
+    if neverListens: req.awaits(lateBy, proc () {.gcsafe.} = discard)
+    elif listenLate: req.awaits(lateBy, proc () {.gcsafe.} = ws.onMessage = onMessage)
     else: ws.onMessage = onMessage
     ws.onClose = proc (ws: WebSocket, code: uint16, reason: string) {.gcsafe.} =
       {.cast(gcsafe).}:
@@ -275,6 +293,9 @@ fuzzMain:
   fuzzStep = [0, 0, 60_000, 3_000_000][opts shr 3 and 3]
   listenLate = (opts and 16384) != 0
   acceptLate = (opts and 32768) != 0
+  neverListens = listenLate and acceptLate and (opts and 2048) != 0
+  lateBy = if small: 60 else: 6
+  beside.setLen 0
   maxMessage = if (opts and 32) != 0: 200 else: 100_000
   if (opts and 4096) != 0:
     wrongHandshake(c.nextByte)
@@ -290,7 +311,9 @@ fuzzMain:
   let config = initVortexConfig(
     numThreads = 1, shutdownGrace = 1, http3 = false, wsCompression = true,
     maxWsMessageSize = maxMessage, h2StreamWindow = 1_000_000,
-    maxWsSendBacklog = if limited: 50_000 else: 64 * 1024 * 1024)
+    maxWsSendBacklog = if limited: 50_000 else: 64 * 1024 * 1024,
+    # So few that the client is held up while nobody listens.
+    maxWsReceiveQueue = if listenLate and maxMessage == 200: 300 else: 1024 * 1024)
   application = nil
 
   let w = Ws(fair: true, closed: -1)
@@ -306,6 +329,8 @@ fuzzMain:
   var goodUntil = -1                     # messages before a frame that breaks the rules
   var cutOff = false                     # the client has broken off, or let time go by
   var finished = false                   # it has ended its side of the HTTP/2 stream
+
+  var others: seq[(uint32, ref seq[Message])]   # more WebSockets on the connection
 
   proc sendRaw(data: string) =
     if cuts and data.len < 2000:
@@ -378,7 +403,7 @@ fuzzMain:
           finished = true
           waiting.setLen 0
         else: client.close()
-      of 2: fuzzNs += int64(1 + c.nextByte mod 90) * 1_000_000_000
+      of 2: seconds += 1 + c.nextByte mod 90
       else:
         if overH2:
           p.fair = false                           # it may go on to send on that stream
@@ -387,7 +412,11 @@ fuzzMain:
       if not w.fair or w.closed >= 0: return
       w.fair = false
       goodUntil = w.sent.len
-      sendFrames(case c.nextByte mod 15
+      let which = c.nextByte
+      if which >= 240:                             # a continuation that says it is compressed
+        sendFrames wsFrame(1, 0, "a", 0) & wsFrame(0, 0xC0, "x", 1)
+        return
+      sendFrames(case which mod 15
         of 0: wsFrame(1, 0, "ab", 0) & wsFrame(1, 0x80, "x", 1)     # inside another message
         of 1: wsFrame(0, 0x80, "x", 1)                               # continues nothing
         of 2: wsFrame(3, 0x80, "x", 1)
@@ -404,7 +433,33 @@ fuzzMain:
         of 13: "\x81\x02hi"                                         # not masked
         else: (if w.packed: wsFrame(0xC, 0x80, "", 1) else: wsFrame(1, 0xC0, "x", 1)))
     else:                                          # another request, next to it
-      if overH2: sendRaw p.request("GET", "/ok", [], last = true)
+      if overH2 and (op and 128) != 0:             # or another WebSocket, or a message on one
+        let which = c.nextByte
+        if which >= 128 and others.len > 0:
+          let (id, sent) = others[which mod others.len]
+          let text = char(ord('0') + which mod others.len) & c.nextBytes(c.nextByte mod 20)
+          let data = wsFrame(2, 0x80, text, which)
+          let s = p.streams[id]
+          if s.upload < data.len or p.upload < data.len or s.resetBy >= 0 or s.ended: return
+          s.upload -= data.len
+          p.upload -= data.len
+          sent[].add (WsKind.Binary, text)
+          sendRaw frame(0, 0, id, data)
+        elif others.len < 8 and p.goaway < 0:
+          let id = p.nextId
+          p.nextId += 2
+          var hpack = ""
+          for (n, v) in {":method": "CONNECT", ":protocol": "websocket", ":scheme": "http",
+                         ":authority": "a", ":path": "/beside" & $id,
+                         "sec-websocket-version": "13"}: hpack.encodeHeader(n, v)
+          let head = frame(1, 4, id, hpack)
+          p.noteSent(head)
+          p.streams[id].meth = "CONNECT"
+          var sent: ref seq[Message]
+          new sent
+          others.add (id, sent)
+          sendRaw head
+      elif overH2: sendRaw p.request("GET", "/ok", [], last = true)
 
   serve(config, accept, nil, proc (): bool =
     if passes == 1:
@@ -523,6 +578,17 @@ fuzzMain:
   if limited and a.code == 1006:                 # dropped: it has read too slowly
     w.fair = false
     cutOff = true
+  for (path, got) in beside:
+    for (id, sent) in others:
+      if path != "/beside" & $id: continue
+      doAssert got.len <= sent[].len and got == sent[][0 ..< got.len],
+        "a WebSocket got what was sent to another"
+      if w.fair and not limited: doAssert got.len == sent[].len, "messages to another got lost"
+      var want = ""
+      for (_, data) in got: want.add "\x82" & char(data.len) & data
+      let body = p.streams[id].body
+      # With a close frame behind them, or cut.
+      doAssert body.startsWith(want) or want.startsWith(body), "another answer than its own"
   if goodUntil >= 0:
     doAssert a.got.len <= goodUntil and a.got == w.sent[0 ..< a.got.len],
       "a message from a frame that breaks the rules, or after it"
@@ -532,7 +598,8 @@ fuzzMain:
   if w.fair:
     doAssert a.got.len <= w.sent.len and a.got == w.sent[0 ..< a.got.len],
       "the application got other messages than were sent"
-    if not a.ended: doAssert a.got.len == w.sent.len, "messages got lost on the way in"
+    if neverListens: doAssert a.got.len == 0
+    elif not a.ended: doAssert a.got.len == w.sent.len, "messages got lost on the way in"
     doAssert w.got.len <= a.sent.len and w.got == a.sent[0 ..< w.got.len],
       "the client got other messages than were sent"
     if a.owedDrain and w.closed < 0 and not a.ended:

@@ -160,7 +160,7 @@ proc app(req: Request, res: Response) {.gcsafe.} =
           if res.ended: return
           if left == 0:
             a.whole = true
-            res.trailers["x-sum"] = $a.body.len
+            if a.target.len mod 3 != 0: res.trailers["x-sum"] = $a.body.len
             res.finish()
             return
           let piece = pattern(size)
@@ -171,18 +171,31 @@ proc app(req: Request, res: Response) {.gcsafe.} =
       go(pieces)
     of 'b', 'B', 'M', 'U':                           # the body as it comes
       a.input = ""
+      let begins = limit >= 0 and a.target.len > 3   # answers before it has the whole body
+      if begins: res.sendHead(Http200, "text/plain")
       req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} =
         {.cast(gcsafe).}:
           let at = a.input.len
           a.input.setLen at + chunk.len
           for i, c in chunk: a.input[at + i] = c
           doAssert limit < 0 or a.input.len <= limit, "more of a body than its route takes"
+          if a.target.endsWith("!") and a.input.len >= 10:
+            a.refused = true
+            raise newException(ValueError, "as asked")
           if kind == 'B' and chunk.len > 0:
             let size = chunk.len
             after(2, proc () {.gcsafe.} = req.ackBody(size))
+          if begins and not res.ended:
+            a.body.add a.input.substr(at)
+            if chunk.len > 0: res.write(a.input.substr(at))
           if last:
             a.inputEnded = req.bodyComplete
-            if a.inputEnded: answer(a.input),
+            if begins:
+              if a.inputEnded and not res.ended:
+                a.whole = true
+                res.finish()
+              else: a.refused = true
+            elif a.inputEnded: answer(a.input),
         manualAck = kind == 'B')
     of 'p': answer("before the body")
     of 'r':
