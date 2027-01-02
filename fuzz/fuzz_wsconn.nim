@@ -19,6 +19,8 @@ type
     sent: seq[Message]
     got: seq[Message]
     pings: seq[string]
+    asked: seq[string]                ## the server's pings that wait for an answer
+    wasAsked: bool                    ## there was one
     fair: bool                        ## has kept to the rules, and read everything
     closed: int                       ## the code it closed with, -1: it did not
     over: bool                        ## the server's close frame was read
@@ -215,7 +217,9 @@ proc readFrames(w: Ws, got: string) =
       doAssert w.overCode in 1000 .. 1014 or w.overCode in 3000 .. 4999,
         "a close code that must not be sent: " & $w.overCode
       if n > 2: doAssert isUtf8(payload.substr(2))
-    of 9: discard
+    of 9:
+      w.asked.add payload
+      w.wasAsked = true
     of 10:
       if w.fair: doAssert payload in w.pings, "a pong for no ping"
     else: doAssert false, "opcode " & $op
@@ -560,6 +564,10 @@ fuzzMain:
     if accepted:
       if overH2: w.readFrames(p.streams[id].body)
       else: w.readFrames(client.got)
+    # A client answers pings, else it is closed after wsPongTimeout. One that has broken the
+    # rules does not, and the WebSockets next to it do not either.
+    for data in move w.asked:
+      if w.fair and w.closed < 0: sendFrames wsFrame(10, 0x80, data, 1)
     # A client answers a close.
     if w.over and w.closed < 0:
       w.closed = w.overCode
@@ -592,6 +600,8 @@ fuzzMain:
   if limited and a.code == 1006:                 # dropped: it has read too slowly
     w.fair = false
     cutOff = true
+  if w.overCode == 1011 and w.wasAsked and not a.raised:
+    w.fair = false                               # its answer to a ping was held up too long
   if w.fair and not limited:
     doAssert beside.len == others.len, "a WebSocket that never reached the application"
   for (path, got) in beside:
@@ -599,9 +609,10 @@ fuzzMain:
       if path != "/beside" & $id: continue
       doAssert got.len <= sent[].len and got == sent[][0 ..< got.len],
         "a WebSocket got what was sent to another"
-      if w.fair and not limited: doAssert got.len == sent[].len, "messages to another got lost"
       let echo = Ws(fair: true, closed: -1)        # it pings nobody
       echo.readFrames(p.streams[id].body)
+      if w.fair and not limited and got.len < sent[].len:
+        doAssert echo.overCode == 1011 and echo.wasAsked, "messages to another got lost"
       doAssert echo.got.len <= got.len and echo.got == got[0 ..< echo.got.len],
         "another answer than its own"
   if goodUntil >= 0:

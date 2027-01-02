@@ -135,7 +135,8 @@ fuzzMain:
       for (n, v) in {":method": "CONNECT", ":protocol": "connect-udp", ":scheme": "http",
                      ":authority": "a", ":path": "/ok"}: hpack.encodeHeader(n, v)
       send frame(1, 5, id, hpack)
-      p.streams[id].meth = "CONNECT"
+      # After bytes that were no frames, noteSent has not seen it.
+      p.open(id).meth = "CONNECT"
     else:
       send p.request(if which == 0: "PROPFIND" elif which == 2: "POST" else: "GET", "/ok",
                      if which == 2: @[("content-length", "2000000")]
