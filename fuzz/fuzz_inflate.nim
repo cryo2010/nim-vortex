@@ -42,6 +42,14 @@ fuzzMain:
     doAssert r.ok == (parts == maxParts(maxOut)) and not r.tooLarge and r.data == "",
       "the limit of the parts is elsewhere"
   else:
+    var data = data
+    if (options and 64) != 0:                    # more than the encoders put out at once
+      var x = uint32(data.len) * 2654435761'u32 or 1
+      for _ in 0 ..< 20_000:
+        x = x xor (x shl 13)
+        x = x xor (x shr 17)
+        x = x xor (x shl 5)
+        data.add char(x and 255)
     var packed: string
     if (options and 32) == 0:
       packed = (case options and 3
