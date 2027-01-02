@@ -322,7 +322,7 @@ void h3c_deaf(void *p, int on) { static_cast<Client *>(p)->deaf = on != 0; }
 long long h3c_dropped(void *p) { return static_cast<Client *>(p)->dropped; }
 int h3c_handshaked(void *p) { return static_cast<Client *>(p)->handshaked; }
 
-void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn);
+void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn, int idle);
 
 // Connect to 127.0.0.1:port and complete the handshake, or have it refused
 // (h3c_handshaked); null if there is not even a socket. `window`: all that the server
@@ -330,14 +330,15 @@ void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn);
 // no such extension. `uniWindow` is what the server may send on each of its
 // unidirectional streams.
 void *h3c_connect(int port, uint64_t window, uint64_t uniWindow, int alpn) {
-  void *p = h3c_begin(port, window, uniWindow, alpn);
+  void *p = h3c_begin(port, window, uniWindow, alpn, 60);
   auto *c = static_cast<Client *>(p);
   for (int i = 0; c && i < 1000 && !c->handshaked && !c->closed; i++) h3c_poll(p, 10);
   return p;
 }
 
-// The same with nothing sent yet: h3c_poll does the handshake.
-void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn) {
+// The same with nothing sent yet: h3c_poll does the handshake. `alpn` 2 offers another
+// protocol than h3. After `idle` seconds without a packet the connection is over.
+void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn, int idle) {
   using namespace h3client;
   static std::once_flag once;
   std::call_once(once, [] { ngtcp2_crypto_ossl_init(); });
@@ -358,7 +359,8 @@ void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   SSL_set_app_data(c->ssl, &c->ref);
   SSL_set_connect_state(c->ssl);
   static const unsigned char h3[] = {2, 'h', '3'};
-  if (alpn) SSL_set_alpn_protos(c->ssl, h3, sizeof h3);
+  static const unsigned char other[] = {2, 'h', '2'};
+  if (alpn) SSL_set_alpn_protos(c->ssl, alpn == 2 ? other : h3, sizeof h3);
   SSL_set_tlsext_host_name(c->ssl, "localhost");
   ngtcp2_crypto_ossl_configure_client_session(c->ssl);
   ngtcp2_crypto_ossl_ctx_new(&c->ossl, c->ssl);
@@ -396,7 +398,7 @@ void *h3c_begin(int port, uint64_t window, uint64_t uniWindow, int alpn) {
   tp.initial_max_stream_data_bidi_local = window ? window : 4 << 20;
   tp.initial_max_stream_data_uni = uniWindow;
   tp.initial_max_streams_uni = 100;
-  tp.max_idle_timeout = 60 * NGTCP2_SECONDS;
+  tp.max_idle_timeout = idle * NGTCP2_SECONDS;
   tp.active_connection_id_limit = 8;
   ngtcp2_cid dcid, scid;
   dcid.datalen = scid.datalen = 16;

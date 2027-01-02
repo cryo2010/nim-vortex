@@ -394,7 +394,8 @@ bool addrTag(Engine *e, const void *addr, uint8_t *tag) {
   } else if (sa && sa->sa_family == AF_INET6) {
     const auto *v6 = static_cast<const sockaddr_in6 *>(addr);
     memcpy(at, &v6->sin6_addr, 16);
-    memcpy(at + 16, &v6->sin6_port, 2);
+    const uint16_t port = htons(vortexFuzzPort(ntohs(v6->sin6_port)));
+    memcpy(at + 16, &port, 2);
   } else {
     return false;
   }

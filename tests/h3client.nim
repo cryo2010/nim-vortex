@@ -20,7 +20,8 @@ type
     reset*: int64                ## the code of a RESET_STREAM, -1 without one
 
 proc cConnect(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
-proc cBegin(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_begin", cdecl.}
+proc cBegin(port: cint, window, uniWindow: uint64, alpn, idle: cint): pointer
+  {.importc: "h3c_begin", cdecl.}
 proc cCopies(p: pointer, n: cint) {.importc: "h3c_copies", cdecl.}
 proc cPathLimit(p: pointer, n: csize_t): csize_t {.importc: "h3c_path_limit", cdecl.}
 proc cStateless(p: pointer): cint {.importc: "h3c_stateless", cdecl.}
@@ -107,10 +108,12 @@ proc openUni*(c: H3Raw): int64 = cOpen(c.p, 1)
 proc closed*(c: H3Raw): int64 = cClosed(c.p)
   ## The code the server closed the connection with, -1 while it is open.
 
-proc h3Begin*(port: int, window = 0, uniWindow = 1 shl 20): H3Raw =
+proc h3Begin*(port: int, window = 0, uniWindow = 1 shl 20, alpn = 1, idle = 60): H3Raw =
   ## Like h3Connect, but nothing is sent yet. `poll` does the handshake; the control
-  ## stream is the caller's business.
-  result = H3Raw(p: cBegin(cint(port), uint64(window), uint64(uniWindow), 1), control: -1)
+  ## stream is the caller's business. `alpn`: 0 offers no protocol, 2 another than h3.
+  ## `idle`: its max_idle_timeout, in seconds.
+  result = H3Raw(p: cBegin(cint(port), uint64(window), uint64(uniWindow), cint(alpn),
+                           cint(idle)), control: -1)
   doAssert result.p != nil
 
 proc poll*(c: H3Raw, ms = 10) = discard cPoll(c.p, cint(ms))
@@ -145,7 +148,7 @@ proc abandon*(c: H3Raw, id: int64, code = 0x10c) =
 proc h3Knock*(port: int, copies = 1): H3Raw =
   ## A client that sends its first packet, `copies` of it. It goes on with the
   ## handshake if it is driven.
-  result = H3Raw(p: cBegin(cint(port), 0, 1 shl 20, 1))
+  result = H3Raw(p: cBegin(cint(port), 0, 1 shl 20, 1, 60))
   doAssert result.p != nil
   cCopies(result.p, cint(copies))
   discard cPoll(result.p, 0)

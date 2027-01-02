@@ -160,6 +160,7 @@ var
   passNs = 2_000_000                ## how long a pass takes
   atStop: proc ()                   ## once per pass while the loop shuts down, or nil
   udpPort: int                      ## where it listens with QUIC
+  dualStack: bool                   ## of this run: for IPv6 as well
   tracks: bool                      ## of this run: onComplete is set
   completed: seq[RequestInfo]       ## what it was told
   awaiting: int                     ## handlers that wait for something, see awaits
@@ -240,6 +241,20 @@ proc newUdp(): SocketHandle =
   udpPort = int(posix.ntohs(at.sin_port))
   setBlocking(result, false)
 
+proc newUdp6(dual: bool): SocketHandle =
+  ## The same for IPv6, or for both on any address.
+  result = posix.socket(posix.AF_INET6, posix.SOCK_DGRAM, 0)
+  var only = cint(not dual)
+  doAssert setsockopt(result, posix.IPPROTO_IPV6, IPV6_V6ONLY, addr only, SockLen(sizeof(only))) == 0
+  var at = Sockaddr_in6(sin6_family: TSa_Family(posix.AF_INET6),
+                        sin6_addr: if dual: in6addr_any else: in6addr_loopback)
+  var size = SockLen(sizeof(at))
+  doAssert bindSocket(result, cast[ptr SockAddr](addr at), size) == 0
+  if dual:
+    doAssert posix.getsockname(result, cast[ptr SockAddr](addr at), addr size) == 0
+    udpPort = int(posix.ntohs(at.sin6_port))
+  setBlocking(result, false)
+
 proc freeCore(core: ptr LoopCore) =
   ## vortex keeps what is left of a loop for handles that outlive it. Here none do.
   retiredCores.store(nil)
@@ -275,7 +290,8 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
   block:
     theLoop = newLoop(core, config.withinBounds, cast[RawClosure](handler), theShared,
                       SocketHandle(posix.dup(listener)), pool, nil,
-                      if quic: newUdp() else: osInvalidSocket,
+                      if not quic: osInvalidSocket elif dualStack: newUdp6(true)
+                      else: newUdp(),
                       cast[RawClosure](streamRoute), nil, nil)
     theLoop.core.hooks.pumpHook = pump
     # What runLoopThread does with the two hooks.
