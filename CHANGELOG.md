@@ -362,6 +362,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/2, only without `-d:release`: a connection could be closed after an upload to a
+  streaming route was refused because of its `Content-Length`. The check of the codec's
+  own counters had it wrong.
 - WebSockets over HTTP/1.1: of several messages that came before an async handler set
   `onMessage` or read `ws.messages`, with a close behind them, those after the first 2 ms
   of handling could be lost.

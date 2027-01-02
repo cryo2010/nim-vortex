@@ -588,6 +588,7 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   # but takes one that was answered in full for a completed request.
   let counts = st.started and not st.rs.responded
   st.refused = true
+  h3c.endInput(st)
   h3c.unreserve(st)                              # (#254)
   st.body.setLen(0)
   h3c.answerOver(usid, Http413)

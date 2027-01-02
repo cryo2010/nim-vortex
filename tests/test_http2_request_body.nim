@@ -74,6 +74,7 @@ proc hEarly(req: Request, res: Response) {.gcsafe.} =
 
 var rt = newRouter()
 rt.post("/stream", hStream, streaming = true)
+rt.post("/limited", hStream, streaming = true, maxBodySize = 1000)
 rt.post("/buffered", hBuffered)
 rt.post("/early", hEarly, streaming = true)
 rt.post("/early0", hEarly, streaming = true)
@@ -444,6 +445,32 @@ proc rejects(trailers: openArray[(string, string)]): bool =
   result = fs.rstError(1) == int(errProtocol) and not fs.hasResponse(1) and
            bufDone.load() == ran and fs.goawayError() == -1
   c.close()
+
+suite "HTTP/2 uploads over the limit whose 413 waits for the client's window":
+  # The stream is still there then. A debug build checks the counters of a connection
+  # after each batch of frames, and ends with an AssertionDefect if one is wrong.
+  const size = 1001                                 # one more than /limited takes
+  for byLength in [true, false]:
+    test (if byLength: "refused by the declared length" else: "refused on the way"):
+      var c = newH2TestConn(srv.port)
+      var f = ""
+      f.addSettingFrame(uint16(setInitialWindowSize), 0)
+      f.addRequest(1, head("/limited", if byLength: @[("content-length", $size)] else: @[]),
+                   endStream = false)
+      if not byLength: f.addData(1, 'x'.repeat(size), endStream = false)
+      c.sendAll(f)
+      var fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool = fs.hasResponse(1))
+      check fs.hasResponse(1)
+      check (":status", "413") in decodeHeaders(fs.headerPayload(1))
+      check fs.rstError(1) < 0                      # still open
+      f = ""
+      f.addData(1, "the rest", endStream = true)
+      f.addHeaders(3)
+      c.sendAll(f)
+      fs = c.readFrames(5000, until = proc(fs: seq[Frame]): bool = fs.hasResponse(3))
+      check fs.hasResponse(3)
+      check fs.goawayError() < 0
+      c.close()
 
 suite "HTTP/2 request trailer field validation (#238)":
   test "a valid trailer is delivered through req.trailers":

@@ -556,14 +556,18 @@ proc stopAwaiting(h2: H2Conn, st: var H2Stream) {.inline.} =
     st.awaitsClient = false
     dec h2.awaitingClientStreams
 
+proc stopInput(h2: H2Conn, st: var H2Stream) {.inline.} =
+  ## Drop this stream from inputStreams. Idempotent.
+  if st.takesInput:
+    st.takesInput = false
+    dec h2.inputStreams
+
 proc noteEndStream(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## The client half-closed this stream: it no longer awaits client bytes, so it
   ## drops out of awaitingClientStreams (#339). Idempotent.
   st.endStreamSeen = true
   stopAwaiting(h2, st)
-  if st.takesInput:
-    st.takesInput = false
-    dec h2.inputStreams
+  stopInput(h2, st)
 
 proc attachWs(h2: H2Conn, st: var H2Stream, w: WsConn) =
   ## The stream is an accepted WebSocket from here on. It has no request body
@@ -886,8 +890,8 @@ proc noteIdleFrame(h2: H2Conn, c: ptr Connection) =
   ## credits for exactly that shape). A PING is paid for in the same way.
   ##
   ## This is the charge for an update that unblocked nothing. An update that
-  ## unblocks a *sliver* is charged by isWindowDribble instead, straight to the
-  ## budget.
+  ## unblocks a *sliver* of a stream is charged by isWindowDribble instead, straight
+  ## to the budget.
   if h2.frameCredit > 0:
     dec h2.frameCredit
   else:
@@ -2127,6 +2131,7 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   let counts = st.started and not st.rs.responded
   st.resetCounted = counts
   st.bodyRefused = true
+  h2.stopInput(st)                   # what still comes is dropped, window or not
   h2.unreserve(c, st)
   st.body.setLen(0)
   h2.answerOver(c, sid, Http413)
@@ -3245,7 +3250,7 @@ proc h2CheckCounters*(c: ptr Connection) =
       heads += st.headHeld
       if st.dispatched and st.bufferedCounted > 0: inc queued
       if (st.isWsConnect or st.rs.reqStreaming) and st.headersDone and
-          not st.endStreamSeen: inc inputs
+          not st.endStreamSeen and not st.bodyRefused: inc inputs
     for life in c.ending: heads += life.headHeld
     assert heads == c.headBytes,
       "h2 headBytes drift: " & $c.headBytes & " vs " & $heads
