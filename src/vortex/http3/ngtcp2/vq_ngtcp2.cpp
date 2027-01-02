@@ -343,6 +343,8 @@ struct Engine {
                                        // cfg.reset_key
   std::string resetKey;                // empty without cfg.reset_key
   bool draining = false;               // see vq_engine_drain
+  uint64_t ranAt = 0;                  // the last vq_engine_handle_expiry
+  uint64_t resumedAt = 0;              // the loop ran again after it was held up
   // Scratch set on entry to vq_engine_recv so on_send/accept can address replies.
   const void *cur_peer = nullptr; size_t cur_peer_len = 0;
   const void *cur_local = nullptr; size_t cur_local_len = 0;
@@ -1906,7 +1908,8 @@ void notePacket(Conn *c, size_t n, uint64_t now_ns) {
 // that is acknowledged at once, it was the size (endTrial).
 //
 // Called when a timer has fired, unless the loop has not read the socket for a while:
-// the answer may lie there. If it was not the probe timer, ngtcp2 repeats nothing yet.
+// the answer may lie there. Nor does time count in which the loop did not run: what was
+// lost before it could not be repeated. If it was not the probe timer, ngtcp2 repeats nothing yet.
 void lookForBlackHole(Conn *c, uint64_t now_ns) {
   if (c->trial || c->smallUntil || now_ns < c->holeCheckAt) return;
   c->holeCheckAt = now_ns + NGTCP2_SECONDS / 10;
@@ -1914,7 +1917,8 @@ void lookForBlackHole(Conn *c, uint64_t now_ns) {
   const uint64_t still = std::max<uint64_t>(3 * ngtcp2_conn_get_pto(c->conn),
                                             NGTCP2_SECONDS);
   for (auto &[sid, s] : c->streams)
-    if (s->txBig > s->txAcked && !s->writeShut && now_ns >= s->txStillSince + still) {
+    if (s->txBig > s->txAcked && !s->writeShut &&
+        now_ns >= std::max(s->txStillSince, c->engine->resumedAt) + still) {
       c->trial = true;
       c->bigSid = -1;                          // what it had is repeated in small ones
       return;
@@ -3052,6 +3056,10 @@ void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns, uint64_t read_ns) {
   ticketKeyTick();
   while (!e->closed.empty() && e->closed.front()->until <= now_ns)
     forgetOldestClosed(e);
+  // A handler has held up the loop, or the process was stopped.
+  if (now_ns > read_ns + NGTCP2_SECONDS / 2 || now_ns > e->ranAt + 3 * NGTCP2_SECONDS / 2)
+    e->resumedAt = now_ns;
+  e->ranAt = now_ns;
   for (auto &c : e->conns)
     if (c->conn && ngtcp2_conn_get_expiry(c->conn) <= now_ns) {
       if (ngtcp2_conn_handle_expiry(c->conn, now_ns) != 0) c->closed = true;

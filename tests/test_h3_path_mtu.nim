@@ -123,6 +123,33 @@ when not defined(plainHttp):
       for _ in 1 .. 4:
         check bigAfter(proc (c: H3Raw) = check c.get("/busy").body == "ok")
 
+    test "also not if some packets got lost just before":
+      # Nothing could be repeated while the loop did not run: that time does not count.
+      # It took one connection in three for such a path, so there are several.
+      for _ in 1 .. 2:
+        var conns: seq[(H3Raw, int64)]
+        for _ in 1 .. 8:
+          let c = h3Connect(port)
+          let id = c.start(headers(request("GET", "/big")))
+          check c.waitFor(10, c.received(id).len > size div 8)
+          c.pathLimit(1250)
+          conns.add (c, id)
+        let busy = conns[0][0].start(headers(request("GET", "/busy")))
+        proc turns(ms: int) =
+          let until = getMonoTime() + initDuration(milliseconds = ms)
+          while getMonoTime() < until:
+            for (c, _) in conns: c.settle 2
+        turns 500                                     # the loop is held up by now
+        for (c, _) in conns: c.pathLimit()
+        turns 3000
+        check conns[0][0].finish(busy, 20).body == "ok"
+        for (c, id) in conns:
+          check c.finish(id, 20).body.len == size
+          c.pathLimit()
+          check c.get("/big").body.len == size
+          check c.pathLimit() > 1250
+          c.close()
+
     test "its packets are never fragmented by IP":
       let both = quicSocket(srv.port)              # for IPv6, and IPv4 clients
       check both != osInvalidSocket
