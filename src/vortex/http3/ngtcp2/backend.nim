@@ -551,6 +551,7 @@ proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64, counts = true) =
   template st: H3Stream = h3c.streams[usid]
   noteIfClientLeft(h3c, usid, st)
   st.rejected = true
+  h3c.endInput(st)
   h3c.unreserve(st)
   st.rs.responded = true
   st.rs.respStreaming = false
