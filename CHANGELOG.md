@@ -362,6 +362,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP/3: after a handler had held up the event loop for a second or more, a connection that
+  had lost packets just before went on with small ones for half a minute, as if its path
+  took no others.
+- HTTP/3: beside handlers that hold up the event loop all the time, it could go unnoticed
+  that a connection's path takes smaller packets than before, so that the response hung.
+- HTTP/2, only without `-d:release`: a connection could be closed after an upload to a
+  streaming route was refused because of its `Content-Length`. The check of the codec's
+  own counters had it wrong.
+- WebSockets over HTTP/1.1: of several messages that came before an async handler set
+  `onMessage` or read `ws.messages`, with a close behind them, those after the first 2 ms
+  of handling could be lost.
+- permessage-deflate: after a message that ends in a final block (RFC 7692 7.2.3.4), which
+  few clients send, all later compressed messages of that client arrived empty.
+- HTTP/3: on a graceful shutdown a connection was closed in the moment in which its last
+  request had ended. curl could then report an upload that was complete and answered as
+  failed (exit code 56). vortex waits for 20 ms now.
+- The trailer section of a chunked HTTP/1.1 request was bounded line by line only. One
+  that was large in all could have its connection closed without an answer, depending on how
+  it arrived. The section may be as large as `maxHeaderSize`, as on HTTP/2 and HTTP/3, and
+  one that is larger gets a `431`.
+- HTTP/2: after vortex had reset a stream for an error or refused it, the DATA and trailers
+  that the client had already sent on it were each answered with one more `RST_STREAM`, `STREAM_CLOSED`. A
+  client could take that for its own mistake instead of a `REFUSED_STREAM`, which it may
+  send again. They are ignored now, as RFC 9113 wants it.
 - A malformed date from a client, such as `If-Modified-Since: Sun, 06 Nov 1994 08:69:37 GMT`
   or one that stops within its `GMT`, raised a Defect in `std/times`, which ends a server
   built with `--panics:on`. It is ignored like any other malformed date.

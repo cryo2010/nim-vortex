@@ -1498,16 +1498,13 @@ proc dropRawChunks(c: ptr Connection) =
   ## Compact the raw receive buffer under a chunked body. The parser copied the
   ## consumed chunk data into c.chunkBody, but its raw framing still occupies rbuf
   ## up to parser.pos. Drop it: keep the request head [reqStart, bodyStart), which
-  ## req.header still reads, and the unparsed tail [pos, rlen). Otherwise rbuf
-  ## grows to the whole raw body on each connection. Not once a trailer field is
-  ## in: the parser's slices point at it.
-  if c.parser.pos <= c.parser.bodyStart or c.parser.trailers.len > 0: return
-  let headEnd = c.parser.bodyStart
-  let tailLen = c.rlen - c.parser.pos
-  if tailLen > 0:
-    moveMem(addr c.rbuf[headEnd], addr c.rbuf[c.parser.pos], tailLen)
-  c.rlen = headEnd + tailLen
-  c.parser.pos = headEnd
+  ## req.header still reads, the trailer fields and what is not parsed. Otherwise rbuf
+  ## grows to the whole raw body on each connection.
+  let (start, size) = c.parser.dropParsedBody()
+  if size == 0: return
+  let tail = c.rlen - start - size
+  if tail > 0: moveMem(addr c.rbuf[start], addr c.rbuf[start + size], tail)
+  c.rlen = start + tail
 
 proc feedBody(loop: Loop, c: ptr Connection, last: bool) =
   ## Deliver newly-arrived request-body bytes to a streaming handler's onBody.
@@ -2374,12 +2371,15 @@ proc handleRead(loop: Loop, c: ptr Connection) =
           # rather than keeping the body twice. The parser also counts it now, so
           # one over the limit gets its 413 however fast the client sends.
           compactThenRetry()
-        let cap =
+        let most =
           if c.ws != nil: wsHoldCap(WsConn(c.ws))
           elif c.rs.reqStreaming: satAdd(loop.settings.maxHeaderSize,
                                          loop.settings.maxBodySize)
           else: satAdd(loop.settings.maxHeaderSize,
                        max(loop.settings.maxBodySize, int(c.parser.maxBody)))
+        # The trailer section may be as large as the head, and is kept beside it.
+        let cap = if c.ws == nil and c.parser.chunked: satAdd(most, loop.settings.maxHeaderSize)
+                  else: most
         if c.rlen > cap:
           # More than one request can be: what follows the body that was awaited are
           # the next ones, sent ahead. One that is too large gets its 413 here.
@@ -2847,6 +2847,9 @@ when not defined(plainHttp):
         $loop.settings.maxConnections & " reached for HTTP/3 on this loop thread; " &
         "refusing a new QUIC connection (raise maxConnections, or add loop " &
         "threads: the cap is per thread)")
+    # Before the handlers, which may take long: what clients send meanwhile is not read
+    # yet, and must not look as if it were missing.
+    ngHandleExpiry()
     loop.beginTurn()
     var next: tuple[slot: int, gen: uint32, sid: uint64]
     var some = false
@@ -2887,7 +2890,6 @@ when not defined(plainHttp):
         except Exception as e:
           reportWsError(addr loop.core, h3SlotFd(slot), uint32(sid), e)
           h3Fail(ready)
-    ngHandleExpiry()
     # Everything buffered up to here goes out in this pump, so a flush request
     # from a send earlier in this pass is satisfied; only a send after it (none
     # today) needs another pass (#262).
@@ -4106,14 +4108,15 @@ proc drainSweep(loop: Loop) =
         # Final GOAWAY (once), after beginDrain's notice went out on a prior
         # iteration: completes the RFC 9114 5.2 two-step drain so the peer learns
         # the last-accepted stream id before the connection closes.
-        h3Shutdown(h3c)
-        if h3c.h3Drained:
+        if h3Shutdown(h3c): loop.h3FlushPending = true
+        if h3c.h3CloseDue(monoMs()):
           # No in-flight request streams left: close cleanly. The shim flushes
           # the queued final GOAWAY, then emits CONNECTION_CLOSE and reaps the
           # connection, which fires on_conn_close -> the slot is freed. (Freeing
           # the slot here instead would set c->closed immediately and the GOAWAY
           # /CONNECTION_CLOSE would never reach the wire -- the old bug.)
           h3GracefulClose(h3c)
+          loop.h3FlushPending = true
     if loop.h3FlushPending and loop.udpFd >= 0:
       # Put the close frames on the wire now rather than after the next wait.
       try: loop.h3Drive()
@@ -4364,6 +4367,7 @@ proc run*(loop: Loop) =
       timeoutMs = if loop.drainOnWorkers: 5
                   elif loop.udpFd >= 0 and
                       (loop.quicLeaveAt != 0 or not loop.servesQuic): 10  # leaveQuic
+                  elif loop.activeH3Conns > 0: 20      # h3CloseDue
                   else: 100
     elif loop.drainAt != 0:             # serving out drainDelay
       timeoutMs = int(clamp(loop.drainAt - monoMs(), 1'i64, 1000'i64))

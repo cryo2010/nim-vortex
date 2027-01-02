@@ -204,6 +204,7 @@ struct Stream {
   uint64_t txSent = 0, txAcked = 0;   // up to where: sent, all acknowledged
   uint64_t txBig = 0;                 // the end of the last that a big packet had
   uint64_t txStillSince = 0;          // when txAcked, or txBig past it, last moved
+  bool pauseForgiven = false;         // since then, see forgivePause
   RequestReader rd;
   void *conn_ud = nullptr;    // vortex per-conn context (cached for callbacks)
 };
@@ -259,6 +260,8 @@ struct Conn {
   uint64_t trialEnd = 0;              // the last moment for an answer to the first
                                       // of the trial, 0 until that is sent
   uint64_t holeCheckAt = 0;
+  bool holeCheckDue = false;          // a timer has fired since the last one
+  uint64_t lookedAt = 0;              // the last forgivePause
   int64_t bigSid = -1;                // the first big packet since then had data
   uint64_t bigEnd = 0;                // of this stream, up to there: once that is
                                       // acknowledged, the path takes them again
@@ -394,7 +397,8 @@ bool addrTag(Engine *e, const void *addr, uint8_t *tag) {
   } else if (sa && sa->sa_family == AF_INET6) {
     const auto *v6 = static_cast<const sockaddr_in6 *>(addr);
     memcpy(at, &v6->sin6_addr, 16);
-    memcpy(at + 16, &v6->sin6_port, 2);
+    const uint16_t port = htons(vortexFuzzPort(ntohs(v6->sin6_port)));
+    memcpy(at + 16, &port, 2);
   } else {
     return false;
   }
@@ -1276,6 +1280,7 @@ int cbAckedStreamDataOffset(ngtcp2_conn *, int64_t stream_id, uint64_t offset,
   if (Stream *s = c->stream(stream_id); s && datalen) {
     s->txAcked = offset + datalen;
     s->txStillSince = c->readAt;
+    s->pauseForgiven = false;
     if (c->trialEnd) endTrial(c);
     if (stream_id == c->bigSid && s->txAcked >= c->bigEnd) c->smallFor = 0;
   }
@@ -1884,7 +1889,10 @@ void notePacket(Conn *c, size_t n, uint64_t now_ns) {
   if (n > kSmallPacket)
     for (int64_t sid : c->inPacket)
       if (Stream *s = c->stream(sid)) {
-        if (s->txBig <= s->txAcked) s->txStillSince = now_ns;
+        if (s->txBig <= s->txAcked) {
+          s->txStillSince = now_ns;
+          s->pauseForgiven = false;
+        }
         s->txBig = s->txSent;
         if (c->smallFor && c->bigSid < 0) {
           c->bigSid = sid;
@@ -1932,8 +1940,25 @@ void endTrial(Conn *c) {
   c->trialEnd = 0;
 }
 
+// Called before all that may move the connection's timer. If that is long overdue,
+// something has held up the loop. What was lost before could not be repeated, so that time
+// does not count as silence of the client. Only once until something is acknowledged, or a
+// path that loses big packets is never found beside handlers that do so all the time.
+void forgivePause(Conn *c, uint64_t now_ns) {
+  // Not before the last look: a timer that is not moved stays overdue after the pause.
+  const uint64_t due = std::max(ngtcp2_conn_get_expiry(c->conn), c->lookedAt);
+  c->lookedAt = now_ns;
+  if (due >= now_ns || now_ns - due <= NGTCP2_SECONDS / 2) return;
+  for (auto &[sid, s] : c->streams)
+    if (!s->pauseForgiven) {
+      s->pauseForgiven = true;
+      s->txStillSince = now_ns;
+    }
+}
+
 void writeConn(Conn *c, uint64_t now_ns) {
   if (!c->conn || c->closed) return;
+  forgivePause(c, now_ns);
   uint8_t buf[kMaxUdpPayload];
   ngtcp2_path_storage ps;
   ngtcp2_path_storage_zero(&ps);
@@ -2902,6 +2927,7 @@ static void feedConn(Conn *c, const uint8_t *pkt, size_t len, const void *peer,
       const_cast<sockaddr *>(reinterpret_cast<const sockaddr *>(peer)),
       static_cast<socklen_t>(peer_len), nullptr);
   ngtcp2_pkt_info pi{};
+  forgivePause(c, now_ns);
   c->reading = true;
   c->readAt = now_ns;
   int r = ngtcp2_conn_read_pkt(c->conn, &ps.path, &pi, pkt, len, now_ns);
@@ -3051,11 +3077,21 @@ void vq_engine_handle_expiry(VqEngine *eng, uint64_t now_ns, uint64_t read_ns) {
   ticketKeyTick();
   while (!e->closed.empty() && e->closed.front()->until <= now_ns)
     forgetOldestClosed(e);
-  for (auto &c : e->conns)
-    if (c->conn && ngtcp2_conn_get_expiry(c->conn) <= now_ns) {
-      if (ngtcp2_conn_handle_expiry(c->conn, now_ns) != 0) c->closed = true;
-      else if (now_ns < read_ns + NGTCP2_SECONDS / 20) lookForBlackHole(c.get(), now_ns);
+  for (auto &c : e->conns) {
+    if (!c->conn) continue;
+    if (ngtcp2_conn_get_expiry(c->conn) <= now_ns) {
+      forgivePause(c.get(), now_ns);
+      if (ngtcp2_conn_handle_expiry(c->conn, now_ns) != 0) {
+        c->closed = true;
+        continue;
+      }
+      c->holeCheckDue = true;
     }
+    if (c->holeCheckDue && now_ns < read_ns + NGTCP2_SECONDS / 20) {
+      c->holeCheckDue = false;
+      lookForBlackHole(c.get(), now_ns);
+    }
+  }
 }
 
 int vq_engine_closing(VqEngine *eng, uint64_t now_ns) {

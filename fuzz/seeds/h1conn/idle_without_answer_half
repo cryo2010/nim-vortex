@@ -1,0 +1,6 @@
+ÀGET /none HTTP/1.1
+Host: a
+
+GET /ok HTTP/1.1
+Host: a
+

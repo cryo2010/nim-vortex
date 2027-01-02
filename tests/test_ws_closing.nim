@@ -58,6 +58,11 @@ proc listed(req: Request, res: Response) {.gcsafe.} =
 proc waitGo() {.async.} =
   while not go.load: await nap(5)
 
+proc noteClose(ws: WebSocket) =
+  ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
+    code.store(int(c))
+    closes.atomicInc
+
 proc early(req: Request, res: Response) {.async.} =
   ## Awaits something between the accept and its messages, as for a token.
   let how = req.path[7 .. ^1]
@@ -76,7 +81,13 @@ proc early(req: Request, res: Response) {.async.} =
         sleep 20
         ws.send(msg)
   else:
+    if how == "floods": ws.noteClose()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      if how == "floods":                  # past maxWsSendBacklog
+        unread.atomicInc
+        for i in 1 .. 70: ws.send(repeat('x', 1 shl 20))
+        return
+      if how == "slow": sleep 5            # longer than a turn of the loop
       ws.send(data)
   closes.atomicInc
 
@@ -86,11 +97,6 @@ proc runOn(ws: WebSocket) {.nimcall, gcsafe.} =
 proc runLater(ws: WebSocket) {.raises: [].} =
   try: ws.loop.post(ws, runOn)
   except Exception: discard
-
-proc noteClose(ws: WebSocket) =
-  ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
-    code.store(int(c))
-    closes.atomicInc
 
 const paced = 40                    ## messages of "drain", 100 KB each
 
@@ -231,7 +237,8 @@ for how in ["messages", "tasks", "callback", "worker", "stuck", "feed", "loop",
 for m in [HttpGet, HttpConnect]:          # by hand, not with app.ws
   app.addRoute(m, "/callbacks", RequestHandler(callbacks))
   app.addRoute(m, "/request/once/:ms", toHandler(answers))
-for how in ["messages", "callback", "blocking", "sends"]: app.ws("/early/" & how, early)
+for how in ["messages", "callback", "blocking", "sends", "slow",
+            "floods"]: app.ws("/early/" & how, early)
 app.get("/list", RequestHandler(listed))
 app.addRoute(HttpConnect, "/list", RequestHandler(listed))
 
@@ -391,6 +398,30 @@ for kind in kinds:
       p.close()
       srv.close()
 
+    test "a client that has closed, and is dropped for what it does not read":
+      let srv = start(kind)
+      var p = open(kind, srv, "/early/floods")
+      p.send three & bye
+      p.take(300)                                # it is there before the first answer
+      go.store(true)
+      check until(proc (): bool = closes.load == 2, 20_000)   # the handler's end is one
+      check code.load == 4001                    # not 1006, as it had closed first
+      check unread.load == 1                     # what else it had sent is dropped
+      p.close()
+      srv.close()
+
+    test "messages sent before the handler asked, which take longer than a turn":
+      let srv = start(kind)
+      var p = open(kind, srv, "/early/slow")
+      for t in ["one", "two", "three"]: p.send text(t)
+      p.send buildFrame(opClose, "\x03\xe8")
+      p.take(100)
+      go.store(true)
+      check p.sees(p.closeCode == 1000)
+      check p.texts == ["one", "two", "three"]
+      p.close()
+      srv.close()
+
     test "a slow handler has wsPongTimeout for each message, not for all":
       let srv = start(kind, initVortexConfig(wsPongTimeout = 1))
       var p = open(kind, srv, "/answers/messages/700")
@@ -520,13 +551,22 @@ for kind in kinds:
         var p = open(kind, srv, "/answers/drain/0")
         p.send text("go") & bye
         let began = getMonoTime()
+        var last = began
+        var pause = 0'i64                        # the longest of this client
         while p.closeCode == 0 and p.reset < 0 and not p.ended and
             (getMonoTime() - began).inSeconds < 30:
+          let now = getMonoTime()
+          pause = max(pause, (now - last).inMilliseconds)
+          last = now
           p.take(5)
           var more = ""                          # some 800 KB a second, no more
           for id in [0'u32, 1]: more.addWindowUpdate(id, 125_000)
           p.c.sendRaw(more)
           sleep 150
+        pause = max(pause, (getMonoTime() - last).inMilliseconds)
+        # One that does not get to read for seconds is rightly given up.
+        checkpoint "after " & $(getMonoTime() - began) & ", reset " & $p.reset &
+          ", the client paused for up to " & $pause & " ms"
         check (getMonoTime() - began).inMilliseconds > 3000
         check p.texts.len == paced
         check p.closeCode == 4001

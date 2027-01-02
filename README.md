@@ -550,7 +550,7 @@ rejection when exceeded, and the handler never runs for a rejected request:
 
 | Field | Default | Enforcement |
 |-------|---------|-------------|
-| `maxHeaderSize` | 16 KiB | request line + headers combined. HTTP/1.1 answers `431`, or `414` when the request line alone is too long; HTTP/2 and HTTP/3 reset the request at once, without a status, and keep the connection (HTTP/2 closes it over headers several times the limit). It bounds a trailer section there too. All open requests of one such connection may hold 12 KiB for each of `maxConcurrentStreams` together; one past that is refused, and may be sent again |
+| `maxHeaderSize` | 16 KiB | request line + headers combined. HTTP/1.1 answers `431`, or `414` when the request line alone is too long; HTTP/2 and HTTP/3 reset the request at once, without a status, and keep the connection (HTTP/2 closes it over headers several times the limit). It bounds a trailer section too, by itself, on every protocol. All open requests of one such connection may hold 12 KiB for each of `maxConcurrentStreams` together; one past that is refused, and may be sent again |
 | `maxHeaderCount` | 100 | number of header fields; `431` when exceeded (HTTP/1; HTTP/2 and HTTP/3 bound the decoded header list by size) |
 | `maxBodySize` | 8 MiB | request body, before and after decompression. Over it, the request is answered `413`, on every protocol. A route can have [its own](#a-body-limit-per-route). The handlers of one HTTP/2 or HTTP/3 connection may hold as much together, 8 MiB by default, before its next request with a body of over 32 KiB, or with one to be decompressed, waits; a larger `h2ConnWindow` / `h3ConnWindow` raises that |
 | `maxWsMessageSize` | 1 MiB | largest inbound WebSocket message; close `1009` over it |
@@ -1856,7 +1856,8 @@ A client that falls more than `maxWsSendBacklog` bytes behind (64 MiB by default
 0 for no limit) is dropped: `onClose` gets code 1006 with a reason that names the
 setting, and what was queued is freed. There is no close frame, as it would have to
 wait behind bytes the client does not take; on HTTP/2 and HTTP/3 only that stream
-is reset. Set the limit to what one slow client may cost you, but above the largest
+is reset. If the client's close frame came first, `onClose` gets the client's code
+instead, and messages from before it that were not handled yet are dropped. Set the limit to what one slow client may cost you, but above the largest
 message or burst you send at once. On HTTP/3 it also bounds what the client has not
 acknowledged, which has to be kept: at twice the setting, or 16 MiB over it if that is
 more, the client is dropped too. The pings of a client that is behind get one

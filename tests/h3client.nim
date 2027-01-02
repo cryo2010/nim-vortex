@@ -20,7 +20,8 @@ type
     reset*: int64                ## the code of a RESET_STREAM, -1 without one
 
 proc cConnect(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_connect", cdecl.}
-proc cBegin(port: cint, window, uniWindow: uint64, alpn: cint): pointer {.importc: "h3c_begin", cdecl.}
+proc cBegin(port: cint, window, uniWindow: uint64, alpn, idle: cint): pointer
+  {.importc: "h3c_begin", cdecl.}
 proc cCopies(p: pointer, n: cint) {.importc: "h3c_copies", cdecl.}
 proc cPathLimit(p: pointer, n: csize_t): csize_t {.importc: "h3c_path_limit", cdecl.}
 proc cStateless(p: pointer): cint {.importc: "h3c_stateless", cdecl.}
@@ -38,6 +39,7 @@ proc cSend(p: pointer, id: clonglong, data: cstring, n: csize_t, fin: cint)
 proc cAbandon(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_abandon", cdecl.}
 proc cResetOurs(p: pointer, id: clonglong, code: culonglong) {.importc: "h3c_reset_ours", cdecl.}
 proc cLeave(p: pointer, code: culonglong) {.importc: "h3c_leave", cdecl.}
+proc cSent(p: pointer): uint64 {.importc: "h3c_sent", cdecl.}
 proc cInLen(p: pointer, id: clonglong): csize_t {.importc: "h3c_in_len", cdecl.}
 proc cIn(p: pointer, id: clonglong): pointer {.importc: "h3c_in", cdecl.}
 proc cFin(p: pointer, id: clonglong): cint {.importc: "h3c_fin", cdecl.}
@@ -60,7 +62,8 @@ proc varint*(v: uint64): string =
 proc frame*(kind: uint64, payload: string): string =
   varint(kind) & varint(uint64(payload.len)) & payload
 
-proc prefixed(first: uint8, bits, v: int): string =
+proc prefixed*(first: uint8, bits, v: int): string =
+  ## An integer of QPACK's (RFC 9204 4.1.1), with what is before it in the first byte.
   let mask = (1 shl bits) - 1
   if v < mask: return $char(first or uint8(v))
   result.add char(first or uint8(mask))
@@ -105,10 +108,12 @@ proc openUni*(c: H3Raw): int64 = cOpen(c.p, 1)
 proc closed*(c: H3Raw): int64 = cClosed(c.p)
   ## The code the server closed the connection with, -1 while it is open.
 
-proc h3Begin*(port: int, window = 0, uniWindow = 1 shl 20): H3Raw =
+proc h3Begin*(port: int, window = 0, uniWindow = 1 shl 20, alpn = 1, idle = 60): H3Raw =
   ## Like h3Connect, but nothing is sent yet. `poll` does the handshake; the control
-  ## stream is the caller's business.
-  result = H3Raw(p: cBegin(cint(port), uint64(window), uint64(uniWindow), 1), control: -1)
+  ## stream is the caller's business. `alpn`: 0 offers no protocol, 2 another than h3.
+  ## `idle`: its max_idle_timeout, in seconds.
+  result = H3Raw(p: cBegin(cint(port), uint64(window), uint64(uniWindow), cint(alpn),
+                           cint(idle)), control: -1)
   doAssert result.p != nil
 
 proc poll*(c: H3Raw, ms = 10) = discard cPoll(c.p, cint(ms))
@@ -143,7 +148,7 @@ proc abandon*(c: H3Raw, id: int64, code = 0x10c) =
 proc h3Knock*(port: int, copies = 1): H3Raw =
   ## A client that sends its first packet, `copies` of it. It goes on with the
   ## handshake if it is driven.
-  result = H3Raw(p: cBegin(cint(port), 0, 1 shl 20, 1))
+  result = H3Raw(p: cBegin(cint(port), 0, 1 shl 20, 1, 60))
   doAssert result.p != nil
   cCopies(result.p, cint(copies))
   discard cPoll(result.p, 0)
@@ -207,6 +212,8 @@ proc received*(c: H3Raw, id: int64): string =
   if result.len > 0: copyMem(addr result[0], cIn(c.p, id), result.len)
 
 proc receivedLen*(c: H3Raw, id: int64): int = int(cInLen(c.p, id))
+proc sentLen*(c: H3Raw): int = int(cSent(c.p))
+  ## Bytes that went out on all streams. What waits for the server's window is not in it.
 proc ended*(c: H3Raw, id: int64): bool = cFin(c.p, id) != 0
   ## Has the server ended the stream?
 proc grow*(c: H3Raw, id: int64, n: int) = cGrow(c.p, id, uint64(n))

@@ -1,0 +1,17 @@
+@GET /stream1 HTTP/1.1
+Host: a
+
+HEAD /large HTTP/1.1
+Host: a
+
+POST /b HTTP/1.1
+Host: a
+Transfer-Encoding: chunked
+
+5
+hello
+0
+
+GET /abort HTTP/1.1
+Host: a
+

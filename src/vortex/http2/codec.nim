@@ -140,14 +140,14 @@ type
     # (RFC 9113 5.1, h2spec 5.1). Bounded FIFO so it cannot grow without limit.
     earlyClosed*: HashSet[uint32]
     earlyClosedQ*: Deque[uint32]
-    # Streams the SERVER reset with RST_STREAM(NO_ERROR) after a complete
-    # response while the client was still sending (completeStream, #404), each
+    # Streams the SERVER reset while the client was still sending: after a
+    # complete response (completeStream, #404), for an error, or refused. Each is
     # mapped to the stream receive window the client still held at that moment.
     # RFC 9113 5.1 has an endpoint that sent RST_STREAM ignore the frames it
     # then receives on the stream for a while, so late DATA on these ids is
     # dropped silently (connection credit returned, no reply, no budget charge)
     # until it overruns that window. Kept apart from earlyClosed, which also
-    # holds ids the CLIENT reset or the server refused: DATA on those still
+    # holds ids the CLIENT reset: DATA on those still
     # draws RST_STREAM(STREAM_CLOSED) (h2spec 5.1). Bounded FIFO, like
     # earlyClosed: that bound is the RFC's "limited period".
     serverReset*: Table[uint32, int]
@@ -457,8 +457,8 @@ proc creditConn(h2: H2Conn, c: ptr Connection, n: int) {.gcsafe, raises: [].}
 
 const refuseSilent = high(uint32)
   ## handleHeaders refusal sentinel: decode the block, dispatch nothing, and
-  ## send no RST_STREAM (a trailer section on a stream we reset after its
-  ## complete response, #404). Not a valid error code on the wire.
+  ## send no RST_STREAM (a trailer section on a stream we have reset, #404). Not a
+  ## valid error code on the wire.
 
 const maxEarlyClosed = 256
   ## Cap on remembered server-early-closed stream ids (bounds the racing-frame
@@ -488,12 +488,13 @@ proc recordEarlyClosed(h2: H2Conn, sid: uint32) {.raises: [].} =
     h2.earlyClosed.excl h2.earlyClosedQ.popFirst()
 
 proc recordServerReset(h2: H2Conn, sid: uint32, window: int) {.raises: [].} =
-  ## Remember that we reset `sid` with RST_STREAM(NO_ERROR) after its complete
-  ## response, with `window` bytes of stream receive window still granted to the
-  ## client (#404). FIFO-bounded at maxEarlyClosed like recordEarlyClosed; an id
-  ## consumed early (absorbAfterReset, END_STREAM or an overrun) leaves a stale
-  ## queue slot whose eviction is a no-op `del`. Ids are never reused, so an id
-  ## is recorded at most once.
+  ## Remember that we reset `sid` while the client was still sending, with `window`
+  ## bytes of stream receive window still granted to it (#404). A stream whose last
+  ## frame is the one in error may be in here too, and needs it not: that costs this
+  ## connection a slot, no more. FIFO-bounded at maxEarlyClosed like
+  ## recordEarlyClosed; an id consumed early (absorbAfterReset, END_STREAM or an
+  ## overrun) leaves a stale queue slot whose eviction is a no-op `del`. Ids are
+  ## never reused, so an id is recorded at most once.
   if sid in h2.serverReset: return
   h2.serverReset[sid] = max(window, 0)
   h2.serverResetQ.addLast sid
@@ -502,7 +503,7 @@ proc recordServerReset(h2: H2Conn, sid: uint32, window: int) {.raises: [].} =
 
 proc absorbAfterReset(h2: H2Conn, sid: uint32, length: int,
                       endStream: bool): bool {.raises: [].} =
-  ## Late DATA on a stream we reset after its complete response (#404): true
+  ## Late DATA on a stream we reset (#404): true
   ## means drop the frame silently (RFC 9113 5.1). The frame is charged against
   ## the stream window the client held at reset, so the drop is bounded by
   ## exactly what it was allowed to send; one that overruns it is a flow-control
@@ -555,14 +556,18 @@ proc stopAwaiting(h2: H2Conn, st: var H2Stream) {.inline.} =
     st.awaitsClient = false
     dec h2.awaitingClientStreams
 
+proc stopInput(h2: H2Conn, st: var H2Stream) {.inline.} =
+  ## Drop this stream from inputStreams. Idempotent.
+  if st.takesInput:
+    st.takesInput = false
+    dec h2.inputStreams
+
 proc noteEndStream(h2: H2Conn, st: var H2Stream) {.inline.} =
   ## The client half-closed this stream: it no longer awaits client bytes, so it
   ## drops out of awaitingClientStreams (#339). Idempotent.
   st.endStreamSeen = true
   stopAwaiting(h2, st)
-  if st.takesInput:
-    st.takesInput = false
-    dec h2.inputStreams
+  stopInput(h2, st)
 
 proc attachWs(h2: H2Conn, st: var H2Stream, w: WsConn) =
   ## The stream is an accepted WebSocket from here on. It has no request body
@@ -714,6 +719,8 @@ proc resetStream(h2: H2Conn, c: ptr Connection, sid: uint32, err: uint32) =
   if h2.gone(c): return
   if sid != 0 and sid <= h2.lastStreamId:
     c.wbuf.addRstStream(sid, err)
+  h2.streams.withValue(sid, st):
+    if not st.endStreamSeen: h2.recordServerReset(sid, st.recvRemaining)
   h2.teardownStream(c, sid)
 
 proc noteReset(h2: H2Conn, c: ptr Connection) =
@@ -883,8 +890,8 @@ proc noteIdleFrame(h2: H2Conn, c: ptr Connection) =
   ## credits for exactly that shape). A PING is paid for in the same way.
   ##
   ## This is the charge for an update that unblocked nothing. An update that
-  ## unblocks a *sliver* is charged by isWindowDribble instead, straight to the
-  ## budget.
+  ## unblocks a *sliver* of a stream is charged by isWindowDribble instead, straight
+  ## to the budget.
   if h2.frameCredit > 0:
     dec h2.frameCredit
   else:
@@ -2124,6 +2131,7 @@ proc refuseBody(h2: H2Conn, c: ptr Connection, sid: uint32) =
   let counts = st.started and not st.rs.responded
   st.resetCounted = counts
   st.bodyRefused = true
+  h2.stopInput(st)                   # what still comes is dropped, window or not
   h2.unreserve(c, st)
   st.body.setLen(0)
   h2.answerOver(c, sid, Http413)
@@ -2416,8 +2424,8 @@ proc handleData(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
   var withheld = 0               # of the connection's credit, see below
   if sid notin h2.streams and
       h2.absorbAfterReset(sid, fh.length, (fh.flags and flagEndStream) != 0):
-    # We reset this stream with NO_ERROR after its complete response, and the
-    # client is still within the window it held: ignore the frame (RFC 9113
+    # We reset this stream while the client was sending, and the client is still
+    # within the window it held: ignore the frame (RFC 9113
     # 5.1, #404). Its connection credit is returned eagerly below. An empty one
     # takes nothing from that window, so the control-frame budget bounds those.
     if fh.length == 0: h2.noteControlFrame(c)
@@ -2634,8 +2642,8 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     # else: trailers (allowed); the deprecated priority flag is ignored
   elif sid <= h2.lastStreamId:
     if sid in h2.serverReset:
-      # We reset this stream with NO_ERROR after its complete response (#404)
-      # and this is the client's racing trailer section: RFC 9113 5.1 has it
+      # We reset this stream while the client was sending (#404), and this is
+      # its racing trailer section: RFC 9113 5.1 has it
       # ignored. Decode the block (HPACK sync) but neither reply nor charge
       # the budget, and end the tolerance: a trailer section is the client's
       # last frame on the stream.
@@ -2674,7 +2682,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # RST_STREAM to minimally process and discard those frames (updating the
       # header-compression state for a HEADERS among them) for a period, not to
       # treat them as a violation. Record the id so the racing trailer section
-      # takes the earlyClosed branch above (decode, then RST_STREAM) instead of
+      # takes the serverReset branch above (decode, then silence) instead of
       # a GOAWAY that aborts every other request on the connection -- the
       # HEADERS flavour of the pipelined-frame teardown in #233. An END_STREAM
       # refusal needs no tolerance: the client has nothing left to send, so a
@@ -2685,6 +2693,7 @@ proc handleHeaders(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
       # record would hand a peer a free way to churn the 256-slot ring and evict
       # the genuinely server-early-closed ids whose tolerance #239 is about.
       h2.recordEarlyClosed(sid)
+      h2.recordServerReset(sid, h2.streamRecvWindow)
     if refuseErr == 0:
       h2.streams[sid] = H2Stream(
         sendWindow: h2.peerInitialWindow,
@@ -2865,24 +2874,18 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     let wasBlocked = h2.connSendWindow <= 0
     h2.connSendWindow += int32(inc32)
     h2.connWindowTop = max(h2.connWindowTop, h2.connSendWindow)
-    # A sliver of connection window handed to a stream that is waiting on it is
-    # a data dribble: charge it to the budget before the scheduler pass it
-    # forces, so the 1-byte DATA frames cannot pay for themselves (#234).
-    # Unless it is so little that the stream goes on waiting (tinyWindow): then
-    # it is one more update that unblocked nothing, and a client that returns
-    # credit for each small frame owes us that one.
+    # So little that the streams go on waiting (tinyWindow) is one more update that
+    # unblocked nothing, and a client that returns credit for each small frame owes
+    # us that one. A data dribble (isWindowDribble, #234) is always as little as that.
     let tiny = h2.backlogStreams > 0 and
                tinyWindow(h2.connSendWindow, h2.connWindowTop)
-    let dribble = not tiny and isWindowDribble(int(inc32), int(h2.connSendWindow),
-                                               h2.backlogStreams > 0)
     if tiny: h2.noteIdleFrame(c)
-    elif dribble: h2.noteControlFrame(c)
     if c.closing: return
     if h2.h2NextUrgency() >= 0 or (wasBlocked and h2.connSendWindow > 0):
       # The connection window moved: run a scheduler pass. The ready-queue
       # already holds the stream-sendable streams, so no scan is needed.
       h2.h2Schedule(c)
-    elif not dribble and not tiny:
+    elif not tiny:
       # Unblocked nothing: the normal shape of a legitimate client's flow
       # control on a long download (the connection window is wide open, so the
       # credit it returns never unblocks anything), but also the shape of a
@@ -3247,7 +3250,7 @@ proc h2CheckCounters*(c: ptr Connection) =
       heads += st.headHeld
       if st.dispatched and st.bufferedCounted > 0: inc queued
       if (st.isWsConnect or st.rs.reqStreaming) and st.headersDone and
-          not st.endStreamSeen: inc inputs
+          not st.endStreamSeen and not st.bodyRefused: inc inputs
     for life in c.ending: heads += life.headHeld
     assert heads == c.headBytes,
       "h2 headBytes drift: " & $c.headBytes & " vs " & $heads

@@ -10,11 +10,16 @@ when not defined(plainHttp):
   import ./h3client
   let certs = makeCertPair("vortex_sse_download_")
 
-const size = 3_000_000
+const
+  size = 3_000_000
+  longer = 8 * size              ## so that the events have time: a megabyte more may well
+                                 ## have come before the server answers them
 
 let app = newVortex()
 app.get("/big", proc (req: Request, res: Response) {.gcsafe.} =
   res.send(Http200, repeat('x', size)))
+app.get("/longer", proc (req: Request, res: Response) {.gcsafe.} =
+  res.send(Http200, repeat('x', longer)))
 app.get("/events", proc (req: Request, res: Response) {.gcsafe.} =
   let s = res.sse()
   s.send("first")
@@ -59,14 +64,14 @@ suite "events beside a download":
     var tls = app.start(0, config = initVortexConfig(numThreads = 1,
       certFile = certs.cert, keyFile = certs.key))
 
-    proc race(path, events, download: string): bool =
+    proc race(path, events, download: string, size = size): bool =
       ## Did anything arrive of `path` before the download was over?
       let c = h3Connect(int(tls.port))
       proc req(path, priority: string): string =
         headers(request("GET", path,
           if priority.len > 0: @[("priority", priority)] else: @[]))
-      let big = c.start(req("/big", download))
-      check c.waitFor(10, c.received(big).len > size div 8)
+      let big = c.start(req(if size == longer: "/longer" else: "/big", download))
+      check c.waitFor(10, c.received(big).len > 375_000)
       let id = c.start(req(path, events))
       check c.waitFor(10, c.received(id).len > 0 or c.received(big).len >= size)
       result = c.received(big).len < size div 2
@@ -75,10 +80,10 @@ suite "events beside a download":
       c.close()
 
     test "HTTP/3":
-      check race("/events", "", "")
-      check race("/events", "u=3, i", "")
-      check race("/events", "u=3, i", "u=3, i")
-      check race("/events", "u=1", "")
+      check race("/events", "", "", longer)
+      check race("/events", "u=3, i", "", longer)
+      check race("/events", "u=3, i", "u=3, i", longer)
+      check race("/events", "u=1", "", longer)
 
     test "HTTP/3: what the client says of their urgency still counts":
       check not race("/events", "u=5", "")

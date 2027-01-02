@@ -12,6 +12,7 @@ include ./h3harness
 type
   Gate = ref object                 ## a UDP socket that stands for an address
     fd: SocketHandle
+    inner: SocketHandle             ## the same towards a server with IPv6, or invalid
     port: int
     toServer, toClient: int         ## bytes
     reached, answered: bool         ## the client got something sent there, and then wrote
@@ -22,11 +23,19 @@ var gates: seq[Gate]
 proc newGate(): Gate =
   let was = udpPort
   result = Gate(fd: newUdp())
+  result.inner = if dualStack: newUdp6(false) else: osInvalidSocket
   result.port = udpPort
   udpPort = was
   gates.add result
 
 proc sendTo(g: Gate, port: int, data: string) =
+  if g.inner != osInvalidSocket and port == udpPort:
+    var to = Sockaddr_in6(sin6_family: TSa_Family(posix.AF_INET6),
+                          sin6_port: posix.htons(uint16(port)), sin6_addr: in6addr_loopback)
+    let p = if data.len > 0: unsafeAddr data[0] else: nil
+    discard posix.sendto(g.inner, p, data.len, 0, cast[ptr SockAddr](addr to),
+                         SockLen(sizeof(to)))
+    return
   var to = Sockaddr_in(sin_family: TSa_Family(posix.AF_INET),
                        sin_port: posix.htons(uint16(port)))
   to.sin_addr.s_addr = posix.htonl(INADDR_LOOPBACK)
@@ -39,9 +48,12 @@ proc receive(g: Gate, port: var int): string =
   var buf {.noinit.}: array[4096, char]
   var at: Sockaddr_in
   var size = SockLen(sizeof(at))
-  let n = posix.recvfrom(g.fd, addr buf[0], buf.len, 0, cast[ptr SockAddr](addr at), addr size)
+  var n = posix.recvfrom(g.fd, addr buf[0], buf.len, 0, cast[ptr SockAddr](addr at), addr size)
+  if n > 0: port = int(posix.ntohs(at.sin_port))
+  elif g.inner != osInvalidSocket:                # nobody else knows its port
+    n = posix.recv(g.inner, addr buf[0], buf.len, 0)
+    port = udpPort
   if n <= 0: return
-  port = int(posix.ntohs(at.sin_port))
   result = newString(n)
   copyMem(addr result[0], addr buf[0], n)
 
@@ -54,6 +66,9 @@ fuzzMain:
   if (opts and 1) != 0: config.maxConnections = 3
   newRun()
   let bothWays = (opts and 2) != 0             # disturb what the server sends as well
+  # The clients behind the gates come with IPv6, and the last one with IPv4 all the same.
+  dualStack = (opts and 4) != 0
+  let idle = if (opts and 8) != 0: 10 else: 60 # so short that the server has to keep it alive
   gates.setLen 0
 
   var main, elsewhere, stranger: Gate
@@ -67,6 +82,7 @@ fuzzMain:
   var started = false
   var calm = false                                # nothing is disturbed any more
   var calmAt = 0
+  var leaving = 0                                 # the pass in which the others went
   var useElsewhere, moved = false
 
   proc deliver(d: Datagram) =
@@ -130,7 +146,9 @@ fuzzMain:
       stranger.toServer += data.len
       stranger.sendTo(udpPort, data)
     of 3:                                         # a first packet, and no more
-      if knocks.len < 6: knocks.add h3Begin(stranger.port)
+      # One of them speaks another protocol and one says none, which fails the handshake.
+      if knocks.len < 6:
+        knocks.add h3Begin(stranger.port, alpn = [1, 1, 2, 0, 1, 2][knocks.len], idle = idle)
     of 4:
       if first.len > 0:                           # the client's own, from another address
         let g = if c.chance(2): stranger else: main
@@ -194,7 +212,7 @@ fuzzMain:
       main = newGate()
       elsewhere = newGate()
       stranger = newGate()
-      client = h3Begin(main.port)
+      client = h3Begin(main.port, idle = idle)
       return true
     drive()
     if client.handshaked and not started:
@@ -214,8 +232,16 @@ fuzzMain:
     if fresh == nil and client.closed == -1 and not settled() and passes < calmAt + 2500:
       return true
     if fresh == nil:
-      # Room for it under maxConnections: the others have gone by then.
-      if (opts and 1) != 0: fuzzNs += 200_000_000_000
+      if (opts and 1) != 0:
+        # Room for it under maxConnections: the others have to go first. They are not to
+        # send their first packet again, which would take the place once more, and what
+        # they have sent has to arrive before their time is over.
+        if leaving == 0:
+          for k in knocks: k.close()
+          knocks.setLen 0
+          leaving = passes
+        if passes == leaving + 10: fuzzNs += 200_000_000_000
+        if passes < leaving + 20: return true
       fresh = h3Begin(udpPort)
       calmAt = passes
       return true
@@ -242,4 +268,6 @@ fuzzMain:
   for k in knocks: k.close()
   client.close()
   fresh.close()
-  for g in gates: discard posix.close(cint(g.fd))
+  for g in gates:
+    discard posix.close(cint(g.fd))
+    if g.inner != osInvalidSocket: discard posix.close(cint(g.inner))

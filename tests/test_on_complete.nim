@@ -12,6 +12,7 @@ const
 let dir = getTempDir() / ("vortex_hooks_" & $getCurrentProcessId())
 createDir dir
 let filePath = dir / "big.bin"
+let cutBegun = dir / "begun"          ## there once the handler of /cut runs
 writeFile(filePath, repeat('f', fileLen))
 proc servedFile(): string =
   getTempDir() / ("vortex_hooks_" & $getCurrentProcessId()) / "big.bin"
@@ -81,6 +82,7 @@ proc app(): Router =
     cutReq = req
     if req.query.hasKey("head"): res.sendHead(Http200, "text/plain")
     req.onBody(proc (chunk: openArray[char], last: bool) {.gcsafe.} = discard)
+    {.cast(gcsafe).}: writeFile(cutBegun, "")
   r.post("/cut", cut, streaming = true)
   r.post("/cut-limited", cut, streaming = true, maxBodySize = 100_000)
   r.get("/cut-hook", proc (req: Request, res: Response) {.gcsafe.} =
@@ -371,7 +373,11 @@ suite "onComplete over HTTP/2":
       f = ""
       f.addRequest(7, fields("GET", "/big"))       # past the initial window
       c.sendRaw f
-      sleep 200
+      var arrived = 0
+      while arrived < 65507:
+        let frames = c.readFrames(5000, maxFrames = 1)
+        if frames.len == 0: break
+        if frames[0].typ == uint8(ftData): arrived += frames[0].payload.len
       check reported() == 0
       c.close()
       let i = take1()
@@ -498,7 +504,9 @@ else:
         # More than was declared is an error of the stream: the server's doing. The
         # excess comes once the handler has the request, as one refused before it
         # is dispatched has no route to report.
-        discard execCmdEx("(printf 12345; sleep 1; cat " & filePath & ") | " & h3 &
+        removeFile(cutBegun)
+        discard execCmdEx("(printf 12345; n=0; while [ ! -e " & cutBegun &
+          " ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n+1)); done; cat " & filePath & ") | " & h3 &
           " -sk --http3-only -m 20 -H 'Content-Length: 5' -X POST -T - '" & u &
           "/cut'")
         check take1().line == "POST /cut /cut 0 0 HTTP/3 aborted"

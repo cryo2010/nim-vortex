@@ -1,0 +1,15 @@
+PUT /a HTTP/1.1
+Host: a
+
+DELETE /a HTTP/1.1
+Host: a
+
+PATCH /a HTTP/1.1
+Host: a
+
+TRACE /a HTTP/1.1
+Host: a
+
+HEAD /a HTTP/1.1
+Host: a
+

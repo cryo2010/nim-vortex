@@ -1,6 +1,6 @@
 import std/[json, monotimes, strutils, times, unicode, unittest]
 import vortex
-import ../src/[apierror, observe, secrets, validation]
+import ../src/[apierror, jsonlog, observe, secrets, validation]
 
 template status(body: untyped): int =
   var s = 0
@@ -56,6 +56,21 @@ suite "validation":
     check status(parseIdempotencyKey("a".repeat(129))) == 400
     check isOrderId("ord_0123456789abcdef01234567")
     check not isOrderId("ord_0123456789ABCDEF01234567")
+
+suite "log":
+  test "bytes that are not UTF-8 are escaped one by one":
+    # A surrogate, a form that is too long, above U+10FFFF, cut short.
+    for bad in ["\xED\xA0\x80", "\xE0\x80\x80", "\xF0\x80\x80\x80", "\xF4\x90\x80\x80",
+                "\xF5\x90\x90\x90", "\xC3"]:
+      var line: string
+      line.addJson "a" & bad
+      var want = "\"a"
+      for c in bad: want.add "\\u00" & toHex(ord(c), 2)
+      check line == want & "\""
+  test "UTF-8 stays as it is":
+    var line: string
+    line.addJson "h\u00e9 \u20ac \u{1F600}"
+    check line == "\"h\u00e9 \u20ac \u{1F600}\""
 
 suite "secrets":
   test "passwords":

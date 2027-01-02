@@ -382,6 +382,40 @@ suite "chunked":
     check res == prComplete
     check body == "abc"
 
+  test "a trailer section over maxHeaderSize is a 431, whole and in pieces":
+    const head = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+    const line = "X-T: " & repeat('v', 43) & "\r\n"        # 50 bytes
+    for (lines, want) in [(3, prComplete), (4, prComplete), (5, prError)]:
+      # The last one has a name that is dropped, which counts all the same.
+      let data = head & "3\r\nabc\r\n0\r\n" & line.repeat(lines - 1) &
+                 "Trailer: " & repeat('v', 39) & "\r\n\r\n"
+      for (res, p, _) in [parseAll(data, limits(maxHeaderSize = 201)),
+                          parseByByte(data, limits(maxHeaderSize = 201))]:
+        check res == want
+        if res == prError: check p.errorStatus == Http431
+        else: check p.trailers.len == lines - 1
+
+  test "the trailers stay right when the chunks before them are dropped":
+    var data = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" &
+               "3\r\nabc\r\n0\r\nX-A: one\r\n"
+    var p: RequestParser
+    var body = ""
+    p.reset(0)
+    check p.parse(data, data.len, limits(), body) == prNeedMore
+    for more in ["X-B: two\r\n", "\r\n"]:
+      let (start, size) = p.dropParsedBody()
+      data.delete(start ..< start + size)
+      data.add more
+      discard p.parse(data, data.len, limits(), body)
+    check p.parse(data, data.len, limits(), body) == prComplete
+    check p.pos == data.len
+    check "abc" notin data
+    var got: seq[string]
+    for t in p.trailers:
+      got.add data.substr(t.nameStart, t.nameStart + t.nameLen - 1) & "=" &
+              data.substr(t.valStart, t.valStart + t.valLen - 1)
+    check got == @["X-A=one", "X-B=two"]
+
   test "chunked over limit":
     let data = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" &
                "FFFFF\r\n"

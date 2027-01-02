@@ -5,7 +5,7 @@
 ## h3 twin of the outbound half is in test_http3.nim, and test_streaming.nim
 ## covers the ordinary res.trailers delivery.
 
-import std/[unittest, net, strutils, httpcore]
+import std/[unittest, net, os, strutils, httpcore]
 import vortex/[settings, request, server, routing]
 import vortex/http2/frames
 import ./h2client
@@ -71,6 +71,49 @@ suite "req.trailers over HTTP/1.1 (chunked)":
     # req.trailers holds just X-Checksum (count 1) and never Content-Length.
     check bodyOf(chunkedPost("X-Checksum: ok\r\nContent-Length: 99\r\n")) ==
       "ok|true|1|X-Checksum"
+
+suite "a large trailer section over HTTP/1.1":
+  # Small limits, so that the receive buffer is full before the request is complete: once
+  # with what the trailers may take, and once with the framing of the chunks, which has to
+  # go for the rest to fit.
+  const layouts = [(buffer: 1200, chunk: "1\r\nb\r\n"),
+                   (buffer: 8192, chunk: "1;" & repeat('e', 60) & "\r\nb\r\n")]
+
+  proc post(port: Port, chunk: string, trailerBytes, piece: int): string =
+    ## A head of 900 bytes, a body of 100 such chunks, and trailers of that size.
+    var data = "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" &
+               "Transfer-Encoding: chunked\r\nX-Pad: "
+    data.add repeat('p', 896 - data.len) & "\r\n\r\n" & chunk.repeat(100) & "0\r\n"
+    data.add "X-Checksum: ok\r\n"
+    for i in 1 ..< (trailerBytes - 16) div 50: data.add "X-T: " & repeat('v', 43) & "\r\n"
+    data.add "\r\n"
+    let s = newSocket()
+    defer: s.close()
+    s.connect("127.0.0.1", port)
+    for i in countup(0, data.len - 1, piece):
+      s.sendAll data.substr(i, i + piece - 1)
+      if piece < data.len: sleep 2
+    while true:
+      let got = s.recv(65536, timeout = 5000)
+      if got.len == 0: break
+      result.add got
+
+  for (buffer, chunk) in layouts:
+    var small = newVortex(rt.toHandler, initVortexConfig(
+      numThreads = 1, maxHeaderSize = 1000, maxBodySize = 100,
+      initialBufferSize = buffer)).start(0)
+
+    test "one within maxHeaderSize arrives, however it is cut (buffer " & $buffer & ")":
+      for piece in [100_000, 500, 97]:
+        let got = post(small.port, chunk, 900, piece)
+        check got.startsWith("HTTP/1.1 200")
+        check bodyOf(got).startsWith("ok|true|17|X-Checksum")
+
+    test "one over it gets a 431 (buffer " & $buffer & ")":
+      for piece in [100_000, 500]:
+        check post(small.port, chunk, 1200, piece).startsWith("HTTP/1.1 431")
+
+    small.close()
 
 suite "req.trailers over HTTP/2 (trailing HEADERS)":
   test "a trailer HEADERS frame after DATA reaches req.trailers":

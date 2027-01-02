@@ -18,8 +18,8 @@ proc get(r: Reply, name: string): string =
   for (n, v) in r.fields:
     if cmpIgnoreCase(n, name) == 0: return v
 
-proc readReplies(wire: string, ended: bool): tuple[replies: seq[Reply], rest: string] =
-  ## A strict client: what it cannot read is a finding.
+proc readReplies(wire: string, ended: bool, heads = false): tuple[replies: seq[Reply], rest: string] =
+  ## A strict client: what it cannot read is a finding. `heads`: it has sent a HEAD.
   var at = 0
   proc line(at: var int): string =
     let e = wire.find("\r\n", at)
@@ -48,7 +48,9 @@ proc readReplies(wire: string, ended: bool): tuple[replies: seq[Reply], rest: st
       at = p
       continue
     let seqText = r.get("x-seq")
-    let headOnly = seqText.len > 0 and answers[parseInt(seqText)].meth == HttpHead
+    # Of a request that vortex refuses there is no record. No error text begins like this.
+    let headOnly = if seqText.len > 0: answers[parseInt(seqText)].meth == HttpHead
+                   else: heads and wire.continuesWith("HTTP/1.1 ", p)
     if headOnly or r.status in [204, 304, 101]: r.whole = true
     elif r.get("transfer-encoding") == "chunked":
       doAssert r.get("content-length") == "", "both framings"
@@ -100,10 +102,16 @@ const canary = "GET /canary HTTP/1.1\r\nHost: canary\r\n\r\n"
 
 proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
   newRun()
+  tracks = (options and 16384) != 0
+  holds = (options and 32768) != 0
   var client, other: Client
   var quiet = 0
   let small = (options and 1) != 0
   let leaves = (options and 2) != 0             # half closes when it has sent all
+  let breaksOff = leaves and small and (options and 8192) != 0     # or is gone then
+  let idles = tracks and holds                  # says nothing for a long time at the end
+  var leaps = 0
+  var closed = false                            # before the shutdown
   serve(config, app, bodyAsItComes, proc (): bool =
     if passes == 1:
       client = newClient(if small: 3000 else: high(int))
@@ -114,11 +122,30 @@ proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
     if passes == 2 and small: smallBuffers()
     client.pass()
     other.pass()
-    if leaves and client.toSend.len == 0: client.halfClose()
+    if client.toSend.len == 0:
+      if breaksOff: client.close()
+      elif leaves: client.halfClose()
     if client.moved or other.moved or working(): quiet = 0
     else: inc quiet
-    quiet < quietPasses)
-  let (replies, rest) = readReplies(client.got, client.ended)
+    if quiet < quietPasses: return true
+    closed = client.ended
+    if not idles or leaps == 2: return false
+    inc leaps
+    seconds = 14                                # longer than any of the timeouts
+    quiet = 0
+    true)
+  checkCompleted(config.compress)
+  let (canaries, _) = readReplies(other.got, other.ended)
+  doAssert canaries.len == 1 and canaries[0].status == 200 and canaries[0].body == "ok",
+    "the other client was not served"
+  if breaksOff:
+    other.close()
+    return Seen(limited: true)
+  let (replies, rest) = readReplies(client.got, client.ended, "HEAD " in pieces.join)
+  if idles:
+    var talks = false                           # a WebSocket gets pings
+    for r in replies: talks = talks or r.status == 101
+    doAssert closed or talks, "a connection that nothing happens on is never closed"
   var last = -1
   for r in replies:
     let tag = r.get("x-seq")
@@ -133,9 +160,6 @@ proc converse(config: VortexConfig, pieces: seq[string], options: int): Seen =
           let body = if r.get("content-encoding") == "gzip": gunzip(r.body, 1_000_000).data
                      else: r.body
           doAssert body == a.body, "a body that the application did not send: " & a.target
-  let (canaries, _) = readReplies(other.got, other.ended)
-  doAssert canaries.len == 1 and canaries[0].status == 200 and canaries[0].body == "ok",
-    "the other client was not served"
   # Nobody answers later than now, so what is finished must have arrived.
   if not client.ended and replies.len == 0 and rest.len > 0:
     doAssert false, "half a response head: " & rest
@@ -173,7 +197,15 @@ fuzzMain:
     proxyProtocol = if (opts and 512) != 0: ProxyProtocol.Optional
                     else: ProxyProtocol.Disabled,
     decompressRequest = (opts and 1024) != 0,
-    compress = (opts and 2048) != 0)
+    compress = (opts and 2048) != 0,
+    # The client is a proxy then, and says who is behind it.
+    trustedProxies = if (opts and 4096) != 0: @["127.0.0.0/8", "10.0.0.0/8", "2001:db8::/32"]
+                     else: @[],
+    forwardedHeaders = if (opts and 8192) != 0: ForwardedHeaders.Forwarded
+                       else: ForwardedHeaders.XForwarded)
+  if (opts and 49152) == 49152:
+    for t in [addr config.responseTimeout, addr config.headerTimeout, addr config.bodyTimeout,
+              addr config.keepAliveTimeout, addr config.writeTimeout]: t[] = 10
   let whole = converse(config, @[wire], opts)
   var pieces: seq[string]
   for piece in wire.slices(splitSeed(wire)): pieces.add piece

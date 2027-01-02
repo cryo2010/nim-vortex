@@ -270,6 +270,7 @@ type
     idleSince: int64        ## nowSec from which keepAliveTimeout counts
     opened, openedSeen: int ## request streams so far, and at the last h3SweepIdle
     finalGoaway: bool       ## final GOAWAY (nghttp3_conn_shutdown) sent
+    drainedAt: int64        ## ms, from which h3CloseDue counts; 0: not drained
 
 # One engine + core + UDP fd per loop thread.
 var
@@ -380,6 +381,19 @@ proc h3Drained*(conn: H3Conn): bool =
         vqStreamWriteShut(conn.vq, int64(sid)) == 0: return false
   true
 
+const closeDelayMs = 20
+
+proc h3CloseDue*(conn: H3Conn, nowMs: int64): bool =
+  ## Has it been drained for long enough to close it? What ends the last request may
+  ## be a packet of the client's, and with a close right behind its acknowledgment the
+  ## client can read both at once. curl then reports a transfer that is complete as
+  ## failed (exit code 56).
+  if not conn.h3Drained:
+    conn.drainedAt = 0
+    return false
+  if conn.drainedAt == 0: conn.drainedAt = nowMs
+  nowMs - conn.drainedAt >= closeDelayMs
+
 proc bufferedMax(h3c: H3Conn): int =
   ## As in the h2 codec, as are the four below.
   max(int(gConnWindow), max(gMaxBody, h3c.routeCap))
@@ -440,7 +454,7 @@ const h3NoError = 0x0100'u64                   # RFC 9114 8.1
 proc h3GracefulClose*(conn: H3Conn, code = h3NoError) {.gcsafe.}
 proc h3StreamAbort*(conn: H3Conn, sid: uint64) {.gcsafe.}
 proc h3Goaway*(conn: H3Conn) {.gcsafe.}
-proc h3Shutdown*(conn: H3Conn) {.gcsafe.}
+proc h3Shutdown*(conn: H3Conn): bool {.discardable, gcsafe.}
 
 proc h3Fail*(conn: H3Conn) =
   ## Something raised past the handling of what the application lets escape, which
@@ -537,6 +551,7 @@ proc rejectStream(h3c: H3Conn, usid: uint64, appErr: uint64, counts = true) =
   template st: H3Stream = h3c.streams[usid]
   noteIfClientLeft(h3c, usid, st)
   st.rejected = true
+  h3c.endInput(st)
   h3c.unreserve(st)
   st.rs.responded = true
   st.rs.respStreaming = false
@@ -574,6 +589,7 @@ proc refuseBody(h3c: H3Conn, usid: uint64) =
   # but takes one that was answered in full for a completed request.
   let counts = st.started and not st.rs.responded
   st.refused = true
+  h3c.endInput(st)
   h3c.unreserve(st)                              # (#254)
   st.body.setLen(0)
   h3c.answerOver(usid, Http413)
@@ -1807,13 +1823,15 @@ proc h3Goaway*(conn: H3Conn) =
   conn.goneAway = true
   vqConnGoaway(conn.vq)
 
-proc h3Shutdown*(conn: H3Conn) =
+proc h3Shutdown*(conn: H3Conn): bool {.discardable.} =
   ## Final GOAWAY (RFC 9114 5.2): the definitive last-accepted stream id. Sent
   ## after h3Goaway's notice, once the drain has given in-flight requests a
-  ## chance to finish, so the peer learns the request boundary.
+  ## chance to finish, so the peer learns the request boundary. True if it was not sent
+  ## before.
   if conn.vq == nil or conn.finalGoaway: return
   conn.finalGoaway = true
   vqConnShutdown(conn.vq)
+  true
 
 proc h3GracefulClose*(conn: H3Conn, code = h3NoError) =
   ## Complete a clean shutdown of this connection: flush the final GOAWAY, then

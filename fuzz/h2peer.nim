@@ -18,7 +18,9 @@ type
     resetBy: int64              ## the server's error code, -1: none
     dropped: bool               ## the client reset it
     sentEnd: bool               ## the client sent END_STREAM
-    meth: string
+    meth, path: string
+    sent, declared: int         ## of its body
+    expect: int                 ## the status that the server has to answer with, 0: any
     upload: int64               ## what the client may still send
     pausedBody: bool            ## never given more credit
 
@@ -213,7 +215,10 @@ proc read(p: Peer, got: string) =
     of 3:
       doAssert h.length == 4
       doAssert p.streams.len > 0, "RST_STREAM for an idle stream"
-      if s != nil: s.resetBy = int64(get32(payload, 0))
+      if s != nil:
+        # What is on its way to a stream that the server has reset is to be ignored.
+        doAssert s.resetBy < 0 or not p.fair, "a second RST_STREAM"
+        s.resetBy = int64(get32(payload, 0))
     of 4:
       if (h.flags and 1) != 0:
         doAssert h.length == 0
@@ -270,3 +275,4 @@ proc request(p: Peer, meth, path: string, fields: openArray[(string, string)],
     result.add frame(if i == 0: 1 else: 9, flags, id, piece)
   let s = p.open(id)
   s.meth = meth
+  s.path = path

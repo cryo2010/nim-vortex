@@ -378,8 +378,10 @@ suite "HTTP/2 control-frame budget (#234)":
   test "a new window size that lets nothing go costs no work on the bodies (#579)":
     # Each change used to copy what every stream had waiting.
     const streams = 200
-    var spent: array[2, float]
-    for i, body in ["/open", "/64k"]:
+    var spent = [Inf, Inf]                 # the best of some, on a machine that is busy
+    for round in 0 ..< 10:
+      let i = round and 1
+      let body = ["/open", "/64k"][i]
       var c = newH2TestConn(srvUncapped.port)
       var f = ""
       f.addSettingFrame(uint16(setInitialWindowSize), 0)
@@ -397,7 +399,7 @@ suite "HTTP/2 control-frame budget (#234)":
       c.sendAll(f)
       frames = c.readFrames(20_000, until = proc(fs: seq[Frame]): bool =
         fs.count(ftPing) > 0)
-      spent[i] = cpuTime() - start
+      spent[i] = min(spent[i], cpuTime() - start)
       check frames.count(ftPing) > 0
       c.close()
     checkpoint $spent

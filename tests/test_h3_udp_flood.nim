@@ -97,6 +97,34 @@ when not defined(plainHttp):
       sent.atomicInc(64)
     s.close()
 
+  var plainListener = newSocket()
+  plainListener.bindAddr(Port(0), "127.0.0.1")
+  plainListener.listen()
+  let plainPort = plainListener.getLocalAddr()[1]
+
+  proc answerPlainly(unused: int) {.thread.} =
+    ## A TCP server next to vortex that does nothing else.
+    {.cast(gcsafe).}:
+      while true:
+        var c: Socket
+        try:
+          plainListener.accept(c)
+          c.send("x")
+          c.close()
+        except OSError: return
+
+  proc plainIsServed(): bool =
+    ## Does the host carry any TCP during the flood? On a Mac whose loopback interface
+    ## drops packets it does not, and the test says nothing about vortex.
+    try:
+      let c = newSocket()
+      defer: c.close()
+      c.connect("127.0.0.1", plainPort, timeout = requestBudgetMs)
+      c.recv(1, timeout = requestBudgetMs) == "x"
+    except OSError, TimeoutError: false
+
+  var plain: Thread[int]
+  createThread(plain, answerPlainly, 0)
   var threads = newSeq[Thread[int]](blasters)
 
   suite "a UDP flood does not starve the loop's TCP connections":
@@ -115,13 +143,19 @@ when not defined(plainHttp):
       let (out1, rc) = execCmdEx(curlBin & " -sk --http1.1 -m " &
                                  $curlTimeoutSec & " " & base & "/")
       let elapsedMs = int((epochTime() - t0) * 1000)
+      let served = rc == 0 and elapsedMs < requestBudgetMs
+      let hostCarriesTcp = served or plainIsServed()
       stopFlood.store(true)
       for i in 0 ..< blasters: joinThread(threads[i])
       echo "  flood sent ", sent.load(moRelaxed), " datagrams from ", blasters,
            " threads; request took ", elapsedMs, " ms"
-      check rc == 0
-      check out1.strip() == "tcp alive"
-      check elapsedMs < requestBudgetMs
+      if not hostCarriesTcp:
+        echo "  a plain TCP server is not reached either: nothing to see here"
+        skip()
+      else:
+        check rc == 0
+        check out1.strip() == "tcp alive"
+        check elapsedMs < requestBudgetMs
 
     test "h3 itself still works after the flood":
       # The flood must not have left the engine wedged (every datagram was

@@ -29,7 +29,7 @@ type
 proc setTimeout(c: var H2TestConn, ms: int) =
   c.sock.setRecvTimeout(ms)
 
-proc sendAll*(c: var H2TestConn, data: string) =
+proc sendAll*(sock: Socket, data: string) =
   ## posix send with correct partial-write handling: std/net's `send` re-sends
   ## from offset 0 after a partial write (duplicating bytes on the wire) and then
   ## spins forever if the peer has gone. Use this for anything larger than a
@@ -41,9 +41,11 @@ proc sendAll*(c: var H2TestConn, data: string) =
   let noSig = when defined(linux): MSG_NOSIGNAL else: cint(0)
   var off = 0
   while off < data.len:
-    let n = posix.send(c.sock.getFd, unsafeAddr data[off], data.len - off, noSig)
+    let n = posix.send(sock.getFd, unsafeAddr data[off], data.len - off, noSig)
     if n <= 0: return
     off += n
+
+proc sendAll*(c: var H2TestConn, data: string) = c.sock.sendAll(data)
 
 proc sendRaw*(c: var H2TestConn, data: string) = c.sendAll(data)
 

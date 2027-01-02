@@ -525,7 +525,7 @@ answers as well as crashes.
 | `nimble fuzzHttp1`, `fuzzHttp2`, `fuzzHttp3`, `fuzzWs` | one protocol: its parsers and a connection |
 | `nimble fuzzFields` | field values, the PROXY header, response heads |
 | `nimble fuzzDecode` | gzip, brotli, zstd, multipart, JSON |
-| `nimble fuzzRouting` | the router and static files |
+| `nimble fuzzRouting` | the router, its dispatch and static files |
 
 Knobs: `VORTEX_FUZZ_SECONDS` (per target, 60), `VORTEX_FUZZ_INTENSITY` (`light`, `normal`,
 `deep`), `VORTEX_FUZZ_JOBS`, `VORTEX_FUZZ_MODE` (`run`, `replay`, `merge`, `coverage`,

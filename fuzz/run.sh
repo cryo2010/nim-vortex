@@ -229,7 +229,7 @@ coverage() {
   local target="$1" out="$here/coverage/$1" rc=0
   command -v lcov > /dev/null || die "coverage needs lcov"
   # gcov follows Nim's #line directives, clang's own coverage does not.
-  compile "$target" "$work/cov" --cc:gcc --debugger:native \
+  compile "$target" "$work/cov" --cc:gcc --gcc.exe:"$here/covcc.sh" --debugger:native \
     --passC:"--coverage" --passL:"--coverage" || return 3
   VORTEX_FUZZ_AT="$work/at" "$work/cov" "$seeds" "$corpus" 2>&1 | tee "$work/log" || rc=$?
   [ $rc = 0 ] || return $rc

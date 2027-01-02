@@ -22,14 +22,23 @@ const
                (":path", "/again"), ("transfer-encoding", "chunked"), ("", "x"),
                ("content-length", "7"), ("x-sp ", "1"), (":unknown", "x"), ("host", "b"),
                ("content-length", "-1")]
+  tableFields = [("x-a", "1"), ("cookie", "a=1"), ("accept-encoding", "gzip"),
+                 ("x-long", "0123456789012345678901234567890123456789"), ("x-empty", "")]
+  limited = ["/m", "/M", "/up", "/Up", "/M-begins", "/U-begins", "/U!", "/U-begins!"]      ## with a limit of their own, see routeLimit
+  refused = [("PROPFIND", 501), ("CONNECT", 501), ("POST", 413)]
+    ## Requests that the application never sees, and the answer.
 
 type Sent = ref object
   id: int64
   meth: string
+  path: string
+  size, declared: int           ## of its body
   done: bool                    ## the client has ended its side
   dropped: bool                 ## or reset the stream
   ws: bool
   echoes: string                ## the WebSocket frames that the server is to send
+  status: int                   ## that the server has to answer with, 0: any
+  field: (string, string)       ## that the application has to see
 
 proc checkFrames(raw: string, ended: bool) =
   ## The frames of a response: heads, then data, then trailers, and nothing else.
@@ -67,19 +76,30 @@ fuzzMain:
   fuzzStep = [0, 0, 0, 60_000][opts and 3]
   let maxStreams = if (opts and 4) != 0: 4 else: 100
   var config = quicConfig()
-  config.maxBodySize = if (opts and 8) != 0: 100 else: 1_000_000
+  # The second with a small window of the connection: bodies wait for each other then.
+  config.maxBodySize = if (opts and 8) == 0: 1_000_000 elif (opts and 16384) == 0: 100 else: 20_000
+  let atOnce = if (opts and 32768) != 0: 8 else: 1      # steps in one pass
   config.maxHeaderSize = if (opts and 16) != 0: 300 else: 16384
   config.maxConcurrentStreams = maxStreams
   config.maxResetStreams = if (opts and 32) != 0: 3 else: 512
   if (opts and 64) != 0: config.h3StreamWindow = 2000
+  # Bodies for so much wait for each other's handlers, or the client for credit.
+  if (opts and 16384) != 0: config.h3ConnWindow = 65536
   config.compress = (opts and 128) != 0
   let window = if (opts and 256) != 0: 3000 else: 0     # all that it takes on a stream
   let grows = (opts and 512) != 0                       # but for more, little by little
   seedRandom(uint64(opts) + 7)
 
+  let files = (opts and 1024) != 0          # one that is streamed, for /none
+
   newRun()
+  tracks = (opts and 2048) != 0
+  holds = (opts and 4096) != 0
+  config.responseTimeout = if (opts and 8192) != 0: 30 else: 0
+  if files: serveAFile()
   var fair = true
   var refusable = false                 # a body or a head over the limit
+  var uploaded = 0                      # DATA, on all streams
   var client: H3Raw
   var other: Client
   var sent: seq[Sent]
@@ -96,13 +116,119 @@ fuzzMain:
     if result.id < 0: return nil
     sent.add result
 
+  var encoder = -1'i64                  # our QPACK encoder stream
+  var table: seq[(string, string)]      # what we have put into the server's dynamic table
+
+  proc inserted(): int =
+    ## Of those, the ones that the server says it has (RFC 9204 4.4).
+    for id in [7'i64, 11]:
+      let raw = client.received(id)
+      if raw.len == 0 or raw[0] != '\3': continue
+      var at = 1
+      while at < raw.len:
+        let first = ord(raw[at])
+        let mask = if first >= 128: 127 else: 63
+        var n = first and mask
+        inc at
+        if n == mask:
+          var shift = 0
+          while true:
+            if at >= raw.len: return
+            n += (ord(raw[at]) and 127) shl shift
+            shift += 7
+            inc at
+            if ord(raw[at - 1]) < 128: break
+        if first < 64: result += n
+        doAssert result <= table.len or not fair, "more entries than were sent"
+
+  proc fromTable() =
+    ## A request with a field that is an entry of the dynamic table. The server lets no
+    ## request wait for one, so only for what it has.
+    let count = if table.len > 0: inserted() else: 0
+    let which = c.nextByte
+    let path = c.pick(paths)
+    if count == 0 or which >= 200:                 # one more entry
+      if table.len >= 20: return
+      if encoder < 0:
+        encoder = client.openUni()
+        if encoder < 0: return
+        client.send(encoder, "\2" & prefixed(0x20, 5, 4096))
+      let (name, value) = tableFields[which mod tableFields.len]
+      table.add (name, value)
+      client.send(encoder, prefixed(0x40, 5, name.len) & name & prefixed(0, 7, value.len) & value)
+      waits = 5
+      return
+    let s = open("GET")
+    if s == nil: return
+    if config.maxHeaderSize == 300: refusable = true
+    let at = which mod count
+    s.field = table[at]
+    s.done = true
+    # Required Insert Count, and the Base is the same: the entry is the last before it.
+    let head = prefixed(0, 8, at + 2) & "\0" & h3.section(h3.request("GET", path)).substr(2) &
+               "\x80"
+    client.send(s.id, h3.frame(1, head), true)
+
+  proc refusedRequest() =
+    let (meth, status) = c.pick(refused)
+    if config.maxHeaderSize == 300: return
+    let s = open(meth)
+    if s == nil: return
+    s.status = status
+    s.done = status == 501
+    client.send(s.id, h3.headers(
+      if meth == "CONNECT": @[(":method", meth), (":protocol", "connect-udp"),
+                              (":scheme", "https"), (":authority", "localhost"), (":path", "/ok")]
+      else: h3.request(meth, "/ok", if status == 413: @[("content-length", "2000000")]
+                                    else: @[])), s.done)
+
+  proc toLimited() =
+    ## A body for a route with a limit of its own, which may say how long it is.
+    let path = c.pick(limited)
+    let flags = c.nextByte
+    let size = c.nextByte * (if (flags and 4) != 0: 20 else: 1)
+    let s = open("POST")
+    if s == nil: return
+    if size > routeLimit(path): refusable = true
+    s.path = path
+    s.size = size
+    s.done = (flags and 2) != 0
+    uploaded += size
+    if uploaded > max(config.maxBodySize, config.h3ConnWindow): refusable = true
+    var fields: h3.Fields
+    if (flags and 1) != 0:
+      s.declared = size
+      fields.add ("content-length", $size)
+      if not s.done: fair = false                  # it may end with another length
+    client.send(s.id, h3.headers(h3.request("POST", path, fields)))
+    if (flags and 8) != 0:                         # in two frames
+      client.send(s.id, h3.data(pattern(size div 2)))
+      client.send(s.id, h3.data(pattern(size - size div 2)), s.done)
+    else: client.send(s.id, h3.data(pattern(size)), s.done)
+
+  proc badTrailers() =
+    let s = pickSent(c)
+    let field = c.pick(badFields)
+    if s.done or s.dropped or s.ws: return
+    fair = false
+    s.done = true
+    client.send(s.id, h3.headers([("x-trailer", "1"), field]), true)
+
   proc step() =
     when defined(fuzzTrace):
       echo "pass ", passes, " step ", ord(c.data[c.pos]) mod 18, " at ", c.pos, " streams ",
         sent.len, " fair ", fair
-    case c.nextByte mod 18
+    let what = c.nextByte
+    case what                                      # the others keep their numbers
+    of 252, 253: fromTable(); return
+    of 251: toLimited(); return
+    of 254: refusedRequest(); return
+    of 255: badTrailers(); return
+    else: discard
+    case what mod 18
     of 0, 1, 2:                                    # a request
-      let path = c.pick(paths)
+      var path = c.pick(paths)
+      if files and path == "/none": path = "/file"
       let flags = c.nextByte
       let meth = methods[(flags and 7) mod methods.len]
       var fields: h3.Fields
@@ -111,6 +237,7 @@ fuzzMain:
       if config.maxHeaderSize == 300 or ("expect", "100-continue") in fields: refusable = true
       let s = open(meth)
       if s == nil: return
+      s.path = path
       s.done = (flags and 16) != 0
       client.send(s.id, h3.headers(h3.request(meth, path, fields)), s.done)
     of 3, 4:                                       # some of its body
@@ -118,7 +245,10 @@ fuzzMain:
       let size = c.nextByte * 70
       let fin = c.chance(2)
       if s.done or s.dropped or s.ws: return
-      if config.maxBodySize == 100: refusable = true
+      uploaded += size
+      s.size += size
+      if config.maxBodySize < 1_000_000 or (routeLimit(s.path) >= 0 and s.size > routeLimit(s.path)) or
+          uploaded > max(config.maxBodySize, config.h3ConnWindow): refusable = true
       let text = h3.data(pattern(size))
       if (size and 8) != 0:                        # cut inside the frame
         for piece in text.slices(size): client.send(s.id, piece)
@@ -191,7 +321,7 @@ fuzzMain:
     of 16:
       if c.chance(3):                              # time goes by
         fair = false
-        fuzzNs += int64(1 + c.nextByte mod 90) * 1_000_000_000
+        seconds += 1 + c.nextByte mod 90
       else:
         moved = true
         if c.chance(2): client.rebind()
@@ -204,12 +334,13 @@ fuzzMain:
         client.leave()
 
   proc drive(): bool =
-    ## Did anything arrive?
+    ## Did anything arrive, or go out? An upload through a small window takes many passes in
+    ## which the server has nothing to say but that it may go on.
     if grows and window > 0 and passes mod 3 == 0 and client.closed == -1:
       for s in sent:
         if not s.dropped and not client.ended(s.id): client.grow(s.id, 5000)
     client.poll(0)
-    var n = int(client.closed != -1) + client.serverControl
+    var n = int(client.closed != -1) + client.serverControl + client.sentLen
     for s in sent: n += client.receivedLen(s.id) + int(client.ended(s.id)) + int(client.resetCode(s.id))
     result = n != seen
     seen = n
@@ -238,7 +369,8 @@ fuzzMain:
       dec waits
       return true
     if not c.done and client.closed == -1:
-      step()
+      for _ in 1 .. atOnce:
+        if not c.done and waits == 0: step()
       quiet = 0                                    # what it sent has yet to be answered
       return true
     if moved and not spoken and fair and client.closed == -1:
@@ -260,6 +392,7 @@ fuzzMain:
         return true
     false, quic = true)
 
+  checkCompleted(config.compress, sent.len + 1)
   doAssert other.got.startsWith("HTTP/1.1 200") and other.got.endsWith("ok"),
     "the other client was not served"
   var arrived: Table[int, bool]                    # answers, and whether all of them came
@@ -271,8 +404,14 @@ fuzzMain:
       if fair and r.status == 200 and not s.dropped and (window == 0 or grows):
         doAssert r.body.startsWith(s.echoes), "the WebSocket does not echo"
       continue
+    if s.status > 0:
+      doAssert tag.len == 0, "the application was asked for what the server has to refuse"
+      if fair and not s.dropped and (window == 0 or grows):
+        doAssert r.status == s.status, $r.status & " for " & s.meth
     if tag.len == 0: continue
     let a = answers[parseInt(tag)]
+    if s.field[0].len > 0:
+      doAssert s.field in a.fields, "a field of the dynamic table got lost: " & $s.field
     doAssert s.meth.len == 0 or s.meth == $a.meth
     arrived[parseInt(tag)] = r.ended or s.dropped
     if r.ended:
@@ -285,12 +424,26 @@ fuzzMain:
   # What the server has to refuse counts as if the client had reset it.
   if refusable and sent.len > (if config.maxResetStreams == 3: 3 else: 200): fair = false
   if fair:
+    doAssert inserted() == table.len, "the server does not tell what it has in its table"
     doAssert client.closed in [-1'i64, 0x100], "closed with " & $client.closed & " on a fair client"
     for s in sent:
+      if s.path.len > 0:
+        let r = client.answer(s.id)
+        let limit = if routeLimit(s.path) >= 0: routeLimit(s.path) else: config.maxBodySize
+        if r.status == 413:
+          doAssert max(s.size, s.declared) > limit, "413 for " & $s.size & " bytes to " & s.path
+        elif s.path in limited and not s.path.endsWith("!") and s.size <= limit and s.done and
+            not s.dropped and not refusable and (window == 0 or grows):
+          doAssert r.status == 200, $r.status & " for a body within the limit of " & s.path
+        let tag = r.fields.get("x-seq")
+        if tag.len > 0 and s.done and not s.dropped and answers[parseInt(tag)].inputEnded:
+          doAssert answers[parseInt(tag)].input.len == s.size, "a body was cut: " & s.path
       let code = client.resetCode(s.id)
       if code >= 0 and not refusable and not s.dropped:
         # H3_NO_ERROR, H3_REQUEST_CANCELLED or H3_INTERNAL_ERROR.
-        doAssert code in [0x100'i64, 0x10c, 0x102], "a stream reset with " & $code
+        # H3_REQUEST_REJECTED is for uploads that are too much, one or all together.
+        doAssert code in [0x100'i64, 0x10c, 0x102] or
+          (code == 0x10b and uploaded > max(config.maxBodySize, config.h3ConnWindow)), "a stream reset with " & $code
     if window == 0 or grows:
       for i, a in answers:
         if a.whole and i in arrived:

@@ -123,6 +123,28 @@ withServer(RequestHandler(handler),
       c.sendText("hello hello hello world")
       check c.recvText() == "hello hello hello world"
 
+    test "messages after one that a final block ends (RFC 7692 7.2.3.4)":
+      var c = open()
+      defer: c.s.close()
+      const
+        hello = "\xF2\x48\xCD\xC9\xC9\x07\0"
+        final = "\xF3\x48\xCD\xC9\xC9\x07\0"
+        again = "\xF2\0\x11\0\0"                # from the window: 5 bytes, 5 back
+      for (wire, text) in [(final & "\0", "Hello"), (hello, "Hello"), (final & "\0", "Hello"),
+                           (again, "Hello"), (final & again, "HelloHello"),
+                           (final, "Hello"), (again, "Hello")]:
+        c.s.sendFrame(0x1, wire, rsv1 = true)
+        check c.recvText() == text
+      c.s.sendFrame(0x1, "\xFF\xFF\xFF\xFF", rsv1 = true)
+      let f = c.s.recvFrame()
+      check f.op == 0x8 and f.payload[0 .. 1] == "\x03\xEA"      # 1002, and no message
+
+    test "final blocks without end are refused":
+      var inf = initInflator(false)
+      defer: inf.close()
+      check inf.decompress(repeat("\x03\0", 900), 1000).status == dsOk
+      check inf.decompress(repeat("\x03\0", 1100), 1000).status == dsError
+
     test "a message at the limit that does not compress (#486)":
       var c = open()
       defer: c.s.close()

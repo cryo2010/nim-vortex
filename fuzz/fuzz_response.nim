@@ -48,6 +48,7 @@ fuzzMain:
     extra.add (c.nextBytes(c.nextByte mod 24), c.nextBytes(c.nextByte mod 80))
   let body = c.nextBytes(high(int))
   let (keepAlive, head) = ((opts and 1) != 0, (opts and 2) != 0)
+  let altSvc = if (opts and 16) != 0: "h3=\":443\"; ma=86400" else: ""
   const date = "Thu, 01 Jan 1970 00:00:00 GMT"
   let want = expected(extra)
   proc count(fields: seq[(string, string)], name: string): int =
@@ -57,7 +58,7 @@ fuzzMain:
   # A whole response, with another behind it.
   var wire = ""
   wire.appendResponse(HttpCode(code), date, "vortex", contentType, body, extra, keepAlive, head,
-                      (opts and 4) != 0, "", [("X-Frame-Options", "DENY")])
+                      (opts and 4) != 0, altSvc, [("X-Frame-Options", "DENY")])
   const next = "HTTP/1.1 200 OK"
   wire.add next
   let r = readHead(wire)
@@ -73,6 +74,7 @@ fuzzMain:
   if not bodiless: all.add ("Content-Length", $body.len)
   if not keepAlive: all.add ("Connection", "close")
   elif (opts and 4) != 0: all.add ("Connection", "keep-alive")
+  if altSvc.len > 0: all.add ("Alt-Svc", altSvc)
   all.add want
   if want.count("x-frame-options") == 0: all.add ("X-Frame-Options", "DENY")
   doAssert r.fields == all, "other fields: " & $r.fields & " instead of " & $all
@@ -80,7 +82,7 @@ fuzzMain:
   # The same in chunks, with the fields as trailers.
   wire = ""
   wire.appendStreamHead(HttpCode(200), date, "vortex", contentType, extra, chunked = true,
-                        keepAlive = keepAlive)
+                        keepAlive = keepAlive, altSvc = altSvc)
   for piece in body.slices(opts): wire.appendChunk(piece)
   wire.appendLastChunk(extra)
   wire.add next
@@ -89,6 +91,7 @@ fuzzMain:
   if contentType.len > 0: all.add ("Content-Type", cleaned(contentType))
   all.add ("Transfer-Encoding", "chunked")
   if not keepAlive: all.add ("Connection", "close")
+  if altSvc.len > 0: all.add ("Alt-Svc", altSvc)
   doAssert s.fields == all & want, "other fields: " & $s.fields & " instead of " & $(all & want)
   var at = 0
   var got = ""
@@ -104,3 +107,19 @@ fuzzMain:
   let trailers = readHead("HTTP/1.1 200 OK\r\n" & s.rest.substr(at))
   doAssert trailers.fields == want, "the trailers are others"
   doAssert trailers.rest == next
+
+  # A streamed one without chunks: of a known length, or up to the end of the connection.
+  let length = if (opts and 8) != 0: body.len else: -1
+  wire = ""
+  wire.appendStreamHead(HttpCode(code), date, "vortex", contentType, extra, chunked = false,
+                        keepAlive = keepAlive, announceKeepAlive = (opts and 4) != 0,
+                        altSvc = altSvc, contentLength = length)
+  let t = readHead(wire)
+  all = common
+  if contentType.len > 0: all.add ("Content-Type", cleaned(contentType))
+  if length >= 0: all.add ("Content-Length", $length)
+  if not keepAlive or length < 0: all.add ("Connection", "close")
+  elif (opts and 4) != 0: all.add ("Connection", "keep-alive")
+  if altSvc.len > 0: all.add ("Alt-Svc", altSvc)
+  doAssert t.status == code and t.rest == ""
+  doAssert t.fields == all & want, "other fields: " & $t.fields & " instead of " & $(all & want)

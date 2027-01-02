@@ -158,8 +158,15 @@ var
   onPass: proc (): bool             ## the script: false ends the run
   stopping: bool
   passNs = 2_000_000                ## how long a pass takes
+  seconds: int                      ## that are to go by, one in each pass. All at once they
+                                    ## would be taken for a stop of the whole process, which
+                                    ## no client has to answer for (creditStall).
   atStop: proc ()                   ## once per pass while the loop shuts down, or nil
   udpPort: int                      ## where it listens with QUIC
+  dualStack: bool                   ## of this run: for IPv6 as well
+  tracks: bool                      ## of this run: onComplete is set
+  completed: seq[RequestInfo]       ## what it was told
+  awaiting: int                     ## handlers that wait for something, see awaits
 
 const
   quietPasses = 12
@@ -171,10 +178,31 @@ proc after(passCount: int, run: proc () {.gcsafe.}) =
   ## For the application: `run` is called that many passes later.
   toDo.add (passes + passCount, run)
 
+proc awaits(req: Request, passCount: int, run: proc () {.gcsafe.}) =
+  ## As an async handler that suspends, and goes on that many passes later: what an adapter's
+  ## `watch` does. The request stays readable until then.
+  let key = reqKey(req.fd, req.gen, req.stream, req.serial)
+  let core = req.core
+  core.handlerWaits key
+  inc awaiting
+  after(passCount, proc () {.gcsafe.} =
+    {.cast(gcsafe).}:
+      run()
+      dec awaiting
+      core.handlerDone key
+      if core.hooks.kick != nil:
+        core.hooks.kick(core.loopPtr, req.fd, req.gen, req.stream, req.serial))
+
+proc awaitsAny(): bool {.nimcall, gcsafe.} =
+  {.cast(gcsafe).}: awaiting > 0
+
 proc pump(): int {.nimcall, gcsafe.} =
   {.cast(gcsafe).}:
     inc passes
     fuzzNs += passNs
+    if seconds > 0:
+      dec seconds
+      fuzzNs += 1_000_000_000
     when defined(fuzzTrace):                  # for one input, to see what goes on
       if passes < 200 or passes mod 10_000 == 0:
         echo "pass ", passes, " later ", toDo.len, " conns ", theLoop.connCount,
@@ -186,6 +214,9 @@ proc pump(): int {.nimcall, gcsafe.} =
             echo "  fd ", c.fd, " ", c.state, " rlen ", c.rlen, " out ", c.pendingOut,
               " turn ", c.turnQueued, " inputLeft ", c.inputLeft, " kind ", c.dlKind
     doAssert passes < maxPasses, "the loop goes on for ever"
+    # A UNIX socket has no address. Nobody has sent anything on a new one yet.
+    for c in theLoop.core.conns.slots:
+      if c.state != csFree and c.remoteAddr.len == 0: c.remoteAddr = "127.0.0.1"
     discard runOneTask()
     var i = 0
     while i < toDo.len:
@@ -219,6 +250,20 @@ proc newUdp(): SocketHandle =
   udpPort = int(posix.ntohs(at.sin_port))
   setBlocking(result, false)
 
+proc newUdp6(dual: bool): SocketHandle =
+  ## The same for IPv6, or for both on any address.
+  result = posix.socket(posix.AF_INET6, posix.SOCK_DGRAM, 0)
+  var only = cint(not dual)
+  doAssert setsockopt(result, posix.IPPROTO_IPV6, IPV6_V6ONLY, addr only, SockLen(sizeof(only))) == 0
+  var at = Sockaddr_in6(sin6_family: TSa_Family(posix.AF_INET6),
+                        sin6_addr: if dual: in6addr_any else: in6addr_loopback)
+  var size = SockLen(sizeof(at))
+  doAssert bindSocket(result, cast[ptr SockAddr](addr at), size) == 0, "no IPv6 in this container"
+  if dual:
+    doAssert posix.getsockname(result, cast[ptr SockAddr](addr at), addr size) == 0
+    udpPort = int(posix.ntohs(at.sin6_port))
+  setBlocking(result, false)
+
 proc freeCore(core: ptr LoopCore) =
   ## vortex keeps what is left of a loop for handles that outlive it. Here none do.
   retiredCores.store(nil)
@@ -234,6 +279,9 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
   ## Start a loop, call `script` once per pass until it returns false, shut down.
   listen()
   let free = lowestFree()
+  completed.setLen 0
+  awaiting = 0
+  seconds = 0
   validateConfig(config)
   fuzzNs = 1_000_000_000_000
   passes = 0
@@ -249,16 +297,22 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
   core.shared = theShared
   loopOfThread = core
   guardThread()
-  # Or each error of the application's would be a line in the log.
-  let ignore: ErrorHook = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} = discard
-  core.config.onError = cast[RawClosure](ignore)
-  core.config.tracksRequests = true
   block:
     theLoop = newLoop(core, config.withinBounds, cast[RawClosure](handler), theShared,
                       SocketHandle(posix.dup(listener)), pool, nil,
-                      if quic: newUdp() else: osInvalidSocket,
+                      if not quic: osInvalidSocket elif dualStack: newUdp6(true)
+                      else: newUdp(),
                       cast[RawClosure](streamRoute), nil, nil)
     theLoop.core.hooks.pumpHook = pump
+    # What runLoopThread does with the two hooks.
+    let onError: ErrorHook = proc (info: RequestInfo, e: ref Exception) {.gcsafe.} =
+      doAssert e of ValueError, "an error that is not the application's: " & e.msg
+    let onComplete: CompleteHook = proc (info: RequestInfo) {.gcsafe.} =
+      {.cast(gcsafe).}: completed.add info
+    theLoop.core.config.onError = cast[RawClosure](onError)    # or each is a line in the log
+    if tracks: theLoop.core.config.onComplete = cast[RawClosure](onComplete)
+    theLoop.core.config.tracksRequests = true
+    theLoop.core.hooks.pendingHook = awaitsAny
     theLoop.gate = gate
     theLoop.noWait = true                       # the first pass, before any pump
     theLoop.run()
@@ -289,7 +343,7 @@ proc serve(config: VortexConfig, handler: RequestHandler, streamRoute: StreamRou
 proc working(): bool =
   ## Is the application or the loop to go on by itself?
   let core = addr theLoop.core
-  toDo.len > 0 or theLoop.turns.len > 0 or core.resumes.len > 0 or core.unheld.len > 0 or
+  seconds > 0 or toDo.len > 0 or theLoop.turns.len > 0 or core.resumes.len > 0 or core.unheld.len > 0 or
     core.wsDue.len > 0 or core.nextPass.len > 0 or core.isSlow or pool.tasks.len > 0
 
 proc smallBuffers() =

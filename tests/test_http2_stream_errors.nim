@@ -56,6 +56,24 @@ suite "HTTP/2 stream-level error scope":
     check frames.hasResponse(3)
     c.close()
 
+  test "what was on its way to a stream that was reset for an error is ignored":
+    # RFC 9113 5.1: no second RST_STREAM, which would name an error of its own.
+    var c = newH2TestConn(srv.port)
+    var f = ""
+    f.addRequest(1, postHead, endStream = false)
+    f.addRequest(1, trailerSection, endStream = false)  # the error
+    f.addData(1, "0123456789")
+    f.addRequest(1, trailerSection, endStream = true)
+    f.addRequest(3, getHead, endStream = true)
+    c.sendRaw(f)
+    let frames = c.readFrames(1500,
+      until = proc(fs: seq[Frame]): bool = fs.hasResponse(3))
+    check frames.rstError(1) == int(errProtocol)
+    check frames.count(ftRstStream) == 1
+    check frames.goawayError() == -1
+    check frames.hasResponse(3)
+    c.close()
+
   test "HEADERS on a half-closed(remote) stream reset only it (RFC 9113 5.1)":
     var c = newH2TestConn(srv.port)
     var f = ""
