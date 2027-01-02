@@ -2869,24 +2869,18 @@ proc handleWindowUpdate(h2: H2Conn, c: ptr Connection, fh: FrameHeader,
     let wasBlocked = h2.connSendWindow <= 0
     h2.connSendWindow += int32(inc32)
     h2.connWindowTop = max(h2.connWindowTop, h2.connSendWindow)
-    # A sliver of connection window handed to a stream that is waiting on it is
-    # a data dribble: charge it to the budget before the scheduler pass it
-    # forces, so the 1-byte DATA frames cannot pay for themselves (#234).
-    # Unless it is so little that the stream goes on waiting (tinyWindow): then
-    # it is one more update that unblocked nothing, and a client that returns
-    # credit for each small frame owes us that one.
+    # So little that the streams go on waiting (tinyWindow) is one more update that
+    # unblocked nothing, and a client that returns credit for each small frame owes
+    # us that one. A data dribble (isWindowDribble, #234) is always as little as that.
     let tiny = h2.backlogStreams > 0 and
                tinyWindow(h2.connSendWindow, h2.connWindowTop)
-    let dribble = not tiny and isWindowDribble(int(inc32), int(h2.connSendWindow),
-                                               h2.backlogStreams > 0)
     if tiny: h2.noteIdleFrame(c)
-    elif dribble: h2.noteControlFrame(c)
     if c.closing: return
     if h2.h2NextUrgency() >= 0 or (wasBlocked and h2.connSendWindow > 0):
       # The connection window moved: run a scheduler pass. The ready-queue
       # already holds the stream-sendable streams, so no scan is needed.
       h2.h2Schedule(c)
-    elif not dribble and not tiny:
+    elif not tiny:
       # Unblocked nothing: the normal shape of a legitimate client's flow
       # control on a long download (the connection window is wide open, so the
       # credit it returns never unblocks anything), but also the shape of a
