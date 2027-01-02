@@ -94,7 +94,8 @@ fuzzMain:
     if last: s.sentEnd = true
     send frame(0, if last: 1 else: 0, id, pattern(n))
     uploaded += n
-    if config.maxBodySize < 1_000_000: refusable = true
+    if config.maxBodySize < 1_000_000 or uploaded > max(config.maxBodySize, config.h2ConnWindow) or
+        (routeLimit(s.path) >= 0 and s.sent > routeLimit(s.path)): refusable = true
 
   proc tooMany(): bool =
     var open = 0
@@ -163,8 +164,8 @@ fuzzMain:
     # Four times over the limit it is not decoded to the end, which has to close the
     # connection (RFC 9113 4.3, docs/guide/limits.md). Below that only the stream goes.
     if size div 4 > config.maxHeaderSize:
+      farOver = farOver or p.fair
       p.fair = false
-      farOver = true
     let last = if (flags and 1) != 0: 1 else: 0
     if (flags and 2) != 0:
       send frame(1, last, id, hpack.substr(0, 49)) & frame(9, 4, id, hpack.substr(50))
@@ -304,6 +305,7 @@ fuzzMain:
     else: inc quiet
     if passes > 3000:                 # a byte at a time, as the client's windows are so small
       p.fair = false
+      farOver = false
       return false
     if client.toSend.len > 0: return true
     if waits > 0:

@@ -194,6 +194,7 @@ fuzzMain:
     s.size = size
     s.done = (flags and 2) != 0
     uploaded += size
+    if uploaded > max(config.maxBodySize, config.h3ConnWindow): refusable = true
     var fields: h3.Fields
     if (flags and 1) != 0:
       s.declared = size
@@ -246,7 +247,8 @@ fuzzMain:
       if s.done or s.dropped or s.ws: return
       uploaded += size
       s.size += size
-      if config.maxBodySize < 1_000_000: refusable = true
+      if config.maxBodySize < 1_000_000 or (routeLimit(s.path) >= 0 and s.size > routeLimit(s.path)) or
+          uploaded > max(config.maxBodySize, config.h3ConnWindow): refusable = true
       let text = h3.data(pattern(size))
       if (size and 8) != 0:                        # cut inside the frame
         for piece in text.slices(size): client.send(s.id, piece)

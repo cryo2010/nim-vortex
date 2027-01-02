@@ -124,7 +124,7 @@ fuzzMain:
           if ch > ' ' and ch < '\x7f' and ch != '#': a.target.add ch
       else:
         a.target.add c.pick(["a", "b", "r", "o", "h", "z", "", "%61", "%2F", "%7a", "*", ":id",
-                             "%", "m", "..", "a?b", "?", "%3F", "A", "%00"])
+                             "%", "m", "..", "a?b", "?", "%3F", "A", "%00", "%4"])
     if a.meth == HttpOptions and c.chance(8): a.target = "*"
     a.size = c.nextByte mod 130
     asked.add a
