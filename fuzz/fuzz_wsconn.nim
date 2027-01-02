@@ -325,10 +325,10 @@ fuzzMain:
   let p = newPeer(grants = true)
   var client, other: Client
   var quiet, waits = 0
-  var waiting = ""                       # for the HTTP/2 window
+  var waiting = ""                       # for the HTTP/2 window, from `waitingAt` on
+  var waitingAt = 0
   var id = 0'u32
   var accepted = false
-  var headEnd = 0
   # Of a message that the client has begun.
   var open = 0
   var goodUntil = -1                     # messages before a frame that breaks the rules
@@ -407,6 +407,7 @@ fuzzMain:
           if not finished: sendRaw frame(0, 1, id, "")
           finished = true
           waiting.setLen 0
+          waitingAt = 0
         else: client.close()
       of 2: seconds += 1 + c.nextByte mod 90
       else:
@@ -520,18 +521,23 @@ fuzzMain:
         accepted = true
         extensions = s.fields.get("sec-websocket-extensions")
         protocol = s.fields.get("sec-websocket-protocol")
-      if s.ended or s.resetBy >= 0 or p.goaway >= 0: waiting.setLen 0
-      let n = int(max(0, min(min(s.upload, p.upload), int64(min(waiting.len, 16384)))))
+      if s.ended or s.resetBy >= 0 or p.goaway >= 0:
+        waiting.setLen 0
+        waitingAt = 0
+      let n = int(max(0, min(min(s.upload, p.upload), int64(min(waiting.len - waitingAt, 16384)))))
       if n > 0:
         s.upload -= n
         p.upload -= n
-        sendRaw frame(0, 0, id, waiting.substr(0, n - 1))
-        waiting = waiting.substr(n)
+        sendRaw frame(0, 0, id, waiting.substr(waitingAt, waitingAt + n - 1))
+        waitingAt += n
+        if waitingAt == waiting.len:
+          waiting.setLen 0
+          waitingAt = 0
     else:
       if not accepted and "\r\n\r\n" in client.got:
         accepted = true
-        headEnd = client.got.find("\r\n\r\n") + 4
-        let head = client.got.substr(0, headEnd - 1)
+        w.at = client.got.find("\r\n\r\n") + 4
+        let head = client.got.substr(0, w.at - 1)
         doAssert head.startsWith("HTTP/1.1 101 ")
         doAssert "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in head, "the accept key is wrong"
         for l in head.splitLines:
@@ -550,7 +556,10 @@ fuzzMain:
       w.packed = true
       w.inflator = initInflator("server_no_context_takeover" in extensions)
       w.deflator = initDeflator(15, "client_no_context_takeover" in extensions)
-    if accepted: w.readFrames(if overH2: p.streams[id].body else: client.got.substr(headEnd))
+    # Nothing here copies what has come so far: there may be megabytes of it, in every pass.
+    if accepted:
+      if overH2: w.readFrames(p.streams[id].body)
+      else: w.readFrames(client.got)
     # A client answers a close.
     if w.over and w.closed < 0:
       w.closed = w.overCode
@@ -574,7 +583,7 @@ fuzzMain:
   if overH2:
     p.read(client.got)
     w.readFrames(p.streams[id].body)
-  elif accepted: w.readFrames(client.got.substr(headEnd))
+  elif accepted: w.readFrames(client.got)
   doAssert other.got.startsWith("HTTP/1.1 200") and other.got.endsWith("ok"),
     "the other client was not served"
   doAssert accepted and application != nil, "the handshake failed"
