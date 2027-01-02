@@ -58,6 +58,11 @@ proc listed(req: Request, res: Response) {.gcsafe.} =
 proc waitGo() {.async.} =
   while not go.load: await nap(5)
 
+proc noteClose(ws: WebSocket) =
+  ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
+    code.store(int(c))
+    closes.atomicInc
+
 proc early(req: Request, res: Response) {.async.} =
   ## Awaits something between the accept and its messages, as for a token.
   let how = req.path[7 .. ^1]
@@ -76,7 +81,12 @@ proc early(req: Request, res: Response) {.async.} =
         sleep 20
         ws.send(msg)
   else:
+    if how == "floods": ws.noteClose()
     ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      if how == "floods":                  # past maxWsSendBacklog
+        unread.atomicInc
+        for i in 1 .. 70: ws.send(repeat('x', 1 shl 20))
+        return
       if how == "slow": sleep 5            # longer than a turn of the loop
       ws.send(data)
   closes.atomicInc
@@ -87,11 +97,6 @@ proc runOn(ws: WebSocket) {.nimcall, gcsafe.} =
 proc runLater(ws: WebSocket) {.raises: [].} =
   try: ws.loop.post(ws, runOn)
   except Exception: discard
-
-proc noteClose(ws: WebSocket) =
-  ws.onClose = proc (ws: WebSocket, c: uint16, reason: string) {.gcsafe.} =
-    code.store(int(c))
-    closes.atomicInc
 
 const paced = 40                    ## messages of "drain", 100 KB each
 
@@ -232,7 +237,8 @@ for how in ["messages", "tasks", "callback", "worker", "stuck", "feed", "loop",
 for m in [HttpGet, HttpConnect]:          # by hand, not with app.ws
   app.addRoute(m, "/callbacks", RequestHandler(callbacks))
   app.addRoute(m, "/request/once/:ms", toHandler(answers))
-for how in ["messages", "callback", "blocking", "sends", "slow"]: app.ws("/early/" & how, early)
+for how in ["messages", "callback", "blocking", "sends", "slow",
+            "floods"]: app.ws("/early/" & how, early)
 app.get("/list", RequestHandler(listed))
 app.addRoute(HttpConnect, "/list", RequestHandler(listed))
 
@@ -389,6 +395,18 @@ for kind in kinds:
       go.store(true)
       check p.sees(p.closeCode == 4001)
       check p.texts == ["one", "two", "three"]
+      p.close()
+      srv.close()
+
+    test "a client that has closed, and is dropped for what it does not read":
+      let srv = start(kind)
+      var p = open(kind, srv, "/early/floods")
+      p.send three & bye
+      p.take(300)                                # it is there before the first answer
+      go.store(true)
+      check until(proc (): bool = closes.load == 2, 20_000)   # the handler's end is one
+      check code.load == 4001                    # not 1006, as it had closed first
+      check unread.load == 1                     # what else it had sent is dropped
       p.close()
       srv.close()
 

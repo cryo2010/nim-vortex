@@ -1856,7 +1856,8 @@ A client that falls more than `maxWsSendBacklog` bytes behind (64 MiB by default
 0 for no limit) is dropped: `onClose` gets code 1006 with a reason that names the
 setting, and what was queued is freed. There is no close frame, as it would have to
 wait behind bytes the client does not take; on HTTP/2 and HTTP/3 only that stream
-is reset. Set the limit to what one slow client may cost you, but above the largest
+is reset. If the client's close frame came first, `onClose` gets the client's code
+instead, and messages from before it that were not handled yet are dropped. Set the limit to what one slow client may cost you, but above the largest
 message or burst you send at once. On HTTP/3 it also bounds what the client has not
 acknowledged, which has to be kept: at twice the setting, or 16 MiB over it if that is
 more, the client is dropped too. The pings of a client that is behind get one
