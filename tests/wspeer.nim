@@ -42,8 +42,10 @@ proc take*(p: var Peer, ms: int, grant = false) =
   ## Read what arrives for `ms`, all of it. An HTTP/2 client grants no more window
   ## than the 64 KiB it starts with, unless told to.
   let until = getMonoTime() + initDuration(milliseconds = ms)
-  template left: int = int((until - getMonoTime()).inMilliseconds)
-  while not p.ended and p.reset < 0 and left > 0:
+  while not p.ended and p.reset < 0:
+    # Once for each turn: a timeout of 0, a moment later, would be none at all.
+    let left = int((until - getMonoTime()).inMilliseconds)
+    if left <= 0: return
     if grant and p.owed > 0:
       var w = ""
       w.addWindowUpdate(0, p.owed)

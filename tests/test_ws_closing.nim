@@ -563,6 +563,7 @@ for kind in kinds:
           for id in [0'u32, 1]: more.addWindowUpdate(id, 125_000)
           p.c.sendRaw(more)
           sleep 150
+        pause = max(pause, (getMonoTime() - last).inMilliseconds)
         # One that does not get to read for seconds is rightly given up.
         checkpoint "after " & $(getMonoTime() - began) & ", reset " & $p.reset &
           ", the client paused for up to " & $pause & " ms"
