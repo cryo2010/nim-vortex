@@ -189,7 +189,7 @@ fuzzMain:
     let size = c.nextByte * (if (flags and 4) != 0: 20 else: 1)
     let s = open("POST")
     if s == nil: return
-    refusable = true
+    if size > routeLimit(path): refusable = true
     s.path = path
     s.size = size
     s.done = (flags and 2) != 0
@@ -430,6 +430,9 @@ fuzzMain:
         let limit = if routeLimit(s.path) >= 0: routeLimit(s.path) else: config.maxBodySize
         if r.status == 413:
           doAssert max(s.size, s.declared) > limit, "413 for " & $s.size & " bytes to " & s.path
+        elif s.path in limited and not s.path.endsWith("!") and s.size <= limit and s.done and
+            not s.dropped and not refusable and (window == 0 or grows):
+          doAssert r.status == 200, $r.status & " for a body within the limit of " & s.path
         let tag = r.fields.get("x-seq")
         if tag.len > 0 and s.done and not s.dropped and answers[parseInt(tag)].inputEnded:
           doAssert answers[parseInt(tag)].input.len == s.size, "a body was cut: " & s.path

@@ -66,20 +66,25 @@ proc isUtf8(s: string): bool =
     i += more + 1
   true
 
+proc acceptBeside(req: Request) {.gcsafe.} =
+  ## One of several, which echo.
+  {.cast(gcsafe).}:
+    let ws = req.acceptWebSocket()
+    let i = beside.len
+    beside.add (req.path, @[])
+    ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
+      {.cast(gcsafe).}:
+        beside[i][1].add (kind, data)
+        ws.send(data, kind)
+
 proc acceptNow(req: Request, res: Response) {.gcsafe.} =
   {.cast(gcsafe).}:
     if not req.isWebSocketUpgrade:
       if req.isWebSocketIntent: res.send(HttpCode(426), "")
       else: res.send(Http200, "ok")
       return
-    if req.path.startsWith("/beside"):           # one of several, which echo
-      let ws = req.acceptWebSocket()
-      let i = beside.len
-      beside.add (req.path, @[])
-      ws.onMessage = proc (ws: WebSocket, data: string, kind: WsKind) {.gcsafe.} =
-        {.cast(gcsafe).}:
-          beside[i][1].add (kind, data)
-          ws.send(data, kind)
+    if req.path.startsWith("/beside"):
+      acceptBeside(req)
       return
     let a = App()
     application = a
@@ -578,17 +583,18 @@ fuzzMain:
   if limited and a.code == 1006:                 # dropped: it has read too slowly
     w.fair = false
     cutOff = true
+  if w.fair and not limited:
+    doAssert beside.len == others.len, "a WebSocket that never reached the application"
   for (path, got) in beside:
     for (id, sent) in others:
       if path != "/beside" & $id: continue
       doAssert got.len <= sent[].len and got == sent[][0 ..< got.len],
         "a WebSocket got what was sent to another"
       if w.fair and not limited: doAssert got.len == sent[].len, "messages to another got lost"
-      var want = ""
-      for (_, data) in got: want.add "\x82" & char(data.len) & data
-      let body = p.streams[id].body
-      # With a close frame behind them, or cut.
-      doAssert body.startsWith(want) or want.startsWith(body), "another answer than its own"
+      let echo = Ws(fair: true, closed: -1)        # it pings nobody
+      echo.readFrames(p.streams[id].body)
+      doAssert echo.got.len <= got.len and echo.got == got[0 ..< echo.got.len],
+        "another answer than its own"
   if goodUntil >= 0:
     doAssert a.got.len <= goodUntil and a.got == w.sent[0 ..< a.got.len],
       "a message from a frame that breaks the rules, or after it"

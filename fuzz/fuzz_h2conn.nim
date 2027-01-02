@@ -72,6 +72,8 @@ fuzzMain:
   var joins = false                     # all goes out at once
   var joined = ""
   var resets = 0
+  var heads = 0                         # the size of those with many fields
+  var farOver = false                   # a head that cannot be read to its end
 
   proc send(data: string) =
     if data.len == 0: return
@@ -149,7 +151,9 @@ fuzzMain:
     let n = c.nextByte * 3
     let flags = c.nextByte
     if p.goaway >= 0: return
-    refusable = true
+    let size = 171 + 35 * n                        # as RFC 9113 6.5.2 counts it
+    heads += size                                  # all of a connection together are bounded, too
+    if heads > config.maxHeaderSize or tooMany(): refusable = true
     let id = p.nextId
     p.nextId += 2
     var hpack = ""
@@ -158,7 +162,9 @@ fuzzMain:
     hpack.add repeat('\x95', n)                    # age, without a value
     # Four times over the limit it is not decoded to the end, which has to close the
     # connection (RFC 9113 4.3, docs/guide/limits.md). Below that only the stream goes.
-    if 171 + 35 * n > 4 * config.maxHeaderSize: p.fair = false
+    if size div 4 > config.maxHeaderSize:
+      p.fair = false
+      farOver = true
     let last = if (flags and 1) != 0: 1 else: 0
     if (flags and 2) != 0:
       send frame(1, last, id, hpack.substr(0, 49)) & frame(9, 4, id, hpack.substr(50))
@@ -172,7 +178,6 @@ fuzzMain:
     let declares = (flags and 1) != 0
     let last = (flags and 2) != 0
     if tooMany() or p.goaway >= 0: return
-    refusable = true
     let id = p.nextId
     send p.request("POST", path, if declares: @[("content-length", $size)] else: @[],
                    last = false)
@@ -181,6 +186,8 @@ fuzzMain:
       upload(id, size - size div 2, last)
     else: upload(id, size, last)
     let s = p.streams[id]
+    if max(s.sent, if declares: size else: 0) > routeLimit(path): refusable = true
+    elif last and not path.endsWith("!"): s.expect = 200
     if declares:
       s.declared = size
       if s.sent != size or not last: p.fair = false     # it may end with another length
@@ -337,6 +344,7 @@ fuzzMain:
         let body = if s.fields.get("content-encoding") == "gzip": gunzip(s.body, 1_000_000).data
                    else: s.body
         doAssert body == a.body, "a body that the application did not send: " & a.target
+  if farOver: doAssert p.goaway > 0 or endedEarly, "a head far over the limit is let pass"
   # What the server has to refuse counts as if the client had reset it.
   if refusable and p.streams.len > (if (opts and 128) != 0: 3 else: 200): p.fair = false
   if p.fair:

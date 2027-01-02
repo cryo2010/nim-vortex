@@ -258,7 +258,7 @@ proc newUdp6(dual: bool): SocketHandle =
   var at = Sockaddr_in6(sin6_family: TSa_Family(posix.AF_INET6),
                         sin6_addr: if dual: in6addr_any else: in6addr_loopback)
   var size = SockLen(sizeof(at))
-  doAssert bindSocket(result, cast[ptr SockAddr](addr at), size) == 0
+  doAssert bindSocket(result, cast[ptr SockAddr](addr at), size) == 0, "no IPv6 in this container"
   if dual:
     doAssert posix.getsockname(result, cast[ptr SockAddr](addr at), addr size) == 0
     udpPort = int(posix.ntohs(at.sin6_port))
