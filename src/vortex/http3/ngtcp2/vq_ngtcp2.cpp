@@ -261,6 +261,7 @@ struct Conn {
                                       // of the trial, 0 until that is sent
   uint64_t holeCheckAt = 0;
   bool holeCheckDue = false;          // a timer has fired since the last one
+  uint64_t lookedAt = 0;              // the last forgivePause
   int64_t bigSid = -1;                // the first big packet since then had data
   uint64_t bigEnd = 0;                // of this stream, up to there: once that is
                                       // acknowledged, the path takes them again
@@ -1888,7 +1889,10 @@ void notePacket(Conn *c, size_t n, uint64_t now_ns) {
   if (n > kSmallPacket)
     for (int64_t sid : c->inPacket)
       if (Stream *s = c->stream(sid)) {
-        if (s->txBig <= s->txAcked) s->txStillSince = now_ns;
+        if (s->txBig <= s->txAcked) {
+          s->txStillSince = now_ns;
+          s->pauseForgiven = false;
+        }
         s->txBig = s->txSent;
         if (c->smallFor && c->bigSid < 0) {
           c->bigSid = sid;
@@ -1938,10 +1942,12 @@ void endTrial(Conn *c) {
 
 // Called before all that may move the connection's timer. If that is long overdue,
 // something has held up the loop. What was lost before could not be repeated, so that time
-// does not count as silence of the client. Only once, or a path that loses big packets is
-// never found beside handlers that do so all the time.
+// does not count as silence of the client. Only once until something is acknowledged, or a
+// path that loses big packets is never found beside handlers that do so all the time.
 void forgivePause(Conn *c, uint64_t now_ns) {
-  const uint64_t due = ngtcp2_conn_get_expiry(c->conn);
+  // Not before the last look: a timer that is not moved stays overdue after the pause.
+  const uint64_t due = std::max(ngtcp2_conn_get_expiry(c->conn), c->lookedAt);
+  c->lookedAt = now_ns;
   if (due >= now_ns || now_ns - due <= NGTCP2_SECONDS / 2) return;
   for (auto &[sid, s] : c->streams)
     if (!s->pauseForgiven) {
