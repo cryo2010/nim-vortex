@@ -198,6 +198,13 @@ proc age(req: Request, res: Response) {.async.} =
   discard running.fetchAdd(-1)
   res.send(Http200, "ok")
 
+proc uploadBegun(req: Request, res: Response) {.async.} =
+  ## Its response has begun when the body goes over the limit.
+  res.sendHead(Http200, "text/plain")
+  await res.write("begun")
+  while (await req.read()).len > 0: discard
+  res.finish()
+
 let app = newVortex()
 app.get("/measure", measure)
 app.get("/age", age)
@@ -227,6 +234,7 @@ app.addRoute(HttpGet, "/tasks", RequestHandler(tasks))
 app.addRoute(HttpConnect, "/tasks", RequestHandler(tasks))
 app.post("/upload", upload, streaming = true)
 app.post("/small", upload, streaming = true, maxBodySize = 10)
+app.post("/small/begun", uploadBegun, streaming = true, maxBodySize = 10)
 app.post("/body", body)
 app.post("/bodyafter", body)
 
@@ -1041,6 +1049,23 @@ for h3 in [false, true]:
         check shut.gets(counted() == 1)
         shut.raw(up, "678901")
         check shut.gets(counted() == 0)
+
+    test "nor does one that is reset":
+      withPeer(h3, bodies(h3)):
+        let up = p.post("/small/begun", "12345", fin = false)
+        check p.gets(p.answer(up).body == "begun")
+        inputs.store(-1)
+        # Both at once: the client ends its side as soon as it hears of the reset.
+        when not defined(plainHttp):
+          if h3:
+            p.three.send(up, data("678901"), false)
+            discard p.three.start(headers(h3client.request("GET", "/uploads")))
+        if not h3:
+          p.raw(up, "678901")
+          discard p.request("GET", "/uploads")
+        check p.gets(inputs.load != -1)
+        check inputs.load == 0
+        check p.gets(p.resetCode(up) != -1)
 
     test "handlers that wait for what the client cannot send":
       # The bodies that wait use up the connection's credit, which over HTTP/3 a new
